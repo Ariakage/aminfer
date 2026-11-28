@@ -44,6 +44,17 @@ pub const INDIRECT_GATE_UP_F_OFFSET: u64 = 28;
 pub const INDIRECT_DOWN_OFFSET: u64 = 40;
 pub const INDIRECT_DOWN_Q8_OFFSET: u64 = 52;
 
+/// `G30` (`ADR-0027`) short-suffix expert-grouped `(expert, 16 pairs, 64 outputs)`
+/// `threadgroup` SRAM-MMA prefill bounds and indirect worklist layout constants.
+pub const SHORT_SUFFIX_MIN_M: u32 = 16;
+pub const SHORT_SUFFIX_MAX_M: u32 = 768;
+pub const SHORT_SUFFIX_MAX_PAIRS: u32 = 6144;
+pub const SHORT_SUFFIX_PAIR_TILE: u32 = 16;
+pub const SHORT_SUFFIX_OUT_TILE: u32 = 64;
+pub const SHORT_SUFFIX_WORKLIST_HEADER_STRIDE: usize = 64;
+pub const SHORT_SUFFIX_INDIRECT_GU_OFFSET: u64 = 16;
+pub const SHORT_SUFFIX_INDIRECT_DN_OFFSET: u64 = 28;
+
 /// M7.8 G20 static-grid crossover guard (ADR-0023 §3):
 /// When `M == 1` and all routed experts in the layer share a single homogeneous
 /// `DType` (`num_scheme_buckets <= 1`), `active_bucket_pairs == top_k` is
@@ -311,6 +322,73 @@ pub const MoeSharedDownParams = extern struct {
     _pad1: u32 = 0,
 };
 
+/// Worklist entry matching `struct ShortSuffixWorkTile` in `moe_ffn.metal` (`G30`).
+pub const ShortSuffixWorkTile = extern struct {
+    expert_id: u32,
+    pair_tile_start: u32,
+    tile_pair_count: u32,
+    scheme_id: u32,
+};
+
+/// 64-byte header + indirect grids matching `struct ShortSuffixWorklistHeader` (`G30`).
+pub const ShortSuffixWorklistHeader = extern struct {
+    total_tiles: u32,
+    total_pairs: u32,
+    num_unique_experts: u32,
+    max_tiles: u32,
+    gu_indirect: metal.IndirectDispatchArgs,
+    dn_indirect: metal.IndirectDispatchArgs,
+    _pad: [6]u32 = .{ 0, 0, 0, 0, 0, 0 },
+};
+
+pub const ShortSuffixWorklistParams = extern struct {
+    max_tiles: u32,
+    gu_groups_x: u32,
+    dn_groups_x: u32,
+    num_experts: u32,
+    scheme_id: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub const ShortSuffixGateUpParams = extern struct {
+    hidden_size: u32,
+    intermediate_size: u32,
+    num_groups: u32,
+    row_bytes: u32,
+    pair_interleaved: u32,
+    swiglu_limit: f32,
+    gate_softcap: f32,
+    up_softcap: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+    _pad3: u32 = 0,
+};
+
+pub const ShortSuffixDownParams = extern struct {
+    hidden_size: u32,
+    intermediate_size: u32,
+    num_groups: u32,
+    row_bytes: u32,
+    top_k: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+pub const ShortSuffixReduceSoftcapParams = extern struct {
+    m: u32,
+    hidden_size: u32,
+    top_k: u32,
+    add_residual: u32,
+    mlp_softcap: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+};
+
 comptime {
     if (@sizeOf(ExpertWeights) != 48) @compileError("ExpertWeights must be 48 bytes");
     if (@sizeOf(ScheduleHeader) != 16) @compileError("ScheduleHeader must be 16 bytes");
@@ -333,6 +411,68 @@ comptime {
     if (@sizeOf(MoeSharedGateParams) != 16) @compileError("MoeSharedGateParams must be 16 bytes");
     if (@sizeOf(MoeSharedGateUpParams) != 64) @compileError("MoeSharedGateUpParams must be 64 bytes");
     if (@sizeOf(MoeSharedDownParams) != 48) @compileError("MoeSharedDownParams must be 48 bytes");
+    if (@sizeOf(ShortSuffixWorkTile) != 16) @compileError("ShortSuffixWorkTile must be 16 bytes");
+    if (@sizeOf(ShortSuffixWorklistHeader) != 64) @compileError("ShortSuffixWorklistHeader must be 64 bytes");
+    if (@offsetOf(ShortSuffixWorklistHeader, "gu_indirect") != SHORT_SUFFIX_INDIRECT_GU_OFFSET) @compileError("ShortSuffixWorklistHeader.gu_indirect offset mismatch");
+    if (@offsetOf(ShortSuffixWorklistHeader, "dn_indirect") != SHORT_SUFFIX_INDIRECT_DN_OFFSET) @compileError("ShortSuffixWorklistHeader.dn_indirect offset mismatch");
+    if (@sizeOf(ShortSuffixWorklistParams) != 32) @compileError("ShortSuffixWorklistParams must be 32 bytes");
+    if (@sizeOf(ShortSuffixGateUpParams) != 48) @compileError("ShortSuffixGateUpParams must be 48 bytes");
+    if (@sizeOf(ShortSuffixDownParams) != 32) @compileError("ShortSuffixDownParams must be 32 bytes");
+    if (@sizeOf(ShortSuffixReduceSoftcapParams) != 32) @compileError("ShortSuffixReduceSoftcapParams must be 32 bytes");
+}
+
+/// Supported weight encodings for `G30` short-suffix SRAM-MMA prefill (`SHORT_SUFFIX_FMT`).
+pub const ShortSuffixWeightFormat = enum(u32) {
+    q4_affine = 0,
+    q3_affine = 1,
+    q2_affine = 2,
+    gguf_iq3_xxs = 3,
+
+    pub fn fromQuantBits(bits: quant.QuantBits) ShortSuffixWeightFormat {
+        return switch (bits) {
+            .q4 => .q4_affine,
+            .q3 => .q3_affine,
+            .q2 => .q2_affine,
+        };
+    }
+
+    pub fn fromWeightDType(dt: quant.WeightDType) ?ShortSuffixWeightFormat {
+        return switch (dt) {
+            .q4_affine => .q4_affine,
+            .q3_affine => .q3_affine,
+            .q2_affine => .q2_affine,
+            else => null,
+        };
+    }
+
+    pub fn fromAmfDType(dt: amf.DType) ?ShortSuffixWeightFormat {
+        return switch (dt) {
+            .q4_affine => .q4_affine,
+            .q3_affine => .q3_affine,
+            .q2_affine => .q2_affine,
+            .gguf_iq3_xxs => .gguf_iq3_xxs,
+            else => null,
+        };
+    }
+};
+
+/// Returns `true` when `(m, num_experts, top_k, hidden_size, intermediate_size)`
+/// qualifies for automatic `G30` short-suffix SRAM-MMA prefill (`16 <= M <= 768`,
+/// `M * top_k <= 6144`, guaranteed `pairs_per_active_expert >= 4`, 64-aligned K dims).
+pub fn isShortSuffixMmaEligible(
+    m: u32,
+    num_experts: u32,
+    top_k: u32,
+    hidden_size: u32,
+    intermediate_size: u32,
+) bool {
+    if (m < SHORT_SUFFIX_MIN_M or m > SHORT_SUFFIX_MAX_M) return false;
+    if (num_experts == 0 or top_k == 0 or hidden_size == 0 or intermediate_size == 0) return false;
+    if ((hidden_size % 64) != 0 or (intermediate_size % 64) != 0) return false;
+    const total_pairs: u64 = @as(u64, m) * @as(u64, top_k);
+    if (total_pairs > SHORT_SUFFIX_MAX_PAIRS) return false;
+    const max_active: u64 = @min(@as(u64, num_experts), total_pairs);
+    return total_pairs >= max_active * 4;
 }
 
 pub const LogitsDType = enum {
@@ -406,6 +546,10 @@ pub const MoeWorkspace = struct {
     // Preallocated G7 shared-expert scalar gate & optional dedicated intermediate scratch.
     shared_gate_scores_off: u64,
     shared_inter_off: u64,
+    // Preallocated G30 short-suffix SRAM-MMA worklist header & tile array (0 hot-path alloc).
+    short_suffix_worklist_hdr_off: u64,
+    short_suffix_worklist_off: u64,
+    short_suffix_max_tiles: u32,
 
     router_logits: []f32,
     schedule_header_raw: []u8,
@@ -424,6 +568,8 @@ pub const MoeWorkspace = struct {
     bucket_expert_token_offsets: []u32,
     shared_gate_scores: []f32,
     shared_inter: []f16,
+    short_suffix_worklist_hdr: *ShortSuffixWorklistHeader,
+    short_suffix_worklist: []ShortSuffixWorkTile,
 
     /// Tight upper bound on arena bytes needed to carve this workspace (including
     /// 64-byte alignment padding per sub-allocation).
@@ -447,6 +593,8 @@ pub const MoeWorkspace = struct {
             std.math.mul(usize, std.math.mul(usize, max_tok, shared_inter_dim) catch return error.Overflow, @sizeOf(f16)) catch return error.Overflow
         else
             0;
+        const ss_max_tiles = std.math.add(usize, n_exp, (assignments + SHORT_SUFFIX_PAIR_TILE - 1) / SHORT_SUFFIX_PAIR_TILE) catch return error.Overflow;
+        const ss_worklist_bytes = std.math.mul(usize, ss_max_tiles, @sizeOf(ShortSuffixWorkTile)) catch return error.Overflow;
 
         const sizes = [_]usize{
             std.math.mul(usize, logits_elems, @sizeOf(f32)) catch return error.Overflow,
@@ -465,6 +613,8 @@ pub const MoeWorkspace = struct {
             NUM_SCHEME_BUCKETS * bucket_o_stride,
             shared_gate_bytes,
             shared_inter_bytes,
+            SHORT_SUFFIX_WORKLIST_HEADER_STRIDE,
+            ss_worklist_bytes,
         };
 
         // Account for up to 64 bytes of initial arena alignment plus 64-byte rounding per slice.
@@ -507,6 +657,8 @@ pub const MoeWorkspace = struct {
             std.math.mul(usize, std.math.mul(usize, max_tok, shared_inter_dim) catch return error.Overflow, @sizeOf(f16)) catch return error.Overflow
         else
             0;
+        const ss_max_tiles = std.math.add(usize, n_exp, (assignments + SHORT_SUFFIX_PAIR_TILE - 1) / SHORT_SUFFIX_PAIR_TILE) catch return error.Overflow;
+        const ss_worklist_bytes = std.math.mul(usize, ss_max_tiles, @sizeOf(ShortSuffixWorkTile)) catch return error.Overflow;
 
         const router_logits_raw = try arena.allocAligned(logits_bytes, 64);
         const sched_hdr_raw = try arena.allocAligned(BUCKET_HEADER_STRIDE, 64);
@@ -527,10 +679,13 @@ pub const MoeWorkspace = struct {
             try arena.allocAligned(shared_inter_bytes, 64)
         else
             null;
+        const ss_hdr_raw = try arena.allocAligned(SHORT_SUFFIX_WORKLIST_HEADER_STRIDE, 64);
+        const ss_wl_raw = try arena.allocAligned(ss_worklist_bytes, 64);
 
         @memset(sched_hdr_raw, 0);
         @memset(bucket_hdrs_raw, 0);
         @memset(shared_gate_raw, 0);
+        @memset(ss_hdr_raw, 0);
 
         const inter_off = arena.offsetOf(inter_raw.ptr);
         const shared_inter_off = if (shared_inter_raw) |sr| arena.offsetOf(sr.ptr) else inter_off;
@@ -556,6 +711,9 @@ pub const MoeWorkspace = struct {
             .bucket_offsets_stride_u32 = @intCast(bucket_o_stride_bytes / @sizeOf(u32)),
             .shared_gate_scores_off = arena.offsetOf(shared_gate_raw.ptr),
             .shared_inter_off = shared_inter_off,
+            .short_suffix_worklist_hdr_off = arena.offsetOf(ss_hdr_raw.ptr),
+            .short_suffix_worklist_off = arena.offsetOf(ss_wl_raw.ptr),
+            .short_suffix_max_tiles = @intCast(ss_max_tiles),
             .router_logits = @alignCast(std.mem.bytesAsSlice(f32, router_logits_raw)),
             .schedule_header_raw = sched_hdr_raw,
             .schedule_header = @ptrCast(@alignCast(sched_hdr_raw.ptr)),
@@ -573,7 +731,25 @@ pub const MoeWorkspace = struct {
             .bucket_expert_token_offsets = @alignCast(std.mem.bytesAsSlice(u32, bucket_offs_raw)),
             .shared_gate_scores = @alignCast(std.mem.bytesAsSlice(f32, shared_gate_raw)),
             .shared_inter = shared_inter_slice,
+            .short_suffix_worklist_hdr = @ptrCast(@alignCast(ss_hdr_raw.ptr)),
+            .short_suffix_worklist = @alignCast(std.mem.bytesAsSlice(ShortSuffixWorkTile, ss_wl_raw)),
         };
+    }
+
+    pub fn shortSuffixWorklistHeaderBinding(self: *const MoeWorkspace, buf: metal.Buffer) metal.BufferBinding {
+        return .{ .buffer = buf, .offset = self.short_suffix_worklist_hdr_off };
+    }
+
+    pub fn shortSuffixWorklistBinding(self: *const MoeWorkspace, buf: metal.Buffer) metal.BufferBinding {
+        return .{ .buffer = buf, .offset = self.short_suffix_worklist_off };
+    }
+
+    pub fn shortSuffixIndirectGateUpBinding(self: *const MoeWorkspace, buf: metal.Buffer) metal.BufferBinding {
+        return .{ .buffer = buf, .offset = self.short_suffix_worklist_hdr_off + SHORT_SUFFIX_INDIRECT_GU_OFFSET };
+    }
+
+    pub fn shortSuffixIndirectDownBinding(self: *const MoeWorkspace, buf: metal.Buffer) metal.BufferBinding {
+        return .{ .buffer = buf, .offset = self.short_suffix_worklist_hdr_off + SHORT_SUFFIX_INDIRECT_DN_OFFSET };
     }
 
     pub fn routerLogitsBinding(self: *const MoeWorkspace, buf: metal.Buffer) metal.BufferBinding {
@@ -993,6 +1169,30 @@ pub const MoELayerHeteroArgs = struct {
     scheme_counts: [NUM_SCHEME_BUCKETS]u32,
 };
 
+/// Arguments for `G30` (`ADR-0027`) short-suffix expert-grouped `(expert, 16 pairs, 64 outputs)`
+/// `threadgroup` SRAM-MMA prefill (`encodeMoEShortSuffixMma`).
+pub const MoEShortSuffixMmaArgs = struct {
+    base: MoELayerArgs,
+    gate_up_format: ShortSuffixWeightFormat = .q4_affine,
+    down_format: ShortSuffixWeightFormat = .q4_affine,
+    /// When `true`, `gate` and `up` rows are interleaved `[2 * intermediate_size]`
+    /// inside `gate_qweight_offset` / `gate_sb_offset` (`Inkling 2` layout).
+    pair_interleaved: bool = false,
+    /// Optional `Inkling 2` `SoftcappedSwiGLU(gate_softcap, up_softcap)` (`4.0, 25.0`).
+    /// When both are `0.0`, uses standard / clamped `base.swiglu_limit` SwiGLU.
+    gate_softcap: f32 = 0.0,
+    up_softcap: f32 = 0.0,
+    /// Optional post-sum MLP softcap on `reduce` (`0.0` = disabled).
+    mlp_softcap: f32 = 0.0,
+    /// Optional `G13` `GSQ-RCO` scheme bucket (reads CSR from `workspace.bucket*` instead of global CSR).
+    scheme_bucket: ?quant.WeightDType = null,
+    /// Required when `gate_up_format == .gguf_iq3_xxs` or `down_format == .gguf_iq3_xxs`
+    /// to supply the `1,152`-byte IQ3_XXS codebook buffer.
+    qf_pipes: ?*const quant_formats.QuantFormatPipelines = null,
+    /// When `true`, skips the final reduction pass (used by multi-bucket G13 hetero orchestration).
+    skip_reduce: bool = false,
+};
+
 /// Token ID source for `encodeEmbedLookup`.
 pub const EmbedTokens = union(enum) {
     /// Single token ID streamed through the uniform ring (decode, `m = 1`).
@@ -1142,6 +1342,17 @@ pub const MoePipelines = struct {
     shared_down_accum_q2: metal.Pipeline,
     shared_down_accum_f16: metal.Pipeline,
     shared_down_accum_bf16: metal.Pipeline,
+    // G30 short-suffix `(expert, 16 pairs, 64 outputs)` SRAM-MMA pipelines.
+    build_short_suffix_worklist: metal.Pipeline,
+    short_suffix_gate_up_q4: metal.Pipeline,
+    short_suffix_gate_up_q3: metal.Pipeline,
+    short_suffix_gate_up_q2: metal.Pipeline,
+    short_suffix_gate_up_iq3_xxs: metal.Pipeline,
+    short_suffix_down_q4: metal.Pipeline,
+    short_suffix_down_q3: metal.Pipeline,
+    short_suffix_down_q2: metal.Pipeline,
+    short_suffix_down_iq3_xxs: metal.Pipeline,
+    reduce_softcap_f16: metal.Pipeline,
 
     pub fn init(device: metal.Device, library: metal.Library) metal.Error!MoePipelines {
         const router_proj_f16 = try metal.Pipeline.initSpecialized(device, library, "ami_moe_router_proj", &.{
@@ -1469,6 +1680,52 @@ pub const MoePipelines = struct {
         });
         errdefer shared_down_accum_bf16.close();
 
+        const build_short_suffix_worklist = try metal.Pipeline.init(device, library, "ami_moe_build_short_suffix_worklist");
+        errdefer build_short_suffix_worklist.close();
+
+        const short_suffix_gate_up_q4 = try metal.Pipeline.initSpecialized(device, library, "ami_moe_short_suffix_gate_up_mma", &.{
+            .{ .index = 8, .value = .{ .u32 = @backingInt(ShortSuffixWeightFormat.q4_affine) } },
+        });
+        errdefer short_suffix_gate_up_q4.close();
+
+        const short_suffix_gate_up_q3 = try metal.Pipeline.initSpecialized(device, library, "ami_moe_short_suffix_gate_up_mma", &.{
+            .{ .index = 8, .value = .{ .u32 = @backingInt(ShortSuffixWeightFormat.q3_affine) } },
+        });
+        errdefer short_suffix_gate_up_q3.close();
+
+        const short_suffix_gate_up_q2 = try metal.Pipeline.initSpecialized(device, library, "ami_moe_short_suffix_gate_up_mma", &.{
+            .{ .index = 8, .value = .{ .u32 = @backingInt(ShortSuffixWeightFormat.q2_affine) } },
+        });
+        errdefer short_suffix_gate_up_q2.close();
+
+        const short_suffix_gate_up_iq3_xxs = try metal.Pipeline.initSpecialized(device, library, "ami_moe_short_suffix_gate_up_mma", &.{
+            .{ .index = 8, .value = .{ .u32 = @backingInt(ShortSuffixWeightFormat.gguf_iq3_xxs) } },
+        });
+        errdefer short_suffix_gate_up_iq3_xxs.close();
+
+        const short_suffix_down_q4 = try metal.Pipeline.initSpecialized(device, library, "ami_moe_short_suffix_down_mma", &.{
+            .{ .index = 8, .value = .{ .u32 = @backingInt(ShortSuffixWeightFormat.q4_affine) } },
+        });
+        errdefer short_suffix_down_q4.close();
+
+        const short_suffix_down_q3 = try metal.Pipeline.initSpecialized(device, library, "ami_moe_short_suffix_down_mma", &.{
+            .{ .index = 8, .value = .{ .u32 = @backingInt(ShortSuffixWeightFormat.q3_affine) } },
+        });
+        errdefer short_suffix_down_q3.close();
+
+        const short_suffix_down_q2 = try metal.Pipeline.initSpecialized(device, library, "ami_moe_short_suffix_down_mma", &.{
+            .{ .index = 8, .value = .{ .u32 = @backingInt(ShortSuffixWeightFormat.q2_affine) } },
+        });
+        errdefer short_suffix_down_q2.close();
+
+        const short_suffix_down_iq3_xxs = try metal.Pipeline.initSpecialized(device, library, "ami_moe_short_suffix_down_mma", &.{
+            .{ .index = 8, .value = .{ .u32 = @backingInt(ShortSuffixWeightFormat.gguf_iq3_xxs) } },
+        });
+        errdefer short_suffix_down_iq3_xxs.close();
+
+        const reduce_softcap_f16 = try metal.Pipeline.init(device, library, "ami_moe_reduce_softcap_f16");
+        errdefer reduce_softcap_f16.close();
+
         return .{
             .router_proj_f16 = router_proj_f16,
             .router_proj_f32 = router_proj_f32,
@@ -1529,10 +1786,30 @@ pub const MoePipelines = struct {
             .shared_down_accum_q2 = shared_down_accum_q2,
             .shared_down_accum_f16 = shared_down_accum_f16,
             .shared_down_accum_bf16 = shared_down_accum_bf16,
+            .build_short_suffix_worklist = build_short_suffix_worklist,
+            .short_suffix_gate_up_q4 = short_suffix_gate_up_q4,
+            .short_suffix_gate_up_q3 = short_suffix_gate_up_q3,
+            .short_suffix_gate_up_q2 = short_suffix_gate_up_q2,
+            .short_suffix_gate_up_iq3_xxs = short_suffix_gate_up_iq3_xxs,
+            .short_suffix_down_q4 = short_suffix_down_q4,
+            .short_suffix_down_q3 = short_suffix_down_q3,
+            .short_suffix_down_q2 = short_suffix_down_q2,
+            .short_suffix_down_iq3_xxs = short_suffix_down_iq3_xxs,
+            .reduce_softcap_f16 = reduce_softcap_f16,
         };
     }
 
     pub fn close(self: MoePipelines) void {
+        self.reduce_softcap_f16.close();
+        self.short_suffix_down_iq3_xxs.close();
+        self.short_suffix_down_q2.close();
+        self.short_suffix_down_q3.close();
+        self.short_suffix_down_q4.close();
+        self.short_suffix_gate_up_iq3_xxs.close();
+        self.short_suffix_gate_up_q2.close();
+        self.short_suffix_gate_up_q3.close();
+        self.short_suffix_gate_up_q4.close();
+        self.build_short_suffix_worklist.close();
         self.shared_down_accum_bf16.close();
         self.shared_down_accum_f16.close();
         self.shared_down_accum_q2.close();
@@ -1970,6 +2247,25 @@ pub const MoePipelines = struct {
         args: MoELayerArgs,
         insert_barrier_before: bool,
     ) EncodeError!void {
+        // G30 (ADR-0027): auto-select short-suffix `(expert, 16 pairs, 64 outputs)`
+        // threadgroup SRAM-MMA prefill on Apple9 when `16 <= M <= 768`,
+        // `M * top_k <= 6144`, guaranteed `pairs_per_active_expert >= 4`, and
+        // all routed experts are resident/wired (`!args.skip_routing`).
+        if (!args.skip_routing and isShortSuffixMmaEligible(
+            args.m,
+            args.num_experts,
+            args.top_k,
+            args.hidden_size,
+            args.intermediate_size,
+        )) {
+            const fmt = ShortSuffixWeightFormat.fromQuantBits(bits);
+            return self.encodeMoEShortSuffixMma(frame, .{
+                .base = args,
+                .gate_up_format = fmt,
+                .down_format = fmt,
+            }, insert_barrier_before);
+        }
+
         if (!args.skip_routing) {
             try self.encodeRouting(frame, args, insert_barrier_before);
         }
@@ -2008,6 +2304,303 @@ pub const MoePipelines = struct {
 
         const default_shared_dt = quant.WeightDType.fromQuant(bits);
         try self.encodeReduceAndOptionalShared(frame, args, default_shared_dt);
+    }
+
+    fn shortSuffixShapeFor(
+        fmt: ShortSuffixWeightFormat,
+        k_dim: u32,
+    ) EncodeError!struct { num_groups: u32, row_bytes: u32 } {
+        return switch (fmt) {
+            .q4_affine => blk: {
+                const Ops = quant.QuantOps(.{ .bits = .q4, .group_size = 64 });
+                break :blk .{
+                    .num_groups = @intCast(try Ops.groupsPerRow(k_dim)),
+                    .row_bytes = @intCast(try Ops.rowWeightBytes(k_dim)),
+                };
+            },
+            .q3_affine => blk: {
+                const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
+                break :blk .{
+                    .num_groups = @intCast(try Ops.groupsPerRow(k_dim)),
+                    .row_bytes = @intCast(try Ops.rowWeightBytes(k_dim)),
+                };
+            },
+            .q2_affine => blk: {
+                const Ops = quant.QuantOps(.{ .bits = .q2, .group_size = 64 });
+                break :blk .{
+                    .num_groups = @intCast(try Ops.groupsPerRow(k_dim)),
+                    .row_bytes = @intCast(try Ops.rowWeightBytes(k_dim)),
+                };
+            },
+            .gguf_iq3_xxs => blk: {
+                if (k_dim == 0) return error.ZeroDimension;
+                if ((k_dim % 256) != 0) return error.UnalignedK;
+                const blocks = k_dim / 256;
+                break :blk .{
+                    .num_groups = blocks,
+                    .row_bytes = blocks * 98,
+                };
+            },
+        };
+    }
+
+    /// Builds the GPU `(expert_id, pair_tile_start, tile_pair_count)` worklist
+    /// and indirect dispatch grids shared across `w13` (`gate_up`) and `w2` (`down`)
+    /// from the CSR schedule (`0` CPU sync/readback).
+    pub fn encodeBuildShortSuffixWorklist(
+        self: MoePipelines,
+        frame: *metal.Compute.Frame,
+        workspace: *const MoeWorkspace,
+        workspace_buf: metal.Buffer,
+        num_experts: u32,
+        hidden_size: u32,
+        intermediate_size: u32,
+        scheme_bucket: ?quant.WeightDType,
+        insert_barrier_before: bool,
+    ) EncodeError!void {
+        if (num_experts == 0 or hidden_size == 0 or intermediate_size == 0) return error.ZeroDimension;
+        if (num_experts > workspace.spec.num_experts) return error.WorkspaceTooSmall;
+
+        const hdr_off = if (scheme_bucket) |s| workspace.bucketHeaderOffset(s) else workspace.schedule_header_off;
+        const uniq_off = if (scheme_bucket) |s| workspace.bucketUniqueOffset(s) else workspace.unique_experts_off;
+        const offs_off = if (scheme_bucket) |s| workspace.bucketOffsetsOffset(s) else workspace.expert_token_offsets_off;
+
+        const params: ShortSuffixWorklistParams = .{
+            .max_tiles = workspace.short_suffix_max_tiles,
+            .gu_groups_x = (intermediate_size + SHORT_SUFFIX_OUT_TILE - 1) / SHORT_SUFFIX_OUT_TILE,
+            .dn_groups_x = (hidden_size + SHORT_SUFFIX_OUT_TILE - 1) / SHORT_SUFFIX_OUT_TILE,
+            .num_experts = num_experts,
+            .scheme_id = if (scheme_bucket) |s| @backingInt(s) else 0,
+        };
+        try frame.encodeThreadgroups(
+            self.build_short_suffix_worklist,
+            &.{
+                .{ .buffer = workspace_buf, .offset = hdr_off },
+                .{ .buffer = workspace_buf, .offset = uniq_off },
+                .{ .buffer = workspace_buf, .offset = offs_off },
+                workspace.shortSuffixWorklistHeaderBinding(workspace_buf),
+                workspace.shortSuffixWorklistBinding(workspace_buf),
+            },
+            std.mem.asBytes(&params),
+            .{ 1, 1, 1 },
+            .{ 256, 1, 1 },
+            insert_barrier_before,
+        );
+    }
+
+    /// Encodes `G30` (`ADR-0027`) short-suffix expert-grouped `(expert, 16 pairs, 64 outputs)`
+    /// `threadgroup` SRAM-MMA MoE FFN (`M = 1..768`, `M * top_k <= 6144`):
+    /// builds GPU tile worklist (`0` CPU sync), executes indirect SRAM-MMA `w13`
+    /// (`SoftcappedSwiGLU(4, 25)` or clamped/standard `SwiGLU`) and `w2` across
+    /// `q4_affine` / `q3_affine` / `q2_affine` / `gguf_iq3_xxs`, and reduces back to
+    /// unsorted token rows deterministically.
+    pub fn encodeMoEShortSuffixMma(
+        self: MoePipelines,
+        frame: *metal.Compute.Frame,
+        args: MoEShortSuffixMmaArgs,
+        insert_barrier_before: bool,
+    ) EncodeError!void {
+        const base = args.base;
+        if (base.m == 0 or base.num_experts == 0 or base.top_k == 0 or
+            base.hidden_size == 0 or base.intermediate_size == 0)
+        {
+            return error.ZeroDimension;
+        }
+        if (base.m > SHORT_SUFFIX_MAX_M or @as(u64, base.m) * @as(u64, base.top_k) > SHORT_SUFFIX_MAX_PAIRS) {
+            return error.WorkspaceTooSmall;
+        }
+        const ws = base.workspace;
+        if (base.m > ws.spec.max_tokens or base.num_experts > ws.spec.num_experts or
+            base.top_k > ws.spec.top_k or base.hidden_size > ws.spec.hidden_size or
+            base.intermediate_size > ws.spec.intermediate_size)
+        {
+            return error.WorkspaceTooSmall;
+        }
+
+        const gu_shape = try shortSuffixShapeFor(args.gate_up_format, base.hidden_size);
+        const dn_shape = try shortSuffixShapeFor(args.down_format, base.intermediate_size);
+
+        const iq3_cb_binding: metal.BufferBinding = if (args.gate_up_format == .gguf_iq3_xxs or args.down_format == .gguf_iq3_xxs) blk: {
+            const qfp = args.qf_pipes orelse return error.PipelineNotInitialized;
+            break :blk .{ .buffer = qfp.codebook_buf, .offset = quant_formats.DType.gguf_iq3_xxs.codebookOffset() };
+        } else base.x;
+
+        if (!base.skip_routing) {
+            try self.encodeRouting(frame, base, insert_barrier_before);
+        }
+
+        const wl_barrier = if (base.skip_routing) insert_barrier_before else true;
+        try self.encodeBuildShortSuffixWorklist(
+            frame,
+            ws,
+            base.workspace_buf,
+            base.num_experts,
+            base.hidden_size,
+            base.intermediate_size,
+            args.scheme_bucket,
+            wl_barrier,
+        );
+
+        const wb = base.workspace_buf;
+        const gu_pipe = switch (args.gate_up_format) {
+            .q4_affine => self.short_suffix_gate_up_q4,
+            .q3_affine => self.short_suffix_gate_up_q3,
+            .q2_affine => self.short_suffix_gate_up_q2,
+            .gguf_iq3_xxs => self.short_suffix_gate_up_iq3_xxs,
+        };
+        const gu_params: ShortSuffixGateUpParams = .{
+            .hidden_size = base.hidden_size,
+            .intermediate_size = base.intermediate_size,
+            .num_groups = gu_shape.num_groups,
+            .row_bytes = gu_shape.row_bytes,
+            .pair_interleaved = if (args.pair_interleaved) 1 else 0,
+            .swiglu_limit = base.swiglu_limit,
+            .gate_softcap = args.gate_softcap,
+            .up_softcap = args.up_softcap,
+        };
+        try frame.encodeThreadgroupsIndirect(
+            gu_pipe,
+            &.{
+                base.x,
+                base.weights_base,
+                base.expert_table,
+                ws.shortSuffixWorklistHeaderBinding(wb),
+                ws.shortSuffixWorklistBinding(wb),
+                .{ .buffer = wb, .offset = ws.token_indices_off },
+                .{ .buffer = wb, .offset = ws.inter_off },
+                iq3_cb_binding,
+            },
+            std.mem.asBytes(&gu_params),
+            ws.shortSuffixIndirectGateUpBinding(wb),
+            .{ 128, 1, 1 },
+            true,
+        );
+
+        const dn_pipe = switch (args.down_format) {
+            .q4_affine => self.short_suffix_down_q4,
+            .q3_affine => self.short_suffix_down_q3,
+            .q2_affine => self.short_suffix_down_q2,
+            .gguf_iq3_xxs => self.short_suffix_down_iq3_xxs,
+        };
+        const dn_params: ShortSuffixDownParams = .{
+            .hidden_size = base.hidden_size,
+            .intermediate_size = base.intermediate_size,
+            .num_groups = dn_shape.num_groups,
+            .row_bytes = dn_shape.row_bytes,
+            .top_k = base.top_k,
+        };
+        try frame.encodeThreadgroupsIndirect(
+            dn_pipe,
+            &.{
+                .{ .buffer = wb, .offset = ws.inter_off },
+                base.weights_base,
+                base.expert_table,
+                ws.shortSuffixWorklistHeaderBinding(wb),
+                ws.shortSuffixWorklistBinding(wb),
+                .{ .buffer = wb, .offset = ws.token_indices_off },
+                .{ .buffer = wb, .offset = ws.routing_weights_off },
+                .{ .buffer = wb, .offset = ws.slot_k_indices_off },
+                .{ .buffer = wb, .offset = ws.down_out_off },
+                iq3_cb_binding,
+            },
+            std.mem.asBytes(&dn_params),
+            ws.shortSuffixIndirectDownBinding(wb),
+            .{ 128, 1, 1 },
+            true,
+        );
+
+        if (args.skip_reduce) return;
+
+        if (args.mlp_softcap > 0.0 and base.shared_expert == null) {
+            const red_params: ShortSuffixReduceSoftcapParams = .{
+                .m = base.m,
+                .hidden_size = base.hidden_size,
+                .top_k = base.top_k,
+                .add_residual = if (base.residual != null) 1 else 0,
+                .mlp_softcap = args.mlp_softcap,
+            };
+            const total: u64 = @as(u64, base.m) * @as(u64, base.hidden_size);
+            try frame.encodeThreadgroups(
+                self.reduce_softcap_f16,
+                &.{
+                    .{ .buffer = wb, .offset = ws.down_out_off },
+                    base.residual orelse base.out,
+                    base.out,
+                },
+                std.mem.asBytes(&red_params),
+                .{ (total + 255) / 256, 1, 1 },
+                .{ 256, 1, 1 },
+                true,
+            );
+        } else {
+            const default_shared_dt: quant.WeightDType = switch (args.down_format) {
+                .q4_affine, .gguf_iq3_xxs => .q4_affine,
+                .q3_affine => .q3_affine,
+                .q2_affine => .q2_affine,
+            };
+            try self.encodeReduceAndOptionalShared(frame, base, default_shared_dt);
+        }
+    }
+
+    /// Encodes `G30` short-suffix SRAM-MMA across heterogeneous `G13` `GSQ-RCO`
+    /// affine rungs (`q4_affine` / `q3_affine` / `q2_affine`) in one zero-sync frame.
+    pub fn encodeMoEShortSuffixMmaHetero(
+        self: MoePipelines,
+        frame: *metal.Compute.Frame,
+        args: MoELayerHeteroArgs,
+        gate_softcap: f32,
+        up_softcap: f32,
+        mlp_softcap: f32,
+        insert_barrier_before: bool,
+    ) EncodeError!void {
+        if (!args.base.skip_routing) {
+            try self.encodeRoutingBucketed(frame, args.base, args.expert_schemes, insert_barrier_before);
+        }
+        var first = true;
+        inline for ([_]quant.WeightDType{ .q4_affine, .q3_affine, .q2_affine }) |scheme| {
+            const idx = @backingInt(scheme);
+            if (args.scheme_counts[idx] > 0) {
+                const fmt = ShortSuffixWeightFormat.fromWeightDType(scheme) orelse unreachable;
+                var bucket_base = args.base;
+                bucket_base.skip_routing = true;
+                try self.encodeMoEShortSuffixMma(frame, .{
+                    .base = bucket_base,
+                    .gate_up_format = fmt,
+                    .down_format = fmt,
+                    .gate_softcap = gate_softcap,
+                    .up_softcap = up_softcap,
+                    .mlp_softcap = mlp_softcap,
+                    .scheme_bucket = scheme,
+                    .skip_reduce = true,
+                }, if (first and args.base.skip_routing) insert_barrier_before else true);
+                first = false;
+            }
+        }
+        if (mlp_softcap > 0.0 and args.base.shared_expert == null) {
+            const wb = args.base.workspace_buf;
+            const red_params: ShortSuffixReduceSoftcapParams = .{
+                .m = args.base.m,
+                .hidden_size = args.base.hidden_size,
+                .top_k = args.base.top_k,
+                .add_residual = if (args.base.residual != null) 1 else 0,
+                .mlp_softcap = mlp_softcap,
+            };
+            const total: u64 = @as(u64, args.base.m) * @as(u64, args.base.hidden_size);
+            try frame.encodeThreadgroups(
+                self.reduce_softcap_f16,
+                &.{
+                    .{ .buffer = wb, .offset = args.base.workspace.down_out_off },
+                    args.base.residual orelse args.base.out,
+                    args.base.out,
+                },
+                std.mem.asBytes(&red_params),
+                .{ (total + 255) / 256, 1, 1 },
+                .{ 256, 1, 1 },
+                true,
+            );
+        } else {
+            try self.encodeReduceAndOptionalShared(frame, args.base, .q4_affine);
+        }
     }
 
     /// Encodes the optional shared-expert pre-reduce stages (`ami_moe_shared_gate`,
@@ -8249,5 +8842,397 @@ test "G20 GPU indirect MoE dispatch: static-grid guard, exact indirect args, run
 
         const slice_bytes = @as(usize, cur_m) * hidden_size * @sizeOf(f16);
         try std.testing.expectEqualSlices(u8, out_dir_raw[0..slice_bytes], out_ind_raw[0..slice_bytes]);
+    }
+}
+
+fn cosineSimilarityF16(a: []const f16, b: []const f16) f64 {
+    var dot_ab: f64 = 0.0;
+    var norm_a: f64 = 0.0;
+    var norm_b: f64 = 0.0;
+    for (a, b) |av_h, bv_h| {
+        const av: f64 = @as(f32, @floatCast(av_h));
+        const bv: f64 = @as(f32, @floatCast(bv_h));
+        dot_ab += av * bv;
+        norm_a += av * av;
+        norm_b += bv * bv;
+    }
+    return dot_ab / @sqrt(norm_a * norm_b);
+}
+
+fn softcapF32Local(x: f32, cap: f32) f32 {
+    if (cap <= 0.0) return x;
+    return cap * std.math.tanh(std.math.clamp(x / cap, -20.0, 20.0));
+}
+
+test "G30: short-suffix SRAM-MMA prefill at M=32 and M=128 across q3_affine, q4_affine, G13 GSQ-RCO hetero, gguf_iq3_xxs, and SoftcappedSwiGLU(4.0, 25.0)" {
+    const gpa = std.testing.allocator;
+
+    // 1. Eligibility guard checks.
+    try std.testing.expect(!isShortSuffixMmaEligible(8, 16, 4, 256, 256));
+    try std.testing.expect(isShortSuffixMmaEligible(32, 16, 4, 256, 256));
+    try std.testing.expect(isShortSuffixMmaEligible(128, 128, 8, 256, 256));
+    try std.testing.expect(!isShortSuffixMmaEligible(769, 16, 4, 256, 256));
+    try std.testing.expect(!isShortSuffixMmaEligible(768, 16, 9, 256, 256)); // 6912 > 6144
+
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try MoePipelines.init(device, library);
+    defer pipes.close();
+    const qf_pipes = try quant_formats.QuantFormatPipelines.init(device, library);
+    defer qf_pipes.close();
+
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+
+    // 2. Compare encodeMoEShortSuffixMma vs reference deduplicated MoE path at M=32 and M=128
+    //    for both q4_affine and q3_affine (cos_sim >= 0.99995).
+    const num_experts: u32 = 16;
+    const top_k: u32 = 4;
+    const hidden_size: u32 = 256;
+    const intermediate_size: u32 = 256;
+
+    inline for ([_]quant.QuantBits{ .q4, .q3 }) |bits| {
+        const spec: quant.QuantSpec = .{ .bits = bits, .group_size = 64 };
+        const Ops = quant.QuantOps(spec);
+        const gu_w_bytes = (try Ops.rowWeightBytes(hidden_size)) * intermediate_size;
+        const gu_sb_off = amf.align64(gu_w_bytes);
+        const gu_sb_bytes = (hidden_size / 64) * intermediate_size * @sizeOf(quant.ScaleBias);
+        const gu_blob = try page.alignUp(gu_sb_off + gu_sb_bytes);
+
+        const dn_w_bytes = (try Ops.rowWeightBytes(intermediate_size)) * hidden_size;
+        const dn_sb_off = amf.align64(dn_w_bytes);
+        const dn_sb_bytes = (intermediate_size / 64) * hidden_size * @sizeOf(quant.ScaleBias);
+        const dn_blob = try page.alignUp(dn_sb_off + dn_sb_bytes);
+
+        const max_m: u32 = 128;
+        const ws_spec: WorkspaceSpec = .{
+            .max_tokens = max_m,
+            .num_experts = num_experts,
+            .top_k = top_k,
+            .hidden_size = hidden_size,
+            .intermediate_size = intermediate_size,
+        };
+        const ws_bytes = try MoeWorkspace.requiredBytes(ws_spec);
+        const x_bytes = @as(usize, max_m) * hidden_size * @sizeOf(f16);
+        const logits_bytes = @as(usize, max_m) * num_experts * @sizeOf(f32);
+        const table_bytes = @as(usize, num_experts) * @sizeOf(ExpertWeights);
+
+        var arena = try makeTestArena(
+            @as(usize, num_experts) * (2 * gu_blob + dn_blob) +
+                2 * ws_bytes + 3 * x_bytes + logits_bytes + table_bytes + 8 * page.APPLE_PAGE_SIZE,
+        );
+        defer arena.deinit();
+        _ = try arena.allocPages(page.APPLE_PAGE_SIZE);
+
+        const table_raw = try arena.allocAligned(table_bytes, 64);
+        const expert_table: []ExpertWeights = @alignCast(std.mem.bytesAsSlice(ExpertWeights, table_raw));
+        for (0..num_experts) |e| {
+            const g_mem = try arena.allocPages(gu_blob);
+            const u_mem = try arena.allocPages(gu_blob);
+            const d_mem = try arena.allocPages(dn_blob);
+            @memset(g_mem, 0);
+            @memset(u_mem, 0);
+            @memset(d_mem, 0);
+            try fillSyntheticQuantMatrix(spec, g_mem[0..gu_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, g_mem[gu_sb_off .. gu_sb_off + gu_sb_bytes])), intermediate_size, hidden_size, e * 7 + 1);
+            try fillSyntheticQuantMatrix(spec, u_mem[0..gu_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, u_mem[gu_sb_off .. gu_sb_off + gu_sb_bytes])), intermediate_size, hidden_size, e * 7 + 2);
+            try fillSyntheticQuantMatrix(spec, d_mem[0..dn_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, d_mem[dn_sb_off .. dn_sb_off + dn_sb_bytes])), hidden_size, intermediate_size, e * 7 + 3);
+            expert_table[e] = .{
+                .gate_qweight_offset = arena.offsetOf(g_mem.ptr),
+                .gate_sb_offset = arena.offsetOf(g_mem.ptr) + gu_sb_off,
+                .up_qweight_offset = arena.offsetOf(u_mem.ptr),
+                .up_sb_offset = arena.offsetOf(u_mem.ptr) + gu_sb_off,
+                .down_qweight_offset = arena.offsetOf(d_mem.ptr),
+                .down_sb_offset = arena.offsetOf(d_mem.ptr) + dn_sb_off,
+            };
+        }
+
+        const ws_mma = try MoeWorkspace.init(&arena, ws_spec);
+        const ws_ref = try MoeWorkspace.init(&arena, ws_spec);
+        const x_raw = try arena.allocAligned(x_bytes, 64);
+        const logits_raw = try arena.allocAligned(logits_bytes, 64);
+        const out_mma_raw = try arena.allocAligned(x_bytes, 64);
+        const out_ref_raw = try arena.allocAligned(x_bytes, 64);
+
+        const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_raw));
+        const logits_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, logits_raw));
+        const out_mma: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_mma_raw));
+        const out_ref: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_ref_raw));
+
+        var rng = std.Random.DefaultPrng.init(0x630_0001 ^ @as(u64, @backingInt(bits)));
+        const rand = rng.random();
+        for (x_f16) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 1.2);
+        // Skewed routing logits: experts 0..3 heavily favored (matching real Inkling-2 skew).
+        for (0..max_m) |tok| {
+            for (0..num_experts) |e| {
+                const skew: f32 = if (e < 4) 1.6 else 0.0;
+                logits_f32[tok * num_experts + e] = (rand.float(f32) - 0.5) * 2.0 + skew;
+            }
+        }
+
+        const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+        defer gpu_buf.close();
+        try compute.makeResident(&.{gpu_buf});
+
+        for ([_]u32{ 32, 128 }) |cur_m| {
+            @memset(out_mma_raw, 0);
+            @memset(out_ref_raw, 0);
+
+            const x_bind: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) };
+            const logits_bind: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) };
+            const table_bind: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) };
+            const out_mma_bind: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_mma_raw.ptr) };
+            const out_ref_bind: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_ref_raw.ptr) };
+
+            var frame = try compute.beginFrame(5000);
+            errdefer frame.abort();
+            // Auto-selected short-suffix SRAM-MMA inside encodeMoELayer!
+            try pipes.encodeMoELayer(&frame, bits, .{
+                .x = x_bind,
+                .router = .{ .logits = .{ .binding = logits_bind, .dtype = .f32 } },
+                .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                .expert_table = table_bind,
+                .workspace = &ws_mma,
+                .workspace_buf = gpu_buf,
+                .out = out_mma_bind,
+                .m = cur_m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden_size,
+                .intermediate_size = intermediate_size,
+            }, false);
+
+            // Baseline deduplicated MoE path (explicit route + gate_up + down + reduce).
+            try pipes.encodeRouteTopK(&frame, .f32, .{
+                .logits = logits_bind,
+                .workspace = &ws_ref,
+                .workspace_buf = gpu_buf,
+                .m = cur_m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden_size,
+                .intermediate_size = intermediate_size,
+            }, true);
+            try pipes.encodeGateUpSwiglu(&frame, bits, .{
+                .x = x_bind,
+                .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                .expert_table = table_bind,
+                .workspace = &ws_ref,
+                .workspace_buf = gpu_buf,
+                .m = cur_m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden_size,
+                .intermediate_size = intermediate_size,
+                .use_indirect = true,
+            }, true);
+            try pipes.encodeDownProj(&frame, bits, .{
+                .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                .expert_table = table_bind,
+                .workspace = &ws_ref,
+                .workspace_buf = gpu_buf,
+                .m = cur_m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden_size,
+                .intermediate_size = intermediate_size,
+                .use_indirect = true,
+            }, true);
+            try pipes.encodeReduce(&frame, .{
+                .workspace = &ws_ref,
+                .workspace_buf = gpu_buf,
+                .out = out_ref_bind,
+                .m = cur_m,
+                .hidden_size = hidden_size,
+                .top_k = top_k,
+            }, true);
+
+            try compute.wait(try frame.commit(), 5000);
+
+            const n_out = @as(usize, cur_m) * hidden_size;
+            const cos_sim = cosineSimilarityF16(out_mma[0..n_out], out_ref[0..n_out]);
+            try std.testing.expect(cos_sim >= 0.99995);
+            try std.testing.expect(ws_mma.short_suffix_worklist_hdr.total_tiles > 0);
+        }
+    }
+
+    // 3. gguf_iq3_xxs + Inkling 2 SoftcappedSwiGLU(4.0, 25.0) at M=32 and M=128 vs CPU FP32 ref (`cos_sim >= 0.99995`).
+    {
+        const iq_experts: u32 = 8;
+        const iq_topk: u32 = 2;
+        const iq_h: u32 = 256;
+        const iq_i: u32 = 256;
+        const row_bytes: usize = 98; // 1 IQ3_XXS super-block of 256 elems
+        const mat_bytes: usize = iq_i * row_bytes;
+        const mat_blob = try page.alignUp(mat_bytes);
+
+        const max_m: u32 = 128;
+        const ws_spec: WorkspaceSpec = .{
+            .max_tokens = max_m,
+            .num_experts = iq_experts,
+            .top_k = iq_topk,
+            .hidden_size = iq_h,
+            .intermediate_size = iq_i,
+        };
+        const ws_bytes = try MoeWorkspace.requiredBytes(ws_spec);
+        const x_bytes = @as(usize, max_m) * iq_h * @sizeOf(f16);
+        const logits_bytes = @as(usize, max_m) * iq_experts * @sizeOf(f32);
+        const table_bytes = @as(usize, iq_experts) * @sizeOf(ExpertWeights);
+
+        var arena = try makeTestArena(
+            @as(usize, iq_experts) * 3 * mat_blob + ws_bytes + 2 * x_bytes + logits_bytes + table_bytes + 8 * page.APPLE_PAGE_SIZE,
+        );
+        defer arena.deinit();
+        _ = try arena.allocPages(page.APPLE_PAGE_SIZE);
+
+        const table_raw = try arena.allocAligned(table_bytes, 64);
+        const expert_table: []ExpertWeights = @alignCast(std.mem.bytesAsSlice(ExpertWeights, table_raw));
+
+        var rng = std.Random.DefaultPrng.init(0x103_25_40);
+        const rand = rng.random();
+        const fillIq3Blocks = struct {
+            fn run(dst: []u8, rows: usize, r: std.Random) void {
+                for (0..rows) |row| {
+                    const blk = dst[row * 98 ..][0..98];
+                    const d_h: f16 = @floatCast(@as(f32, 0.015 + r.float(f32) * 0.025));
+                    const d_bits: u16 = @bitCast(d_h);
+                    blk[0] = @intCast(d_bits & 0xFF);
+                    blk[1] = @intCast((d_bits >> 8) & 0xFF);
+                    for (2..66) |b| blk[b] = r.int(u8);
+                    for (0..8) |ib| {
+                        const sc4: u32 = r.intRangeLessThan(u32, 0, 16);
+                        const s0: u32 = r.intRangeLessThan(u32, 0, 128);
+                        const s1: u32 = r.intRangeLessThan(u32, 0, 128);
+                        const s2: u32 = r.intRangeLessThan(u32, 0, 128);
+                        const s3: u32 = r.intRangeLessThan(u32, 0, 128);
+                        const aux: u32 = s0 | (s1 << 7) | (s2 << 14) | (s3 << 21) | (sc4 << 28);
+                        const off = 66 + ib * 4;
+                        blk[off + 0] = @intCast(aux & 0xFF);
+                        blk[off + 1] = @intCast((aux >> 8) & 0xFF);
+                        blk[off + 2] = @intCast((aux >> 16) & 0xFF);
+                        blk[off + 3] = @intCast((aux >> 24) & 0xFF);
+                    }
+                }
+            }
+        }.run;
+
+        var g_slices: [iq_experts][]u8 = undefined;
+        var u_slices: [iq_experts][]u8 = undefined;
+        var d_slices: [iq_experts][]u8 = undefined;
+        for (0..iq_experts) |e| {
+            g_slices[e] = try arena.allocPages(mat_blob);
+            u_slices[e] = try arena.allocPages(mat_blob);
+            d_slices[e] = try arena.allocPages(mat_blob);
+            @memset(g_slices[e], 0);
+            @memset(u_slices[e], 0);
+            @memset(d_slices[e], 0);
+            fillIq3Blocks(g_slices[e], iq_i, rand);
+            fillIq3Blocks(u_slices[e], iq_i, rand);
+            fillIq3Blocks(d_slices[e], iq_h, rand);
+            expert_table[e] = .{
+                .gate_qweight_offset = arena.offsetOf(g_slices[e].ptr),
+                .gate_sb_offset = 0,
+                .up_qweight_offset = arena.offsetOf(u_slices[e].ptr),
+                .up_sb_offset = 0,
+                .down_qweight_offset = arena.offsetOf(d_slices[e].ptr),
+                .down_sb_offset = 0,
+            };
+        }
+
+        const ws = try MoeWorkspace.init(&arena, ws_spec);
+        const x_raw = try arena.allocAligned(x_bytes, 64);
+        const logits_raw = try arena.allocAligned(logits_bytes, 64);
+        const out_raw = try arena.allocAligned(x_bytes, 64);
+        const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_raw));
+        const logits_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, logits_raw));
+        const out_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_raw));
+
+        for (x_f16) |*v| v.* = @floatCast((rand.float(f32) - 0.5) * 1.1);
+        for (logits_f32) |*v| v.* = (rand.float(f32) - 0.5) * 2.5;
+
+        const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+        defer gpu_buf.close();
+        try compute.makeResident(&.{ gpu_buf, qf_pipes.codebook_buf });
+
+        // Pre-dequantize all IQ3_XXS expert matrices once via quant_formats CPU ref for fast parity check.
+        const g_ref = try gpa.alloc(f32, @as(usize, iq_experts) * iq_i * iq_h);
+        defer gpa.free(g_ref);
+        const u_ref = try gpa.alloc(f32, @as(usize, iq_experts) * iq_i * iq_h);
+        defer gpa.free(u_ref);
+        const d_ref = try gpa.alloc(f32, @as(usize, iq_experts) * iq_h * iq_i);
+        defer gpa.free(d_ref);
+        for (0..iq_experts) |e| {
+            for (0..iq_i) |r| {
+                try quant_formats.dequantRowCpuRef(.gguf_iq3_xxs, 256, g_slices[e][0..mat_bytes], &.{}, r, iq_i, iq_h, g_ref[(e * iq_i + r) * iq_h ..][0..iq_h]);
+                try quant_formats.dequantRowCpuRef(.gguf_iq3_xxs, 256, u_slices[e][0..mat_bytes], &.{}, r, iq_i, iq_h, u_ref[(e * iq_i + r) * iq_h ..][0..iq_h]);
+                try quant_formats.dequantRowCpuRef(.gguf_iq3_xxs, 256, d_slices[e][0..mat_bytes], &.{}, r, iq_h, iq_i, d_ref[(e * iq_h + r) * iq_i ..][0..iq_i]);
+            }
+        }
+
+        const ref_f16 = try gpa.alloc(f16, @as(usize, max_m) * iq_h);
+        defer gpa.free(ref_f16);
+        var inter_tmp: [iq_i]f32 = undefined;
+
+        for ([_]u32{ 32, 128 }) |cur_m| {
+            @memset(out_raw, 0);
+            var frame = try compute.beginFrame(5000);
+            errdefer frame.abort();
+            try pipes.encodeMoEShortSuffixMma(&frame, .{
+                .base = .{
+                    .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+                    .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) }, .dtype = .f32 } },
+                    .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                    .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+                    .workspace = &ws,
+                    .workspace_buf = gpu_buf,
+                    .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_raw.ptr) },
+                    .m = cur_m,
+                    .num_experts = iq_experts,
+                    .top_k = iq_topk,
+                    .hidden_size = iq_h,
+                    .intermediate_size = iq_i,
+                },
+                .gate_up_format = .gguf_iq3_xxs,
+                .down_format = .gguf_iq3_xxs,
+                .gate_softcap = 4.0,
+                .up_softcap = 25.0,
+                .qf_pipes = &qf_pipes,
+            }, false);
+            try compute.wait(try frame.commit(), 5000);
+
+            // Compute CPU FP32 reference using the GPU-routed top-k experts/weights in workspace.
+            for (0..cur_m) |tok| {
+                var acc_tok: [iq_h]f32 = @splat(0.0);
+                for (0..iq_topk) |ki| {
+                    const e = ws.scratch_topk_experts[tok * iq_topk + ki];
+                    const rw = ws.scratch_topk_weights[tok * iq_topk + ki];
+                    for (0..iq_i) |r| {
+                        var g_s: f32 = 0.0;
+                        var u_s: f32 = 0.0;
+                        for (0..iq_h) |k_i| {
+                            const xv: f32 = @floatCast(x_f16[tok * iq_h + k_i]);
+                            g_s += xv * g_ref[(e * iq_i + r) * iq_h + k_i];
+                            u_s += xv * u_ref[(e * iq_i + r) * iq_h + k_i];
+                        }
+                        const sig_g = 1.0 / (1.0 + @exp(-g_s));
+                        const act_h: f16 = @floatCast(softcapF32Local(g_s, 4.0) * sig_g * softcapF32Local(u_s, 25.0));
+                        inter_tmp[r] = @floatCast(act_h);
+                    }
+                    for (0..iq_h) |c| {
+                        var ds: f32 = 0.0;
+                        for (0..iq_i) |k_i| {
+                            ds += inter_tmp[k_i] * d_ref[(e * iq_h + c) * iq_i + k_i];
+                        }
+                        acc_tok[c] += ds * rw;
+                    }
+                }
+                for (0..iq_h) |c| ref_f16[tok * iq_h + c] = @floatCast(acc_tok[c]);
+            }
+
+            const n_out = @as(usize, cur_m) * iq_h;
+            const cos_sim = cosineSimilarityF16(out_f16[0..n_out], ref_f16[0..n_out]);
+            try std.testing.expect(cos_sim >= 0.99995);
+        }
     }
 }

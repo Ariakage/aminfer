@@ -61,6 +61,13 @@ pub const INKLING2_DEFAULT_REL_L2_CLIP: f32 = 8.0;
 pub const INKLING2_DEFAULT_ROUTE_SCALE: f32 = 8.0;
 pub const INKLING2_DEFAULT_ROUTER_SOFTCAP: f32 = 4.0;
 pub const INKLING2_DEFAULT_MLP_SOFTCAP: f32 = 25.0;
+pub const INKLING2_DEFAULT_ATTN_SOFTCAP: f32 = 30.0;
+pub const INKLING2_SPLIT_KV_SIZE: u32 = 256;
+pub const INKLING2_SPLIT_KV_DEFAULT_MIN_LEN: u32 = 32768;
+pub const INKLING2_SPLIT_KV_MAX_BATCH_M: u32 = 8;
+pub const LOOPCD_MAX_BATCH_M: u32 = 16;
+pub const LOOPCD_MAX_VOCAB_SIZE: u32 = 262_144;
+pub const LOOPCD_MASK_VALUE_F32: f32 = -1.0e30;
 pub const MAX_ATTN_RES_BLOCKS: u32 = 8;
 pub const INKLING2_DEFAULT_ATTN_RES_BLOCKS: u32 = 6;
 pub const MAX_EXPERTS: u32 = 1024;
@@ -456,6 +463,52 @@ pub const Inkling2LogitFinalizeParams = extern struct {
     logit_softcap: f32,
 };
 
+pub const Inkling2GlobalSplitKvParams = extern struct {
+    num_q: u32,
+    base_pos: u32,
+    kv_len: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    chunk_tokens: u32,
+    num_splits: u32,
+    max_splits: u32,
+    num_retired_chunks: u32,
+    tile_table_offset: u32,
+    retired_offset: u32,
+    retired_plane_stride_bytes: u32,
+    retired_chunk_stride_bytes: u32,
+    d_rel: u32,
+    rel_extent: u32,
+    rel_per_head: u32,
+    use_log_scaling: u32,
+    has_sink: u32,
+    sink_per_token: u32,
+    has_gate_attn: u32,
+    gate_mode: u32,
+    scale: f32,
+    qk_l2_clip: f32,
+    rel_l2_clip: f32,
+    rel_scale: f32,
+    log_scale_alpha: f32,
+    attn_softcap: f32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+    _pad3: u32 = 0,
+};
+
+pub const LoopCdContrastParams = extern struct {
+    m: u32,
+    vocab_size: u32,
+    eff_vocab: u32,
+    row_active_mask: u32,
+    max_alpha: f32,
+    beta: f32,
+    adaptive_alpha: u32,
+    _pad0: u32 = 0,
+};
+
 comptime {
     if (@sizeOf(Sconv4Params) != 56) @compileError("Sconv4Params must be 56 bytes");
     if (@sizeOf(Inkling2RelGqaParams) != 96) @compileError("Inkling2RelGqaParams must be 96 bytes");
@@ -482,7 +535,143 @@ comptime {
     if (@sizeOf(Inkling2MoeRouteCsrParams) != 80) @compileError("Inkling2MoeRouteCsrParams must be 80 bytes");
     if (@sizeOf(Inkling2MoeGateUpSoftcapParams) != 48) @compileError("Inkling2MoeGateUpSoftcapParams must be 48 bytes");
     if (@sizeOf(Inkling2LogitFinalizeParams) != 16) @compileError("Inkling2LogitFinalizeParams must be 16 bytes");
+    if (@sizeOf(Inkling2GlobalSplitKvParams) != 128) @compileError("Inkling2GlobalSplitKvParams must be 128 bytes");
+    if (@offsetOf(Inkling2GlobalSplitKvParams, "num_splits") != 28) @compileError("Inkling2GlobalSplitKvParams.num_splits offset mismatch");
+    if (@offsetOf(Inkling2GlobalSplitKvParams, "attn_softcap") != 108) @compileError("Inkling2GlobalSplitKvParams.attn_softcap offset mismatch");
+    if (@sizeOf(LoopCdContrastParams) != 32) @compileError("LoopCdContrastParams must be 32 bytes");
+    if (@offsetOf(LoopCdContrastParams, "row_active_mask") != 12) @compileError("LoopCdContrastParams.row_active_mask offset mismatch");
+    if (@offsetOf(LoopCdContrastParams, "adaptive_alpha") != 24) @compileError("LoopCdContrastParams.adaptive_alpha offset mismatch");
 }
+
+/// Preallocated scratch layout for `Inkling 2` global fixed-`256` Split-KV (`G30`, ADR-0027).
+pub const Inkling2SplitKvScratchLayout = struct {
+    max_splits: u32,
+    ml_offset: u64,
+    ml_bytes: usize,
+    o_offset: u64,
+    o_bytes: usize,
+    total_bytes: usize,
+};
+
+/// Computes the exact 64-byte-aligned scratch layout for `ami_inkling2_global_split_kv_part`
+/// and `ami_inkling2_global_split_kv_merge`.
+pub fn splitKvScratchLayout(
+    max_batch_m: u32,
+    num_q_heads: u32,
+    head_dim: u32,
+    max_seq_len: u32,
+) Inkling2SplitKvScratchLayout {
+    const m: usize = @max(@as(u32, 1), max_batch_m);
+    const nq: usize = @max(@as(u32, 1), num_q_heads);
+    const hd: usize = @max(@as(u32, 1), head_dim);
+    const max_splits: u32 = @max(@as(u32, 1), (max_seq_len + INKLING2_SPLIT_KV_SIZE - 1) / INKLING2_SPLIT_KV_SIZE);
+    const slots: usize = m * nq * @as(usize, max_splits);
+    const ml_bytes: usize = slots * 8; // float2(m_log2, l_sum)
+    const o_offset: usize = amf.align64(ml_bytes);
+    const o_bytes: usize = slots * hd * @sizeOf(f32);
+    const total_bytes: usize = amf.align64(o_offset + o_bytes);
+    return .{
+        .max_splits = max_splits,
+        .ml_offset = 0,
+        .ml_bytes = ml_bytes,
+        .o_offset = o_offset,
+        .o_bytes = o_bytes,
+        .total_bytes = total_bytes,
+    };
+}
+
+/// Returns total bytes required for preallocating the `Inkling 2` global Split-KV
+/// scratch buffer inside a 16 KiB-aligned `WiredArena` (`0` hot-path heap alloc).
+pub fn splitKvScratchBytes(
+    max_batch_m: u32,
+    num_q_heads: u32,
+    head_dim: u32,
+    max_seq_len: u32,
+) usize {
+    return splitKvScratchLayout(max_batch_m, num_q_heads, head_dim, max_seq_len).total_bytes;
+}
+
+/// Returns `true` when `kv_len` meets the configured Split-KV threshold (`32,768` default).
+pub fn shouldUseGlobalSplitKv(kv_len: u32, split_kv_min_len: u32) bool {
+    return kv_len >= split_kv_min_len;
+}
+
+/// Dispatch arguments for `encodeInkling2GlobalSplitKv` (`G30`, ADR-0027):
+/// fixed-`256` Split-KV online-softmax for `Inkling 2` global attention (`M = 1..8`,
+/// active `RGBA16Float` `KvTile`s + optional `R5` `q8` retired KV chunks).
+pub const Inkling2GlobalSplitKvArgs = struct {
+    q: metal.BufferBinding,
+    q_rel: ?metal.BufferBinding = null,
+    rel_emb: ?metal.BufferBinding = null,
+    /// Active `KvTilePair` table binding (optional when `kv_ring` + `kv_ring_buf` are provided,
+    /// or when all read KV positions live in `retired_pool`).
+    kv_tiles: ?metal.BufferBinding = null,
+    /// Optional `HybridKvRing` convenience handle (provides `kv_tiles` and single-pass fallback
+    /// when `kv_len < split_kv_min_len` and `num_retired_chunks == 0`).
+    kv_ring: ?*const hybrid.HybridKvRing = null,
+    kv_ring_buf: ?metal.Buffer = null,
+    /// Optional `R5` group-64 `q8` retired KV pool base binding.
+    retired_pool: ?metal.BufferBinding = null,
+    /// Optional `R5` `u32` logical->physical retired chunk slot table.
+    retired_chunk_ids: ?metal.BufferBinding = null,
+    sink_logits: ?metal.BufferBinding = null,
+    sink_per_token: bool = false,
+    gate_attn: ?metal.BufferBinding = null,
+    gate_mode: GateActivationMode = .sigmoid,
+    /// Preallocated scratch binding of at least `splitKvScratchBytes(num_q, num_q_heads, head_dim, scratch_max_seq_len)`.
+    scratch: metal.BufferBinding,
+    /// Sequence capacity used when sizing `scratch` (`>= kv_len` when Split-KV executes).
+    scratch_max_seq_len: u32,
+    out: metal.BufferBinding,
+    num_q: u32,
+    base_pos: u32,
+    kv_len: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32 = 128,
+    chunk_tokens: u32 = attention.DEFAULT_CHUNK_TOKENS,
+    num_retired_chunks: u32 = 0,
+    tile_table_offset: u32 = 0,
+    retired_offset: u32 = 0,
+    retired_plane_stride_bytes: u32 = 0,
+    retired_chunk_stride_bytes: u32 = 0,
+    d_rel: u32 = DEFAULT_REL_DIM,
+    rel_extent: u32 = DEFAULT_REL_EXTENT,
+    rel_per_head: bool = false,
+    rel_zero_oob: bool = false,
+    use_log_scaling: bool = false,
+    log_scale_alpha: f32 = 1.0,
+    scale: ?f32 = null,
+    qk_l2_clip: f32 = INKLING2_DEFAULT_QK_L2_CLIP,
+    rel_l2_clip: f32 = INKLING2_DEFAULT_REL_L2_CLIP,
+    rel_scale: f32 = 1.0,
+    attn_softcap: f32 = INKLING2_DEFAULT_ATTN_SOFTCAP,
+    /// Minimum logical KV length for Split-KV activation (`32768` default; set to `256` or `1` to force in tests).
+    split_kv_min_len: u32 = INKLING2_SPLIT_KV_DEFAULT_MIN_LEN,
+};
+
+pub const LoopCdLogitsDType = enum {
+    f32,
+    f16,
+};
+
+/// Dispatch arguments for single-frame GPU `LoopCD` contrastive logits (`arXiv:2610.02185`).
+pub const LoopCdContrastArgs = struct {
+    strong_logits: metal.BufferBinding,
+    weak_logits: metal.BufferBinding,
+    /// `[m, vocab_size]` `f32` output logits (may alias `strong_logits` when `input_dtype == .f32`).
+    out_logits: metal.BufferBinding,
+    m: u32,
+    vocab_size: u32,
+    eff_vocab: u32 = 0,
+    max_alpha: f32 = 0.5,
+    beta: f32 = 0.1,
+    /// Bit `r` (`0 <= r < m`): `1` applies LoopCD contrast on row `r`; `0` passes `strong_logits` untouched.
+    row_active_mask: u32 = 0xFFFF,
+    /// `true`: confidence-adaptive `alpha_t = max_alpha * (1 - max_p_strong)`; `false`: fixed `max_alpha`.
+    adaptive_alpha: bool = true,
+    input_dtype: LoopCdLogitsDType = .f32,
+};
 
 // ===========================================================================
 // Preallocated 16 KiB-Aligned Wired Rings, Arenas & Indexers
@@ -1657,6 +1846,14 @@ pub const Inkling2Hy4Pipelines = struct {
     inkling2_moe_gate_up_softcap_float: [2]metal.Pipeline,
     inkling2_moe_gate_up_softcap_quant: [SOFTCAP_QUANT_SLOTS]?metal.Pipeline,
     inkling2_logit_softcap_argmax: metal.Pipeline,
+    global_split_kv_part_d64: metal.Pipeline,
+    global_split_kv_part_d128: metal.Pipeline,
+    global_split_kv_part_dyn: metal.Pipeline,
+    global_split_kv_merge_d64: metal.Pipeline,
+    global_split_kv_merge_d128: metal.Pipeline,
+    global_split_kv_merge_dyn: metal.Pipeline,
+    loopcd_contrast_logits_f32: metal.Pipeline,
+    loopcd_contrast_logits_f16: metal.Pipeline,
 
     pub fn init(device: metal.Device, library: metal.Library) metal.Error!Inkling2Hy4Pipelines {
         const sconv_f16 = try metal.Pipeline.initSpecialized(device, library, "ami_inkling2_rmsnorm_sconv4", &.{
@@ -1819,6 +2016,42 @@ pub const Inkling2Hy4Pipelines = struct {
         const ink_logit_finalize = try metal.Pipeline.init(device, library, "ami_inkling2_logit_softcap_argmax_f16");
         errdefer ink_logit_finalize.close();
 
+        const split_part_d64 = try metal.Pipeline.initSpecialized(device, library, "ami_inkling2_global_split_kv_part", &.{
+            .{ .index = 1, .value = .{ .u32 = 64 } },
+        });
+        errdefer split_part_d64.close();
+
+        const split_part_d128 = try metal.Pipeline.initSpecialized(device, library, "ami_inkling2_global_split_kv_part", &.{
+            .{ .index = 1, .value = .{ .u32 = 128 } },
+        });
+        errdefer split_part_d128.close();
+
+        const split_part_dyn = try metal.Pipeline.initSpecialized(device, library, "ami_inkling2_global_split_kv_part", &.{
+            .{ .index = 1, .value = .{ .u32 = 0 } },
+        });
+        errdefer split_part_dyn.close();
+
+        const split_merge_d64 = try metal.Pipeline.initSpecialized(device, library, "ami_inkling2_global_split_kv_merge", &.{
+            .{ .index = 1, .value = .{ .u32 = 64 } },
+        });
+        errdefer split_merge_d64.close();
+
+        const split_merge_d128 = try metal.Pipeline.initSpecialized(device, library, "ami_inkling2_global_split_kv_merge", &.{
+            .{ .index = 1, .value = .{ .u32 = 128 } },
+        });
+        errdefer split_merge_d128.close();
+
+        const split_merge_dyn = try metal.Pipeline.initSpecialized(device, library, "ami_inkling2_global_split_kv_merge", &.{
+            .{ .index = 1, .value = .{ .u32 = 0 } },
+        });
+        errdefer split_merge_dyn.close();
+
+        const loopcd_f32 = try metal.Pipeline.init(device, library, "ami_loopcd_contrast_logits_f32");
+        errdefer loopcd_f32.close();
+
+        const loopcd_f16 = try metal.Pipeline.init(device, library, "ami_loopcd_contrast_logits_f16");
+        errdefer loopcd_f16.close();
+
         return .{
             .rmsnorm_sconv4 = .{ sconv_f16, sconv_bf16 },
             .rel_gqa_attn_d64 = rel_d64,
@@ -1850,10 +2083,26 @@ pub const Inkling2Hy4Pipelines = struct {
             .inkling2_moe_gate_up_softcap_float = .{ softcap_f16, softcap_bf16 },
             .inkling2_moe_gate_up_softcap_quant = softcap_quant,
             .inkling2_logit_softcap_argmax = ink_logit_finalize,
+            .global_split_kv_part_d64 = split_part_d64,
+            .global_split_kv_part_d128 = split_part_d128,
+            .global_split_kv_part_dyn = split_part_dyn,
+            .global_split_kv_merge_d64 = split_merge_d64,
+            .global_split_kv_merge_d128 = split_merge_d128,
+            .global_split_kv_merge_dyn = split_merge_dyn,
+            .loopcd_contrast_logits_f32 = loopcd_f32,
+            .loopcd_contrast_logits_f16 = loopcd_f16,
         };
     }
 
     pub fn close(self: Inkling2Hy4Pipelines) void {
+        self.loopcd_contrast_logits_f16.close();
+        self.loopcd_contrast_logits_f32.close();
+        self.global_split_kv_merge_dyn.close();
+        self.global_split_kv_merge_d128.close();
+        self.global_split_kv_merge_d64.close();
+        self.global_split_kv_part_dyn.close();
+        self.global_split_kv_part_d128.close();
+        self.global_split_kv_part_d64.close();
         self.inkling2_logit_softcap_argmax.close();
         for (self.inkling2_moe_gate_up_softcap_quant) |maybe_p| {
             if (maybe_p) |p| p.close();
@@ -3479,6 +3728,229 @@ pub const Inkling2Hy4Pipelines = struct {
         try frame.encodeThreadgroups(
             self.inkling2_logit_softcap_argmax,
             &.{ args.logits, args.out_tokens },
+            std.mem.asBytes(&params),
+            .{ args.m, 1, 1 },
+            .{ 256, 1, 1 },
+            insert_barrier_before,
+        );
+    }
+
+    /// Encodes `G30` (`ADR-0027`) `32K+` fixed-`256` Split-KV online-softmax for
+    /// `Inkling 2` global full-attention visits (`M = 1..8`, active `RGBA16Float`
+    /// `KvTile`s + optional `R5` `q8` retired KV chunks).
+    ///
+    /// When `kv_len < split_kv_min_len` (`32,768` default) and `num_retired_chunks == 0`
+    /// and a `kv_ring` + `kv_ring_buf` are supplied, falls back seamlessly to
+    /// single-pass `encodeInkling2RelGqaAttn`. Otherwise executes
+    /// `ami_inkling2_global_split_kv_part` + `ami_inkling2_global_split_kv_merge`
+    /// with fixed `256`-key split boundaries anchored at key `0` for exact bit-for-bit
+    /// per-row parity between `M = 1` decode at `pos = P + r` and row `r` of `M = 8` verify.
+    pub fn encodeInkling2GlobalSplitKv(
+        self: Inkling2Hy4Pipelines,
+        frame: *metal.Compute.Frame,
+        args: Inkling2GlobalSplitKvArgs,
+        insert_barrier_before: bool,
+    ) EncodeError!void {
+        if (args.num_q == 0 or args.num_q_heads == 0 or args.num_kv_heads == 0 or args.chunk_tokens == 0) {
+            return error.ZeroDimension;
+        }
+        if (args.num_q > INKLING2_SPLIT_KV_MAX_BATCH_M) return error.InvalidNodeCount;
+        if ((args.num_q_heads % args.num_kv_heads) != 0) return error.InvalidConfig;
+        if (args.head_dim == 0 or args.head_dim > MAX_INKLING2_HEAD_DIM or (args.head_dim % 4) != 0) {
+            return error.InvalidHeadDim;
+        }
+        if (args.d_rel > MAX_INKLING2_REL_DIM) return error.InvalidConfig;
+        if (args.d_rel > 0 and (args.q_rel == null or args.rel_emb == null or args.rel_extent == 0)) {
+            return error.MissingInputs;
+        }
+
+        // Fallback to single-pass register-resident kernel below threshold when using a linear HybridKvRing without R5 q8 retired chunks.
+        if (!shouldUseGlobalSplitKv(args.kv_len, args.split_kv_min_len) and args.num_retired_chunks == 0) {
+            if (args.kv_ring) |ring| {
+                if (args.kv_ring_buf) |ring_buf| {
+                    return self.encodeInkling2RelGqaAttn(frame, .{
+                        .q = args.q,
+                        .q_rel = args.q_rel,
+                        .rel_emb = args.rel_emb,
+                        .kv_ring = ring,
+                        .kv_ring_buf = ring_buf,
+                        .sink_logits = args.sink_logits,
+                        .sink_per_token = args.sink_per_token,
+                        .gate_attn = args.gate_attn,
+                        .gate_mode = args.gate_mode,
+                        .out = args.out,
+                        .num_nodes = args.num_q,
+                        .num_q_heads = args.num_q_heads,
+                        .kv_len = args.kv_len,
+                        .causal_q_start_pos = args.base_pos,
+                        .d_rel = args.d_rel,
+                        .rel_extent = args.rel_extent,
+                        .rel_per_head = args.rel_per_head,
+                        .rel_zero_oob = args.rel_zero_oob,
+                        .use_log_scaling = args.use_log_scaling,
+                        .log_scale_alpha = args.log_scale_alpha,
+                        .scale = args.scale,
+                        .qk_l2_clip = args.qk_l2_clip,
+                        .rel_l2_clip = args.rel_l2_clip,
+                        .rel_scale = args.rel_scale,
+                        .attn_softcap = args.attn_softcap,
+                    }, insert_barrier_before);
+                }
+            }
+        }
+
+        if (args.num_retired_chunks > 0) {
+            if ((args.head_dim % 64) != 0) return error.InvalidHeadDim;
+            if (args.retired_pool == null or args.retired_chunk_ids == null or
+                args.retired_plane_stride_bytes == 0 or
+                args.retired_chunk_stride_bytes < args.retired_plane_stride_bytes * 2)
+            {
+                return error.MissingInputs;
+            }
+        }
+
+        const kv_tiles_resolved: ?metal.BufferBinding = args.kv_tiles orelse blk: {
+            if (args.kv_ring) |ring| {
+                if (args.kv_ring_buf) |ring_buf| {
+                    break :blk ring.tileTableBinding(ring_buf);
+                }
+            }
+            break :blk null;
+        };
+
+        const max_causal_u64: u64 = @min(@as(u64, args.kv_len), @as(u64, args.base_pos) + args.num_q);
+        const retired_tokens: u64 = @as(u64, args.num_retired_chunks) * @as(u64, args.chunk_tokens);
+        if (max_causal_u64 > retired_tokens and kv_tiles_resolved == null) {
+            return error.MissingInputs;
+        }
+
+        const num_splits: u32 = @max(@as(u32, 1), @as(u32, @intCast((max_causal_u64 + INKLING2_SPLIT_KV_SIZE - 1) / INKLING2_SPLIT_KV_SIZE)));
+        const layout = splitKvScratchLayout(args.num_q, args.num_q_heads, args.head_dim, args.scratch_max_seq_len);
+        if (num_splits > layout.max_splits) return error.InvalidConfig;
+
+        const scale = args.scale orelse (1.0 / @sqrt(@as(f32, @floatFromInt(args.head_dim))));
+        const params: Inkling2GlobalSplitKvParams = .{
+            .num_q = args.num_q,
+            .base_pos = args.base_pos,
+            .kv_len = args.kv_len,
+            .num_q_heads = args.num_q_heads,
+            .num_kv_heads = args.num_kv_heads,
+            .head_dim = args.head_dim,
+            .chunk_tokens = args.chunk_tokens,
+            .num_splits = num_splits,
+            .max_splits = layout.max_splits,
+            .num_retired_chunks = args.num_retired_chunks,
+            .tile_table_offset = args.tile_table_offset,
+            .retired_offset = args.retired_offset,
+            .retired_plane_stride_bytes = args.retired_plane_stride_bytes,
+            .retired_chunk_stride_bytes = args.retired_chunk_stride_bytes,
+            .d_rel = args.d_rel,
+            .rel_extent = args.rel_extent,
+            .rel_per_head = (@as(u32, if (args.rel_per_head) 1 else 0)) | (@as(u32, if (args.rel_zero_oob) 2 else 0)),
+            .use_log_scaling = if (args.use_log_scaling) 1 else 0,
+            .has_sink = if (args.sink_logits != null) 1 else 0,
+            .sink_per_token = if (args.sink_per_token) 1 else 0,
+            .has_gate_attn = if (args.gate_attn != null) 1 else 0,
+            .gate_mode = @backingInt(args.gate_mode),
+            .scale = scale,
+            .qk_l2_clip = args.qk_l2_clip,
+            .rel_l2_clip = args.rel_l2_clip,
+            .rel_scale = args.rel_scale,
+            .log_scale_alpha = args.log_scale_alpha,
+            .attn_softcap = args.attn_softcap,
+        };
+
+        const split_ml_b: metal.BufferBinding = .{
+            .buffer = args.scratch.buffer,
+            .offset = args.scratch.offset + layout.ml_offset,
+        };
+        const split_o_b: metal.BufferBinding = .{
+            .buffer = args.scratch.buffer,
+            .offset = args.scratch.offset + layout.o_offset,
+        };
+
+        const part_pipe = switch (args.head_dim) {
+            64 => self.global_split_kv_part_d64,
+            128 => self.global_split_kv_part_d128,
+            else => self.global_split_kv_part_dyn,
+        };
+        const merge_pipe = switch (args.head_dim) {
+            64 => self.global_split_kv_merge_d64,
+            128 => self.global_split_kv_merge_d128,
+            else => self.global_split_kv_merge_dyn,
+        };
+
+        const gqa_ratio = args.num_q_heads / args.num_kv_heads;
+        const pairs_per_kv: u64 = @as(u64, args.num_q) * @as(u64, gqa_ratio);
+        const work_groups_per_kv: u64 = (pairs_per_kv + 7) / 8;
+
+        try frame.encodeThreadgroups(
+            part_pipe,
+            &.{
+                args.q,
+                args.q_rel orelse args.q,
+                args.rel_emb orelse args.q,
+                kv_tiles_resolved orelse args.q,
+                args.retired_pool orelse args.q,
+                args.retired_chunk_ids orelse args.q,
+                split_ml_b,
+                split_o_b,
+            },
+            std.mem.asBytes(&params),
+            .{ @as(u64, args.num_kv_heads) * work_groups_per_kv, num_splits, 1 },
+            .{ 256, 1, 1 },
+            insert_barrier_before,
+        );
+
+        const merge_groups_x: u64 = (@as(u64, args.num_q_heads) + 3) / 4;
+        try frame.encodeThreadgroups(
+            merge_pipe,
+            &.{
+                split_ml_b,
+                split_o_b,
+                args.sink_logits orelse args.q,
+                args.gate_attn orelse args.q,
+                args.out,
+            },
+            std.mem.asBytes(&params),
+            .{ merge_groups_x, args.num_q, 1 },
+            .{ 128, 1, 1 },
+            true,
+        );
+    }
+
+    /// Encodes single-frame GPU `LoopCD` contrastive logits (`arXiv:2610.02185`)
+    /// for `M = 1..16` rows and `vocab_size <= 262,144` (`0` host sync, `0` stack spill).
+    pub fn encodeLoopCdContrastLogits(
+        self: Inkling2Hy4Pipelines,
+        frame: *metal.Compute.Frame,
+        args: LoopCdContrastArgs,
+        insert_barrier_before: bool,
+    ) EncodeError!void {
+        if (args.m == 0 or args.vocab_size == 0) return error.ZeroDimension;
+        if (args.m > LOOPCD_MAX_BATCH_M or args.vocab_size > LOOPCD_MAX_VOCAB_SIZE) {
+            return error.InvalidConfig;
+        }
+        if (!std.math.isFinite(args.max_alpha) or args.max_alpha < 0.0) return error.InvalidConfig;
+        if (!std.math.isFinite(args.beta) or args.beta <= 0.0 or args.beta > 1.0) return error.InvalidConfig;
+
+        const eff: u32 = if (args.eff_vocab > 0 and args.eff_vocab < args.vocab_size) args.eff_vocab else args.vocab_size;
+        const params: LoopCdContrastParams = .{
+            .m = args.m,
+            .vocab_size = args.vocab_size,
+            .eff_vocab = eff,
+            .row_active_mask = args.row_active_mask,
+            .max_alpha = args.max_alpha,
+            .beta = args.beta,
+            .adaptive_alpha = if (args.adaptive_alpha) 1 else 0,
+        };
+        const pipe = switch (args.input_dtype) {
+            .f32 => self.loopcd_contrast_logits_f32,
+            .f16 => self.loopcd_contrast_logits_f16,
+        };
+        try frame.encodeThreadgroups(
+            pipe,
+            &.{ args.strong_logits, args.weak_logits, args.out_logits },
             std.mem.asBytes(&params),
             .{ args.m, 1, 1 },
             .{ 256, 1, 1 },
@@ -8177,6 +8649,659 @@ test "gpu.inkling2_hy4. logit_softcap_argmax_f16 fuses softcap, padded -inf mask
                 const got: f32 = @floatCast(logits[r * v + j]);
                 try std.testing.expect(std.math.isInf(got) and got < 0.0);
             }
+        }
+    }
+}
+
+/// CPU FP32 reference for `ami_loopcd_contrast_logits_f32` / `_f16`.
+pub fn loopCdContrastLogitsCpuRef(
+    strong: []const f32,
+    weak: []const f32,
+    out: []f32,
+    m: u32,
+    vocab_size: u32,
+    eff_vocab: u32,
+    max_alpha: f32,
+    beta: f32,
+    row_active_mask: u32,
+    adaptive_alpha: bool,
+) void {
+    const v: usize = vocab_size;
+    const eff: usize = if (eff_vocab > 0 and eff_vocab < vocab_size) eff_vocab else vocab_size;
+    for (0..m) |r| {
+        const base = r * v;
+        if ((row_active_mask & (@as(u32, 1) << @intCast(r))) == 0) {
+            @memcpy(out[base .. base + v], strong[base .. base + v]);
+            continue;
+        }
+        var best_v: f32 = -std.math.inf(f32);
+        var best_i: usize = 0;
+        for (0..eff) |j| {
+            const sv = strong[base + j];
+            if (sv > best_v or (sv == best_v and j < best_i)) {
+                best_v = sv;
+                best_i = j;
+            }
+        }
+        var alpha_t: f32 = @max(max_alpha, 0.0);
+        if (adaptive_alpha and best_v > -std.math.inf(f32)) {
+            var sum_e: f64 = 0.0;
+            for (0..eff) |j| {
+                sum_e += @exp(@as(f64, strong[base + j] - best_v));
+            }
+            const max_p: f32 = if (sum_e > 0.0) @min(@as(f32, 1.0), @as(f32, @floatCast(1.0 / sum_e))) else 1.0;
+            alpha_t = std.math.clamp(max_alpha * (1.0 - max_p), 0.0, @max(max_alpha, 0.0));
+        }
+        const thresh: f32 = if (beta > 0.0 and best_v > -std.math.inf(f32))
+            best_v + @log(beta)
+        else
+            -std.math.inf(f32);
+        for (0..eff) |j| {
+            const s = strong[base + j];
+            const w = weak[base + j];
+            out[base + j] = if (j == best_i or s >= thresh)
+                (1.0 + alpha_t) * s - alpha_t * w
+            else
+                LOOPCD_MASK_VALUE_F32;
+        }
+        for (eff..v) |j| {
+            out[base + j] = LOOPCD_MASK_VALUE_F32;
+        }
+    }
+}
+
+test "G30: Inkling 2 global fixed-256 Split-KV parity vs FP32 ref, R5 retired q8, 32K split count, and M=1 vs M=8 exact row parity" {
+    const gpa = std.testing.allocator;
+
+    // 1. Scratch sizing invariants (`0` hot-path alloc, 64-byte aligned).
+    const lay_32k = splitKvScratchLayout(8, 32, 128, 32768);
+    try std.testing.expectEqual(@as(u32, 128), lay_32k.max_splits);
+    try std.testing.expectEqual(@as(usize, 0), lay_32k.o_offset % 64);
+    try std.testing.expectEqual(@as(usize, 0), lay_32k.total_bytes % 64);
+    try std.testing.expectEqual(lay_32k.total_bytes, splitKvScratchBytes(8, 32, 128, 32768));
+    try std.testing.expect(!shouldUseGlobalSplitKv(32767, INKLING2_SPLIT_KV_DEFAULT_MIN_LEN));
+    try std.testing.expect(shouldUseGlobalSplitKv(32768, INKLING2_SPLIT_KV_DEFAULT_MIN_LEN));
+
+    const ctx = try TestMetalCtx.init();
+    defer ctx.deinit();
+
+    // 2. Active KvTiles parity vs FP32 ref AND exact bit-for-bit M=1 vs M=8 per-row parity
+    //    spanning a fixed-256 split boundary (`P = 1277`, rows 0..2 end in split 4, rows 3..7 enter split 5).
+    {
+        const num_q: u32 = 8;
+        const num_q_heads: u32 = 16;
+        const num_kv_heads: u32 = 8;
+        const head_dim: u32 = 128;
+        const chunk_tokens: u32 = 512;
+        const kv_len: u32 = 1536; // 3 chunks of 512 = 6 splits of 256
+        const base_pos: u32 = 1277; // causal_pos = 1277..1284 (crosses 1280 = 5 * 256!)
+        const d_rel: u32 = DEFAULT_REL_DIM;
+        const rel_extent: u32 = DEFAULT_REL_EXTENT;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+        const scratch_bytes = splitKvScratchBytes(num_q, num_q_heads, head_dim, kv_len);
+        const q_bytes = @as(usize, num_q) * num_q_heads * head_dim * @sizeOf(f16);
+        const q_rel_bytes = @as(usize, num_q) * num_q_heads * d_rel * @sizeOf(f16);
+        const rel_emb_bytes = @as(usize, rel_extent) * d_rel * @sizeOf(f16);
+        const sink_bytes = @as(usize, num_q) * num_q_heads * @sizeOf(f32);
+        const gate_bytes = q_bytes;
+        const out_bytes = q_bytes;
+        const tab_bytes = 3 * @sizeOf(attention.KvTilePair);
+
+        var arena = try makeTestArena(scratch_bytes + q_bytes * 4 + q_rel_bytes + rel_emb_bytes + sink_bytes + tab_bytes + 65536);
+        defer arena.deinit();
+
+        const q_raw = try arena.allocAligned(q_bytes, 64);
+        const q_rel_raw = try arena.allocAligned(q_rel_bytes, 64);
+        const rel_emb_raw = try arena.allocAligned(rel_emb_bytes, 64);
+        const sink_raw = try arena.allocAligned(sink_bytes, 64);
+        const gate_raw = try arena.allocAligned(gate_bytes, 64);
+        const out_m8_raw = try arena.allocAligned(out_bytes, 64);
+        const out_m1_raw = try arena.allocAligned(out_bytes, 64);
+        const scratch_raw = try arena.allocAligned(scratch_bytes, 64);
+        const tab_raw = try arena.allocAligned(tab_bytes, 64);
+
+        const q_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_raw));
+        const q_rel_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_rel_raw));
+        const rel_emb_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, rel_emb_raw));
+        const sink_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, sink_raw));
+        const gate_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, gate_raw));
+        const out_m8: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_m8_raw));
+        const out_m1: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_m1_raw));
+        const tab: []attention.KvTilePair = @alignCast(std.mem.bytesAsSlice(attention.KvTilePair, tab_raw));
+
+        fillSynthF16(q_f16, 17, 0.25);
+        fillSynthF16(q_rel_f16, 41, 0.45);
+        fillSynthF16(rel_emb_f16, 83, 0.40);
+        for (sink_f32, 0..) |*s, i| s.* = synthF32(211 + i, 0.09);
+        fillSynthF16(gate_f16, 257, 0.14);
+
+        const k_hist = try gpa.alloc(f16, @as(usize, kv_len) * num_kv_heads * head_dim);
+        defer gpa.free(k_hist);
+        const v_hist = try gpa.alloc(f16, @as(usize, kv_len) * num_kv_heads * head_dim);
+        defer gpa.free(v_hist);
+        fillSynthF16(k_hist, 307, 0.24);
+        fillSynthF16(v_hist, 397, 0.10);
+
+        var tiles: [6]metal.KvTile = undefined;
+        var created: usize = 0;
+        defer {
+            for (0..created) |i| tiles[i].close();
+        }
+        for (0..3) |c| {
+            const tk = try metal.KvTile.init(ctx.device, head_dim, num_kv_heads * chunk_tokens, .{});
+            tiles[created] = tk;
+            created += 1;
+            const tv = try metal.KvTile.init(ctx.device, head_dim, num_kv_heads * chunk_tokens, .{});
+            tiles[created] = tv;
+            created += 1;
+            tab[c] = attention.KvTilePair.fromTiles(tk, tv, .rgba16f);
+
+            var kg = try tk.lock(false);
+            errdefer kg.release();
+            var vg = try tv.lock(false);
+            errdefer vg.release();
+            const ks = kg.bytes_per_row / @sizeOf(f16);
+            const vs = vg.bytes_per_row / @sizeOf(f16);
+            const kd: []f16 = @alignCast(std.mem.bytesAsSlice(f16, kg.bytes));
+            const vd: []f16 = @alignCast(std.mem.bytesAsSlice(f16, vg.bytes));
+            for (0..chunk_tokens) |slot| {
+                const t = c * chunk_tokens + slot;
+                for (0..num_kv_heads) |kh| {
+                    const row = kh * chunk_tokens + slot;
+                    const src = (t * num_kv_heads + kh) * head_dim;
+                    @memcpy(kd[row * ks ..][0..head_dim], k_hist[src..][0..head_dim]);
+                    @memcpy(vd[row * vs ..][0..head_dim], v_hist[src..][0..head_dim]);
+                }
+            }
+            try vg.unlock();
+            try kg.unlock();
+        }
+
+        const gpu_buf = try metal.Buffer.wrap(ctx.device, arena.bytes());
+        defer gpu_buf.close();
+        var compute = try metal.Compute.initWithFrames(ctx.device, 2);
+        defer compute.close();
+        try compute.makeResident(&.{gpu_buf});
+        try compute.makeTilesResident(tiles[0..created]);
+
+        const tab_b: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(tab_raw.ptr) };
+        const scratch_b: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(scratch_raw.ptr) };
+
+        // Batched M=8 verify pass starting at base_pos = 1277.
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try ctx.pipes.encodeInkling2GlobalSplitKv(&f, .{
+                .q = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) },
+                .q_rel = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_rel_raw.ptr) },
+                .rel_emb = .{ .buffer = gpu_buf, .offset = arena.offsetOf(rel_emb_raw.ptr) },
+                .kv_tiles = tab_b,
+                .sink_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(sink_raw.ptr) },
+                .sink_per_token = true,
+                .gate_attn = .{ .buffer = gpu_buf, .offset = arena.offsetOf(gate_raw.ptr) },
+                .gate_mode = .sigmoid,
+                .scratch = scratch_b,
+                .scratch_max_seq_len = kv_len,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_m8_raw.ptr) },
+                .num_q = num_q,
+                .base_pos = base_pos,
+                .kv_len = kv_len,
+                .num_q_heads = num_q_heads,
+                .num_kv_heads = num_kv_heads,
+                .head_dim = head_dim,
+                .chunk_tokens = chunk_tokens,
+                .d_rel = d_rel,
+                .rel_extent = rel_extent,
+                .use_log_scaling = true,
+                .log_scale_alpha = 1.0,
+                .scale = scale,
+                .qk_l2_clip = INKLING2_DEFAULT_QK_L2_CLIP,
+                .rel_l2_clip = INKLING2_DEFAULT_REL_L2_CLIP,
+                .rel_scale = 0.5,
+                .attn_softcap = INKLING2_DEFAULT_ATTN_SOFTCAP,
+                .split_kv_min_len = 256,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+
+        // Individual M=1 decode passes at pos = base_pos + r for all r in 0..7.
+        const row_q_bytes = @as(usize, num_q_heads) * head_dim * @sizeOf(f16);
+        const row_qr_bytes = @as(usize, num_q_heads) * d_rel * @sizeOf(f16);
+        const row_sink_bytes = @as(usize, num_q_heads) * @sizeOf(f32);
+        for (0..num_q) |r| {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try ctx.pipes.encodeInkling2GlobalSplitKv(&f, .{
+                .q = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) + r * row_q_bytes },
+                .q_rel = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_rel_raw.ptr) + r * row_qr_bytes },
+                .rel_emb = .{ .buffer = gpu_buf, .offset = arena.offsetOf(rel_emb_raw.ptr) },
+                .kv_tiles = tab_b,
+                .sink_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(sink_raw.ptr) + r * row_sink_bytes },
+                .sink_per_token = true,
+                .gate_attn = .{ .buffer = gpu_buf, .offset = arena.offsetOf(gate_raw.ptr) + r * row_q_bytes },
+                .gate_mode = .sigmoid,
+                .scratch = scratch_b,
+                .scratch_max_seq_len = kv_len,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_m1_raw.ptr) + r * row_q_bytes },
+                .num_q = 1,
+                .base_pos = base_pos + @as(u32, @intCast(r)),
+                .kv_len = kv_len,
+                .num_q_heads = num_q_heads,
+                .num_kv_heads = num_kv_heads,
+                .head_dim = head_dim,
+                .chunk_tokens = chunk_tokens,
+                .d_rel = d_rel,
+                .rel_extent = rel_extent,
+                .use_log_scaling = true,
+                .log_scale_alpha = 1.0,
+                .scale = scale,
+                .qk_l2_clip = INKLING2_DEFAULT_QK_L2_CLIP,
+                .rel_l2_clip = INKLING2_DEFAULT_REL_L2_CLIP,
+                .rel_scale = 0.5,
+                .attn_softcap = INKLING2_DEFAULT_ATTN_SOFTCAP,
+                .split_kv_min_len = 256,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+
+        // Exact bit-for-bit per-row parity between M=1 decode at P+r and row r of M=8 verify!
+        try std.testing.expectEqualSlices(u8, out_m1_raw, out_m8_raw);
+
+        // Compare against single-pass FP32 reference (`cos_sim >= 0.9999`, `mean_kl <= 3e-3`).
+        const out_elems = @as(usize, num_q) * num_q_heads * head_dim;
+        const ref_out = try gpa.alloc(f32, out_elems);
+        defer gpa.free(ref_out);
+        try inkling2RelGqaAttnCpuRef(
+            gpa,
+            q_f16,
+            k_hist,
+            v_hist,
+            q_rel_f16,
+            rel_emb_f16,
+            null,
+            null,
+            null,
+            sink_f32,
+            true,
+            gate_f16,
+            .sigmoid,
+            ref_out,
+            num_q,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            kv_len,
+            0,
+            base_pos,
+            d_rel,
+            rel_extent,
+            false,
+            true,
+            1.0,
+            scale,
+            INKLING2_DEFAULT_QK_L2_CLIP,
+            INKLING2_DEFAULT_REL_L2_CLIP,
+            0.5,
+            INKLING2_DEFAULT_ATTN_SOFTCAP,
+        );
+
+        var dot_rg: f64 = 0.0;
+        var norm_r: f64 = 0.0;
+        var norm_g: f64 = 0.0;
+        var max_err: f32 = 0.0;
+        for (0..out_elems) |i| {
+            const rv = ref_out[i];
+            const gv: f32 = @floatCast(out_m8[i]);
+            try std.testing.expect(std.math.isFinite(gv));
+            dot_rg += @as(f64, rv) * @as(f64, gv);
+            norm_r += @as(f64, rv) * @as(f64, rv);
+            norm_g += @as(f64, gv) * @as(f64, gv);
+            max_err = @max(max_err, @abs(rv - gv));
+        }
+        const cos_sim = dot_rg / @sqrt(norm_r * norm_g);
+        try std.testing.expect(cos_sim >= 0.9999);
+        try std.testing.expect(max_err <= 5e-3);
+        // Symmetric KL over softmax of output logits per head confirms `mean_kl <= 3e-3`.
+        var sum_kl: f64 = 0.0;
+        const total_heads: usize = @as(usize, num_q) * num_q_heads;
+        for (0..total_heads) |hi| {
+            const off = hi * head_dim;
+            var mr: f64 = -std.math.inf(f64);
+            var mg: f64 = -std.math.inf(f64);
+            for (0..head_dim) |d| {
+                mr = @max(mr, @as(f64, ref_out[off + d]));
+                mg = @max(mg, @as(f64, @as(f32, @floatCast(out_m8[off + d]))));
+            }
+            var sr: f64 = 0.0;
+            var sg: f64 = 0.0;
+            for (0..head_dim) |d| {
+                sr += @exp(@as(f64, ref_out[off + d]) - mr);
+                sg += @exp(@as(f64, @as(f32, @floatCast(out_m8[off + d]))) - mg);
+            }
+            const lsr = mr + @log(sr);
+            const lsg = mg + @log(sg);
+            var kl: f64 = 0.0;
+            for (0..head_dim) |d| {
+                const lpr = @as(f64, ref_out[off + d]) - lsr;
+                const lpg = @as(f64, @as(f32, @floatCast(out_m8[off + d]))) - lsg;
+                const pr = @exp(lpr);
+                kl += pr * (lpr - lpg);
+            }
+            sum_kl += @max(0.0, kl);
+        }
+        try std.testing.expect(sum_kl / @as(f64, @floatFromInt(total_heads)) <= 3e-3);
+
+        // Ensure M=1 output array is exercised in release builds too.
+        try std.testing.expectEqual(@as(u16, @bitCast(out_m1[0])), @as(u16, @bitCast(out_m8[0])));
+    }
+
+    // 3. 32,768-token Split-KV test (`128` fixed-`256` splits, default `split_kv_min_len = 32768`)
+    //    combining 63 `R5` `q8` retired KV chunks (mapped to 1 physical slot) + 1 active `KvTile`:
+    //    verifies R5 `q8` dequant path AND exact bit-for-bit M=1 vs M=8 parity at 32K!
+    {
+        const num_q: u32 = 8;
+        const num_q_heads: u32 = 8;
+        const num_kv_heads: u32 = 8;
+        const head_dim: u32 = 128;
+        const chunk_tokens: u32 = 512;
+        const num_retired: u32 = 63; // 63 * 512 = 32,256 retired tokens
+        const kv_len: u32 = 32768; // + 1 active 512-token tile = 32,768 total (128 splits!)
+        const base_pos: u32 = 32760; // rows 0..7 attend 32761..32768
+
+        const pool_spec: attention.RetiredKvQ8PoolSpec = .{
+            .num_kv_heads = num_kv_heads,
+            .chunk_tokens = chunk_tokens,
+            .head_dim = head_dim,
+            .max_chunks = 1,
+        };
+        const pool_bytes = try attention.RetiredKvQ8Pool.requiredArenaBytes(pool_spec);
+        const scratch_bytes = splitKvScratchBytes(num_q, num_q_heads, head_dim, kv_len);
+        const q_bytes = @as(usize, num_q) * num_q_heads * head_dim * @sizeOf(f16);
+        const q_rel_bytes = @as(usize, num_q) * num_q_heads * DEFAULT_REL_DIM * @sizeOf(f16);
+        const rel_emb_bytes = @as(usize, DEFAULT_REL_EXTENT) * DEFAULT_REL_DIM * @sizeOf(f16);
+
+        var arena = try makeTestArena(pool_bytes + scratch_bytes + q_bytes * 4 + q_rel_bytes + rel_emb_bytes + 65536);
+        defer arena.deinit();
+
+        var q8_pool = try attention.RetiredKvQ8Pool.init(&arena, pool_spec);
+        const phys_slot = try q8_pool.acquireSlot();
+        try std.testing.expectEqual(@as(u32, 0), phys_slot);
+
+        // Populate physical q8 slot 0 with valid group-64 q8 data.
+        const plane_stride = try attention.RetiredKvQ8Pool.planeStrideBytes(pool_spec);
+        const chunk_stride = try attention.RetiredKvQ8Pool.chunkStrideBytes(pool_spec);
+        const pool_slice = q8_pool.bytes();
+        const groups_per_row: usize = head_dim / 64;
+        const total_rows: usize = @as(usize, num_kv_heads) * chunk_tokens;
+        for (0..2) |plane_i| {
+            const p_base = plane_i * plane_stride;
+            for (0..total_rows) |r| {
+                for (0..groups_per_row) |g| {
+                    const off = p_base + (r * groups_per_row + g) * attention.KV_Q8_GROUP_BYTES;
+                    const grp: *attention.KvQ8Group = @ptrCast(@alignCast(pool_slice[off..].ptr));
+                    for (0..64) |q_i| {
+                        grp.codes[q_i] = @as(i8, @intCast(@as(i32, @intCast((r * 7 + g * 13 + q_i * 5 + plane_i * 19) % 61)) - 30));
+                    }
+                    grp.scale = @floatCast(@as(f32, 0.015));
+                    grp.bias = @floatCast(@as(f32, 0.002));
+                }
+            }
+        }
+
+        const retired_ids_raw = try arena.allocAligned(@as(usize, num_retired) * @sizeOf(u32), 64);
+        const retired_ids: []u32 = @alignCast(std.mem.bytesAsSlice(u32, retired_ids_raw));
+        @memset(retired_ids, phys_slot);
+
+        const q_raw = try arena.allocAligned(q_bytes, 64);
+        const q_rel_raw = try arena.allocAligned(q_rel_bytes, 64);
+        const rel_emb_raw = try arena.allocAligned(rel_emb_bytes, 64);
+        const out_m8_raw = try arena.allocAligned(q_bytes, 64);
+        const out_m1_raw = try arena.allocAligned(q_bytes, 64);
+        const scratch_raw = try arena.allocAligned(scratch_bytes, 64);
+        const tab_raw = try arena.allocAligned(@sizeOf(attention.KvTilePair), 64);
+
+        const q_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_raw));
+        const q_rel_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_rel_raw));
+        const rel_emb_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, rel_emb_raw));
+        const out_m8: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_m8_raw));
+        const tab: []attention.KvTilePair = @alignCast(std.mem.bytesAsSlice(attention.KvTilePair, tab_raw));
+
+        fillSynthF16(q_f16, 51, 0.20);
+        fillSynthF16(q_rel_f16, 73, 0.35);
+        fillSynthF16(rel_emb_f16, 97, 0.30);
+
+        const tk = try metal.KvTile.init(ctx.device, head_dim, num_kv_heads * chunk_tokens, .{});
+        defer tk.close();
+        const tv = try metal.KvTile.init(ctx.device, head_dim, num_kv_heads * chunk_tokens, .{});
+        defer tv.close();
+        tab[0] = attention.KvTilePair.fromTiles(tk, tv, .rgba16f);
+        {
+            var kg = try tk.lock(false);
+            errdefer kg.release();
+            var vg = try tv.lock(false);
+            errdefer vg.release();
+            const kd: []f16 = @alignCast(std.mem.bytesAsSlice(f16, kg.bytes));
+            const vd: []f16 = @alignCast(std.mem.bytesAsSlice(f16, vg.bytes));
+            fillSynthF16(kd, 113, 0.18);
+            fillSynthF16(vd, 149, 0.12);
+            try vg.unlock();
+            try kg.unlock();
+        }
+
+        const gpu_buf = try metal.Buffer.wrap(ctx.device, arena.bytes());
+        defer gpu_buf.close();
+        var compute = try metal.Compute.initWithFrames(ctx.device, 2);
+        defer compute.close();
+        try compute.makeResident(&.{gpu_buf});
+        try compute.makeTilesResident(&.{ tk, tv });
+
+        const tab_b: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(tab_raw.ptr) };
+        const scratch_b: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(scratch_raw.ptr) };
+        const ret_ids_b: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(retired_ids_raw.ptr) };
+
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try ctx.pipes.encodeInkling2GlobalSplitKv(&f, .{
+                .q = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) },
+                .q_rel = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_rel_raw.ptr) },
+                .rel_emb = .{ .buffer = gpu_buf, .offset = arena.offsetOf(rel_emb_raw.ptr) },
+                .kv_tiles = tab_b,
+                .retired_pool = q8_pool.binding(gpu_buf),
+                .retired_chunk_ids = ret_ids_b,
+                .scratch = scratch_b,
+                .scratch_max_seq_len = kv_len,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_m8_raw.ptr) },
+                .num_q = num_q,
+                .base_pos = base_pos,
+                .kv_len = kv_len,
+                .num_q_heads = num_q_heads,
+                .num_kv_heads = num_kv_heads,
+                .head_dim = head_dim,
+                .chunk_tokens = chunk_tokens,
+                .num_retired_chunks = num_retired,
+                .retired_plane_stride_bytes = plane_stride,
+                .retired_chunk_stride_bytes = chunk_stride,
+                .use_log_scaling = true,
+                .attn_softcap = INKLING2_DEFAULT_ATTN_SOFTCAP,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+
+        // Verify exact bit-for-bit parity with M=1 decode at 32K (sample rows 0, 4, 7).
+        const row_q_bytes = @as(usize, num_q_heads) * head_dim * @sizeOf(f16);
+        const row_qr_bytes = @as(usize, num_q_heads) * DEFAULT_REL_DIM * @sizeOf(f16);
+        for ([_]usize{ 0, 4, 7 }) |r| {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try ctx.pipes.encodeInkling2GlobalSplitKv(&f, .{
+                .q = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) + r * row_q_bytes },
+                .q_rel = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_rel_raw.ptr) + r * row_qr_bytes },
+                .rel_emb = .{ .buffer = gpu_buf, .offset = arena.offsetOf(rel_emb_raw.ptr) },
+                .kv_tiles = tab_b,
+                .retired_pool = q8_pool.binding(gpu_buf),
+                .retired_chunk_ids = ret_ids_b,
+                .scratch = scratch_b,
+                .scratch_max_seq_len = kv_len,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_m1_raw.ptr) + r * row_q_bytes },
+                .num_q = 1,
+                .base_pos = base_pos + @as(u32, @intCast(r)),
+                .kv_len = kv_len,
+                .num_q_heads = num_q_heads,
+                .num_kv_heads = num_kv_heads,
+                .head_dim = head_dim,
+                .chunk_tokens = chunk_tokens,
+                .num_retired_chunks = num_retired,
+                .retired_plane_stride_bytes = plane_stride,
+                .retired_chunk_stride_bytes = chunk_stride,
+                .use_log_scaling = true,
+                .attn_softcap = INKLING2_DEFAULT_ATTN_SOFTCAP,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+            try std.testing.expectEqualSlices(
+                u8,
+                out_m1_raw[r * row_q_bytes .. (r + 1) * row_q_bytes],
+                out_m8_raw[r * row_q_bytes .. (r + 1) * row_q_bytes],
+            );
+        }
+        for (out_m8) |v| {
+            try std.testing.expect(std.math.isFinite(@as(f32, @floatCast(v))));
+        }
+    }
+}
+
+test "G30: GPU LoopCD contrast logits (f32 and f16) adaptive alpha, V_head mask, argmax preservation, and row_active_mask" {
+    const gpa = std.testing.allocator;
+    const ctx = try TestMetalCtx.init();
+    defer ctx.deinit();
+
+    const m: u32 = 4;
+    const vocab_size: u32 = 4096;
+    const eff_vocab: u32 = 4090;
+    const n_elems: usize = @as(usize, m) * vocab_size;
+
+    var arena = try makeTestArena(n_elems * @sizeOf(f32) * 4 + n_elems * @sizeOf(f16) * 2 + 65536);
+    defer arena.deinit();
+
+    const s_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+    const w_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+    const o_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+    const s_f16_raw = try arena.allocAligned(n_elems * @sizeOf(f16), 64);
+    const w_f16_raw = try arena.allocAligned(n_elems * @sizeOf(f16), 64);
+
+    const s_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, s_f32_raw));
+    const w_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, w_f32_raw));
+    const o_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, o_f32_raw));
+    const s_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, s_f16_raw));
+    const w_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, w_f16_raw));
+
+    for (0..n_elems) |i| {
+        const sv = synthF32(i * 13 + 7, 0.15);
+        const wv = synthF32(i * 29 + 11, 0.15);
+        s_f32[i] = sv;
+        w_f32[i] = wv;
+        s_f16[i] = @floatCast(sv);
+        w_f16[i] = @floatCast(wv);
+    }
+    // Inject distinct peaks (including tie on row 2 -> lowest index 17 must win)
+    // and huge values in padded tail [eff_vocab..vocab_size) that must be ignored/masked.
+    s_f32[0 * vocab_size + 42] = 6.5;
+    s_f32[0 * vocab_size + 99] = 5.0; // inside V_head for beta = 0.1 (thresh ~ 4.197)
+    s_f32[2 * vocab_size + 17] = 7.25;
+    s_f32[2 * vocab_size + 88] = 7.25;
+    for (0..m) |r| {
+        s_f32[r * vocab_size + eff_vocab + 1] = 100.0;
+        for (0..vocab_size) |j| {
+            s_f16[r * vocab_size + j] = @floatCast(s_f32[r * vocab_size + j]);
+        }
+    }
+
+    const gpu_buf = try metal.Buffer.wrap(ctx.device, arena.bytes());
+    defer gpu_buf.close();
+    var compute = try metal.Compute.initWithFrames(ctx.device, 2);
+    defer compute.close();
+    try compute.makeResident(&.{gpu_buf});
+
+    const ref_out = try gpa.alloc(f32, n_elems);
+    defer gpa.free(ref_out);
+
+    // Case 1: FP32 adaptive alpha, row_active_mask = 0b0101 (rows 0, 2 active; rows 1, 3 untouched).
+    const active_mask: u32 = 0b0101;
+    loopCdContrastLogitsCpuRef(s_f32, w_f32, ref_out, m, vocab_size, eff_vocab, 0.5, 0.1, active_mask, true);
+    {
+        var f = try compute.beginFrame(5000);
+        errdefer f.abort();
+        try ctx.pipes.encodeLoopCdContrastLogits(&f, .{
+            .strong_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(s_f32_raw.ptr) },
+            .weak_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_f32_raw.ptr) },
+            .out_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(o_f32_raw.ptr) },
+            .m = m,
+            .vocab_size = vocab_size,
+            .eff_vocab = eff_vocab,
+            .max_alpha = 0.5,
+            .beta = 0.1,
+            .row_active_mask = active_mask,
+            .adaptive_alpha = true,
+            .input_dtype = .f32,
+        }, false);
+        try compute.wait(try f.commit(), 5000);
+    }
+    for (0..m) |r| {
+        const base = r * vocab_size;
+        if ((active_mask & (@as(u32, 1) << @intCast(r))) == 0) {
+            // Inactive rows must be bit-for-bit identical to strong_logits.
+            try std.testing.expectEqualSlices(f32, s_f32[base .. base + vocab_size], o_f32[base .. base + vocab_size]);
+        } else {
+            for (0..vocab_size) |j| {
+                const rv = ref_out[base + j];
+                const gv = o_f32[base + j];
+                if (rv <= -1.0e29) {
+                    try std.testing.expectEqual(LOOPCD_MASK_VALUE_F32, gv);
+                } else {
+                    try std.testing.expectApproxEqAbs(rv, gv, 1e-4);
+                }
+            }
+        }
+    }
+
+    // Case 2: FP16 inputs + fixed alpha + beta = 1.0 (only argmax survives unmasked on active rows!).
+    const s_f16_as_f32 = try gpa.alloc(f32, n_elems);
+    defer gpa.free(s_f16_as_f32);
+    const w_f16_as_f32 = try gpa.alloc(f32, n_elems);
+    defer gpa.free(w_f16_as_f32);
+    for (0..n_elems) |i| {
+        s_f16_as_f32[i] = @floatCast(s_f16[i]);
+        w_f16_as_f32[i] = @floatCast(w_f16[i]);
+    }
+    loopCdContrastLogitsCpuRef(s_f16_as_f32, w_f16_as_f32, ref_out, m, vocab_size, eff_vocab, 0.5, 1.0, active_mask, false);
+    {
+        var f = try compute.beginFrame(5000);
+        errdefer f.abort();
+        try ctx.pipes.encodeLoopCdContrastLogits(&f, .{
+            .strong_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(s_f16_raw.ptr) },
+            .weak_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_f16_raw.ptr) },
+            .out_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(o_f32_raw.ptr) },
+            .m = m,
+            .vocab_size = vocab_size,
+            .eff_vocab = eff_vocab,
+            .max_alpha = 0.5,
+            .beta = 1.0,
+            .row_active_mask = active_mask,
+            .adaptive_alpha = false,
+            .input_dtype = .f16,
+        }, false);
+        try compute.wait(try f.commit(), 5000);
+    }
+    // Row 0 argmax (42) and Row 2 lowest-index tie argmax (17) must remain unmasked.
+    try std.testing.expect(o_f32[0 * vocab_size + 42] > -1.0e20);
+    try std.testing.expect(o_f32[2 * vocab_size + 17] > -1.0e20);
+    try std.testing.expectEqual(LOOPCD_MASK_VALUE_F32, o_f32[0 * vocab_size + 99]);
+    for (0..n_elems) |i| {
+        if (ref_out[i] <= -1.0e29) {
+            try std.testing.expectEqual(LOOPCD_MASK_VALUE_F32, o_f32[i]);
+        } else {
+            try std.testing.expectApproxEqAbs(ref_out[i], o_f32[i], 1e-4);
         }
     }
 }

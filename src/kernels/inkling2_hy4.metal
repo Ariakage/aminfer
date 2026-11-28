@@ -4481,3 +4481,663 @@ kernel void ami_inkling2_logit_softcap_argmax_f16(
         out_tokens[row] = (fi < eff_v) ? fi : 0u;
     }
 }
+
+// ===========================================================================
+// Milestone M9.8 (`G30`, ADR-0027): 32K+ Fixed-256 Split-KV Online-Softmax
+// Global Attention (`M = 1..8`) & Single-Frame GPU `LoopCD` Contrast Kernel
+// ===========================================================================
+// Fixed 256-key splits anchored at key 0 (`32`-key inner tiles in <=16 KiB
+// threadgroup SRAM) guarantee exact bit-for-bit per-row parity between `M = 1`
+// decode at `pos = P + r` and row `r` of `M = 8` DFlare verify starting at `P`,
+// seamlessly spanning `R5` retired group-64 `q8` chunks and active `RGBA16Float`
+// `KvTile`s while fusing `qk_l2_clip` (22.627), `log_scaling`, `d_rel = 16`
+// (`rel_extent = 1024`, `rel_l2_clip = 8.0`), `attn_softcap` (30.0),
+// `attn_sink_proj`, and `gate_attn`.
+
+struct Inkling2GlobalSplitKvParams {
+    uint num_q;                      // 1..8
+    uint base_pos;                   // causal_pos(row) = base_pos + row
+    uint kv_len;                     // logical KV cache length
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;                   // <= 256 (Inkling 2 global: 128)
+    uint chunk_tokens;               // e.g. 512
+    uint num_splits;                 // ceil(min(kv_len, base_pos + num_q) / 256)
+    uint max_splits;                 // scratch stride along split axis
+    uint num_retired_chunks;         // R5 q8 retired chunks (0 if all active)
+    uint tile_table_offset;          // active KvTilePair table start index
+    uint retired_offset;             // retired chunk id table start index
+    uint retired_plane_stride_bytes;
+    uint retired_chunk_stride_bytes;
+    uint d_rel;                      // 0 or 16
+    uint rel_extent;                 // e.g. 1024
+    uint rel_per_head;               // bit0 = per_head, bit1 = rel_zero_oob
+    uint use_log_scaling;            // 0 or 1
+    uint has_sink;                   // 0 or 1
+    uint sink_per_token;             // 0 or 1
+    uint has_gate_attn;              // 0 or 1
+    uint gate_mode;                  // 0 = sigmoid, 1 = silu, 2 = raw_mul
+    float scale;
+    float qk_l2_clip;                // 22.627f
+    float rel_l2_clip;               // 8.0f
+    float rel_scale;
+    float log_scale_alpha;
+    float attn_softcap;              // 30.0f
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint _pad3;
+};
+static_assert(sizeof(Inkling2GlobalSplitKvParams) == 128, "Inkling2GlobalSplitKvParams must be 128 bytes");
+
+static inline half4 ink_load_q8_half4(const device uchar *plane_base,
+                                      uint row,
+                                      uint groups_per_head,
+                                      uint col4) {
+    const uint grp = col4 >> 4;
+    const uint col_in_grp = col4 & 15u;
+    const ulong off = (ulong(row) * groups_per_head + grp) * 68ul;
+    const char4 q4 = *(const device char4 *)(plane_base + off + col_in_grp * 4u);
+    const half2 sb = *(const device half2 *)(plane_base + off + 64u);
+    return half4(fma(float4(q4), float4(float(sb.x)), float4(float(sb.y))));
+}
+
+// Part pass: processes fixed 256-key split `tg_pos.y` anchored at key 0 in
+// 32-key inner tiles for up to 8 `(row, q_head)` pairs sharing a KV head.
+// Grid: (num_kv_heads * ceil(num_q * gqa_ratio / 8), num_splits, 1), TG: (256, 1, 1).
+kernel void ami_inkling2_global_split_kv_part(const device half *q [[buffer(0)]],
+                                              const device half *q_rel [[buffer(1)]],
+                                              const device half *rel_emb [[buffer(2)]],
+                                              const device InkKvTilePair *kv_tiles [[buffer(3)]],
+                                              const device uchar *retired_pool [[buffer(4)]],
+                                              const device uint *retired_chunk_ids [[buffer(5)]],
+                                              device float2 *split_ml [[buffer(6)]],
+                                              device float *split_o [[buffer(7)]],
+                                              constant Inkling2GlobalSplitKvParams &p [[buffer(8)]],
+                                              uint2 tg_pos [[threadgroup_position_in_grid]],
+                                              uint tid [[thread_index_in_threadgroup]],
+                                              uint sg_id [[simdgroup_index_in_threadgroup]],
+                                              uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint SPLIT_SIZE = 256u;
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    if (p.num_q == 0u || p.num_kv_heads == 0u || p.num_q_heads == 0u || p.num_splits == 0u) {
+        return;
+    }
+    const uint d_dim = (INK_HEAD_DIM > 0u) ? INK_HEAD_DIM : p.head_dim;
+    if (d_dim == 0u || d_dim > 256u) {
+        return;
+    }
+
+    const uint gqa_ratio = p.num_q_heads / p.num_kv_heads;
+    const uint pairs_per_kv = p.num_q * gqa_ratio;
+    const uint work_groups_per_kv = (pairs_per_kv + 7u) >> 3;
+    const uint kv_head = tg_pos.x / work_groups_per_kv;
+    const uint wg = tg_pos.x - kv_head * work_groups_per_kv;
+    const uint split_idx = tg_pos.y;
+    if (kv_head >= p.num_kv_heads || split_idx >= p.num_splits) {
+        return;
+    }
+
+    const uint pair_idx = wg * 8u + sg_id;
+    const bool active_pair = (pair_idx < pairs_per_kv);
+    const uint safe_pair = active_pair ? pair_idx : 0u;
+    const uint row = safe_pair / gqa_ratio;
+    const uint qh = kv_head * gqa_ratio + (safe_pair - row * gqa_ratio);
+
+    const uint q_pos = p.base_pos + row;
+    const uint causal_limit = min(p.kv_len, q_pos + 1u);
+    const uint split_start = split_idx * SPLIT_SIZE;
+    const uint tg_max_causal = min(p.kv_len, p.base_pos + p.num_q);
+    const uint tg_split_end = min(split_start + SPLIT_SIZE, tg_max_causal);
+    const uint my_split_end = min(split_start + SPLIT_SIZE, causal_limit);
+
+    const float log_mult = (p.use_log_scaling != 0u)
+        ? (1.0f + p.log_scale_alpha * log(float(q_pos) + 1.0f))
+        : 1.0f;
+    const float scale_eff = p.scale * log_mult;
+
+    const ulong q_row_off = (ulong(row) * p.num_q_heads + qh) * d_dim;
+    const uint c0 = lane * 4u;
+    const uint c1 = 128u + lane * 4u;
+    const bool has_c0 = (c0 < d_dim);
+    const bool has_c1 = (c1 < d_dim);
+
+    float4 q0 = (active_pair && has_c0) ? float4(*(const device half4 *)(q + q_row_off + c0)) : float4(0.0f);
+    float4 q1 = (active_pair && has_c1) ? float4(*(const device half4 *)(q + q_row_off + c1)) : float4(0.0f);
+    if (p.qk_l2_clip > 0.0f && active_pair) {
+        const float q_sq = simd_sum(dot(q0, q0) + dot(q1, q1));
+        const float q_norm = sqrt(q_sq);
+        if (q_norm > p.qk_l2_clip) {
+            const float fac = p.qk_l2_clip / q_norm;
+            q0 *= fac;
+            q1 *= fac;
+        }
+    }
+
+    const bool active_rel_lane = active_pair && (p.d_rel > 0u) && (lane < p.d_rel);
+    const ulong q_rel_off = (ulong(row) * p.num_q_heads + qh) * p.d_rel;
+    float q_rel_v = active_rel_lane ? float(q_rel[q_rel_off + lane]) : 0.0f;
+    if (p.d_rel > 0u && p.rel_l2_clip > 0.0f && active_pair) {
+        const float qr_sq = simd_sum(q_rel_v * q_rel_v);
+        const float qr_norm = sqrt(qr_sq);
+        if (qr_norm > p.rel_l2_clip) {
+            q_rel_v *= (p.rel_l2_clip / qr_norm);
+        }
+    }
+    const ulong rel_head_off = ((p.rel_per_head & 1u) != 0u) ? (ulong(qh) * p.rel_extent) : 0ul;
+    const bool rel_zero_oob = ((p.rel_per_head & 2u) != 0u);
+
+    float m_val = -INFINITY;
+    float l_val = 0.0f;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+
+    // 16 KiB total threadgroup SRAM (8 KiB K + 8 KiB V -> 32-key inner tiles at d=128).
+    threadgroup half4 tg_k[1024];
+    threadgroup half4 tg_v[1024];
+
+    const uint vec_cols = d_dim >> 2;
+    const uint inner_tile = (vec_cols <= 32u) ? 32u : 16u;
+    const uint groups_per_head = d_dim >> 6;
+
+    for (uint tile_t = split_start; tile_t < tg_split_end; tile_t += inner_tile) {
+        const uint tile_len = min(inner_tile, tg_split_end - tile_t);
+        const uint total_vec4 = tile_len * vec_cols;
+        for (uint idx = tid; idx < total_vec4; idx += 256u) {
+            const uint dt = idx / vec_cols;
+            const uint col4 = idx - dt * vec_cols;
+            const uint t = tile_t + dt;
+            const uint chunk = t / p.chunk_tokens;
+            const uint slot = t - chunk * p.chunk_tokens;
+            const uint tex_row = kv_head * p.chunk_tokens + slot;
+            if (chunk < p.num_retired_chunks) {
+                const uint phys_slot = retired_chunk_ids[p.retired_offset + chunk];
+                const device uchar *chunk_base = retired_pool + ulong(phys_slot) * p.retired_chunk_stride_bytes;
+                tg_k[idx] = ink_load_q8_half4(chunk_base, tex_row, groups_per_head, col4);
+                tg_v[idx] = ink_load_q8_half4(chunk_base + p.retired_plane_stride_bytes, tex_row, groups_per_head, col4);
+            } else {
+                const uint active_chunk = chunk - p.num_retired_chunks;
+                const InkKvTilePair pair = kv_tiles[p.tile_table_offset + active_chunk];
+                tg_k[idx] = pair.k_tex.read(uint2(col4, tex_row));
+                tg_v[idx] = pair.v_tex.read(uint2(col4, tex_row));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (active_pair && tile_t < my_split_end) {
+            const uint my_tile_len = min(tile_len, my_split_end - tile_t);
+            for (uint dt = 0u; dt < my_tile_len; dt++) {
+                const uint base_idx = dt * vec_cols;
+                const float4 k0 = has_c0 ? float4(tg_k[base_idx + lane]) : float4(0.0f);
+                const float4 k1 = has_c1 ? float4(tg_k[base_idx + 32u + lane]) : float4(0.0f);
+                const float4 v0 = has_c0 ? float4(tg_v[base_idx + lane]) : float4(0.0f);
+                const float4 v1 = has_c1 ? float4(tg_v[base_idx + 32u + lane]) : float4(0.0f);
+
+                const float score = ink_rel_gqa_score(
+                    q0, q1, k0, k1, q_rel_v, rel_emb, rel_head_off,
+                    q_pos, tile_t + dt, p.d_rel, p.rel_extent,
+                    p.qk_l2_clip, p.rel_l2_clip, scale_eff, p.rel_scale, p.attn_softcap, rel_zero_oob, lane);
+
+                const float score_log2 = score * LOG2E;
+                const float new_m = max(m_val, score_log2);
+                const float corr = (l_val > 0.0f) ? exp2(m_val - new_m) : 0.0f;
+                const float p_w = exp2(score_log2 - new_m);
+                l_val = fma(l_val, corr, p_w);
+                acc0 = fma(acc0, float4(corr), v0 * p_w);
+                acc1 = fma(acc1, float4(corr), v1 * p_w);
+                m_val = new_m;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (active_pair) {
+        const ulong slot_idx = (ulong(row) * p.num_q_heads + qh) * p.max_splits + split_idx;
+        if (lane == 0u) {
+            split_ml[slot_idx] = float2(m_val, l_val);
+        }
+        const ulong o_base = slot_idx * d_dim;
+        if (has_c0) {
+            *(device float4 *)(split_o + o_base + c0) = acc0;
+        }
+        if (has_c1) {
+            *(device float4 *)(split_o + o_base + c1) = acc1;
+        }
+    }
+}
+
+// Merge pass: combines per-split online `(m, l, o)` states in deterministic
+// split order `0..row_splits-1`, fusing `attn_sink_proj`, optional sink
+// softcap compatibility, normalization, and `gate_attn`.
+// Grid: (ceil(num_q_heads / 4), num_q, 1), TG: (128, 1, 1).
+kernel void ami_inkling2_global_split_kv_merge(const device float2 *split_ml [[buffer(0)]],
+                                               const device float *split_o [[buffer(1)]],
+                                               const device float *sink_logits [[buffer(2)]],
+                                               const device half *gate_attn [[buffer(3)]],
+                                               device half *out [[buffer(4)]],
+                                               constant Inkling2GlobalSplitKvParams &p [[buffer(5)]],
+                                               uint2 tg_pos [[threadgroup_position_in_grid]],
+                                               uint sg_id [[simdgroup_index_in_threadgroup]],
+                                               uint lane [[thread_index_in_simdgroup]]) {
+    constexpr float LOG2E = 1.4426950408889634f;
+
+    const uint d_dim = (INK_HEAD_DIM > 0u) ? INK_HEAD_DIM : p.head_dim;
+    const uint qh = tg_pos.x * 4u + sg_id;
+    const uint row = tg_pos.y;
+    if (qh >= p.num_q_heads || row >= p.num_q || d_dim == 0u || d_dim > 256u) {
+        return;
+    }
+
+    const uint c0 = lane * 4u;
+    const uint c1 = 128u + lane * 4u;
+    const bool has_c0 = (c0 < d_dim);
+    const bool has_c1 = (c1 < d_dim);
+
+    const uint q_pos = p.base_pos + row;
+    const uint causal_limit = min(p.kv_len, q_pos + 1u);
+    const uint row_splits = min(p.num_splits, (causal_limit + 255u) >> 8);
+
+    float m_acc = -INFINITY;
+    float l_acc = 0.0f;
+    if (p.has_sink != 0u) {
+        const ulong sink_idx = (p.sink_per_token != 0u)
+            ? (ulong(row) * p.num_q_heads + qh)
+            : ulong(qh);
+        m_acc = sink_logits[sink_idx] * LOG2E;
+        l_acc = 1.0f;
+    }
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+
+    const ulong base_slot = (ulong(row) * p.num_q_heads + qh) * p.max_splits;
+    for (uint s = 0u; s < row_splits; s++) {
+        const ulong slot_idx = base_slot + s;
+        const float2 ml = split_ml[slot_idx];
+        if (ml.y > 0.0f) {
+            const ulong o_base = slot_idx * d_dim;
+            const float4 so0 = has_c0 ? *(const device float4 *)(split_o + o_base + c0) : float4(0.0f);
+            const float4 so1 = has_c1 ? *(const device float4 *)(split_o + o_base + c1) : float4(0.0f);
+            const float m_new = max(m_acc, ml.x);
+            const float corr_acc = (l_acc > 0.0f) ? exp2(m_acc - m_new) : 0.0f;
+            const float corr_s = exp2(ml.x - m_new);
+            l_acc = fma(l_acc, corr_acc, ml.y * corr_s);
+            acc0 = fma(acc0, float4(corr_acc), so0 * corr_s);
+            acc1 = fma(acc1, float4(corr_acc), so1 * corr_s);
+            m_acc = m_new;
+        }
+    }
+
+    const float inv_l = (l_acc > 0.0f) ? (1.0f / l_acc) : 0.0f;
+    float4 o0 = acc0 * inv_l;
+    float4 o1 = acc1 * inv_l;
+    const ulong out_off = (ulong(row) * p.num_q_heads + qh) * d_dim;
+    if (p.has_gate_attn != 0u) {
+        if (has_c0) {
+            const float4 g0 = float4(*(const device half4 *)(gate_attn + out_off + c0));
+            o0 = float4(
+                ink_apply_gate(o0.x, g0.x, p.gate_mode),
+                ink_apply_gate(o0.y, g0.y, p.gate_mode),
+                ink_apply_gate(o0.z, g0.z, p.gate_mode),
+                ink_apply_gate(o0.w, g0.w, p.gate_mode));
+        }
+        if (has_c1) {
+            const float4 g1 = float4(*(const device half4 *)(gate_attn + out_off + c1));
+            o1 = float4(
+                ink_apply_gate(o1.x, g1.x, p.gate_mode),
+                ink_apply_gate(o1.y, g1.y, p.gate_mode),
+                ink_apply_gate(o1.z, g1.z, p.gate_mode),
+                ink_apply_gate(o1.w, g1.w, p.gate_mode));
+        }
+    }
+    if (has_c0) {
+        *(device half4 *)(out + out_off + c0) = half4(o0);
+    }
+    if (has_c1) {
+        *(device half4 *)(out + out_off + c1) = half4(o1);
+    }
+}
+
+// ===========================================================================
+// Single-Frame GPU `LoopCD` Contrastive Logit Kernels (`arXiv:2610.02185`)
+// ===========================================================================
+// Grid: (m, 1, 1) threadgroups of (256, 1, 1) threads (`m <= 16`, `vocab <= 262,144`).
+// Zero host sync, zero stack spills. Supports both in-place (`out == strong`)
+// and out-of-place execution, and passes inactive rows untouched via `row_active_mask`.
+struct LoopCdContrastParams {
+    uint m;
+    uint vocab_size;
+    uint eff_vocab;
+    uint row_active_mask;
+    float max_alpha;
+    float beta;
+    uint adaptive_alpha; // 1 = max_alpha * (1 - max_p_strong); 0 = fixed max_alpha
+    uint _pad0;
+};
+static_assert(sizeof(LoopCdContrastParams) == 32, "LoopCdContrastParams must be 32 bytes");
+
+kernel void ami_loopcd_contrast_logits_f32(const device float *strong_logits [[buffer(0)]],
+                                           const device float *weak_logits [[buffer(1)]],
+                                           device float *out_logits [[buffer(2)]],
+                                           constant LoopCdContrastParams &p [[buffer(3)]],
+                                           uint row [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint simd_lane [[thread_index_in_simdgroup]],
+                                           uint simd_id [[simdgroup_index_in_threadgroup]]) {
+    if (row >= p.m || p.vocab_size == 0u) {
+        return;
+    }
+
+    const uint v = p.vocab_size;
+    const uint eff_v = (p.eff_vocab > 0u && p.eff_vocab < v) ? p.eff_vocab : v;
+    const ulong row_base = ulong(row) * ulong(v);
+    const device float *s_row = strong_logits + row_base;
+    const device float *w_row = weak_logits + row_base;
+    device float *o_row = out_logits + row_base;
+
+    if ((p.row_active_mask & (1u << row)) == 0u) {
+        if ((v & 3u) == 0u) {
+            const uint vec_v = v >> 2;
+            const device float4 *s4 = (const device float4 *)s_row;
+            device float4 *o4 = (device float4 *)o_row;
+            for (uint j = tid; j < vec_v; j += 256u) {
+                o4[j] = s4[j];
+            }
+        } else {
+            for (uint j = tid; j < v; j += 256u) {
+                o_row[j] = s_row[j];
+            }
+        }
+        return;
+    }
+
+    // Pass 1: row max and deterministic lowest-index argmax over [0, eff_v).
+    float best_val = -INFINITY;
+    uint best_idx = 0xFFFFFFFFu;
+    if ((v & 3u) == 0u) {
+        const uint vec_end = eff_v & ~3u;
+        for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
+            const float4 x4 = *(const device float4 *)(s_row + base);
+            if (x4.x > best_val || (x4.x == best_val && (base + 0u) < best_idx)) { best_val = x4.x; best_idx = base + 0u; }
+            if (x4.y > best_val || (x4.y == best_val && (base + 1u) < best_idx)) { best_val = x4.y; best_idx = base + 1u; }
+            if (x4.z > best_val || (x4.z == best_val && (base + 2u) < best_idx)) { best_val = x4.z; best_idx = base + 2u; }
+            if (x4.w > best_val || (x4.w == best_val && (base + 3u) < best_idx)) { best_val = x4.w; best_idx = base + 3u; }
+        }
+        for (uint j = vec_end + tid; j < eff_v; j += 256u) {
+            const float x = s_row[j];
+            if (x > best_val || (x == best_val && j < best_idx)) { best_val = x; best_idx = j; }
+        }
+    } else {
+        for (uint j = tid; j < eff_v; j += 256u) {
+            const float x = s_row[j];
+            if (x > best_val || (x == best_val && j < best_idx)) { best_val = x; best_idx = j; }
+        }
+    }
+
+    const float sg_max = simd_max(best_val);
+    const uint sg_idx = simd_min((best_val == sg_max) ? best_idx : 0xFFFFFFFFu);
+
+    threadgroup float tg_val[8];
+    threadgroup uint tg_idx[8];
+
+    if (simd_lane == 0u && simd_id < 8u) {
+        tg_val[simd_id] = sg_max;
+        tg_idx[simd_id] = sg_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float fv = -INFINITY;
+        uint fi = 0xFFFFFFFFu;
+        for (uint s = 0u; s < 8u; s++) {
+            const float sv = tg_val[s];
+            const uint si = tg_idx[s];
+            if (sv > fv || (sv == fv && si < fi)) {
+                fv = sv;
+                fi = si;
+            }
+        }
+        tg_val[0] = fv;
+        tg_idx[0] = (fi < eff_v) ? fi : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float max_strong = tg_val[0];
+    const uint argmax_idx = tg_idx[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass 2: confidence-adaptive alpha_t = max_alpha * (1 - max_p_strong).
+    if (p.adaptive_alpha != 0u && max_strong > -INFINITY) {
+        float local_sum = 0.0f;
+        if ((v & 3u) == 0u) {
+            const uint vec_end = eff_v & ~3u;
+            for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
+                const float4 x4 = *(const device float4 *)(s_row + base);
+                local_sum += exp(x4.x - max_strong) + exp(x4.y - max_strong) +
+                             exp(x4.z - max_strong) + exp(x4.w - max_strong);
+            }
+            for (uint j = vec_end + tid; j < eff_v; j += 256u) {
+                local_sum += exp(s_row[j] - max_strong);
+            }
+        } else {
+            for (uint j = tid; j < eff_v; j += 256u) {
+                local_sum += exp(s_row[j] - max_strong);
+            }
+        }
+        const float sg_sum = simd_sum(local_sum);
+        if (simd_lane == 0u && simd_id < 8u) {
+            tg_val[simd_id] = sg_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total_sum = 0.0f;
+            for (uint s = 0u; s < 8u; s++) {
+                total_sum += tg_val[s];
+            }
+            const float max_p = (total_sum > 0.0f) ? min(1.0f, 1.0f / total_sum) : 1.0f;
+            tg_val[0] = clamp(p.max_alpha * (1.0f - max_p), 0.0f, max(p.max_alpha, 0.0f));
+        }
+    } else if (tid == 0u) {
+        tg_val[0] = max(p.max_alpha, 0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float alpha_t = tg_val[0];
+    const float thresh = (p.beta > 0.0f && max_strong > -INFINITY)
+        ? (max_strong + log(p.beta))
+        : -INFINITY;
+    constexpr float MASK_VAL = -1e30f;
+
+    // Pass 3: apply plausibility mask V_head and contrastive rule, always keeping argmax.
+    if ((v & 3u) == 0u) {
+        const uint vec_end = eff_v & ~3u;
+        for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
+            const float4 s4 = *(const device float4 *)(s_row + base);
+            const float4 w4 = *(const device float4 *)(w_row + base);
+            const float4 cd4 = fma(float4(alpha_t), s4 - w4, s4);
+            float4 out4;
+            out4.x = ((base + 0u == argmax_idx) || (s4.x >= thresh)) ? cd4.x : MASK_VAL;
+            out4.y = ((base + 1u == argmax_idx) || (s4.y >= thresh)) ? cd4.y : MASK_VAL;
+            out4.z = ((base + 2u == argmax_idx) || (s4.z >= thresh)) ? cd4.z : MASK_VAL;
+            out4.w = ((base + 3u == argmax_idx) || (s4.w >= thresh)) ? cd4.w : MASK_VAL;
+            *(device float4 *)(o_row + base) = out4;
+        }
+        for (uint j = vec_end + tid; j < eff_v; j += 256u) {
+            const float s = s_row[j];
+            const float w = w_row[j];
+            o_row[j] = ((j == argmax_idx) || (s >= thresh)) ? fma(alpha_t, s - w, s) : MASK_VAL;
+        }
+    } else {
+        for (uint j = tid; j < eff_v; j += 256u) {
+            const float s = s_row[j];
+            const float w = w_row[j];
+            o_row[j] = ((j == argmax_idx) || (s >= thresh)) ? fma(alpha_t, s - w, s) : MASK_VAL;
+        }
+    }
+
+    for (uint j = eff_v + tid; j < v; j += 256u) {
+        o_row[j] = MASK_VAL;
+    }
+}
+
+// FP16-input / FP32-output variant for direct `lm_head` half logits -> sampler f32 logits.
+kernel void ami_loopcd_contrast_logits_f16(const device half *strong_logits [[buffer(0)]],
+                                           const device half *weak_logits [[buffer(1)]],
+                                           device float *out_logits [[buffer(2)]],
+                                           constant LoopCdContrastParams &p [[buffer(3)]],
+                                           uint row [[threadgroup_position_in_grid]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint simd_lane [[thread_index_in_simdgroup]],
+                                           uint simd_id [[simdgroup_index_in_threadgroup]]) {
+    if (row >= p.m || p.vocab_size == 0u) {
+        return;
+    }
+
+    const uint v = p.vocab_size;
+    const uint eff_v = (p.eff_vocab > 0u && p.eff_vocab < v) ? p.eff_vocab : v;
+    const ulong row_base = ulong(row) * ulong(v);
+    const device half *s_row = strong_logits + row_base;
+    const device half *w_row = weak_logits + row_base;
+    device float *o_row = out_logits + row_base;
+
+    if ((p.row_active_mask & (1u << row)) == 0u) {
+        if ((v & 3u) == 0u) {
+            const uint vec_v = v >> 2;
+            const device half4 *s4 = (const device half4 *)s_row;
+            device float4 *o4 = (device float4 *)o_row;
+            for (uint j = tid; j < vec_v; j += 256u) {
+                o4[j] = float4(s4[j]);
+            }
+        } else {
+            for (uint j = tid; j < v; j += 256u) {
+                o_row[j] = float(s_row[j]);
+            }
+        }
+        return;
+    }
+
+    float best_val = -INFINITY;
+    uint best_idx = 0xFFFFFFFFu;
+    if ((v & 3u) == 0u) {
+        const uint vec_end = eff_v & ~3u;
+        for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
+            const float4 x4 = float4(*(const device half4 *)(s_row + base));
+            if (x4.x > best_val || (x4.x == best_val && (base + 0u) < best_idx)) { best_val = x4.x; best_idx = base + 0u; }
+            if (x4.y > best_val || (x4.y == best_val && (base + 1u) < best_idx)) { best_val = x4.y; best_idx = base + 1u; }
+            if (x4.z > best_val || (x4.z == best_val && (base + 2u) < best_idx)) { best_val = x4.z; best_idx = base + 2u; }
+            if (x4.w > best_val || (x4.w == best_val && (base + 3u) < best_idx)) { best_val = x4.w; best_idx = base + 3u; }
+        }
+        for (uint j = vec_end + tid; j < eff_v; j += 256u) {
+            const float x = float(s_row[j]);
+            if (x > best_val || (x == best_val && j < best_idx)) { best_val = x; best_idx = j; }
+        }
+    } else {
+        for (uint j = tid; j < eff_v; j += 256u) {
+            const float x = float(s_row[j]);
+            if (x > best_val || (x == best_val && j < best_idx)) { best_val = x; best_idx = j; }
+        }
+    }
+
+    const float sg_max = simd_max(best_val);
+    const uint sg_idx = simd_min((best_val == sg_max) ? best_idx : 0xFFFFFFFFu);
+
+    threadgroup float tg_val[8];
+    threadgroup uint tg_idx[8];
+
+    if (simd_lane == 0u && simd_id < 8u) {
+        tg_val[simd_id] = sg_max;
+        tg_idx[simd_id] = sg_idx;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float fv = -INFINITY;
+        uint fi = 0xFFFFFFFFu;
+        for (uint s = 0u; s < 8u; s++) {
+            const float sv = tg_val[s];
+            const uint si = tg_idx[s];
+            if (sv > fv || (sv == fv && si < fi)) {
+                fv = sv;
+                fi = si;
+            }
+        }
+        tg_val[0] = fv;
+        tg_idx[0] = (fi < eff_v) ? fi : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float max_strong = tg_val[0];
+    const uint argmax_idx = tg_idx[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (p.adaptive_alpha != 0u && max_strong > -INFINITY) {
+        float local_sum = 0.0f;
+        if ((v & 3u) == 0u) {
+            const uint vec_end = eff_v & ~3u;
+            for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
+                const float4 x4 = float4(*(const device half4 *)(s_row + base));
+                local_sum += exp(x4.x - max_strong) + exp(x4.y - max_strong) +
+                             exp(x4.z - max_strong) + exp(x4.w - max_strong);
+            }
+            for (uint j = vec_end + tid; j < eff_v; j += 256u) {
+                local_sum += exp(float(s_row[j]) - max_strong);
+            }
+        } else {
+            for (uint j = tid; j < eff_v; j += 256u) {
+                local_sum += exp(float(s_row[j]) - max_strong);
+            }
+        }
+        const float sg_sum = simd_sum(local_sum);
+        if (simd_lane == 0u && simd_id < 8u) {
+            tg_val[simd_id] = sg_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float total_sum = 0.0f;
+            for (uint s = 0u; s < 8u; s++) {
+                total_sum += tg_val[s];
+            }
+            const float max_p = (total_sum > 0.0f) ? min(1.0f, 1.0f / total_sum) : 1.0f;
+            tg_val[0] = clamp(p.max_alpha * (1.0f - max_p), 0.0f, max(p.max_alpha, 0.0f));
+        }
+    } else if (tid == 0u) {
+        tg_val[0] = max(p.max_alpha, 0.0f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float alpha_t = tg_val[0];
+    const float thresh = (p.beta > 0.0f && max_strong > -INFINITY)
+        ? (max_strong + log(p.beta))
+        : -INFINITY;
+    constexpr float MASK_VAL = -1e30f;
+
+    if ((v & 3u) == 0u) {
+        const uint vec_end = eff_v & ~3u;
+        for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
+            const float4 s4 = float4(*(const device half4 *)(s_row + base));
+            const float4 w4 = float4(*(const device half4 *)(w_row + base));
+            const float4 cd4 = fma(float4(alpha_t), s4 - w4, s4);
+            float4 out4;
+            out4.x = ((base + 0u == argmax_idx) || (s4.x >= thresh)) ? cd4.x : MASK_VAL;
+            out4.y = ((base + 1u == argmax_idx) || (s4.y >= thresh)) ? cd4.y : MASK_VAL;
+            out4.z = ((base + 2u == argmax_idx) || (s4.z >= thresh)) ? cd4.z : MASK_VAL;
+            out4.w = ((base + 3u == argmax_idx) || (s4.w >= thresh)) ? cd4.w : MASK_VAL;
+            *(device float4 *)(o_row + base) = out4;
+        }
+        for (uint j = vec_end + tid; j < eff_v; j += 256u) {
+            const float s = float(s_row[j]);
+            const float w = float(w_row[j]);
+            o_row[j] = ((j == argmax_idx) || (s >= thresh)) ? fma(alpha_t, s - w, s) : MASK_VAL;
+        }
+    } else {
+        for (uint j = tid; j < eff_v; j += 256u) {
+            const float s = float(s_row[j]);
+            const float w = float(w_row[j]);
+            o_row[j] = ((j == argmax_idx) || (s >= thresh)) ? fma(alpha_t, s - w, s) : MASK_VAL;
+        }
+    }
+
+    for (uint j = eff_v + tid; j < v; j += 256u) {
+        o_row[j] = MASK_VAL;
+    }
+}

@@ -338,6 +338,18 @@ comptime {
     if (@sizeOf(BatchGqaDecodeParams) != 48) @compileError("BatchGqaDecodeParams must be 48 bytes");
     if (@sizeOf(PrefillQkNormRopeKvParams) != 96) @compileError("PrefillQkNormRopeKvParams must be 96 bytes");
     if (@sizeOf(CausalPrefillAttnParams) != 64) @compileError("CausalPrefillAttnParams must be 64 bytes");
+    // Exact byte-offset parity with `NaxCausalPrefillAttnParams` (`nax_tensorops.metal`)
+    // and `CausalPrefillAttnParams` (`kv_attention.metal`) for G19 / G30 Spike S8 banded SWA.
+    if (@offsetOf(CausalPrefillAttnParams, "num_q") != 0) @compileError("CausalPrefillAttnParams.num_q offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "q_start_pos") != 4) @compileError("CausalPrefillAttnParams.q_start_pos offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "kv_len") != 8) @compileError("CausalPrefillAttnParams.kv_len offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "head_dim") != 20) @compileError("CausalPrefillAttnParams.head_dim offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "chunk_tokens") != 24) @compileError("CausalPrefillAttnParams.chunk_tokens offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "sliding_window") != 28) @compileError("CausalPrefillAttnParams.sliding_window offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "ring_capacity") != 32) @compileError("CausalPrefillAttnParams.ring_capacity offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "scale") != 36) @compileError("CausalPrefillAttnParams.scale offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "num_retired_chunks") != 40) @compileError("CausalPrefillAttnParams.num_retired_chunks offset mismatch");
+    if (@offsetOf(CausalPrefillAttnParams, "retired_chunk_stride_bytes") != 56) @compileError("CausalPrefillAttnParams.retired_chunk_stride_bytes offset mismatch");
 }
 
 pub const RetiredKvQ8PoolError = arena_mod.WiredArena.AllocError || error{
@@ -943,6 +955,66 @@ pub const PrefillAttnBackend = enum(u8) {
 /// / `NAX` FlashAttention-2 activation threshold (`Q_len >= 32` and `KV_len >= 64`).
 pub fn shouldUseG19MmaPrefill(num_q: u32, kv_len: u32) bool {
     return num_q >= G19_MIN_Q_LEN and kv_len >= G19_MIN_KV_LEN;
+}
+
+/// Default `Inkling 2` banded SWA window (`G30` / `Spike S8`, ADR-0027):
+/// `rel_extent == sliding_window == 1024`.
+pub const SPIKE_S8_BANDED_SWA_WINDOW: u32 = 1024;
+
+/// Banded sliding-window KV tile skip bounds matching `nax_flash_prefill_exec`
+/// (`nax_tensorops.metal`) and `ami_gqa_causal_prefill_flash_attn` (`kv_attention.metal`).
+pub const BandedSwaTileBounds = struct {
+    kv_begin: u32,
+    kv_end: u32,
+    tiles_skipped: u32,
+    tiles_active: u32,
+};
+
+/// Computes the exact KV range and skipped/active `block_k`-wide tiles for a
+/// causal prefill query tile starting at `q_start_pos` of width `num_q` under
+/// optional `sliding_window` (`0` = full causal; `> 0` skips keys `< q_start_pos + 1 - sliding_window`).
+pub fn bandedSwaTileBounds(
+    q_start_pos: u32,
+    num_q: u32,
+    kv_len: u32,
+    sliding_window: u32,
+    block_k: u32,
+) BandedSwaTileBounds {
+    if (num_q == 0 or kv_len == 0 or block_k == 0) {
+        return .{ .kv_begin = 0, .kv_end = 0, .tiles_skipped = 0, .tiles_active = 0 };
+    }
+    const max_q_pos: u64 = @as(u64, q_start_pos) + num_q - 1;
+    const kv_end: u32 = @intCast(@min(@as(u64, kv_len), max_q_pos + 1));
+    const kv_begin: u32 = if (sliding_window > 0 and (@as(u64, q_start_pos) + 1) > sliding_window)
+        @intCast((@as(u64, q_start_pos) + 1) - sliding_window)
+    else
+        0;
+    const tiles_skipped: u32 = kv_begin / block_k;
+    const tiles_active: u32 = if (kv_end > kv_begin)
+        (kv_end - kv_begin + block_k - 1) / block_k
+    else
+        0;
+    return .{
+        .kv_begin = kv_begin,
+        .kv_end = kv_end,
+        .tiles_skipped = tiles_skipped,
+        .tiles_active = tiles_active,
+    };
+}
+
+/// Pure policy helper for `G19` / `G30` `Spike S8` prefill backend selection:
+/// routes `Apple10+` (`M5+`) with ready `NAX` pipelines to `.nax_apple10`
+/// (including banded `1024`-SWA prefill), keeps `Apple9` (`M4`) strictly on
+/// `.mma_apple9` (`simdgroup_half8x8`), and routes short shapes to `.scalar_vector`.
+pub fn selectPrefillAttnBackendForFamily(
+    gpu_apple_family: u32,
+    nax_pipeline_ready: bool,
+    num_q: u32,
+    kv_len: u32,
+) PrefillAttnBackend {
+    if (!shouldUseG19MmaPrefill(num_q, kv_len)) return .scalar_vector;
+    if (gpu_apple_family >= 10 and nax_pipeline_ready) return .nax_apple10;
+    return .mma_apple9;
 }
 
 /// Arguments for `encodeGqaCausalPrefillFlashAttn` (`G15` / `G19`, ADR-0020,
@@ -2554,6 +2626,19 @@ pub const AttentionPipelines = struct {
             .{ 128, 1, 1 },
             insert_barrier_before,
         );
+    }
+
+    /// Encodes `G30` / `Spike S8` banded sliding-window prefill (`sliding_window > 0`,
+    /// e.g. `SPIKE_S8_BANDED_SWA_WINDOW = 1024`): dispatches `NAX` FlashAttention-2 on
+    /// `Apple10+` (`M5+`) and keeps `Apple9` (`M4`) on `simdgroup_half8x8` (`mma_apple9`).
+    pub fn encodeGqaBandedSwaPrefill(
+        self: AttentionPipelines,
+        frame: *metal.Compute.Frame,
+        args: CausalPrefillAttnArgs,
+        insert_barrier_before: bool,
+    ) metal.Error!void {
+        if (args.sliding_window == 0) return error.InvalidArgument;
+        return self.encodeGqaCausalPrefillFlashAttn(frame, args, insert_barrier_before);
     }
 
     pub const FusedNormCanaryResult = struct {
@@ -8278,5 +8363,180 @@ test "G19: short-sequence guard and Apple9 MMA FlashAttention-2 parity vs scalar
             try std.testing.expect(std.math.isFinite(gm));
             try std.testing.expectApproxEqAbs(gv, gm, 3e-3);
         }
+    }
+}
+
+test "G30 Spike S8: NAX banded 1024-SWA prefill descriptor layout, Apple10+ gating, and Apple9 GPU parity" {
+    // 1. Descriptor ABI layout parity with `NaxCausalPrefillAttnParams` (`nax_tensorops.metal`).
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(CausalPrefillAttnParams));
+    try std.testing.expectEqual(@as(usize, 28), @offsetOf(CausalPrefillAttnParams, "sliding_window"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(CausalPrefillAttnParams, "ring_capacity"));
+    try std.testing.expectEqual(@as(usize, 36), @offsetOf(CausalPrefillAttnParams, "scale"));
+
+    // 2. Apple10+ NAX vs Apple9 (M4) simdgroup_half8x8 backend selection policy.
+    try std.testing.expectEqual(PrefillAttnBackend.scalar_vector, selectPrefillAttnBackendForFamily(10, true, 16, 1280));
+    try std.testing.expectEqual(PrefillAttnBackend.scalar_vector, selectPrefillAttnBackendForFamily(9, false, 32, 32));
+    try std.testing.expectEqual(PrefillAttnBackend.mma_apple9, selectPrefillAttnBackendForFamily(9, false, 32, 1280));
+    try std.testing.expectEqual(PrefillAttnBackend.mma_apple9, selectPrefillAttnBackendForFamily(9, true, 64, 2048));
+    try std.testing.expectEqual(PrefillAttnBackend.nax_apple10, selectPrefillAttnBackendForFamily(10, true, 64, 2048));
+    try std.testing.expectEqual(PrefillAttnBackend.mma_apple9, selectPrefillAttnBackendForFamily(10, false, 64, 2048));
+
+    // 3. Banded 1024-SWA tile-skipping geometry (`q_start - sliding_window + 1`).
+    const b0 = bandedSwaTileBounds(2048, 64, 2112, SPIKE_S8_BANDED_SWA_WINDOW, 32);
+    try std.testing.expectEqual(@as(u32, 1025), b0.kv_begin);
+    try std.testing.expectEqual(@as(u32, 2112), b0.kv_end);
+    try std.testing.expectEqual(@as(u32, 32), b0.tiles_skipped);
+    try std.testing.expectEqual(@as(u32, 34), b0.tiles_active);
+
+    const b_full = bandedSwaTileBounds(2048, 64, 2112, 0, 32);
+    try std.testing.expectEqual(@as(u32, 0), b_full.kv_begin);
+    try std.testing.expectEqual(@as(u32, 0), b_full.tiles_skipped);
+
+    // 4. Live GPU parity on host (Apple9 M4 -> mma_apple9 fallback; Apple10+ -> nax_apple10)
+    //    for banded 1024-SWA prefill spanning multiple 512-token KvTiles (`kv_len = 1232`).
+    const device = try metal.Device.open();
+    defer device.close();
+    const lib = try metal.Library.openEmbedded(device);
+    defer lib.close();
+    const pipes = try AttentionPipelines.init(device, lib);
+    defer pipes.close();
+
+    const dev_info = try device.info();
+    const expected_backend = selectPrefillAttnBackendForFamily(
+        dev_info.appleGpuFamily(),
+        pipes.useNaxFlashAttn(),
+        32,
+        1232,
+    );
+    try std.testing.expectEqual(expected_backend, pipes.selectPrefillAttnBackend(32, 1232));
+
+    const num_q: u32 = 32;
+    const q_start: u32 = 1200;
+    const kv_len: u32 = 1232;
+    const num_q_heads: u32 = 8;
+    const num_kv_heads: u32 = 2;
+    const head_dim: u32 = 128;
+    const chunk_tokens: u32 = DEFAULT_CHUNK_TOKENS;
+    const num_chunks: u32 = (kv_len + chunk_tokens - 1) / chunk_tokens;
+
+    const q_elems: usize = @as(usize, num_q) * num_q_heads * head_dim;
+    const kv_elems: usize = @as(usize, kv_len) * num_kv_heads * head_dim;
+    const arena_cap = try page.alignUp(3 * q_elems * 2 + 2 * kv_elems * 2 + 4096) + page.APPLE_PAGE_SIZE;
+    const budget = budget_mod.Budget.compute(.{
+        .memory_bytes = arena_cap + 4 * page.APPLE_PAGE_SIZE,
+        .user_wire_limit = arena_cap,
+        .global_user_wire_limit = arena_cap,
+        .gpu_working_set_bytes = arena_cap,
+        .configured_cap = null,
+        .headroom_bytes = page.APPLE_PAGE_SIZE,
+    });
+    var arena = try arena_mod.WiredArena.init(arena_cap, budget);
+    defer arena.deinit();
+
+    const q_raw = try arena.allocAligned(q_elems * @sizeOf(f16), 64);
+    const out_auto_raw = try arena.allocAligned(q_elems * @sizeOf(f16), 64);
+    const out_vec_raw = try arena.allocAligned(q_elems * @sizeOf(f16), 64);
+    const kv_in_raw = try arena.allocAligned(kv_elems * @sizeOf(f16), 64);
+    const kv_v_raw = try arena.allocAligned(kv_elems * @sizeOf(f16), 64);
+    const tab_raw = try arena.allocAligned(@as(usize, num_chunks) * @sizeOf(KvTilePair), 64);
+
+    const q_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_raw));
+    const out_auto: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_auto_raw));
+    const out_vec: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_vec_raw));
+    const k_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, kv_in_raw));
+    const v_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, kv_v_raw));
+    const tab: []KvTilePair = @alignCast(std.mem.bytesAsSlice(KvTilePair, tab_raw));
+
+    var rng = std.Random.DefaultPrng.init(0x58_1024_BEEF);
+    const rand = rng.random();
+    for (q_h) |*x| x.* = @floatCast((rand.float(f32) - 0.5) * 1.4);
+    for (k_h) |*x| x.* = @floatCast((rand.float(f32) - 0.5) * 1.4);
+    for (v_h) |*x| x.* = @floatCast((rand.float(f32) - 0.5) * 1.4);
+
+    // Deliberately inject huge values in early out-of-window keys (< 177) so
+    // any failure to skip/mask keys outside the 1024-token band immediately blows up.
+    for (0..170) |t| {
+        const base = t * num_kv_heads * head_dim;
+        for (0..num_kv_heads * head_dim) |j| {
+            k_h[base + j] = @floatCast(@as(f32, 30.0));
+            v_h[base + j] = @floatCast(@as(f32, -50.0));
+        }
+    }
+
+    var tiles_all: [8]metal.KvTile = undefined;
+    var created: usize = 0;
+    defer {
+        for (0..created) |idx| tiles_all[idx].close();
+    }
+    for (0..num_chunks) |c| {
+        const tk = try metal.KvTile.init(device, head_dim, num_kv_heads * chunk_tokens, .{});
+        tiles_all[created] = tk;
+        created += 1;
+        const tv = try metal.KvTile.init(device, head_dim, num_kv_heads * chunk_tokens, .{});
+        tiles_all[created] = tv;
+        created += 1;
+        tab[c] = KvTilePair.fromTiles(tk, tv, .rgba16f);
+    }
+
+    const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer gpu_buf.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+    try compute.makeResident(&.{gpu_buf});
+    try compute.makeTilesResident(tiles_all[0..created]);
+
+    const tab_b: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(tab_raw.ptr) };
+    {
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodePrefillQkNormRopeKvWrite(&frame, .{
+            .q = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) },
+            .k = .{ .buffer = gpu_buf, .offset = arena.offsetOf(kv_in_raw.ptr) },
+            .v = .{ .buffer = gpu_buf, .offset = arena.offsetOf(kv_v_raw.ptr) },
+            .kv_tiles = tab_b,
+            .num_tokens = kv_len,
+            .num_q_heads = num_q_heads,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = head_dim,
+            .start_pos = 0,
+            .chunk_tokens = chunk_tokens,
+            .kv_only = true,
+        }, false);
+        try pipes.encodeGqaCausalPrefillFlashAttn(&frame, .{
+            .q = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) },
+            .kv_tiles = tab_b,
+            .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_vec_raw.ptr) },
+            .num_q = num_q,
+            .q_start_pos = q_start,
+            .kv_len = kv_len,
+            .num_q_heads = num_q_heads,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = head_dim,
+            .chunk_tokens = chunk_tokens,
+            .sliding_window = SPIKE_S8_BANDED_SWA_WINDOW,
+            .backend_override = .scalar_vector,
+        }, true);
+        try pipes.encodeGqaBandedSwaPrefill(&frame, .{
+            .q = .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) },
+            .kv_tiles = tab_b,
+            .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_auto_raw.ptr) },
+            .num_q = num_q,
+            .q_start_pos = q_start,
+            .kv_len = kv_len,
+            .num_q_heads = num_q_heads,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = head_dim,
+            .chunk_tokens = chunk_tokens,
+            .sliding_window = SPIKE_S8_BANDED_SWA_WINDOW,
+        }, false);
+        const sig = try frame.commit();
+        try compute.wait(sig, 5000);
+    }
+
+    for (0..q_elems) |i| {
+        const gv: f32 = @floatCast(out_vec[i]);
+        const ga: f32 = @floatCast(out_auto[i]);
+        try std.testing.expect(std.math.isFinite(ga));
+        try std.testing.expectApproxEqAbs(gv, ga, 3e-3);
     }
 }
