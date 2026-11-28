@@ -60,6 +60,7 @@ from aminfer import (  # noqa: E402
     DType,
     Engine,
     FinishReason,
+    GenerateParams,
     GenerationConfig,
     InvalidArgumentError,
     PoolingMode,
@@ -410,7 +411,7 @@ class TestAminferPythonSdk(unittest.TestCase):
 
     def test_06_reasoning_effort_and_c17_parameter_bounds_hardening(self) -> None:
         lib = load_lib()
-        self.assertEqual(ctypes.sizeof(GenParamsC), 120)
+        self.assertEqual(ctypes.sizeof(GenParamsC), 136)
         self.assertEqual(int(Dialect.INKLING2), 2)
         self.assertEqual(int(Dialect.HY4), 3)
 
@@ -825,6 +826,170 @@ class TestAminferPythonSdk(unittest.TestCase):
                     self.assertTrue(vres.all_frames_zero_copy)
                     self.assertTrue(vres.all_frames_page_aligned)
                     self.assertEqual(vis_eng.logits_view(DType.F32).shape, (320,))
+
+    def test_11_m98_c30_loop_cd_params_and_overrides(self) -> None:
+        lib = load_lib()
+        # 1. Exact ABI struct size and field offsets for M9.8 C30 LoopCD fields.
+        self.assertEqual(ctypes.sizeof(GenParamsC), 136)
+        self.assertEqual(GenParamsC.loop_cd.offset, 120)
+        self.assertEqual(GenParamsC.loop_cd_exclude_thinking.offset, 121)
+        self.assertEqual(GenParamsC.max_loops.offset, 122)
+        self.assertEqual(GenParamsC.loop_cd_max_alpha.offset, 124)
+        self.assertEqual(GenParamsC.loop_cd_beta.offset, 128)
+        self.assertEqual(GenParamsC.loop_cd_reserved.offset, 132)
+
+        raw_init = GenParamsC()
+        lib.ami_sdk_gen_params_init(ctypes.byref(raw_init))
+        self.assertEqual(int(raw_init.struct_size), 136)
+        self.assertEqual(int(raw_init.loop_cd), 0)
+        self.assertEqual(int(raw_init.loop_cd_exclude_thinking), 1)
+        self.assertEqual(int(raw_init.max_loops), 0)
+        self.assertAlmostEqual(float(raw_init.loop_cd_max_alpha), 0.5, places=6)
+        self.assertAlmostEqual(float(raw_init.loop_cd_beta), 0.1, places=6)
+        self.assertEqual(int(raw_init.loop_cd_reserved), 0)
+
+        # 2. GenerateParams alias & GenerationConfig defaults + valid boundary serialization.
+        self.assertIs(GenerateParams, GenerationConfig)
+        cfg_def = GenerateParams()
+        self.assertFalse(cfg_def.loop_cd)
+        self.assertAlmostEqual(cfg_def.loop_cd_max_alpha, 0.5, places=6)
+        self.assertAlmostEqual(cfg_def.loop_cd_beta, 0.1, places=6)
+        self.assertTrue(cfg_def.loop_cd_exclude_thinking)
+        self.assertEqual(cfg_def.max_loops, 0)
+
+        c_custom = GenerateParams(
+            loop_cd=True,
+            loop_cd_max_alpha=4.0,
+            loop_cd_beta=1.0,
+            loop_cd_exclude_thinking=False,
+            max_loops=2,
+        ).to_c(lib)
+        self.assertEqual(int(c_custom.loop_cd), 1)
+        self.assertEqual(int(c_custom.loop_cd_exclude_thinking), 0)
+        self.assertEqual(int(c_custom.max_loops), 2)
+        self.assertAlmostEqual(float(c_custom.loop_cd_max_alpha), 4.0, places=6)
+        self.assertAlmostEqual(float(c_custom.loop_cd_beta), 1.0, places=6)
+
+        c_zero_alpha = GenerateParams(loop_cd=True, loop_cd_max_alpha=0.0, loop_cd_beta=0.01, max_loops=65535).to_c(lib)
+        self.assertAlmostEqual(float(c_zero_alpha.loop_cd_max_alpha), 0.0, places=6)
+        self.assertAlmostEqual(float(c_zero_alpha.loop_cd_beta), 0.01, places=6)
+        self.assertEqual(int(c_zero_alpha.max_loops), 65535)
+
+        # 3. Python validation errors on out-of-range / NaN / Inf / wrong-type LoopCD fields.
+        bad_py_cases: list[dict[str, object]] = [
+            {"loop_cd": 1},
+            {"loop_cd": "true"},
+            {"loop_cd_exclude_thinking": 0},
+            {"loop_cd_exclude_thinking": "false"},
+            {"max_loops": -1},
+            {"max_loops": 65536},
+            {"max_loops": True},
+            {"max_loops": 2.5},
+            {"loop_cd_max_alpha": -0.01},
+            {"loop_cd_max_alpha": 4.01},
+            {"loop_cd_max_alpha": math.nan},
+            {"loop_cd_max_alpha": math.inf},
+            {"loop_cd_max_alpha": -math.inf},
+            {"loop_cd_max_alpha": True},
+            {"loop_cd_max_alpha": "0.5"},
+            {"loop_cd_beta": 0.0},
+            {"loop_cd_beta": -0.1},
+            {"loop_cd_beta": 1.01},
+            {"loop_cd_beta": math.nan},
+            {"loop_cd_beta": math.inf},
+            {"loop_cd_beta": -math.inf},
+            {"loop_cd_beta": False},
+            {"loop_cd_beta": "0.1"},
+        ]
+        for kwargs in bad_py_cases:
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(InvalidArgumentError):
+                    GenerateParams(**kwargs).to_c(lib)  # type: ignore[arg-type]
+
+        # 4. Direct C-ABI validation & Engine.generate / Engine.stream keyword overrides.
+        with Engine(
+            self.amf_path,
+            config_json_path=self.config_path,
+            tokenizer_json_path=self.tokenizer_path,
+            max_seq_len=64,
+            startup_canary=False,
+        ) as eng:
+            handle = eng._require_open()
+            prompt_arr = (ctypes.c_uint32 * 3)(1, 2, 3)
+            out_arr = (ctypes.c_uint32 * 4)()
+            from aminfer._bindings import GenResultC
+
+            c_res = GenResultC(struct_size=ctypes.sizeof(GenResultC))
+
+            # Direct C-ABI rejects NaN, Inf, and out-of-range LoopCD fields with -1.
+            bad_c_cases = [
+                (1, 0.5, 0.0),
+                (1, -0.01, 0.1),
+                (1, 4.01, 0.1),
+                (1, math.nan, 0.1),
+                (1, math.inf, 0.1),
+                (1, 0.5, -0.01),
+                (1, 0.5, 1.01),
+                (1, 0.5, math.nan),
+                (1, 0.5, math.inf),
+                (0, math.nan, 0.1),
+                (0, 0.5, 1.5),
+            ]
+            for lcd, alpha, beta in bad_c_cases:
+                with self.subTest(lcd=lcd, alpha=alpha, beta=beta):
+                    gp = GenParamsC()
+                    lib.ami_sdk_gen_params_init(ctypes.byref(gp))
+                    gp.max_tokens = 1
+                    gp.loop_cd = lcd
+                    gp.loop_cd_max_alpha = alpha
+                    gp.loop_cd_beta = beta
+                    rc = lib.ami_sdk_generate_tokens(
+                        handle, prompt_arr, 3, ctypes.byref(gp), None, None, out_arr, 4, ctypes.byref(c_res)
+                    )
+                    self.assertEqual(rc, -1)
+
+            # struct_size == 0 zero-initialized C struct with loop_cd == 1 & 0.0f alpha/beta succeeds.
+            zero_gp = GenParamsC()
+            zero_gp.struct_size = 0
+            zero_gp.max_tokens = 2
+            zero_gp.top_p = 1.0
+            zero_gp.repetition_penalty = 1.0
+            zero_gp.loop_cd = 1
+            rc_zero = lib.ami_sdk_generate_tokens(
+                handle, prompt_arr, 3, ctypes.byref(zero_gp), None, None, out_arr, 4, ctypes.byref(c_res)
+            )
+            self.assertEqual(rc_zero, 0)
+            self.assertEqual(int(c_res.generated_tokens), 2)
+
+            # Engine.generate & Engine.stream keyword overrides succeed without mutating base config.
+            base_cfg = GenerateParams(max_tokens=2, temperature=0.0, ignore_eos=True)
+            gen_out = eng.generate(
+                [1, 2, 3],
+                base_cfg,
+                loop_cd=True,
+                loop_cd_max_alpha=0.75,
+                loop_cd_beta=0.2,
+                loop_cd_exclude_thinking=False,
+                max_loops=2,
+            )
+            self.assertEqual(gen_out.generated_tokens, 2)
+            self.assertFalse(base_cfg.loop_cd)
+            self.assertEqual(base_cfg.max_loops, 0)
+
+            stream_chunks = list(
+                eng.stream(
+                    [1, 2, 3],
+                    base_cfg,
+                    loop_cd=True,
+                    loop_cd_max_alpha=0.5,
+                    loop_cd_beta=0.1,
+                    loop_cd_exclude_thinking=True,
+                    max_loops=2,
+                )
+            )
+            self.assertGreaterEqual(len(stream_chunks), 1)
+            with self.assertRaises(InvalidArgumentError):
+                eng.generate([1, 2, 3], base_cfg, loop_cd=True, loop_cd_beta=0.0)
 
 
 if __name__ == "__main__":

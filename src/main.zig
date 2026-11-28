@@ -55,6 +55,8 @@ const usage =
     \\                    [--act-quant <none|emulate|mxfp8_g32|fp8_g128|nvfp4_g16|fouroversix_mae>]
     \\                    [-n|--max-tokens N] [-t|--temperature T] [--top-k N] [--top-p F] [--min-p F]
     \\                    [--repetition-penalty F] [--presence-penalty F] [--frequency-penalty F]
+    \\                    [--loop-cd|--no-loop-cd] [--loop-cd-max-alpha F] [--loop-cd-beta F]
+    \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking] [--max-loops N]
     \\                    [--seed N] [--image <path>] [--video <path>]
     \\                    [--max-seq-len N] [--prefix-cache-chunks N] [-D|--disk-prefix-cache <dir>]
     \\                    [--cold-slots N] [--cold-expert-min-weight <float>]
@@ -98,6 +100,8 @@ const usage =
     \\                    [-h] [--json]
     \\  bench-m97         run M9.7 Inkling 2 23L ViT (CLS/pos-embed/LayerScale/2D-RoPE/GELU) GPU vs CPU parity benchmark
     \\                    [-h] [--json]
+    \\  bench-m98         run M9.8 Inkling 2 LoopCD, short-suffix expert-grouped SRAM-MMA & 32K+ global Split-KV benchmark
+    \\                    [-h] [--json] [--models-dir <dir>]
     \\  bench-m91         run M9.1 MiMo-V2.6 & Qwen3.5 G26 192/128 SWA, D15 3L MTP/DFlash+D7 & W30 parity benchmark
     \\                    [-h] [--json]
     \\  bench-m92         run M9.2 GLM-5 (glm_moe_dsa & glm5_next) G27/D15/W30 parity & throughput benchmark
@@ -132,6 +136,8 @@ const usage =
     \\                    [--sme-router auto|sme2|gpu] [--kv-retire-q8-after-chunks N]
     \\                    [--image <path.png>] [--vt-test-video hevc|h264]
     \\                    [--ple-amf <path>] [--max-loops N] [--loop-adapter-amf <path>]
+    \\                    [--loop-cd|--no-loop-cd] [--loop-cd-max-alpha F] [--loop-cd-beta F]
+    \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking]
     \\                    [-E|--loop-early-exit] [--peer <ip:port>] [--rank N] [--world-size N]
     \\                    [--partition contiguous|round-robin] [--cluster-transport auto|tcp|rdma]
     \\                    [-R|--strict-tb5-rdma] [--cluster-psk <secret|env:VAR>] [-l|--shutdown-peers]
@@ -150,6 +156,8 @@ const usage =
     \\                    [-M|--draft-mode l1|eagle3|eagle2|mtp|small|self-recurrent|dspark|dflare|dflash|dflash2|dfly2]
     \\                    [--placement auto|gpu|ane|sme2] [--kv-retire-q8-after-chunks N]
     \\                    [--ple-amf <path>] [--max-loops N] [--loop-adapter-amf <path>]
+    \\                    [--loop-cd|--no-loop-cd] [--loop-cd-max-alpha F] [--loop-cd-beta F]
+    \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking]
     \\                    [-E|--loop-early-exit] [--peer <ip:port>] [--rank N] [--world-size N]
     \\                    [--partition contiguous|round-robin] [--cluster-transport auto|tcp|rdma]
     \\                    [-R|--strict-tb5-rdma] [--cluster-psk <secret|env:VAR>] [-l|--shutdown-peers]
@@ -183,6 +191,8 @@ const usage =
     \\                    [--draft-mode l1|eagle3|eagle2|mtp|small|self-recurrent|dspark|dflare|dflash|dflash2|dfly2]
     \\                    [--placement auto|gpu|ane|sme2]
     \\                    [--ple-amf <path>] [--max-loops N] [--loop-adapter-amf <path>]
+    \\                    [--loop-cd|--no-loop-cd] [--loop-cd-max-alpha F] [--loop-cd-beta F]
+    \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking]
     \\                    [-E|--loop-early-exit]
     \\                    [--sme-router auto|sme2|gpu] [--pearl auto|on|off] [--pearl-min-target-ms F]
     \\                    [--ngram-nvme <path>] [--ngram-cache-pages N]
@@ -876,6 +886,11 @@ const M6GraphCliFlags = struct {
             if (v == 0) return error.InvalidFlagValue;
             self.max_loops = v;
             return true;
+        } else if (std.mem.startsWith(u8, flag, "--max-loops=")) {
+            const v = try std.fmt.parseInt(u32, flag["--max-loops=".len..], 10);
+            if (v == 0) return error.InvalidFlagValue;
+            self.max_loops = v;
+            return true;
         } else if (std.mem.eql(u8, flag, "--loop-adapter-amf")) {
             i.* += 1;
             if (i.* >= args.len) return error.MissingFlagValue;
@@ -996,6 +1011,77 @@ const M81CliFlags = struct {
             const n = try std.fmt.parseInt(u32, val, 10);
             if (n == 0) return error.InvalidFlagValue;
             self.http_read_timeout_ms = n;
+            return true;
+        }
+        return false;
+    }
+};
+
+const LoopCdCliFlags = struct {
+    enabled: bool = false,
+    max_alpha: f32 = 0.5,
+    beta: f32 = 0.1,
+    exclude_thinking: bool = true,
+
+    fn parseAlpha(raw: []const u8) !f32 {
+        const v = std.fmt.parseFloat(f32, raw) catch return error.InvalidFlagValue;
+        if (!std.math.isFinite(v) or v < 0.0 or v > 4.0) return error.InvalidFlagValue;
+        return v;
+    }
+
+    fn parseBeta(raw: []const u8) !f32 {
+        const v = std.fmt.parseFloat(f32, raw) catch return error.InvalidFlagValue;
+        if (!std.math.isFinite(v) or v <= 0.0 or v > 1.0) return error.InvalidFlagValue;
+        return v;
+    }
+
+    fn parseBoolOpt(raw: []const u8) ?bool {
+        if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "on") or std.mem.eql(u8, raw, "1")) return true;
+        if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "off") or std.mem.eql(u8, raw, "0")) return false;
+        return null;
+    }
+
+    fn tryParseFlag(self: *LoopCdCliFlags, args: []const [:0]const u8, i: *usize) !bool {
+        const flag = args[i.*];
+        if (std.mem.eql(u8, flag, "--loop-cd")) {
+            self.enabled = true;
+            return true;
+        } else if (std.mem.eql(u8, flag, "--no-loop-cd")) {
+            self.enabled = false;
+            return true;
+        } else if (std.mem.eql(u8, flag, "--loop-cd-max-alpha")) {
+            i.* += 1;
+            if (i.* >= args.len) return error.MissingFlagValue;
+            self.max_alpha = try parseAlpha(args[i.*]);
+            return true;
+        } else if (std.mem.startsWith(u8, flag, "--loop-cd-max-alpha=")) {
+            self.max_alpha = try parseAlpha(flag["--loop-cd-max-alpha=".len..]);
+            return true;
+        } else if (std.mem.eql(u8, flag, "--loop-cd-beta")) {
+            i.* += 1;
+            if (i.* >= args.len) return error.MissingFlagValue;
+            self.beta = try parseBeta(args[i.*]);
+            return true;
+        } else if (std.mem.startsWith(u8, flag, "--loop-cd-beta=")) {
+            self.beta = try parseBeta(flag["--loop-cd-beta=".len..]);
+            return true;
+        } else if (std.mem.eql(u8, flag, "--loop-cd-exclude-thinking")) {
+            if (i.* + 1 < args.len) {
+                if (parseBoolOpt(args[i.* + 1])) |b| {
+                    i.* += 1;
+                    self.exclude_thinking = b;
+                    return true;
+                } else if (!std.mem.startsWith(u8, args[i.* + 1], "-")) {
+                    return error.InvalidFlagValue;
+                }
+            }
+            self.exclude_thinking = true;
+            return true;
+        } else if (std.mem.startsWith(u8, flag, "--loop-cd-exclude-thinking=")) {
+            self.exclude_thinking = parseBoolOpt(flag["--loop-cd-exclude-thinking=".len..]) orelse return error.InvalidFlagValue;
+            return true;
+        } else if (std.mem.eql(u8, flag, "--no-loop-cd-exclude-thinking")) {
+            self.exclude_thinking = false;
             return true;
         }
         return false;
@@ -2037,6 +2123,7 @@ const DecodeCliArgs = struct {
     m69: M69CliFlags = .{},
     m7: M7ClusterCliFlags = .{},
     m81: M81CliFlags = .{},
+    loop_cd: LoopCdCliFlags = .{},
 };
 
 fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
@@ -2073,6 +2160,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
     var m69: M69CliFlags = .{};
     var m7: M7ClusterCliFlags = .{};
     var m81: M81CliFlags = .{};
+    var loop_cd: LoopCdCliFlags = .{};
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -2080,6 +2168,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         if (try m69.tryParseFlag(args, &i)) continue;
         if (try m7.tryParseFlag(args, &i)) continue;
         if (try m81.tryParseFlag(args, &i, false)) continue;
+        if (try loop_cd.tryParseFlag(args, &i)) continue;
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--amf") or std.mem.eql(u8, flag, "-m")) {
             i += 1;
@@ -2249,6 +2338,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         .m69 = m69,
         .m7 = m7,
         .m81 = m81,
+        .loop_cd = loop_cd,
     };
 }
 
@@ -4121,6 +4211,7 @@ const SpecDecodeCliArgs = struct {
     m69: M69CliFlags = .{},
     m7: M7ClusterCliFlags = .{},
     m81: M81CliFlags = .{},
+    loop_cd: LoopCdCliFlags = .{},
 };
 
 fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
@@ -4164,6 +4255,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
     var m69: M69CliFlags = .{};
     var m7: M7ClusterCliFlags = .{};
     var m81: M81CliFlags = .{};
+    var loop_cd: LoopCdCliFlags = .{};
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -4171,6 +4263,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
         if (try m69.tryParseFlag(args, &i)) continue;
         if (try m7.tryParseFlag(args, &i)) continue;
         if (try m81.tryParseFlag(args, &i, false)) continue;
+        if (try loop_cd.tryParseFlag(args, &i)) continue;
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--amf") or std.mem.eql(u8, flag, "-m")) {
             i += 1;
@@ -4370,6 +4463,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
         .m69 = m69,
         .m7 = m7,
         .m81 = m81,
+        .loop_cd = loop_cd,
     };
 }
 
@@ -5385,6 +5479,7 @@ const ServeCliArgs = struct {
     m6: M6GraphCliFlags = .{},
     m69: M69CliFlags = .{},
     m81: M81CliFlags = .{},
+    loop_cd: LoopCdCliFlags = .{},
 };
 
 fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
@@ -5448,12 +5543,14 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     var m6: M6GraphCliFlags = .{};
     var m69: M69CliFlags = .{};
     var m81: M81CliFlags = .{};
+    var loop_cd: LoopCdCliFlags = .{};
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (try m6.tryParseFlag(args, &i)) continue;
         if (try m69.tryParseFlag(args, &i)) continue;
         if (try m81.tryParseFlag(args, &i, true)) continue;
+        if (try loop_cd.tryParseFlag(args, &i)) continue;
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--amf") or std.mem.eql(u8, flag, "-m")) {
             i += 1;
@@ -5767,6 +5864,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
         .m6 = m6,
         .m69 = m69,
         .m81 = m81,
+        .loop_cd = loop_cd,
     };
 }
 
@@ -8200,6 +8298,13 @@ fn runServeGraph(
         .model_detail = discovery.modelDetail(),
         .lora_adapters = discovery.loraAdapters(),
         .tls = prepared_tls.serverTlsConfig(),
+        .loop_cd_defaults = .{
+            .enabled = cli.loop_cd.enabled,
+            .max_alpha = cli.loop_cd.max_alpha,
+            .beta = cli.loop_cd.beta,
+            .exclude_thinking = cli.loop_cd.exclude_thinking,
+            .max_loops = cli.m6.max_loops orelse 0,
+        },
     });
     prepared_tls.wipeAndDeinit(allocator);
     defer srv.deinit(allocator);
@@ -8731,6 +8836,13 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         .model_detail = discovery.modelDetail(),
         .lora_adapters = discovery.loraAdapters(),
         .tls = prepared_tls.serverTlsConfig(),
+        .loop_cd_defaults = .{
+            .enabled = cli.loop_cd.enabled,
+            .max_alpha = cli.loop_cd.max_alpha,
+            .beta = cli.loop_cd.beta,
+            .exclude_thinking = cli.loop_cd.exclude_thinking,
+            .max_loops = cli.m6.max_loops orelse 0,
+        },
     });
     prepared_tls.wipeAndDeinit(allocator);
     defer srv.deinit(allocator);
@@ -9194,6 +9306,9 @@ fn parseChatCliArgs(args: []const [:0]const u8) !ChatCliArgs {
         }
     }
     out.chat_cfg = try aminfer.chat_repl.ChatConfig.parseArgs(repl_args_buf[0..repl_args_len]);
+    if (out.m6.max_loops) |ml| {
+        out.chat_cfg.max_loops = ml;
+    }
     return out;
 }
 
@@ -12401,4 +12516,122 @@ test "2026-11-28 review main.zig guards: F2/L3 CORS & public bind, F5 ledger che
         try std.testing.expectEqualStrings("peer-key-abc", (try resolveClusterPskSlice(pw.cluster_psk)).?);
         try std.testing.expectError(error.MissingClusterPskEnv, resolveClusterPskSlice("env:AMINFER_NONEXISTENT_PSK_VAR_999"));
     }
+}
+
+test "M9.8 C30 CLI parsers (decode, spec-decode, chat, serve) parse LoopCD flags, --max-loops, and help docs" {
+    // 1. Help text exposes LoopCD flags, /loopcd, and bench-m98.
+    try std.testing.expect(std.mem.indexOf(u8, usage, "--loop-cd") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "--loop-cd-max-alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "--loop-cd-beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "--loop-cd-exclude-thinking") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "bench-m98") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aminfer.chat_repl.HELP_TEXT, "--loop-cd") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aminfer.chat_repl.HELP_TEXT, "/loopcd") != null);
+
+    // 2. decode defaults & overrides.
+    const dec_def = try parseDecodeArgs(&.{ "--amf", "m.amf" });
+    try std.testing.expect(!dec_def.loop_cd.enabled);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), dec_def.loop_cd.max_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), dec_def.loop_cd.beta, 1e-6);
+    try std.testing.expect(dec_def.loop_cd.exclude_thinking);
+
+    const dec = try parseDecodeArgs(&.{
+        "--amf",
+        "m.amf",
+        "--loop-cd",
+        "--loop-cd-max-alpha",
+        "0.8",
+        "--loop-cd-beta=0.2",
+        "--loop-cd-exclude-thinking",
+        "false",
+        "--max-loops",
+        "2",
+    });
+    try std.testing.expect(dec.loop_cd.enabled);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8), dec.loop_cd.max_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), dec.loop_cd.beta, 1e-6);
+    try std.testing.expect(!dec.loop_cd.exclude_thinking);
+    try std.testing.expectEqual(@as(?u32, 2), dec.m6.max_loops);
+
+    const dec_neg = try parseDecodeArgs(&.{
+        "--amf",
+        "m.amf",
+        "--loop-cd",
+        "--no-loop-cd",
+        "--loop-cd-exclude-thinking",
+        "--no-loop-cd-exclude-thinking",
+        "--max-loops=3",
+    });
+    try std.testing.expect(!dec_neg.loop_cd.enabled);
+    try std.testing.expect(!dec_neg.loop_cd.exclude_thinking);
+    try std.testing.expectEqual(@as(?u32, 3), dec_neg.m6.max_loops);
+
+    // 3. spec-decode.
+    const spec = try parseSpecDecodeArgs(&.{
+        "--amf",
+        "m.amf",
+        "--loop-cd",
+        "--loop-cd-max-alpha=1.25",
+        "--loop-cd-beta",
+        "0.15",
+        "--loop-cd-exclude-thinking=true",
+        "--max-loops",
+        "2",
+    });
+    try std.testing.expect(spec.loop_cd.enabled);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.25), spec.loop_cd.max_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), spec.loop_cd.beta, 1e-6);
+    try std.testing.expect(spec.loop_cd.exclude_thinking);
+    try std.testing.expectEqual(@as(?u32, 2), spec.m6.max_loops);
+
+    // 4. chat (propagates both m6.max_loops and chat_cfg.max_loops).
+    const chat = try parseChatCliArgs(&.{
+        "-m",
+        "m.amf",
+        "--loop-cd",
+        "--loop-cd-max-alpha",
+        "0.9",
+        "--loop-cd-beta",
+        "0.25",
+        "--no-loop-cd-exclude-thinking",
+        "--max-loops",
+        "2",
+    });
+    try std.testing.expect(chat.chat_cfg.loop_cd);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), chat.chat_cfg.loop_cd_max_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), chat.chat_cfg.loop_cd_beta, 1e-6);
+    try std.testing.expect(!chat.chat_cfg.loop_cd_exclude_thinking);
+    try std.testing.expectEqual(@as(?u32, 2), chat.m6.max_loops);
+    try std.testing.expectEqual(@as(u32, 2), chat.chat_cfg.max_loops);
+
+    // 5. serve.
+    const srv = try parseServeArgs(&.{
+        "--amf",
+        "m.amf",
+        "--loop-cd",
+        "--loop-cd-max-alpha",
+        "0.65",
+        "--loop-cd-beta",
+        "0.3",
+        "--loop-cd-exclude-thinking=false",
+        "--max-loops",
+        "2",
+    });
+    try std.testing.expect(srv.loop_cd.enabled);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.65), srv.loop_cd.max_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), srv.loop_cd.beta, 1e-6);
+    try std.testing.expect(!srv.loop_cd.exclude_thinking);
+    try std.testing.expectEqual(@as(?u32, 2), srv.m6.max_loops);
+
+    // 6. Strict range / syntax validation errors across parsers.
+    try std.testing.expectError(error.InvalidFlagValue, parseDecodeArgs(&.{ "--amf", "m.amf", "--loop-cd-max-alpha", "-0.01" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseDecodeArgs(&.{ "--amf", "m.amf", "--loop-cd-max-alpha", "4.01" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseDecodeArgs(&.{ "--amf", "m.amf", "--loop-cd-max-alpha", "nan" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseSpecDecodeArgs(&.{ "--amf", "m.amf", "--loop-cd-beta", "0.0" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseSpecDecodeArgs(&.{ "--amf", "m.amf", "--loop-cd-beta", "1.01" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseServeArgs(&.{ "--amf", "m.amf", "--loop-cd-beta", "inf" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseServeArgs(&.{ "--amf", "m.amf", "--loop-cd-exclude-thinking", "maybe" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseServeArgs(&.{ "--amf", "m.amf", "--max-loops", "0" }));
+    try std.testing.expectError(error.MissingFlagValue, parseDecodeArgs(&.{ "--amf", "m.amf", "--loop-cd-max-alpha" }));
+    try std.testing.expectError(error.InvalidCliArgument, parseChatCliArgs(&.{ "-m", "m.amf", "--loop-cd-beta", "0" }));
 }

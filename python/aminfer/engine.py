@@ -292,6 +292,21 @@ def _invalid_arg(msg: str) -> InvalidArgumentError:
     return InvalidArgumentError(-1, "AMI_SDK_ERR_INVALID_ARGUMENT", msg)
 
 
+def _validate_u16(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise _invalid_arg(f"{name} must be an integer in [0, 0xFFFF], got {val!r}")
+    iv = int(val)
+    if iv < 0 or iv > 0xFFFF:
+        raise _invalid_arg(f"{name} out of u16 range [0, 0xFFFF]: {iv}")
+    return iv
+
+
+def _validate_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise _invalid_arg(f"{name} must be a bool, got {type(val).__name__}")
+    return val
+
+
 def _validate_u32(val: Any, name: str) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         raise _invalid_arg(f"{name} must be an integer in [0, 0xFFFFFFFF], got {val!r}")
@@ -378,10 +393,18 @@ class GenerationConfig:
     skip_special_tokens: bool = True
     reasoning_effort: ReasoningEffort | str | float | None = None
     cancel_token: CancelToken | None = None
+    loop_cd: bool = False
+    loop_cd_max_alpha: float = 0.5
+    loop_cd_beta: float = 0.1
+    loop_cd_exclude_thinking: bool = True
+    max_loops: int = 0
 
     def to_c(self, lib: ctypes.CDLL) -> GenParamsC:
         max_tokens_u32 = _validate_u32(self.max_tokens, "max_tokens")
         top_k_u32 = _validate_u32(self.top_k, "top_k")
+        loop_cd_bool = _validate_bool(self.loop_cd, "loop_cd")
+        loop_cd_excl_bool = _validate_bool(self.loop_cd_exclude_thinking, "loop_cd_exclude_thinking")
+        max_loops_u16 = _validate_u16(self.max_loops, "max_loops")
 
         temperature = _validate_finite_float(self.temperature, "temperature")
         if temperature < 0.0:
@@ -401,6 +424,14 @@ class GenerationConfig:
 
         presence_penalty = _validate_finite_float(self.presence_penalty, "presence_penalty")
         frequency_penalty = _validate_finite_float(self.frequency_penalty, "frequency_penalty")
+
+        loop_cd_max_alpha = _validate_finite_float(self.loop_cd_max_alpha, "loop_cd_max_alpha")
+        if loop_cd_max_alpha < 0.0 or loop_cd_max_alpha > 4.0:
+            raise _invalid_arg(f"loop_cd_max_alpha must be in [0.0, 4.0], got {loop_cd_max_alpha}")
+
+        loop_cd_beta = _validate_finite_float(self.loop_cd_beta, "loop_cd_beta")
+        if loop_cd_beta <= 0.0 or loop_cd_beta > 1.0:
+            raise _invalid_arg(f"loop_cd_beta must be in (0.0, 1.0], got {loop_cd_beta}")
 
         effort_enum, effort_val = _coerce_reasoning_effort(self.reasoning_effort)
 
@@ -439,7 +470,40 @@ class GenerationConfig:
         params.reasoning_effort = effort_enum
         params.reasoning_effort_value = effort_val
         params.cancel_token = self.cancel_token._require_open() if self.cancel_token is not None else None
+        params.loop_cd = 1 if loop_cd_bool else 0
+        params.loop_cd_exclude_thinking = 1 if loop_cd_excl_bool else 0
+        params.max_loops = max_loops_u16
+        params.loop_cd_max_alpha = loop_cd_max_alpha
+        params.loop_cd_beta = loop_cd_beta
+        params.loop_cd_reserved = 0
         return params
+
+
+GenerateParams = GenerationConfig
+
+
+def _resolve_generation_config(
+    config: GenerationConfig | None,
+    *,
+    loop_cd: bool | None = None,
+    loop_cd_max_alpha: float | None = None,
+    loop_cd_beta: float | None = None,
+    loop_cd_exclude_thinking: bool | None = None,
+    max_loops: int | None = None,
+) -> GenerationConfig:
+    base = config if config is not None else GenerationConfig()
+    overrides: dict[str, Any] = {}
+    if loop_cd is not None:
+        overrides["loop_cd"] = loop_cd
+    if loop_cd_max_alpha is not None:
+        overrides["loop_cd_max_alpha"] = loop_cd_max_alpha
+    if loop_cd_beta is not None:
+        overrides["loop_cd_beta"] = loop_cd_beta
+    if loop_cd_exclude_thinking is not None:
+        overrides["loop_cd_exclude_thinking"] = loop_cd_exclude_thinking
+    if max_loops is not None:
+        overrides["max_loops"] = max_loops
+    return dataclasses.replace(base, **overrides) if overrides else base
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1343,7 +1407,20 @@ class Engine:
         *,
         on_chunk: Callable[[StreamChunk], bool | None] | None = None,
         lora: str | None | object = _LORA_UNSET,
+        loop_cd: bool | None = None,
+        loop_cd_max_alpha: float | None = None,
+        loop_cd_beta: float | None = None,
+        loop_cd_exclude_thinking: bool | None = None,
+        max_loops: int | None = None,
     ) -> GenerationOutput:
+        eff_config = _resolve_generation_config(
+            config,
+            loop_cd=loop_cd,
+            loop_cd_max_alpha=loop_cd_max_alpha,
+            loop_cd_beta=loop_cd_beta,
+            loop_cd_exclude_thinking=loop_cd_exclude_thinking,
+            max_loops=max_loops,
+        )
         with self._use_handle() as handle:
             lora_switched = lora is not _LORA_UNSET
             prev_lora = self._active_lora
@@ -1352,7 +1429,7 @@ class Engine:
                     raise _invalid_arg("lora must be a string or None")
                 self.set_lora(lora)
             try:
-                return self._generate_inner(handle, prompt, config, on_chunk=on_chunk)
+                return self._generate_inner(handle, prompt, eff_config, on_chunk=on_chunk)
             finally:
                 if lora_switched:
                     self.set_lora(prev_lora)
@@ -1489,20 +1566,28 @@ class Engine:
         config: GenerationConfig | None = None,
         *,
         lora: str | None | object = _LORA_UNSET,
+        loop_cd: bool | None = None,
+        loop_cd_max_alpha: float | None = None,
+        loop_cd_beta: float | None = None,
+        loop_cd_exclude_thinking: bool | None = None,
+        max_loops: int | None = None,
     ) -> Iterator[StreamChunk]:
         """Streams generation chunks in real time while releasing the GIL on native steps."""
         self._require_open()
         q: queue.SimpleQueue[StreamChunk | BaseException | None] = queue.SimpleQueue()
         stop_event = threading.Event()
         internal_cancel: CancelToken | None = None
-        eff_config = config
-        if eff_config is None or eff_config.cancel_token is None:
+        eff_config = _resolve_generation_config(
+            config,
+            loop_cd=loop_cd,
+            loop_cd_max_alpha=loop_cd_max_alpha,
+            loop_cd_beta=loop_cd_beta,
+            loop_cd_exclude_thinking=loop_cd_exclude_thinking,
+            max_loops=max_loops,
+        )
+        if eff_config.cancel_token is None:
             internal_cancel = CancelToken(lib_path=self._lib_path)
-            eff_config = (
-                GenerationConfig(cancel_token=internal_cancel)
-                if eff_config is None
-                else dataclasses.replace(eff_config, cancel_token=internal_cancel)
-            )
+            eff_config = dataclasses.replace(eff_config, cancel_token=internal_cancel)
 
         def _on_chunk(chunk: StreamChunk) -> bool:
             if stop_event.is_set() or (internal_cancel is not None and internal_cancel.is_cancelled):

@@ -198,6 +198,12 @@ class GenParamsC(ctypes.Structure):
         ("reasoning_effort", ctypes.c_uint32),
         ("reasoning_effort_value", ctypes.c_float),
         ("cancel_token", ctypes.c_void_p),
+        ("loop_cd", ctypes.c_uint8),
+        ("loop_cd_exclude_thinking", ctypes.c_uint8),
+        ("max_loops", ctypes.c_uint16),
+        ("loop_cd_max_alpha", ctypes.c_float),
+        ("loop_cd_beta", ctypes.c_float),
+        ("loop_cd_reserved", ctypes.c_uint32),
     ]
 
 

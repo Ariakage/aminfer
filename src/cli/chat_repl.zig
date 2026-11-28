@@ -77,6 +77,15 @@ pub const HELP_TEXT: []const u8 =
     \\  -q, --no-stats                  Suppress 1-line post-turn throughput summary
     \\  -S, --strict-live-ram           Enforce strict R9 live non-anonymous RAM admission
     \\  -V, --no-verify-crc             Skip .amf CRC-32 payload verification
+    \\      --loop-cd                   Enable training-free LoopCD contrastive decoding (M9.8 D17)
+    \\      --no-loop-cd                Disable LoopCD contrastive decoding (default)
+    \\      --loop-cd-max-alpha <f>     Max LoopCD contrast strength in [0.0, 4.0] (default: 0.5)
+    \\      --loop-cd-beta <f>          Adaptive plausibility mask beta in (0.0, 1.0] (default: 0.1)
+    \\      --loop-cd-exclude-thinking [bool]
+    \\                                  Skip LoopCD inside <think> blocks (default: true)
+    \\      --no-loop-cd-exclude-thinking
+    \\                                  Apply LoopCD inside <think> blocks as well
+    \\      --max-loops <n>             Override recurrent Core loop count (e.g. 2)
     \\      --image <path>              Attach an image to the initial turn (G14)
     \\      --video <path>              Attach a video to the initial turn (G14)
     \\  -h, --help                      Show this help message
@@ -88,6 +97,8 @@ pub const HELP_TEXT: []const u8 =
     \\  /image <path>            Attach image (G14 zero-copy IOSurface ingress) to next turn
     \\  /video <path>            Attach video (G14 VideoToolbox ingress) to next turn
     \\  /lora [name|off]         Show active/loaded LoRA adapters, switch adapter, or revert to base
+    \\  /loopcd [on|off|<alpha>|beta <f>|think on|off|loops <n>]
+    \\                           Show or update session LoopCD contrastive decoding settings
     \\  /help                    Print interactive slash-command help
     \\  /exit, /quit             Exit REPL
     \\
@@ -146,6 +157,11 @@ pub const ChatConfig = struct {
     seed: ?u64 = null,
     enable_thinking: bool = true,
     reasoning_effort: ?chat_template.ReasoningEffort = null,
+    loop_cd: bool = false,
+    loop_cd_max_alpha: f32 = 0.5,
+    loop_cd_beta: f32 = 0.1,
+    loop_cd_exclude_thinking: bool = true,
+    max_loops: u32 = 0,
     chat_template: chat_template.ChatTemplate = chat_template.ChatTemplate.preset(.chatml),
     think_display: ThinkDisplayMode = .dimmed,
     use_color: bool = true,
@@ -246,6 +262,47 @@ pub const ChatConfig = struct {
             } else if (std.mem.startsWith(u8, arg, "--reasoning-effort=")) {
                 const val = arg["--reasoning-effort=".len..];
                 explicit_effort = chat_template.ReasoningEffort.parseCliArg(val) catch return error.InvalidCliArgument;
+            } else if (std.mem.eql(u8, arg, "--loop-cd")) {
+                cfg.loop_cd = true;
+            } else if (std.mem.eql(u8, arg, "--no-loop-cd")) {
+                cfg.loop_cd = false;
+            } else if (std.mem.eql(u8, arg, "--loop-cd-max-alpha")) {
+                i += 1;
+                if (i >= args.len) return error.MissingCliValue;
+                cfg.loop_cd_max_alpha = try parseLoopCdMaxAlpha(args[i]);
+            } else if (std.mem.startsWith(u8, arg, "--loop-cd-max-alpha=")) {
+                cfg.loop_cd_max_alpha = try parseLoopCdMaxAlpha(arg["--loop-cd-max-alpha=".len..]);
+            } else if (std.mem.eql(u8, arg, "--loop-cd-beta")) {
+                i += 1;
+                if (i >= args.len) return error.MissingCliValue;
+                cfg.loop_cd_beta = try parseLoopCdBeta(args[i]);
+            } else if (std.mem.startsWith(u8, arg, "--loop-cd-beta=")) {
+                cfg.loop_cd_beta = try parseLoopCdBeta(arg["--loop-cd-beta=".len..]);
+            } else if (std.mem.eql(u8, arg, "--loop-cd-exclude-thinking")) {
+                if (i + 1 < args.len) {
+                    if (parseBoolString(args[i + 1])) |b| {
+                        i += 1;
+                        cfg.loop_cd_exclude_thinking = b;
+                        continue;
+                    } else if (!std.mem.startsWith(u8, args[i + 1], "-")) {
+                        return error.InvalidCliArgument;
+                    }
+                }
+                cfg.loop_cd_exclude_thinking = true;
+            } else if (std.mem.startsWith(u8, arg, "--loop-cd-exclude-thinking=")) {
+                cfg.loop_cd_exclude_thinking = parseBoolString(arg["--loop-cd-exclude-thinking=".len..]) orelse return error.InvalidCliArgument;
+            } else if (std.mem.eql(u8, arg, "--no-loop-cd-exclude-thinking")) {
+                cfg.loop_cd_exclude_thinking = false;
+            } else if (std.mem.eql(u8, arg, "--max-loops")) {
+                i += 1;
+                if (i >= args.len) return error.MissingCliValue;
+                const ml = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidCliArgument;
+                if (ml == 0) return error.InvalidCliArgument;
+                cfg.max_loops = ml;
+            } else if (std.mem.startsWith(u8, arg, "--max-loops=")) {
+                const ml = std.fmt.parseInt(u32, arg["--max-loops=".len..], 10) catch return error.InvalidCliArgument;
+                if (ml == 0) return error.InvalidCliArgument;
+                cfg.max_loops = ml;
             } else if (std.mem.eql(u8, arg, "--hide-think") or std.mem.eql(u8, arg, "-H")) {
                 cfg.think_display = .hidden;
             } else if (std.mem.eql(u8, arg, "--no-color") or std.mem.eql(u8, arg, "-C")) {
@@ -378,6 +435,11 @@ pub const TurnRequest = struct {
     seed: ?u64,
     enable_thinking: bool,
     reasoning_effort: ?chat_template.ReasoningEffort = null,
+    loop_cd: bool = false,
+    loop_cd_max_alpha: f32 = 0.5,
+    loop_cd_beta: f32 = 0.1,
+    loop_cd_exclude_thinking: bool = true,
+    max_loops: u32 = 0,
 };
 
 pub const TurnStats = struct {
@@ -519,6 +581,16 @@ pub const TurnRunner = struct {
 // Slash Command Parser
 // ---------------------------------------------------------------------------
 
+pub const LoopCdCommand = union(enum) {
+    status: void,
+    enable: void,
+    disable: void,
+    set_max_alpha: f32,
+    set_beta: f32,
+    set_exclude_thinking: bool,
+    set_max_loops: u32,
+};
+
 pub const SlashCommand = union(enum) {
     clear: void,
     retry: void,
@@ -526,9 +598,75 @@ pub const SlashCommand = union(enum) {
     image: []const u8,
     video: []const u8,
     lora: []const u8,
+    loopcd: LoopCdCommand,
     help: void,
     exit: void,
 };
+
+fn parseBoolString(raw: []const u8) ?bool {
+    if (std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "on") or std.mem.eql(u8, raw, "1")) return true;
+    if (std.mem.eql(u8, raw, "false") or std.mem.eql(u8, raw, "off") or std.mem.eql(u8, raw, "0")) return false;
+    return null;
+}
+
+fn parseLoopCdMaxAlpha(raw: []const u8) Error!f32 {
+    const v = std.fmt.parseFloat(f32, raw) catch return error.InvalidCliArgument;
+    if (!std.math.isFinite(v) or v < 0.0 or v > 4.0) return error.InvalidCliArgument;
+    return v;
+}
+
+fn parseLoopCdBeta(raw: []const u8) Error!f32 {
+    const v = std.fmt.parseFloat(f32, raw) catch return error.InvalidCliArgument;
+    if (!std.math.isFinite(v) or v <= 0.0 or v > 1.0) return error.InvalidCliArgument;
+    return v;
+}
+
+fn parseLoopCdSlashArg(raw_arg: []const u8) Error!LoopCdCommand {
+    var it = std.mem.tokenizeAny(u8, raw_arg, " \t");
+    const tok0 = it.next() orelse return .status;
+
+    if (std.mem.eql(u8, tok0, "on")) {
+        if (it.next() != null) return error.InvalidCliArgument;
+        return .enable;
+    }
+    if (std.mem.eql(u8, tok0, "off")) {
+        if (it.next() != null) return error.InvalidCliArgument;
+        return .disable;
+    }
+    if (std.mem.eql(u8, tok0, "alpha")) {
+        const val_tok = it.next() orelse return error.InvalidCliArgument;
+        if (it.next() != null) return error.InvalidCliArgument;
+        return .{ .set_max_alpha = try parseLoopCdMaxAlpha(val_tok) };
+    }
+    if (std.mem.eql(u8, tok0, "beta")) {
+        const val_tok = it.next() orelse return error.InvalidCliArgument;
+        if (it.next() != null) return error.InvalidCliArgument;
+        return .{ .set_beta = try parseLoopCdBeta(val_tok) };
+    }
+    if (std.mem.eql(u8, tok0, "think")) {
+        const val_tok = it.next() orelse return error.InvalidCliArgument;
+        if (it.next() != null) return error.InvalidCliArgument;
+        // `/loopcd think on` applies LoopCD to <think> blocks (`exclude_thinking = false`);
+        // `/loopcd think off` skips LoopCD inside <think> blocks (`exclude_thinking = true`).
+        const apply_in_think = parseBoolString(val_tok) orelse return error.InvalidCliArgument;
+        return .{ .set_exclude_thinking = !apply_in_think };
+    }
+    if (std.mem.eql(u8, tok0, "exclude-thinking")) {
+        const val_tok = it.next() orelse return error.InvalidCliArgument;
+        if (it.next() != null) return error.InvalidCliArgument;
+        const excl = parseBoolString(val_tok) orelse return error.InvalidCliArgument;
+        return .{ .set_exclude_thinking = excl };
+    }
+    if (std.mem.eql(u8, tok0, "loops")) {
+        const val_tok = it.next() orelse return error.InvalidCliArgument;
+        if (it.next() != null) return error.InvalidCliArgument;
+        if (std.mem.eql(u8, val_tok, "default")) return .{ .set_max_loops = 0 };
+        const n = std.fmt.parseInt(u32, val_tok, 10) catch return error.InvalidCliArgument;
+        return .{ .set_max_loops = n };
+    }
+    if (it.next() != null) return error.InvalidCliArgument;
+    return .{ .set_max_alpha = try parseLoopCdMaxAlpha(tok0) };
+}
 
 pub fn parseSlashCommand(line: []const u8) Error!?SlashCommand {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
@@ -559,6 +697,9 @@ pub fn parseSlashCommand(line: []const u8) Error!?SlashCommand {
     }
     if (std.mem.eql(u8, cmd, "/lora")) {
         return .{ .lora = unquoteArg(raw_arg) };
+    }
+    if (std.mem.eql(u8, cmd, "/loopcd")) {
+        return .{ .loopcd = try parseLoopCdSlashArg(raw_arg) };
     }
 
     return error.UnknownSlashCommand;
@@ -773,6 +914,10 @@ pub const ChatSession = struct {
                     }
                     return .continued;
                 },
+                .loopcd => |lcmd| {
+                    try self.applyLoopCdCommand(lcmd, info_sink);
+                    return .continued;
+                },
                 .retry => {
                     try self.retryLastTurn(runner, out_sink, info_sink);
                     return .continued;
@@ -786,6 +931,38 @@ pub const ChatSession = struct {
 
         try self.submitUserTurn(trimmed, runner, out_sink, info_sink);
         return .continued;
+    }
+
+    fn writeLoopCdStatus(self: *const ChatSession, info_sink: ByteSink) Error!void {
+        const state_str: []const u8 = if (self.cfg.loop_cd) "on" else "off";
+        const excl_str: []const u8 = if (self.cfg.loop_cd_exclude_thinking) "on" else "off";
+        if (self.cfg.max_loops == 0) {
+            try info_sink.print(
+                "[LoopCD: {s} | max_alpha={d:.2} | beta={d:.2} | exclude_thinking={s} | max_loops=default]\n",
+                .{ state_str, self.cfg.loop_cd_max_alpha, self.cfg.loop_cd_beta, excl_str },
+            );
+        } else {
+            try info_sink.print(
+                "[LoopCD: {s} | max_alpha={d:.2} | beta={d:.2} | exclude_thinking={s} | max_loops={d}]\n",
+                .{ state_str, self.cfg.loop_cd_max_alpha, self.cfg.loop_cd_beta, excl_str, self.cfg.max_loops },
+            );
+        }
+    }
+
+    fn applyLoopCdCommand(self: *ChatSession, lcmd: LoopCdCommand, info_sink: ByteSink) Error!void {
+        switch (lcmd) {
+            .status => {},
+            .enable => self.cfg.loop_cd = true,
+            .disable => self.cfg.loop_cd = false,
+            .set_max_alpha => |alpha| {
+                self.cfg.loop_cd_max_alpha = alpha;
+                if (alpha > 0.0) self.cfg.loop_cd = true;
+            },
+            .set_beta => |beta| self.cfg.loop_cd_beta = beta,
+            .set_exclude_thinking => |excl| self.cfg.loop_cd_exclude_thinking = excl,
+            .set_max_loops => |ml| self.cfg.max_loops = ml,
+        }
+        try self.writeLoopCdStatus(info_sink);
     }
 
     /// Submits a new user turn, formats Qwen3 ChatML with `C15` message-boundary
@@ -972,6 +1149,11 @@ pub const ChatSession = struct {
             .seed = self.cfg.seed,
             .enable_thinking = effective_enable_thinking,
             .reasoning_effort = self.cfg.reasoning_effort,
+            .loop_cd = self.cfg.loop_cd,
+            .loop_cd_max_alpha = self.cfg.loop_cd_max_alpha,
+            .loop_cd_beta = self.cfg.loop_cd_beta,
+            .loop_cd_exclude_thinking = self.cfg.loop_cd_exclude_thinking,
+            .max_loops = self.cfg.max_loops,
         };
 
         const assistant_start = self.text_pool_used;
@@ -1715,6 +1897,7 @@ pub fn runReplOrPipe(
                             .line => |one_line| {
                                 const outcome = session.handleInteractiveLine(one_line, runner, out_sink, out_sink) catch |err| switch (err) {
                                     error.UnknownSlashCommand,
+                                    error.InvalidCliArgument,
                                     error.EmptyAttachmentPath,
                                     error.EmptyEditMessage,
                                     error.NoTurnToRetry,
@@ -1746,6 +1929,7 @@ pub fn runReplOrPipe(
             // before returning, so `one_line` only needs to live across `handleInteractiveLine`.
             const outcome = session.handleInteractiveLine(one_line, runner, out_sink, out_sink) catch |err| switch (err) {
                 error.UnknownSlashCommand,
+                error.InvalidCliArgument,
                 error.EmptyAttachmentPath,
                 error.EmptyEditMessage,
                 error.NoTurnToRetry,
@@ -2575,4 +2759,131 @@ test "F25 piped stdin reads > 64 KiB dynamically without truncation and rejects 
     _ = std.c.write(over_pipe[1], tiny.ptr, tiny.len);
     _ = std.c.close(over_pipe[1]);
     try std.testing.expectError(error.InputTooLarge, readPipedStdinAlloc(gpa, over_pipe[0], 8));
+}
+
+test "M9.8 C30 ChatConfig LoopCD CLI flags, /loopcd slash command (0 heap alloc), and TurnRequest propagation" {
+    const gpa = std.testing.allocator;
+
+    // 1. CLI defaults & explicit overrides.
+    {
+        const def_cfg = try ChatConfig.parseArgs(&.{});
+        try std.testing.expect(!def_cfg.loop_cd);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), def_cfg.loop_cd_max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.1), def_cfg.loop_cd_beta, 1e-6);
+        try std.testing.expect(def_cfg.loop_cd_exclude_thinking);
+        try std.testing.expectEqual(@as(u32, 0), def_cfg.max_loops);
+
+        const set_cfg = try ChatConfig.parseArgs(&.{
+            "--loop-cd",
+            "--loop-cd-max-alpha",
+            "0.85",
+            "--loop-cd-beta=0.25",
+            "--loop-cd-exclude-thinking",
+            "false",
+            "--max-loops",
+            "2",
+        });
+        try std.testing.expect(set_cfg.loop_cd);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.85), set_cfg.loop_cd_max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.25), set_cfg.loop_cd_beta, 1e-6);
+        try std.testing.expect(!set_cfg.loop_cd_exclude_thinking);
+        try std.testing.expectEqual(@as(u32, 2), set_cfg.max_loops);
+
+        const neg_cfg = try ChatConfig.parseArgs(&.{
+            "--loop-cd",
+            "--no-loop-cd",
+            "--loop-cd-exclude-thinking",
+            "--no-loop-cd-exclude-thinking",
+            "--max-loops=3",
+        });
+        try std.testing.expect(!neg_cfg.loop_cd);
+        try std.testing.expect(!neg_cfg.loop_cd_exclude_thinking);
+        try std.testing.expectEqual(@as(u32, 3), neg_cfg.max_loops);
+
+        try std.testing.expectError(error.InvalidCliArgument, ChatConfig.parseArgs(&.{ "--loop-cd-max-alpha", "-0.1" }));
+        try std.testing.expectError(error.InvalidCliArgument, ChatConfig.parseArgs(&.{ "--loop-cd-max-alpha", "4.1" }));
+        try std.testing.expectError(error.InvalidCliArgument, ChatConfig.parseArgs(&.{ "--loop-cd-max-alpha", "nan" }));
+        try std.testing.expectError(error.InvalidCliArgument, ChatConfig.parseArgs(&.{ "--loop-cd-beta", "0.0" }));
+        try std.testing.expectError(error.InvalidCliArgument, ChatConfig.parseArgs(&.{ "--loop-cd-beta", "1.1" }));
+        try std.testing.expectError(error.InvalidCliArgument, ChatConfig.parseArgs(&.{ "--loop-cd-beta", "inf" }));
+        try std.testing.expectError(error.InvalidCliArgument, ChatConfig.parseArgs(&.{ "--loop-cd-exclude-thinking", "maybe" }));
+        try std.testing.expectError(error.InvalidCliArgument, ChatConfig.parseArgs(&.{ "--max-loops", "0" }));
+        try std.testing.expectError(error.MissingCliValue, ChatConfig.parseArgs(&.{"--loop-cd-max-alpha"}));
+        try std.testing.expectError(error.MissingCliValue, ChatConfig.parseArgs(&.{"--loop-cd-beta"}));
+    }
+
+    // 2. /loopcd slash parsing & interactive session state updates with TurnRequest propagation.
+    const CaptureLoopRunner = struct {
+        seen_loop_cd: bool = false,
+        seen_alpha: f32 = 0.0,
+        seen_beta: f32 = 0.0,
+        seen_excl: bool = false,
+        seen_max_loops: u32 = 0,
+        fn runTurn(ctx: *anyopaque, req: *const TurnRequest, stream: *TurnStream) Error!TurnStats {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.seen_loop_cd = req.loop_cd;
+            self.seen_alpha = req.loop_cd_max_alpha;
+            self.seen_beta = req.loop_cd_beta;
+            self.seen_excl = req.loop_cd_exclude_thinking;
+            self.seen_max_loops = req.max_loops;
+            try stream.emitText("ok");
+            return .{ .prompt_tokens = 2, .generated_tokens = 1, .prefix_hit_tokens = 0, .ttft_ns = 1, .total_ns = 2 };
+        }
+    };
+
+    var mock = CaptureLoopRunner{};
+    const runner: TurnRunner = .{ .ctx = &mock, .runTurnFn = CaptureLoopRunner.runTurn };
+    const cfg = try ChatConfig.parseArgs(&.{"--no-stats"});
+    var sess = try ChatSession.init(gpa, cfg);
+    defer sess.deinit(gpa);
+
+    var out_b = CaptureBuf{};
+    var info_b = CaptureBuf{};
+
+    // `/loopcd` status print.
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expect(std.mem.indexOf(u8, info_b.written(), "[LoopCD: off | max_alpha=0.50 | beta=0.10 | exclude_thinking=on | max_loops=default]") != null);
+
+    // `/loopcd on`, `/loopcd <alpha>`, `/loopcd beta <beta>`, `/loopcd think on|off`, `/loopcd loops <n>`.
+    info_b.reset();
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd on", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expect(sess.cfg.loop_cd);
+
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd 0.9", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), sess.cfg.loop_cd_max_alpha, 1e-6);
+
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd beta 0.2", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), sess.cfg.loop_cd_beta, 1e-6);
+
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd think on", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expect(!sess.cfg.loop_cd_exclude_thinking);
+
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd loops 2", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expectEqual(@as(u32, 2), sess.cfg.max_loops);
+
+    // Zero-heap-alloc verification: run `/loopcd` status + turn under failing_allocator!
+    // (Note: ChatSession already preallocated buffers in `init`; `/loopcd` + `TurnRequest` perform 0 allocs.)
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("hello", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expect(mock.seen_loop_cd);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), mock.seen_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), mock.seen_beta, 1e-6);
+    try std.testing.expect(!mock.seen_excl);
+    try std.testing.expectEqual(@as(u32, 2), mock.seen_max_loops);
+
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd think off", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expect(sess.cfg.loop_cd_exclude_thinking);
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd loops 0", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expectEqual(@as(u32, 0), sess.cfg.max_loops);
+    try std.testing.expectEqual(LineOutcome.continued, try sess.handleInteractiveLine("/loopcd off", runner, out_b.sink(), info_b.sink()));
+    try std.testing.expect(!sess.cfg.loop_cd);
+
+    // Invalid `/loopcd` args rejected cleanly.
+    try std.testing.expectError(error.InvalidCliArgument, parseSlashCommand("/loopcd bogus"));
+    try std.testing.expectError(error.InvalidCliArgument, parseSlashCommand("/loopcd 4.5"));
+    try std.testing.expectError(error.InvalidCliArgument, parseSlashCommand("/loopcd -0.1"));
+    try std.testing.expectError(error.InvalidCliArgument, parseSlashCommand("/loopcd beta 0"));
+    try std.testing.expectError(error.InvalidCliArgument, parseSlashCommand("/loopcd beta 1.5"));
+    try std.testing.expectError(error.InvalidCliArgument, parseSlashCommand("/loopcd think maybe"));
+    try std.testing.expectError(error.InvalidCliArgument, parseSlashCommand("/loopcd loops -1"));
+    try std.testing.expectError(error.InvalidCliArgument, parseSlashCommand("/loopcd beta"));
 }

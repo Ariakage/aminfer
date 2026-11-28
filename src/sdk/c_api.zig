@@ -262,7 +262,42 @@ pub const GenParams = extern struct {
     reasoning_effort: u32,
     reasoning_effort_value: f32,
     cancel_token: ?*const SdkCancelToken,
+    loop_cd: u8,
+    loop_cd_exclude_thinking: u8,
+    max_loops: u16,
+    loop_cd_max_alpha: f32,
+    loop_cd_beta: f32,
+    loop_cd_reserved: u32,
 };
+
+pub const ResolvedLoopCdParams = struct {
+    enabled: bool,
+    max_alpha: f32,
+    beta: f32,
+    exclude_thinking: bool,
+    max_loops: u16,
+};
+
+/// Resolves M9.8 `LoopCD` controls from `GenParams`, applying safe defaults
+/// when a caller zero-initializes the struct with `struct_size == 0` and sets
+/// `loop_cd != 0` without filling `loop_cd_max_alpha` / `loop_cd_beta`.
+pub fn resolveLoopCdParams(params: *const GenParams) ResolvedLoopCdParams {
+    const enabled = params.loop_cd != 0;
+    const is_zero_init = params.struct_size == 0;
+    return .{
+        .enabled = enabled,
+        .max_alpha = if (enabled and is_zero_init and params.loop_cd_max_alpha == 0.0)
+            0.5
+        else
+            params.loop_cd_max_alpha,
+        .beta = if (enabled and is_zero_init and params.loop_cd_beta == 0.0)
+            0.1
+        else
+            params.loop_cd_beta,
+        .exclude_thinking = params.loop_cd_exclude_thinking != 0,
+        .max_loops = params.max_loops,
+    };
+}
 
 pub const StreamEvent = extern struct {
     struct_size: u32,
@@ -402,6 +437,7 @@ comptime {
     std.debug.assert(@sizeOf(HostVmInfo) == @sizeOf(sdk_c.ami_sdk_host_vm_info));
     std.debug.assert(@sizeOf(EngineOptions) == @sizeOf(sdk_c.ami_sdk_engine_options));
     std.debug.assert(@sizeOf(EngineStats) == @sizeOf(sdk_c.ami_sdk_engine_stats));
+    std.debug.assert(@sizeOf(GenParams) == 136);
     std.debug.assert(@sizeOf(GenParams) == @sizeOf(sdk_c.ami_sdk_gen_params));
     std.debug.assert(@offsetOf(GenParams, "struct_size") == @offsetOf(sdk_c.ami_sdk_gen_params, "struct_size"));
     std.debug.assert(@offsetOf(GenParams, "max_tokens") == @offsetOf(sdk_c.ami_sdk_gen_params, "max_tokens"));
@@ -424,6 +460,12 @@ comptime {
     std.debug.assert(@offsetOf(GenParams, "reasoning_effort") == @offsetOf(sdk_c.ami_sdk_gen_params, "reasoning_effort"));
     std.debug.assert(@offsetOf(GenParams, "reasoning_effort_value") == @offsetOf(sdk_c.ami_sdk_gen_params, "reasoning_effort_value"));
     std.debug.assert(@offsetOf(GenParams, "cancel_token") == @offsetOf(sdk_c.ami_sdk_gen_params, "cancel_token"));
+    std.debug.assert(@offsetOf(GenParams, "loop_cd") == @offsetOf(sdk_c.ami_sdk_gen_params, "loop_cd"));
+    std.debug.assert(@offsetOf(GenParams, "loop_cd_exclude_thinking") == @offsetOf(sdk_c.ami_sdk_gen_params, "loop_cd_exclude_thinking"));
+    std.debug.assert(@offsetOf(GenParams, "max_loops") == @offsetOf(sdk_c.ami_sdk_gen_params, "max_loops"));
+    std.debug.assert(@offsetOf(GenParams, "loop_cd_max_alpha") == @offsetOf(sdk_c.ami_sdk_gen_params, "loop_cd_max_alpha"));
+    std.debug.assert(@offsetOf(GenParams, "loop_cd_beta") == @offsetOf(sdk_c.ami_sdk_gen_params, "loop_cd_beta"));
+    std.debug.assert(@offsetOf(GenParams, "loop_cd_reserved") == @offsetOf(sdk_c.ami_sdk_gen_params, "loop_cd_reserved"));
     std.debug.assert(@backingInt(Dialect.inkling2) == sdk_c.AMI_SDK_DIALECT_INKLING2);
     std.debug.assert(@backingInt(Dialect.hy4) == sdk_c.AMI_SDK_DIALECT_HY4);
     std.debug.assert(@backingInt(ReasoningEffort.default) == sdk_c.AMI_SDK_EFFORT_DEFAULT);
@@ -1706,6 +1748,12 @@ pub export fn ami_sdk_gen_params_init(params_ptr: ?*GenParams) callconv(.c) void
         .reasoning_effort = @backingInt(ReasoningEffort.default),
         .reasoning_effort_value = 0.0,
         .cancel_token = null,
+        .loop_cd = 0,
+        .loop_cd_exclude_thinking = 1,
+        .max_loops = 0,
+        .loop_cd_max_alpha = 0.5,
+        .loop_cd_beta = 0.1,
+        .loop_cd_reserved = 0,
     };
 }
 
@@ -3463,6 +3511,21 @@ fn validateGenParams(params: *const GenParams) Status {
         {
             return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "reasoning_effort_value must be in [0.0, 0.99]");
         }
+    }
+    if (!std.math.isFinite(params.loop_cd_max_alpha) or
+        params.loop_cd_max_alpha < 0.0 or
+        params.loop_cd_max_alpha > 4.0)
+    {
+        return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "loop_cd_max_alpha must be finite and in [0.0, 4.0]");
+    }
+    if (!std.math.isFinite(params.loop_cd_beta) or
+        params.loop_cd_beta < 0.0 or
+        params.loop_cd_beta > 1.0)
+    {
+        return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "loop_cd_beta must be finite and in (0.0, 1.0]");
+    }
+    if (params.struct_size != 0 and params.loop_cd != 0 and params.loop_cd_beta <= 0.0) {
+        return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "loop_cd_beta must be > 0.0 when loop_cd is enabled");
     }
     return AMI_SDK_OK;
 }
@@ -7291,4 +7354,103 @@ test "sdk.c_api: F13 rerank_texts disables special token injection on untrusted 
         ami_sdk_rerank_tokens(eng, &combined_query, combined_qlen, &tok_doc_ptrs, &tok_doc_lens, 1, &rp, &tok_score),
     );
     try std.testing.expectEqual(text_score[0], tok_score[0]);
+}
+
+test "sdk.c_api: M9.8 C30 LoopCD GenParams ABI layout, defaults, zero-init fallback, and validation" {
+    try std.testing.expectEqual(@as(usize, 136), @sizeOf(GenParams));
+    try std.testing.expectEqual(@as(usize, 136), @sizeOf(sdk_c.ami_sdk_gen_params));
+    try std.testing.expectEqual(@as(usize, 120), @offsetOf(GenParams, "loop_cd"));
+    try std.testing.expectEqual(@as(usize, 121), @offsetOf(GenParams, "loop_cd_exclude_thinking"));
+    try std.testing.expectEqual(@as(usize, 122), @offsetOf(GenParams, "max_loops"));
+    try std.testing.expectEqual(@as(usize, 124), @offsetOf(GenParams, "loop_cd_max_alpha"));
+    try std.testing.expectEqual(@as(usize, 128), @offsetOf(GenParams, "loop_cd_beta"));
+    try std.testing.expectEqual(@as(usize, 132), @offsetOf(GenParams, "loop_cd_reserved"));
+
+    var gp_def: GenParams = undefined;
+    ami_sdk_gen_params_init(&gp_def);
+    try std.testing.expectEqual(@as(u32, 136), gp_def.struct_size);
+    try std.testing.expectEqual(@as(u8, 0), gp_def.loop_cd);
+    try std.testing.expectEqual(@as(u8, 1), gp_def.loop_cd_exclude_thinking);
+    try std.testing.expectEqual(@as(u16, 0), gp_def.max_loops);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), gp_def.loop_cd_max_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), gp_def.loop_cd_beta, 1e-6);
+    try std.testing.expectEqual(@as(u32, 0), gp_def.loop_cd_reserved);
+
+    // Zero-initialized struct_size == 0 with loop_cd = 1 defaults alpha=0.5, beta=0.1.
+    var gp_zero = std.mem.zeroes(GenParams);
+    gp_zero.max_tokens = 2;
+    gp_zero.top_p = 1.0;
+    gp_zero.repetition_penalty = 1.0;
+    gp_zero.loop_cd = 1;
+    const resolved_zero = resolveLoopCdParams(&gp_zero);
+    try std.testing.expect(resolved_zero.enabled);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), resolved_zero.max_alpha, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.1), resolved_zero.beta, 1e-6);
+    try std.testing.expect(!resolved_zero.exclude_thinking);
+    try std.testing.expectEqual(@as(u16, 0), resolved_zero.max_loops);
+
+    var bundle = try CapiEmbeddedTestBundle.create("c30_loopcd", false);
+    defer bundle.deinit();
+    const eng = try bundle.createEngine();
+    defer ami_sdk_engine_destroy(eng);
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    var out_toks: [4]u32 = undefined;
+    var gres: GenResult = undefined;
+
+    // Valid LoopCD generation with init defaults and boundary values.
+    {
+        var gp: GenParams = undefined;
+        ami_sdk_gen_params_init(&gp);
+        gp.max_tokens = 2;
+        gp.loop_cd = 1;
+        gp.loop_cd_exclude_thinking = 0;
+        gp.max_loops = 2;
+        gp.loop_cd_max_alpha = 4.0;
+        gp.loop_cd_beta = 1.0;
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_generate_tokens(eng, &prompt, prompt.len, &gp, null, null, &out_toks, out_toks.len, &gres),
+        );
+        try std.testing.expectEqual(@as(u32, 2), gres.generated_tokens);
+    }
+    try std.testing.expectEqual(
+        AMI_SDK_OK,
+        ami_sdk_generate_tokens(eng, &prompt, prompt.len, &gp_zero, null, null, &out_toks, out_toks.len, &gres),
+    );
+    try std.testing.expectEqual(@as(u32, 2), gres.generated_tokens);
+
+    // Invalid alpha/beta (NaN, Inf, out-of-range, and beta <= 0 when struct_size != 0 & loop_cd != 0).
+    const BadLoopCase = struct {
+        loop_cd: u8 = 1,
+        alpha: f32 = 0.5,
+        beta: f32 = 0.1,
+    };
+    const bad_cases = [_]BadLoopCase{
+        .{ .alpha = -0.01 },
+        .{ .alpha = 4.01 },
+        .{ .alpha = std.math.nan(f32) },
+        .{ .alpha = std.math.inf(f32) },
+        .{ .alpha = -std.math.inf(f32) },
+        .{ .beta = 0.0 },
+        .{ .beta = -0.1 },
+        .{ .beta = 1.01 },
+        .{ .beta = std.math.nan(f32) },
+        .{ .beta = std.math.inf(f32) },
+        .{ .beta = -std.math.inf(f32) },
+        .{ .loop_cd = 0, .alpha = std.math.nan(f32) },
+        .{ .loop_cd = 0, .beta = 1.2 },
+    };
+    for (bad_cases) |bc| {
+        var gp: GenParams = undefined;
+        ami_sdk_gen_params_init(&gp);
+        gp.max_tokens = 1;
+        gp.loop_cd = bc.loop_cd;
+        gp.loop_cd_max_alpha = bc.alpha;
+        gp.loop_cd_beta = bc.beta;
+        try std.testing.expectEqual(
+            AMI_SDK_ERR_INVALID_ARGUMENT,
+            ami_sdk_generate_tokens(eng, &prompt, prompt.len, &gp, null, null, &out_toks, out_toks.len, &gres),
+        );
+    }
 }

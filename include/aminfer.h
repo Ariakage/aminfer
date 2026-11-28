@@ -232,6 +232,12 @@ typedef struct ami_sdk_gen_params {
     uint32_t reasoning_effort;        /* ami_sdk_reasoning_effort */
     float reasoning_effort_value;     /* [0.0f, 0.99f] when AMI_SDK_EFFORT_CUSTOM_FLOAT */
     const ami_sdk_cancel_token *cancel_token;
+    uint8_t loop_cd;                  /* 0 => disabled, non-zero => enable LoopCD (M9.8 D17) */
+    uint8_t loop_cd_exclude_thinking; /* 1 => skip LoopCD pass-0 Coda+lm_head inside <think> */
+    uint16_t max_loops;               /* 0 => model config default; >= 1 overrides recurrent Core loops */
+    float loop_cd_max_alpha;          /* [0.0f, 4.0f], 0.5f default (if struct_size==0 & loop_cd!=0 & 0.0f => 0.5f) */
+    float loop_cd_beta;               /* (0.0f, 1.0f], 0.1f default (if struct_size==0 & loop_cd!=0 & 0.0f => 0.1f) */
+    uint32_t loop_cd_reserved;        /* reserved for M9.8/C30 8-byte struct alignment; must be 0 */
 } ami_sdk_gen_params;
 
 /* Event payload delivered to ami_sdk_stream_cb during generation. */

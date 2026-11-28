@@ -664,6 +664,15 @@ pub const ServerTlsConfig = struct {
     passphrase: ?[]const u8 = null,
 };
 
+/// M9.8 `C30` per-request / server-default `LoopCD` contrastive decoding controls (`ADR-0027`).
+pub const LoopCdRequestParams = struct {
+    enabled: bool = false,
+    max_alpha: f32 = 0.5,
+    beta: f32 = 0.1,
+    exclude_thinking: bool = true,
+    max_loops: u32 = 0,
+};
+
 pub const ServerConfig = struct {
     host: [4]u8 = .{ 127, 0, 0, 1 },
     /// `0` binds an ephemeral loopback port; read back via `server.boundPort()`.
@@ -741,6 +750,8 @@ pub const ServerConfig = struct {
     fim_tokens: FimTokens = .{},
     /// Per-connection preallocated decoded media buffer capacity carved from `arena_slab` at `Server.init` (`C29`).
     max_media_bytes: usize = DEFAULT_MAX_MEDIA_BYTES,
+    /// Default M9.8 `LoopCD` contrastive decoding settings when omitted per request (`C30`).
+    loop_cd_defaults: LoopCdRequestParams = .{},
 };
 
 /// Parses a dotted-quad IPv4 address string (e.g. `"127.0.0.1"`, `"0.0.0.0"`).
@@ -831,6 +842,8 @@ pub const InferenceJob = struct {
     /// Preallocated decoded multimodal attachments pointing into `slot.media_buf` (`C29`).
     media_items: [MAX_MEDIA_ITEMS_PER_REQUEST]MediaAttachment = undefined,
     media_count: u8 = 0,
+    /// M9.8 `LoopCD` contrastive decoding and optional `Core` loop override (`C30`).
+    loop_cd: LoopCdRequestParams = .{},
 
     pub fn mediaSlice(self: *const InferenceJob) []const MediaAttachment {
         return self.media_items[0..self.media_count];
@@ -2224,6 +2237,8 @@ pub const ParsedRequest = struct {
     /// Decoded multimodal attachments extracted into `media_buf` (`C29`).
     media_items: [MAX_MEDIA_ITEMS_PER_REQUEST]MediaAttachment = undefined,
     media_count: u8 = 0,
+    /// M9.8 `LoopCD` contrastive decoding and optional `Core` loop override (`C30`).
+    loop_cd: LoopCdRequestParams = .{},
 
     pub fn promptSpansSlice(self: *const ParsedRequest) []const chat_template.PromptSpan {
         return self.prompt_spans_buf[0..self.prompt_span_count];
@@ -4594,6 +4609,18 @@ pub fn parseInferenceRequestFull(
     );
 }
 
+fn readLoopCdMaxAlpha(r: *JsonReader) ParseError!f32 {
+    const v = try r.readSignedF32();
+    if (!std.math.isFinite(v) or v < 0.0 or v > 4.0) return error.InvalidFieldValue;
+    return v;
+}
+
+fn readLoopCdBeta(r: *JsonReader) ParseError!f32 {
+    const v = try r.readSignedF32();
+    if (!std.math.isFinite(v) or v <= 0.0 or v > 1.0) return error.InvalidFieldValue;
+    return v;
+}
+
 pub fn parseInferenceRequestFullWithPriorSpans(
     endpoint: Endpoint,
     body: []const u8,
@@ -4606,6 +4633,40 @@ pub fn parseInferenceRequestFullWithPriorSpans(
     fim_tokens: FimTokens,
     tok: ?*const tokenizer_mod.Tokenizer,
     media_buf: ?[]u8,
+    prompt_buf: []u8,
+    model_buf: []u8,
+) ParseError!ParsedRequest {
+    return parseInferenceRequestFullWithDefaults(
+        endpoint,
+        body,
+        default_model,
+        tpl,
+        prior_chatml,
+        prior_spans,
+        unescape_scratch,
+        signature_key,
+        fim_tokens,
+        tok,
+        media_buf,
+        .{},
+        prompt_buf,
+        model_buf,
+    );
+}
+
+pub fn parseInferenceRequestFullWithDefaults(
+    endpoint: Endpoint,
+    body: []const u8,
+    default_model: []const u8,
+    tpl: *const chat_template.ChatTemplate,
+    prior_chatml: ?[]const u8,
+    prior_spans: ?[]const chat_template.PromptSpan,
+    unescape_scratch: ?[]u8,
+    signature_key: ?*const [32]u8,
+    fim_tokens: FimTokens,
+    tok: ?*const tokenizer_mod.Tokenizer,
+    media_buf: ?[]u8,
+    loop_cd_defaults: LoopCdRequestParams,
     prompt_buf: []u8,
     model_buf: []u8,
 ) ParseError!ParsedRequest {
@@ -4627,6 +4688,16 @@ pub fn parseInferenceRequestFullWithPriorSpans(
     var kw_reasoning_effort: ?ReasoningEffort = null;
     var nested_reasoning_effort: ?ReasoningEffort = null;
     var reasoning_summary: ReasoningSummaryMode = .auto;
+    var flat_loop_cd_enabled: ?bool = null;
+    var obj_loop_cd_enabled: ?bool = null;
+    var flat_loop_cd_max_alpha: ?f32 = null;
+    var obj_loop_cd_max_alpha: ?f32 = null;
+    var flat_loop_cd_beta: ?f32 = null;
+    var obj_loop_cd_beta: ?f32 = null;
+    var flat_loop_cd_exclude_thinking: ?bool = null;
+    var obj_loop_cd_exclude_thinking: ?bool = null;
+    var flat_max_loops: ?u32 = null;
+    var obj_max_loops: ?u32 = null;
     var ngram_domain_buf: [MAX_NGRAM_DOMAIN_BYTES]u8 = @splat(0);
     var ngram_domain_len: u8 = 0;
 
@@ -5099,6 +5170,76 @@ pub fn parseInferenceRequestFullWithPriorSpans(
                     if (!ngram_nvme.isValidDomainId(dom)) return error.InvalidFieldValue;
                     ngram_domain_len = @intCast(dom.len);
                 }
+            } else if (std.mem.eql(u8, maybe_key.?, "loop_cd")) {
+                if (r.consumeKeyword("null")) {
+                    // Preserve server defaults.
+                } else if (r.peek() == '{') {
+                    r.pos += 1;
+                    var saw_enabled = false;
+                    if (r.peek() != '}') {
+                        while (true) {
+                            var sub_key_buf: [64]u8 = undefined;
+                            const maybe_sub = try r.readKeyOrSkip(&sub_key_buf);
+                            try r.expectByte(':');
+                            if (maybe_sub != null and std.mem.eql(u8, maybe_sub.?, "enabled")) {
+                                if (!r.consumeKeyword("null")) {
+                                    obj_loop_cd_enabled = try r.readBool();
+                                    saw_enabled = true;
+                                }
+                            } else if (maybe_sub != null and std.mem.eql(u8, maybe_sub.?, "max_alpha")) {
+                                if (!r.consumeKeyword("null")) {
+                                    obj_loop_cd_max_alpha = try readLoopCdMaxAlpha(&r);
+                                }
+                            } else if (maybe_sub != null and std.mem.eql(u8, maybe_sub.?, "beta")) {
+                                if (!r.consumeKeyword("null")) {
+                                    obj_loop_cd_beta = try readLoopCdBeta(&r);
+                                }
+                            } else if (maybe_sub != null and std.mem.eql(u8, maybe_sub.?, "exclude_thinking")) {
+                                if (!r.consumeKeyword("null")) {
+                                    obj_loop_cd_exclude_thinking = try r.readBool();
+                                }
+                            } else if (maybe_sub != null and std.mem.eql(u8, maybe_sub.?, "max_loops")) {
+                                if (!r.consumeKeyword("null")) {
+                                    obj_max_loops = try r.readU32();
+                                }
+                            } else {
+                                try r.skipValue(2);
+                            }
+                            const sep = r.peek() orelse return error.InvalidJson;
+                            if (sep == ',') {
+                                r.pos += 1;
+                            } else if (sep == '}') {
+                                r.pos += 1;
+                                break;
+                            } else {
+                                return error.InvalidJson;
+                            }
+                        }
+                    } else {
+                        r.pos += 1;
+                    }
+                    if (!saw_enabled) {
+                        obj_loop_cd_enabled = true;
+                    }
+                } else {
+                    flat_loop_cd_enabled = try r.readBool();
+                }
+            } else if (std.mem.eql(u8, maybe_key.?, "loop_cd_max_alpha")) {
+                if (!r.consumeKeyword("null")) {
+                    flat_loop_cd_max_alpha = try readLoopCdMaxAlpha(&r);
+                }
+            } else if (std.mem.eql(u8, maybe_key.?, "loop_cd_beta")) {
+                if (!r.consumeKeyword("null")) {
+                    flat_loop_cd_beta = try readLoopCdBeta(&r);
+                }
+            } else if (std.mem.eql(u8, maybe_key.?, "loop_cd_exclude_thinking")) {
+                if (!r.consumeKeyword("null")) {
+                    flat_loop_cd_exclude_thinking = try r.readBool();
+                }
+            } else if (std.mem.eql(u8, maybe_key.?, "max_loops")) {
+                if (!r.consumeKeyword("null")) {
+                    flat_max_loops = try r.readU32();
+                }
             } else {
                 try r.skipValue(1);
             }
@@ -5168,6 +5309,26 @@ pub fn parseInferenceRequestFullWithPriorSpans(
     else
         null;
     const resolved_budget_tokens: ?u32 = if (enable_thinking) thinking_budget_tokens else null;
+
+    if (flat_loop_cd_max_alpha != null and obj_loop_cd_max_alpha != null and flat_loop_cd_max_alpha.? != obj_loop_cd_max_alpha.?) {
+        return error.InvalidFieldValue;
+    }
+    if (flat_loop_cd_beta != null and obj_loop_cd_beta != null and flat_loop_cd_beta.? != obj_loop_cd_beta.?) {
+        return error.InvalidFieldValue;
+    }
+    if (flat_loop_cd_exclude_thinking != null and obj_loop_cd_exclude_thinking != null and flat_loop_cd_exclude_thinking.? != obj_loop_cd_exclude_thinking.?) {
+        return error.InvalidFieldValue;
+    }
+    if (flat_max_loops != null and obj_max_loops != null and flat_max_loops.? != obj_max_loops.?) {
+        return error.InvalidFieldValue;
+    }
+    const resolved_loop_cd: LoopCdRequestParams = .{
+        .enabled = obj_loop_cd_enabled orelse flat_loop_cd_enabled orelse loop_cd_defaults.enabled,
+        .max_alpha = obj_loop_cd_max_alpha orelse flat_loop_cd_max_alpha orelse loop_cd_defaults.max_alpha,
+        .beta = obj_loop_cd_beta orelse flat_loop_cd_beta orelse loop_cd_defaults.beta,
+        .exclude_thinking = obj_loop_cd_exclude_thinking orelse flat_loop_cd_exclude_thinking orelse loop_cd_defaults.exclude_thinking,
+        .max_loops = obj_max_loops orelse flat_max_loops orelse loop_cd_defaults.max_loops,
+    };
 
     var prompt_token_ids_buf: [MAX_COMPLETION_TOKEN_IDS]u32 = undefined;
     var prompt_token_ids_len: u16 = 0;
@@ -5273,6 +5434,7 @@ pub fn parseInferenceRequestFullWithPriorSpans(
         .prompt_span_count = prompt_span_count,
         .media_items = media_items,
         .media_count = media_count,
+        .loop_cd = resolved_loop_cd,
     };
 }
 
@@ -6890,6 +7052,18 @@ pub const Server = struct {
             return error.InvalidConfig;
         }
         if (std.math.isNan(config.decode_share) or config.decode_share < 0.0 or config.decode_share > 1.0) {
+            return error.InvalidConfig;
+        }
+        if (!std.math.isFinite(config.loop_cd_defaults.max_alpha) or
+            config.loop_cd_defaults.max_alpha < 0.0 or
+            config.loop_cd_defaults.max_alpha > 4.0)
+        {
+            return error.InvalidConfig;
+        }
+        if (!std.math.isFinite(config.loop_cd_defaults.beta) or
+            config.loop_cd_defaults.beta <= 0.0 or
+            config.loop_cd_defaults.beta > 1.0)
+        {
             return error.InvalidConfig;
         }
 
@@ -9717,17 +9891,19 @@ pub const Server = struct {
     }
 
     fn handleMessagesCountTokens(self: *Server, slot: *ConnectionSlot, body: []const u8) void {
-        const parsed = parseInferenceRequestFull(
+        const parsed = parseInferenceRequestFullWithDefaults(
             .messages,
             body,
             self.modelId(),
             &self.config.chat_template,
+            null,
             null,
             slot.nonstream_content_buf,
             &self.signature_key,
             self.fim_tokens.asFimTokens(),
             self.tokenizer(),
             slot.media_buf,
+            self.config.loop_cd_defaults,
             slot.prompt_buf,
             &slot.model_buf,
         ) catch |err| {
@@ -9812,7 +9988,7 @@ pub const Server = struct {
             }
         }
 
-        const parsed = parseInferenceRequestFullWithPriorSpans(
+        const parsed = parseInferenceRequestFullWithDefaults(
             .responses,
             body,
             self.modelId(),
@@ -9824,6 +10000,7 @@ pub const Server = struct {
             self.fim_tokens.asFimTokens(),
             self.tokenizer(),
             slot.media_buf,
+            self.config.loop_cd_defaults,
             slot.prompt_buf,
             &slot.model_buf,
         ) catch |err| {
@@ -10919,7 +11096,7 @@ pub const Server = struct {
             }
         }
 
-        const parsed = parseInferenceRequestFullWithPriorSpans(
+        const parsed = parseInferenceRequestFullWithDefaults(
             endpoint,
             body,
             self.modelId(),
@@ -10931,6 +11108,7 @@ pub const Server = struct {
             self.fim_tokens.asFimTokens(),
             self.tokenizer(),
             slot.media_buf,
+            self.config.loop_cd_defaults,
             slot.prompt_buf,
             &slot.model_buf,
         ) catch |err| {
@@ -11285,6 +11463,7 @@ pub const Server = struct {
                 null,
             .media_items = parsed.media_items,
             .media_count = parsed.media_count,
+            .loop_cd = parsed.loop_cd,
         };
 
         if (!self.job_ring.tryPush(job)) {
@@ -19068,4 +19247,225 @@ test "F24 & L8 depth-1 previous_response_id scan, >64B keys, lone JSON surrogate
         try std.testing.expect(std.mem.indexOf(u8, orig_sse, "event: response.cancelled\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, orig_sse, "\"status\":\"cancelled\"") != null);
     }
+}
+
+test "M9.8 C30 LoopCD JSON parsing, defaults, object/flat forms, and 400 validation across OpenAI & Anthropic routes" {
+    const gpa = std.testing.allocator;
+    var prompt_buf: [4096]u8 = undefined;
+    var model_buf: [MAX_MODEL_ID_BYTES]u8 = undefined;
+    const tpl = chat_template.ChatTemplate.preset(.chatml);
+
+    // 1. Default values when omitted across all 4 endpoints.
+    {
+        const cases = [_]struct { ep: Endpoint, body: []const u8 }{
+            .{ .ep = .chat_completions, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+            .{ .ep = .completions, .body = "{\"prompt\":\"hi\"}" },
+            .{ .ep = .responses, .body = "{\"input\":\"hi\"}" },
+            .{ .ep = .messages, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        };
+        for (cases) |c| {
+            const p = try parseInferenceRequest(c.ep, c.body, "m", &prompt_buf, &model_buf);
+            try std.testing.expect(!p.loop_cd.enabled);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.5), p.loop_cd.max_alpha, 1e-6);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.1), p.loop_cd.beta, 1e-6);
+            try std.testing.expect(p.loop_cd.exclude_thinking);
+            try std.testing.expectEqual(@as(u32, 0), p.loop_cd.max_loops);
+        }
+    }
+
+    // 2. Flat JSON form across chat/completions, completions, responses, and messages.
+    {
+        const bodies = [_]struct { ep: Endpoint, body: []const u8 }{
+            .{ .ep = .chat_completions, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"loop_cd\":true,\"loop_cd_max_alpha\":0.8,\"loop_cd_beta\":0.25,\"loop_cd_exclude_thinking\":false,\"max_loops\":2}" },
+            .{ .ep = .completions, .body = "{\"prompt\":\"hi\",\"loop_cd\":true,\"loop_cd_max_alpha\":0.8,\"loop_cd_beta\":0.25,\"loop_cd_exclude_thinking\":false,\"max_loops\":2}" },
+            .{ .ep = .responses, .body = "{\"input\":\"hi\",\"loop_cd\":true,\"loop_cd_max_alpha\":0.8,\"loop_cd_beta\":0.25,\"loop_cd_exclude_thinking\":false,\"max_loops\":2}" },
+            .{ .ep = .messages, .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"loop_cd\":true,\"loop_cd_max_alpha\":0.8,\"loop_cd_beta\":0.25,\"loop_cd_exclude_thinking\":false,\"max_loops\":2}" },
+        };
+        for (bodies) |c| {
+            const p = try parseInferenceRequest(c.ep, c.body, "m", &prompt_buf, &model_buf);
+            try std.testing.expect(p.loop_cd.enabled);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.8), p.loop_cd.max_alpha, 1e-6);
+            try std.testing.expectApproxEqAbs(@as(f32, 0.25), p.loop_cd.beta, 1e-6);
+            try std.testing.expect(!p.loop_cd.exclude_thinking);
+            try std.testing.expectEqual(@as(u32, 2), p.loop_cd.max_loops);
+        }
+    }
+
+    // 3. Nested object JSON form & server defaults inheritance / override.
+    {
+        const server_defaults: LoopCdRequestParams = .{
+            .enabled = true,
+            .max_alpha = 0.7,
+            .beta = 0.2,
+            .exclude_thinking = false,
+            .max_loops = 2,
+        };
+        const p_inherit = try parseInferenceRequestFullWithDefaults(
+            .chat_completions,
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}",
+            "m",
+            &tpl,
+            null,
+            null,
+            null,
+            null,
+            .{},
+            null,
+            null,
+            server_defaults,
+            &prompt_buf,
+            &model_buf,
+        );
+        try std.testing.expect(p_inherit.loop_cd.enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.7), p_inherit.loop_cd.max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.2), p_inherit.loop_cd.beta, 1e-6);
+        try std.testing.expect(!p_inherit.loop_cd.exclude_thinking);
+        try std.testing.expectEqual(@as(u32, 2), p_inherit.loop_cd.max_loops);
+
+        const p_obj = try parseInferenceRequest(
+            .messages,
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"loop_cd\":{\"enabled\":true,\"max_alpha\":1.25,\"beta\":0.05,\"exclude_thinking\":false,\"max_loops\":3}}",
+            "m",
+            &prompt_buf,
+            &model_buf,
+        );
+        try std.testing.expect(p_obj.loop_cd.enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.25), p_obj.loop_cd.max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.05), p_obj.loop_cd.beta, 1e-6);
+        try std.testing.expect(!p_obj.loop_cd.exclude_thinking);
+        try std.testing.expectEqual(@as(u32, 3), p_obj.loop_cd.max_loops);
+
+        // Object omitting "enabled" defaults enabled to true.
+        const p_obj_implicit = try parseInferenceRequest(
+            .responses,
+            "{\"input\":\"hi\",\"loop_cd\":{\"max_alpha\":0.0,\"beta\":1.0}}",
+            "m",
+            &prompt_buf,
+            &model_buf,
+        );
+        try std.testing.expect(p_obj_implicit.loop_cd.enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.0), p_obj_implicit.loop_cd.max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), p_obj_implicit.loop_cd.beta, 1e-6);
+    }
+
+    // 4. Malformed & out-of-range LoopCD fields rejected at parser & over live HTTP 400 Bad Request across OpenAI & Anthropic routes.
+    const bad_json_suffixes = [_][]const u8{
+        "\"loop_cd\":\"true\"",
+        "\"loop_cd\":123",
+        "\"loop_cd\":[]",
+        "\"loop_cd_max_alpha\":-0.1",
+        "\"loop_cd_max_alpha\":4.01",
+        "\"loop_cd_max_alpha\":1e40",
+        "\"loop_cd_max_alpha\":\"0.5\"",
+        "\"loop_cd_beta\":0.0",
+        "\"loop_cd_beta\":-0.1",
+        "\"loop_cd_beta\":1.01",
+        "\"loop_cd_beta\":1e40",
+        "\"loop_cd_beta\":false",
+        "\"loop_cd_exclude_thinking\":\"yes\"",
+        "\"max_loops\":-1",
+        "\"max_loops\":1.5",
+        "\"max_loops\":\"2\"",
+        "\"loop_cd\":{\"enabled\":\"yes\"}",
+        "\"loop_cd\":{\"max_alpha\":4.5}",
+        "\"loop_cd\":{\"max_alpha\":-0.2}",
+        "\"loop_cd\":{\"beta\":0.0}",
+        "\"loop_cd\":{\"beta\":1.2}",
+        "\"loop_cd\":{\"exclude_thinking\":1}",
+        "\"loop_cd\":{\"max_loops\":\"bad\"}",
+        "\"loop_cd\":{\"max_alpha\":0.5},\"loop_cd_max_alpha\":0.8",
+    };
+
+    const LoopCdCaptureMock = struct {
+        last_loop_cd: LoopCdRequestParams = .{},
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fn generate(ctx: *anyopaque, job: *const InferenceJob, stream: *TokenStream) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last_loop_cd = job.loop_cd;
+            _ = self.calls.fetchAdd(1, .monotonic);
+            _ = stream.setPromptTokens(2);
+            _ = stream.emitTokenBytes("ok");
+            stream.finish(.stop, 1);
+        }
+    };
+
+    var mock = LoopCdCaptureMock{};
+    const srv = try Server.init(gpa, .{
+        .port = 0,
+        .max_conns = 8,
+        .max_active_requests = 4,
+        .apply_qos = false,
+        .loop_cd_defaults = .{
+            .enabled = false,
+            .max_alpha = 0.5,
+            .beta = 0.1,
+            .exclude_thinking = true,
+            .max_loops = 0,
+        },
+    });
+    defer srv.deinit(gpa);
+    try srv.start(.{ .ctx = &mock, .generateFn = LoopCdCaptureMock.generate });
+    defer srv.stop();
+
+    const port = srv.boundPort();
+    var req_buf: [2048]u8 = undefined;
+    var resp_buf: [8192]u8 = undefined;
+    var body_buf: [1024]u8 = undefined;
+
+    // Live HTTP 200 verification on OpenAI & Anthropic routes propagating LoopCD into InferenceJob.
+    {
+        const r_oai = try testHttpPostJson(
+            port,
+            "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"loop_cd\":{\"enabled\":true,\"max_alpha\":1.1,\"beta\":0.15,\"exclude_thinking\":false,\"max_loops\":2},\"stream\":false}",
+            &req_buf,
+            &resp_buf,
+        );
+        try std.testing.expect(std.mem.startsWith(u8, r_oai, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(mock.last_loop_cd.enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.1), mock.last_loop_cd.max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.15), mock.last_loop_cd.beta, 1e-6);
+        try std.testing.expect(!mock.last_loop_cd.exclude_thinking);
+        try std.testing.expectEqual(@as(u32, 2), mock.last_loop_cd.max_loops);
+
+        const r_ant = try testHttpPostJson(
+            port,
+            "/v1/messages",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"loop_cd\":true,\"loop_cd_max_alpha\":0.6,\"loop_cd_beta\":0.2,\"max_loops\":2,\"stream\":false}",
+            &req_buf,
+            &resp_buf,
+        );
+        try std.testing.expect(std.mem.startsWith(u8, r_ant, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(mock.last_loop_cd.enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.6), mock.last_loop_cd.max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.2), mock.last_loop_cd.beta, 1e-6);
+        try std.testing.expect(mock.last_loop_cd.exclude_thinking);
+        try std.testing.expectEqual(@as(u32, 2), mock.last_loop_cd.max_loops);
+    }
+
+    // Live HTTP 400 Bad Request across OpenAI & Anthropic routes.
+    const routes = [_]struct { path: []const u8, prefix: []const u8 }{
+        .{ .path = "/v1/chat/completions", .prefix = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]," },
+        .{ .path = "/v1/completions", .prefix = "{\"prompt\":\"hi\"," },
+        .{ .path = "/v1/responses", .prefix = "{\"input\":\"hi\"," },
+        .{ .path = "/v1/messages", .prefix = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]," },
+    };
+    for (routes) |rt| {
+        for (bad_json_suffixes) |sfx| {
+            const full_body = try std.fmt.bufPrint(&body_buf, "{s}{s}}}", .{ rt.prefix, sfx });
+            const resp = try testHttpPostJson(port, rt.path, full_body, &req_buf, &resp_buf);
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 2), mock.calls.load(.acquire));
+
+    // Invalid ServerConfig.loop_cd_defaults rejected by Server.init.
+    try std.testing.expectError(error.InvalidConfig, Server.init(gpa, .{
+        .port = 0,
+        .loop_cd_defaults = .{ .max_alpha = 5.0 },
+    }));
+    try std.testing.expectError(error.InvalidConfig, Server.init(gpa, .{
+        .port = 0,
+        .loop_cd_defaults = .{ .beta = 0.0 },
+    }));
 }
