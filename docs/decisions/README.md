@@ -45,6 +45,7 @@ items. ADRs record decisions, not capability status — that lives in
 | [0025](0025-staged-frontier-deep-optimization-inkling2-mimo-glm5-ling3.md) | Deep architecture-specific optimizations for `Inkling 2` (`Mini` & `Small`) and staged `M9.1`–`M9.3` frontier roadmap (`MiMo-V2.6`, `GLM-5`, `Ling-3.1`) | Accepted | 2026-11-24 |
 | [0026](0026-m825-inkling2-single-frame-hot-path-and-full-wired-quant-parity.md) | Zero-flush single-frame `Inkling 2` Metal 4 hot path, GPU `DFlare` drafting, and full-wired `UD-IQ3_XXS` vs `GSQ-RCO v2` parity (`M8.25`) | Accepted | 2026-11-25 |
 | [0027](0027-m98-loopcd-short-chunk-expert-mma-and-long-context-split-kv.md) | `LoopCD` contrastive decoding, short-suffix expert-grouped SRAM-MMA prefill, and `32K+` global Split-KV for `Inkling 2` (`M9.8`) | Accepted | 2026-11-28 |
+| [0028](0028-m99-multilang-quant-calibration-and-m910-modularization.md) | Multi-language coding quantization calibration (`M9.9`) and behavior-preserving large-file modularization (`M9.10`) | Accepted | 2026-11-28 |
 
 ## Template
 
