@@ -42,6 +42,7 @@ const sme = @import("../cpu/sme.zig");
 const aio = @import("../storage/aio.zig");
 const ple_mod = @import("../storage/ple.zig");
 const dflare_dfly = @import("../spec/dflare_dfly.zig");
+const loop_cd_mod = @import("../spec/loop_cd.zig");
 const qwen3 = @import("qwen3.zig");
 const lora = @import("lora.zig");
 const graph = @import("graph.zig");
@@ -418,6 +419,10 @@ pub const M82Stats = struct {
     probation_evictions: u64 = 0,
     /// `C27`: opt-in low-weight uncached cold tail misses skipped (`cold_expert_min_weight > 0.0`).
     cold_skipped_min_weight: u64 = 0,
+    /// `D17`: decode / verify rows where `LoopCD` contrastive decoding ran.
+    loop_cd_active_steps: u64 = 0,
+    /// `D17`: decode / verify rows skipped because `exclude_thinking` was active inside `<think>`.
+    loop_cd_skipped_thinking_steps: u64 = 0,
 
     pub fn resetCounters(self: *M82Stats) void {
         const swa = self.inkling2_swa_kv_bytes;
@@ -1346,6 +1351,36 @@ pub const M82LoadContext = struct {
 // ============================================================================
 
 pub const M82Runtime = struct {
+    pub const MAX_BATCH_SLOTS: usize = 16;
+
+    /// Per-slot speculative rollback metadata (`C30`) tracking full-attention KV
+    /// length, `HybridKvRing` SWA logical cursor, `k = 4` `sconv` ring cursor,
+    /// and zero-alloc `LoopCdThinkTracker` state for heterogeneous `1..B` rollbacks.
+    pub const BatchSlotRollbackState = struct {
+        active: bool = false,
+        seq_len: u32 = 0,
+        draft_base_pos: u32 = 0,
+        draft_width: u32 = 0,
+        swa_logical_cursor: u32 = 0,
+        swa_window_size: u32 = 0,
+        sconv_pos: u32 = 0,
+        think_tracker: loop_cd_mod.LoopCdThinkTracker = .{},
+        think_snapshot: loop_cd_mod.LoopCdThinkTracker.State = .{},
+    };
+
+    pub const BatchRollbackError = error{
+        InvalidBatchSize,
+        InvalidSlot,
+        AcceptedExceedsDraft,
+        RollbackUnderflow,
+    };
+
+    pub const BatchRollbackSummary = struct {
+        slots_processed: u32 = 0,
+        total_accepted: u32 = 0,
+        total_rolled_back: u32 = 0,
+    };
+
     family: M82Family,
     pipes: ink_gpu.Inkling2Hy4Pipelines,
     arena: arena_mod.WiredArena,
@@ -1353,11 +1388,38 @@ pub const M82Runtime = struct {
     max_seq_len: u32,
     max_tree_nodes: u32,
     last_verified_nodes: u32 = 0,
+    last_active_loops: u32 = 1,
     effective_steps: u32,
     use_sme2_controllers: bool = false,
     enable_router_trace: bool = false,
     sconv_pos: u32 = 0,
     stats: M82Stats = .{},
+
+    // `D17` LoopCD runtime configuration, zero-alloc think tracker, and preallocated scratch
+    loop_cd: loop_cd_mod.LoopCdConfig = .{},
+    loop_cd_think: loop_cd_mod.LoopCdThinkTracker = .{},
+    loop_cd_row_mask_override: ?u64 = null,
+    loop_cd_allowed_mask_cb: ?loop_cd_mod.AllowedMaskCallback = null,
+    loop_cd_in_aux_coda: bool = false,
+    loop_cd_aux_coda_local_idx: u32 = 0,
+    loop_cd_max_m: u32 = 0,
+    loop_cd_pass0_hidden_off: u64 = 0,
+    loop_cd_weak_logits_off: u64 = 0,
+    loop_cd_weak_argmax_off: u64 = 0,
+    loop_cd_shadow_attn_res: ?ink_gpu.AttnResRingArena = null,
+    loop_cd_shadow_sconv_h: ?ink_gpu.SconvRingArena = null,
+    loop_cd_shadow_sconv_kv: ?ink_gpu.SconvRingArena = null,
+    loop_cd_strong_f32: []f32 = &.{},
+    loop_cd_weak_f32: []f32 = &.{},
+
+    // `C30` per-row batch speculative rollback state & pre-draft `sconv` lag snapshots
+    batch_slots: [MAX_BATCH_SLOTS]BatchSlotRollbackState = @splat(.{}),
+    active_batch_slot_ids: [MAX_BATCH_SLOTS]u32 = @splat(0),
+    active_batch_slot_count: u32 = 0,
+    sconv_rollback_h_snap: []u8 = &.{},
+    sconv_rollback_kv_snap: []u8 = &.{},
+    sconv_rollback_base_pos: u32 = 0,
+    sconv_rollback_snap_valid: bool = false,
 
     // Optional cold-expert NVMe streaming cache (`C3`-`C5`, `C27`)
     cold_cache: ?M82ColdExpertCache = null,
@@ -1663,12 +1725,201 @@ pub const M82Runtime = struct {
         return self.dfly_kv_views[0..self.dfly_kv_view_count];
     }
 
+    pub fn setLoopCdConfig(self: *M82Runtime, cfg: loop_cd_mod.LoopCdConfig) loop_cd_mod.LoopCdConfig.ValidationError!void {
+        try cfg.validate();
+        self.loop_cd = cfg;
+    }
+
+    pub fn getLoopCdConfig(self: *const M82Runtime) loop_cd_mod.LoopCdConfig {
+        return self.loop_cd;
+    }
+
+    pub fn seedLoopCdPromptBytes(self: *M82Runtime, prompt: []const u8) void {
+        self.loop_cd_think.seedFromPromptBytes(prompt);
+    }
+
+    pub fn observeLoopCdBytes(self: *M82Runtime, bytes: []const u8) void {
+        self.loop_cd_think.observeBytes(bytes);
+    }
+
+    pub fn setLoopCdRowMaskOverride(
+        self: *M82Runtime,
+        row_mask: ?u64,
+        allowed_mask_cb: ?loop_cd_mod.AllowedMaskCallback,
+    ) void {
+        self.loop_cd_row_mask_override = row_mask;
+        self.loop_cd_allowed_mask_cb = allowed_mask_cb;
+    }
+
+    /// Configures a batch slot's rollback cursors (`C30`, zero heap allocs).
+    pub fn configureBatchSlot(
+        self: *M82Runtime,
+        slot_id: u32,
+        seq_len: u32,
+        swa_window_size: u32,
+    ) BatchRollbackError!void {
+        if (slot_id >= MAX_BATCH_SLOTS) return error.InvalidSlot;
+        self.batch_slots[slot_id] = .{
+            .active = true,
+            .seq_len = seq_len,
+            .draft_base_pos = seq_len,
+            .draft_width = 0,
+            .swa_logical_cursor = seq_len,
+            .swa_window_size = swa_window_size,
+            .sconv_pos = seq_len,
+            .think_tracker = .{},
+            .think_snapshot = .{},
+        };
+    }
+
+    pub fn batchSlotState(self: *const M82Runtime, slot_id: u32) ?*const BatchSlotRollbackState {
+        if (slot_id >= MAX_BATCH_SLOTS) return null;
+        return &self.batch_slots[slot_id];
+    }
+
+    pub fn batchSlotStateMut(self: *M82Runtime, slot_id: u32) ?*BatchSlotRollbackState {
+        if (slot_id >= MAX_BATCH_SLOTS) return null;
+        return &self.batch_slots[slot_id];
+    }
+
+    /// Snapshots pre-speculation cursors, `LoopCdThinkTracker` state, and live
+    /// `k = 4` `sconv` lag rings before a concurrent `M > 1` speculative draft batch.
+    pub fn beginSpeculativeBatchSlots(
+        self: *M82Runtime,
+        slot_ids: []const u32,
+        draft_widths: []const u32,
+    ) BatchRollbackError!void {
+        if (slot_ids.len == 0 or slot_ids.len != draft_widths.len or slot_ids.len > MAX_BATCH_SLOTS) {
+            return error.InvalidBatchSize;
+        }
+        for (slot_ids, draft_widths, 0..) |sid, width, idx| {
+            if (sid >= MAX_BATCH_SLOTS) return error.InvalidSlot;
+            const slot = &self.batch_slots[sid];
+            slot.active = true;
+            slot.draft_base_pos = slot.seq_len;
+            slot.draft_width = width;
+            slot.think_snapshot = slot.think_tracker.snapshot();
+            self.active_batch_slot_ids[idx] = sid;
+        }
+        self.active_batch_slot_count = @intCast(slot_ids.len);
+        if (self.sconv_h_ring) |*hr| {
+            if (self.sconv_rollback_h_snap.len == hr.bytes().len) {
+                @memcpy(self.sconv_rollback_h_snap, hr.bytes());
+            }
+        }
+        if (self.sconv_kv_ring) |*kvr| {
+            if (self.sconv_rollback_kv_snap.len == kvr.bytes().len) {
+                @memcpy(self.sconv_rollback_kv_snap, kvr.bytes());
+            }
+        }
+        self.sconv_rollback_base_pos = self.sconv_pos;
+        self.sconv_rollback_snap_valid = true;
+    }
+
+    /// Rolls back heterogeneous per-row accepted counts (`1..B` or `0..B`) across
+    /// active concurrent request slots: trims full-attention KV length, rewinds
+    /// `HybridKvRing` SWA logical cursor, restores `k = 4` `sconv` ring state and
+    /// logical position, and rewinds `LoopCdThinkTracker` state (`C30`, zero alloc).
+    pub fn rollbackBatchSlots(
+        self: *M82Runtime,
+        accepted_counts: []const u32,
+    ) BatchRollbackError!BatchRollbackSummary {
+        if (accepted_counts.len == 0 or accepted_counts.len > MAX_BATCH_SLOTS) {
+            return error.InvalidBatchSize;
+        }
+        const use_bound = (self.active_batch_slot_count > 0);
+        if (use_bound and accepted_counts.len != self.active_batch_slot_count) {
+            return error.InvalidBatchSize;
+        }
+
+        var summary: BatchRollbackSummary = .{};
+        for (accepted_counts, 0..) |accepted, row| {
+            const sid: u32 = if (use_bound) self.active_batch_slot_ids[row] else @intCast(row);
+            if (sid >= MAX_BATCH_SLOTS) return error.InvalidSlot;
+            const slot = &self.batch_slots[sid];
+            if (!slot.active) return error.InvalidSlot;
+
+            const width: u32 = if (slot.draft_width > 0)
+                slot.draft_width
+            else if (slot.seq_len >= slot.draft_base_pos)
+                slot.seq_len - slot.draft_base_pos
+            else
+                return error.RollbackUnderflow;
+            if (accepted > width) return error.AcceptedExceedsDraft;
+
+            const rejected: u32 = width - accepted;
+            const target_len: u32 = slot.draft_base_pos + accepted;
+
+            // 1. Full-attention KV logical length trim.
+            slot.seq_len = target_len;
+            // 2. HybridKvRing SWA logical cursor rollback.
+            slot.swa_logical_cursor = target_len;
+            // 3. `k = 4` sconv logical cursor rollback.
+            slot.sconv_pos = target_len;
+            // 4. `LoopCdThinkTracker` state rollback (`<= 64` step ring or pre-draft snapshot).
+            if (rejected > 0) {
+                if (!slot.think_tracker.rollbackSteps(rejected)) {
+                    slot.think_tracker.restore(slot.think_snapshot);
+                }
+            }
+            slot.draft_base_pos = target_len;
+            slot.draft_width = 0;
+
+            summary.slots_processed += 1;
+            summary.total_accepted += accepted;
+            summary.total_rolled_back += rejected;
+        }
+
+        // For single-stream live `M82Runtime` rings (`accepted_counts.len == 1`),
+        // restore live `sconv_h_ring`/`sconv_kv_ring`, `sconv_pos`, `dflare_ctx_hist_len`,
+        // and `loop_cd_think` bit-identically when rolled back.
+        if (accepted_counts.len == 1) {
+            const sid0: u32 = if (use_bound) self.active_batch_slot_ids[0] else 0;
+            const target_pos = self.batch_slots[sid0].seq_len;
+            if (self.sconv_rollback_snap_valid and target_pos == self.sconv_rollback_base_pos) {
+                if (self.sconv_h_ring) |*hr| {
+                    if (self.sconv_rollback_h_snap.len == hr.bytes().len) {
+                        @memcpy(hr.bytes(), self.sconv_rollback_h_snap);
+                    }
+                }
+                if (self.sconv_kv_ring) |*kvr| {
+                    if (self.sconv_rollback_kv_snap.len == kvr.bytes().len) {
+                        @memcpy(kvr.bytes(), self.sconv_rollback_kv_snap);
+                    }
+                }
+            }
+            self.sconv_pos = target_pos;
+            if (self.dflare_ctx_hist_len > target_pos) {
+                self.dflare_ctx_hist_len = target_pos;
+            }
+            if (summary.total_rolled_back > 0) {
+                _ = self.loop_cd_think.rollbackSteps(summary.total_rolled_back);
+            }
+        }
+        self.active_batch_slot_count = 0;
+        self.sconv_rollback_snap_valid = false;
+        return summary;
+    }
+
     pub fn resetKvCache(self: *M82Runtime) void {
         self.sconv_pos = 0;
         self.last_verified_nodes = 0;
+        self.loop_cd_think.reset();
+        self.loop_cd_row_mask_override = null;
+        self.loop_cd_allowed_mask_cb = null;
+        self.active_batch_slot_count = 0;
+        self.sconv_rollback_snap_valid = false;
+        for (&self.batch_slots) |*slot| slot.* = .{};
         if (self.sconv_h_ring) |*r| @memset(r.bytes(), 0);
         if (self.sconv_kv_ring) |*r| @memset(r.bytes(), 0);
+        if (self.loop_cd_shadow_sconv_h) |*r| @memset(r.bytes(), 0);
+        if (self.loop_cd_shadow_sconv_kv) |*r| @memset(r.bytes(), 0);
         if (self.attn_res_ring) |*r| {
+            @memset(r.bytes(), 0);
+            r.count = 0;
+            r.head = 0;
+        }
+        if (self.loop_cd_shadow_attn_res) |*r| {
             @memset(r.bytes(), 0);
             r.count = 0;
             r.head = 0;
@@ -1726,6 +1977,10 @@ pub const M82Runtime = struct {
         if (self.dfly_kv_k_buf.len > 0) allocator.free(self.dfly_kv_k_buf);
         if (self.dfly_kv_v_buf.len > 0) allocator.free(self.dfly_kv_v_buf);
         if (self.last_hidden_f32.len > 0) allocator.free(self.last_hidden_f32);
+        if (self.loop_cd_strong_f32.len > 0) allocator.free(self.loop_cd_strong_f32);
+        if (self.loop_cd_weak_f32.len > 0) allocator.free(self.loop_cd_weak_f32);
+        if (self.sconv_rollback_h_snap.len > 0) allocator.free(self.sconv_rollback_h_snap);
+        if (self.sconv_rollback_kv_snap.len > 0) allocator.free(self.sconv_rollback_kv_snap);
         for (self.owned_f32_slices) |s| allocator.free(s);
         if (self.owned_f32_slices.len > 0) allocator.free(self.owned_f32_slices);
         allocator.destroy(self);
@@ -2003,9 +2258,65 @@ pub const M82Runtime = struct {
         const q_dim: u32 = cfg.qDim();
         const kv_dim: u32 = cfg.kvDim();
         const ls = cfg.axes.loop_schedule;
-        const R: u32 = if (ls.isRecurrent()) @max(@as(u32, 1), num_loops) else 1;
-        const core_start: u32 = if (R > 1) ls.start_layer else 0;
-        const core_end: u32 = if (R > 1) (if (ls.end_layer > ls.start_layer) ls.end_layer else cfg.num_hidden_layers) else 0;
+        const is_recurrent = ls.isRecurrent();
+        const R: u32 = if (is_recurrent) @min(ls.max_loops, self.loop_cd.effectiveMaxLoops(num_loops)) else 1;
+        const core_start: u32 = if (is_recurrent) ls.start_layer else 0;
+        const core_end: u32 = if (is_recurrent) (if (ls.end_layer > ls.start_layer) ls.end_layer else cfg.num_hidden_layers) else 0;
+        const core_len: u32 = if (is_recurrent) (core_end - core_start) else 0;
+        const coda_step_base: u32 = if (is_recurrent) (core_start + ls.max_loops * core_len) else 0;
+
+        // Determine `D17` LoopCD activation before touching GPU state.
+        const can_loop_cd = is_recurrent and R >= 2 and compute_logits and
+            self.loop_cd.enabled and self.loop_cd_max_m > 0 and self.loop_cd_weak_logits_off > 0;
+        if (can_loop_cd and commit_state and m > self.loop_cd_max_m and vis_override_src == null) {
+            // Split long committed prefill chunk so the final prompt token runs `LoopCD`
+            // within the preallocated `<= 8 MiB` wired weak-logits budget (`0` heap allocs).
+            _ = try self.forwardInkling2(
+                model,
+                token_ids[0 .. m - 1],
+                positions[0 .. m - 1],
+                ancestor_masks[0 .. m - 1],
+                base_pos,
+                num_loops,
+                false,
+                true,
+                null,
+                0,
+                0,
+                0,
+            );
+            const last_mask = [_]u64{1};
+            return self.forwardInkling2(
+                model,
+                token_ids[m - 1 .. m],
+                positions[m - 1 .. m],
+                &last_mask,
+                positions[m - 1],
+                num_loops,
+                true,
+                true,
+                null,
+                0,
+                0,
+                0,
+            );
+        }
+
+        var row_apply_mask: u64 = 0;
+        if (can_loop_cd and m <= self.loop_cd_max_m) {
+            const mask_m = loop_cd_mod.lowBitsMask(m);
+            row_apply_mask = if (self.loop_cd_row_mask_override) |ov|
+                (ov & mask_m)
+            else if (self.loop_cd_think.shouldApplyLoopCd(self.loop_cd))
+                mask_m
+            else
+                0;
+            const active_rows: u32 = @popCount(row_apply_mask);
+            self.stats.loop_cd_active_steps += active_rows;
+            self.stats.loop_cd_skipped_thinking_steps += m - active_rows;
+        }
+        const run_loop_cd = (row_apply_mask != 0);
+        self.last_active_loops = R;
 
         if (!commit_state and m > 1 and R > 1) {
             self.stats.inkling2_core3_batched_verify_calls += 1;
@@ -2014,7 +2325,15 @@ pub const M82Runtime = struct {
         for (0..m) |i| {
             model.token_ids_host[i] = token_ids[i];
             model.positions_host[i] = positions[i];
-            model.ancestor_masks_host[i] = if (commit_state and m == 1) @as(u64, 1) else ancestor_masks[i];
+            model.ancestor_masks_host[i] = if (commit_state)
+                (if (m == 1)
+                    @as(u64, 1)
+                else if (ancestor_masks[i] != 0)
+                    ancestor_masks[i]
+                else
+                    hy4LinearAncestorMask(@intCast(i)))
+            else
+                ancestor_masks[i];
         }
 
         var frame_opt: ?metal.Compute.Frame = null;
@@ -2078,23 +2397,26 @@ pub const M82Runtime = struct {
         // large prefill chunks (`m > 16`) every 6 effective steps so no single command
         // buffer approaches macOS's ~5 s GPU watchdog timeout.
         const watchdog_flush_interval: u32 = if (m > 16) 6 else 0;
+        const attn_res_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(h)));
 
         // 2. Execute schedule: Prelude -> Core x R (with pass restart + message bank) -> Coda.
         var eff_step: u32 = 0;
-        if (R > 1) {
+        var executed_steps: u32 = 0;
+        if (is_recurrent) {
             // Prelude [0 .. core_start)
             for (0..core_start) |l| {
-                if (watchdog_flush_interval > 0 and eff_step > 0 and (eff_step % watchdog_flush_interval) == 0) {
+                if (watchdog_flush_interval > 0 and executed_steps > 0 and (executed_steps % watchdog_flush_interval) == 0) {
                     try self.flushMidPass(model, &frame_opt);
                 }
+                eff_step = @intCast(l);
                 try self.maybeCaptureDFlareTap(model, &frame_opt, eff_step, m, model.x_bind);
                 try self.execInkling2Step(model, &frame_opt, l, eff_step, 0, 0, base_pos, positions, m, commit_state, &num_blocks, block_layers, q_dim, kv_dim, 0);
-                eff_step += 1;
+                executed_steps += 1;
             }
 
             // Save prelude output (`prelude_cur`) and block count (`prelude_num_blocks`) so passes `1..R-1` restart cleanly.
             const prelude_num_blocks: u32 = num_blocks;
-            {
+            if (R > 1) {
                 const f = try ensureFrame(model, &frame_opt);
                 try model.moe_pipes.encodeCopyStrided(f, .{
                     .src = model.x_bind,
@@ -2156,38 +2478,63 @@ pub const M82Runtime = struct {
                 }
 
                 for (core_start..core_end) |l| {
-                    if (watchdog_flush_interval > 0 and eff_step > 0 and (eff_step % watchdog_flush_interval) == 0) {
+                    if (watchdog_flush_interval > 0 and executed_steps > 0 and (executed_steps % watchdog_flush_interval) == 0) {
                         try self.flushMidPass(model, &frame_opt);
                     }
+                    eff_step = core_start + r * core_len + @as(u32, @intCast(l - core_start));
                     try self.maybeCaptureDFlareTap(model, &frame_opt, eff_step, m, model.x_bind);
                     try self.execInkling2Step(model, &frame_opt, l, eff_step, r, l - core_start, base_pos, positions, m, commit_state, &num_blocks, block_layers, q_dim, kv_dim, bank_len);
-                    eff_step += 1;
+                    executed_steps += 1;
+                }
+
+                // `D17` LoopCD: right after `Core` pass `0`, capture `pass0_hidden` and run an
+                // isolated, read-only auxiliary `Coda -> final_norm -> lm_head + softcap` pass
+                // inside the SAME active Metal 4 frame (`0` mid-pass flushes, `0` KV/sconv/attn_res mutation).
+                if (r == 0 and run_loop_cd) {
+                    try self.encodeAuxLoopCdCodaPass(
+                        model,
+                        &frame_opt,
+                        core_end,
+                        coda_step_base,
+                        base_pos,
+                        positions,
+                        m,
+                        num_blocks,
+                        block_layers,
+                        q_dim,
+                        kv_dim,
+                        attn_res_scale,
+                    );
                 }
             }
 
-            // Coda [core_end .. num_hidden_layers)
+            // Coda [core_end .. num_hidden_layers) — always bound to `coda_step_base` (`42..47`)
+            // so `--max-loops 2` / `--max-loops 1` preserves exact local/global `HybridKvRing` slots!
             for (core_end..cfg.num_hidden_layers) |l| {
-                if (watchdog_flush_interval > 0 and eff_step > 0 and (eff_step % watchdog_flush_interval) == 0) {
+                if (watchdog_flush_interval > 0 and executed_steps > 0 and (executed_steps % watchdog_flush_interval) == 0) {
                     try self.flushMidPass(model, &frame_opt);
                 }
+                eff_step = coda_step_base + @as(u32, @intCast(l - core_end));
                 try self.maybeCaptureDFlareTap(model, &frame_opt, eff_step, m, model.x_bind);
                 try self.execInkling2Step(model, &frame_opt, l, eff_step, 0, 0, base_pos, positions, m, commit_state, &num_blocks, block_layers, q_dim, kv_dim, 0);
-                eff_step += 1;
+                executed_steps += 1;
             }
+            eff_step = self.effective_steps;
         } else {
             for (0..cfg.num_hidden_layers) |l| {
-                if (watchdog_flush_interval > 0 and eff_step > 0 and (eff_step % watchdog_flush_interval) == 0) {
+                if (watchdog_flush_interval > 0 and executed_steps > 0 and (executed_steps % watchdog_flush_interval) == 0) {
                     try self.flushMidPass(model, &frame_opt);
                 }
+                eff_step = @intCast(l);
                 try self.maybeCaptureDFlareTap(model, &frame_opt, eff_step, m, model.x_bind);
                 try self.execInkling2Step(model, &frame_opt, l, eff_step, 0, 0, base_pos, positions, m, commit_state, &num_blocks, block_layers, q_dim, kv_dim, 0);
-                eff_step += 1;
+                executed_steps += 1;
             }
+            eff_step = cfg.num_hidden_layers;
         }
 
         // 3. Final AttnRes output query + final RMSNorm + GPU DFlare final tap (`eff_steps`, e.g. 48)
         //    all encoded inside the SAME `MTL4CommandBuffer` as `lm_head` (`0` mid-pass flushes!).
-        const attn_res_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(h)));
         if (self.attn_res_ring) |*ring| {
             if (self.ink_attn_res_out_q) |oq| {
                 const f = try ensureFrame(model, &frame_opt);
@@ -2233,6 +2580,11 @@ pub const M82Runtime = struct {
 
         // Execute `lm_head` + SINGLE end-of-forward commit+wait.
         const res = try self.finalizeLogits(model, &frame_opt, m, compute_logits, m82c.final_logit_softcapping, m82c.unpadded_vocab_size, true);
+
+        // Unified memory is now coherent: apply `D17` LoopCD contrast on active non-thinking rows.
+        if (run_loop_cd) {
+            self.contrastLoopCdLogits(model, m, row_apply_mask);
+        }
 
         // Unified memory is now coherent: harvest zero-flush GPU router-trace selections (if enabled).
         if (self.enable_router_trace and self.router_trace_gpu_mask != 0 and self.router_trace_gpu_off > 0) {
@@ -2727,6 +3079,13 @@ pub const M82Runtime = struct {
             if (layer.attn_sconv_w) |sw| {
                 const sring = &(self.sconv_h_ring.?);
                 const state_b = try sring.layerBinding(step_st.sconv_attn_slot, self.buf);
+                const state_out_b = if (self.loop_cd_in_aux_coda) blk_sc: {
+                    if (self.loop_cd_shadow_sconv_h) |*sh| {
+                        const sh_slot: u32 = @min(self.loop_cd_aux_coda_local_idx * 2, sh.spec.num_layers - 1);
+                        break :blk_sc try sh.layerBinding(sh_slot, self.buf);
+                    }
+                    break :blk_sc state_b;
+                } else state_b;
                 if (!commit_state) {
                     try model.moe_pipes.encodeCopyStrided(f, .{
                         .src = model.proj_out_bind,
@@ -2742,13 +3101,13 @@ pub const M82Runtime = struct {
                     .conv_w = sw,
                     .conv_w_f16 = false,
                     .conv_state_in = state_b,
-                    .conv_state_out = state_b,
+                    .conv_state_out = state_out_b,
                     .out = model.proj_out_bind,
                     .ancestor_masks = if (!commit_state) model.ancestor_masks_bind else null,
                     .m = m,
                     .hidden_dim = h,
                     .state_pos = self.sconv_pos,
-                    .write_state = commit_state,
+                    .write_state = commit_state and !self.loop_cd_in_aux_coda,
                     .apply_rms_norm = false,
                     .apply_silu = false,
                     .post_residual_scale = 1.0 / @sqrt(@as(f32, 5.0)),
@@ -2933,7 +3292,7 @@ pub const M82Runtime = struct {
                 .router_tile_f16 = tile_b,
                 .router_tile_f16_bytes = model.qf_tile_bytes,
             }, true);
-            if (self.enable_router_trace and m == 1 and eff_step < self.router_trace_valid.len and eff_step < 64 and top_k <= self.router_trace_top_k and self.router_trace_gpu_off > 0) {
+            if (!self.loop_cd_in_aux_coda and self.enable_router_trace and m == 1 and eff_step < self.router_trace_valid.len and eff_step < 64 and top_k <= self.router_trace_top_k and self.router_trace_gpu_off > 0) {
                 const dst_off = self.router_trace_gpu_off + @as(u64, eff_step) * @as(u64, self.router_trace_top_k) * @sizeOf(u32);
                 try model.moe_pipes.encodeCopyStrided(f, .{
                     .src = .{ .buffer = self.buf, .offset = ws.scratch_topk_experts_off },
@@ -3199,6 +3558,13 @@ pub const M82Runtime = struct {
             if (layer.mlp_sconv_w) |sw| {
                 const sring = &(self.sconv_h_ring.?);
                 const state_b = try sring.layerBinding(step_st.sconv_mlp_slot, self.buf);
+                const state_out_b = if (self.loop_cd_in_aux_coda) blk_sc: {
+                    if (self.loop_cd_shadow_sconv_h) |*sh| {
+                        const sh_slot: u32 = @min(self.loop_cd_aux_coda_local_idx * 2 + 1, sh.spec.num_layers - 1);
+                        break :blk_sc try sh.layerBinding(sh_slot, self.buf);
+                    }
+                    break :blk_sc state_b;
+                } else state_b;
                 if (!commit_state) {
                     try model.moe_pipes.encodeCopyStrided(f, .{
                         .src = model.proj_out_bind,
@@ -3214,13 +3580,13 @@ pub const M82Runtime = struct {
                     .conv_w = sw,
                     .conv_w_f16 = false,
                     .conv_state_in = state_b,
-                    .conv_state_out = state_b,
+                    .conv_state_out = state_out_b,
                     .out = model.proj_out_bind,
                     .ancestor_masks = if (!commit_state) model.ancestor_masks_bind else null,
                     .m = m,
                     .hidden_dim = h,
                     .state_pos = self.sconv_pos,
-                    .write_state = commit_state,
+                    .write_state = commit_state and !self.loop_cd_in_aux_coda,
                     .apply_rms_norm = false,
                     .apply_silu = false,
                     .post_residual_scale = 1.0 / @sqrt(@as(f32, 5.0)),
@@ -3233,6 +3599,204 @@ pub const M82Runtime = struct {
                 .delta = model.proj_out_bind,
                 .count = m * h,
             }, true);
+        }
+    }
+
+    /// Encodes the isolated, read-only auxiliary `Coda -> final_norm -> lm_head + softcap`
+    /// pass on `pass0_hidden` inside the active Metal 4 frame (`0` mid-pass `flushFrame()`).
+    /// Uses `loop_cd_shadow_attn_res`, `loop_cd_shadow_sconv_{h,kv}`, and `commit_state = false`
+    /// so live `HybridKvRing`, `SconvRingArena`, and `AttnResRingArena` remain bit-identical.
+    fn encodeAuxLoopCdCodaPass(
+        self: *M82Runtime,
+        model: *graph.GraphModel,
+        frame_opt: *?metal.Compute.Frame,
+        core_end: u32,
+        coda_step_base: u32,
+        base_pos: u32,
+        positions: []const u32,
+        m: u32,
+        pass0_num_blocks: u32,
+        block_layers: u32,
+        q_dim: u32,
+        kv_dim: u32,
+        attn_res_scale: f32,
+    ) graph.GraphStepError!void {
+        const cfg = &model.config;
+        const m82c = &cfg.m82_cfg;
+        const h: u32 = cfg.hidden_size;
+        const v: u32 = cfg.vocab_size;
+        const eff_vocab: u32 = if (m82c.unpadded_vocab_size > 0 and m82c.unpadded_vocab_size < v) m82c.unpadded_vocab_size else v;
+
+        // 1. Capture post-`Core`-pass-`0` hidden state into `pass0_hidden` (`[m, H]` f16).
+        {
+            const f = try ensureFrame(model, frame_opt);
+            try model.moe_pipes.encodeCopyStrided(f, .{
+                .src = model.x_bind,
+                .dst = self.bindAt(self.loop_cd_pass0_hidden_off),
+                .num_rows = m,
+                .copy_cols = h,
+                .src_stride = h,
+                .dst_stride = h,
+            }, true);
+
+            // 2. Clone live `AttnRes` blocks `[0..pass0_num_blocks)` into shadow `AttnRes` ring.
+            if (self.attn_res_ring) |*live_ring| {
+                if (self.loop_cd_shadow_attn_res) |*shadow_ring| {
+                    const copy_blks: u32 = @min(pass0_num_blocks, @min(live_ring.spec.max_blocks, shadow_ring.spec.max_blocks));
+                    for (0..copy_blks) |bi| {
+                        try model.moe_pipes.encodeCopyStrided(f, .{
+                            .src = attnResBlockBind(live_ring, self.buf, @intCast(bi)),
+                            .dst = attnResBlockBind(shadow_ring, self.buf, @intCast(bi)),
+                            .num_rows = m,
+                            .copy_cols = h,
+                            .src_stride = h,
+                            .dst_stride = h,
+                        }, bi == 0);
+                    }
+                    shadow_ring.count = copy_blks;
+                    shadow_ring.head = 0;
+                }
+            }
+        }
+
+        // Swap live and shadow `AttnRes` rings for the duration of the auxiliary `Coda` pass.
+        const saved_live_ring = self.attn_res_ring;
+        if (self.loop_cd_shadow_attn_res != null) {
+            self.attn_res_ring = self.loop_cd_shadow_attn_res;
+        }
+        self.loop_cd_in_aux_coda = true;
+        defer {
+            self.loop_cd_in_aux_coda = false;
+            self.loop_cd_aux_coda_local_idx = 0;
+            if (self.loop_cd_shadow_attn_res != null) {
+                self.loop_cd_shadow_attn_res = self.attn_res_ring;
+                self.attn_res_ring = saved_live_ring;
+            }
+        }
+
+        // 3. Read-only auxiliary `Coda [core_end .. num_hidden_layers)` pass.
+        var aux_num_blocks: u32 = pass0_num_blocks;
+        for (core_end..cfg.num_hidden_layers) |l| {
+            const local_coda: u32 = @intCast(l - core_end);
+            self.loop_cd_aux_coda_local_idx = local_coda;
+            const coda_step: u32 = coda_step_base + local_coda;
+            try self.execInkling2Step(
+                model,
+                frame_opt,
+                l,
+                coda_step,
+                0,
+                0,
+                base_pos,
+                positions,
+                m,
+                false, // strictly read-only KV & sconv
+                &aux_num_blocks,
+                block_layers,
+                q_dim,
+                kv_dim,
+                0,
+            );
+        }
+
+        // 4. Final shadow AttnRes output query + final RMSNorm + `lm_head` + softcap -> `weak_logits`.
+        if (self.attn_res_ring) |*ring| {
+            if (self.ink_attn_res_out_q) |oq| {
+                const f = try ensureFrame(model, frame_opt);
+                const partial_slot = @min(aux_num_blocks, ring.spec.max_blocks - 1);
+                try model.moe_pipes.encodeCopyStrided(f, .{
+                    .src = model.x_bind,
+                    .dst = attnResBlockBind(ring, self.buf, partial_slot),
+                    .num_rows = m,
+                    .copy_cols = h,
+                    .src_stride = h,
+                    .dst_stride = h,
+                }, true);
+                ring.count = partial_slot + 1;
+                ring.head = 0;
+                try self.pipes.encodeInkling2AttnRes(f, .{
+                    .ring = ring,
+                    .ring_buf = self.buf,
+                    .query = oq,
+                    .out = model.x_bind,
+                    .m = m,
+                    .num_blocks_override = partial_slot + 1,
+                    .apply_rms_norm = true,
+                    .normalize_values = m82c.attn_res_normalize_values,
+                    .rms_eps = cfg.rms_norm_eps,
+                    .scale = attn_res_scale,
+                }, true);
+                self.stats.inkling2_attn_res_dispatches += 1;
+            }
+        }
+        {
+            const f = try ensureFrame(model, frame_opt);
+            try model.attn_pipes.encodeRmsNorm(f, .{
+                .x = model.x_bind,
+                .w = model.final_norm.binding,
+                .y = model.x_norm_bind,
+                .num_rows = m,
+                .hidden_dim = h,
+                .eps = cfg.rms_norm_eps,
+                .w_dtype = model.final_norm.dtype,
+            }, true);
+            const weak_logits_bind = self.bindAt(self.loop_cd_weak_logits_off);
+            try model.encodeLinearBatched(f, model.lm_head, model.x_norm_bind, weak_logits_bind, m, true);
+            try self.pipes.encodeInkling2LogitFinalize(f, .{
+                .logits = weak_logits_bind,
+                .out_tokens = self.bindAt(self.loop_cd_weak_argmax_off),
+                .m = m,
+                .vocab_size = v,
+                .eff_vocab = eff_vocab,
+                .logit_softcap = m82c.final_logit_softcapping,
+            }, true);
+
+            // 5. Restore post-pass-0 `model.x_bind` bit-identically before `Core` pass `1` builds `msg_bank`!
+            try model.moe_pipes.encodeCopyStrided(f, .{
+                .src = self.bindAt(self.loop_cd_pass0_hidden_off),
+                .dst = model.x_bind,
+                .num_rows = m,
+                .copy_cols = h,
+                .src_stride = h,
+                .dst_stride = h,
+            }, true);
+        }
+    }
+
+    /// Combines strong logits (`model.logits_host_mut`) with pass-0 auxiliary weak logits
+    /// (`loop_cd_weak_logits_off`) via `arXiv:2610.02185` `LoopCD` contrast for active rows
+    /// in `row_apply_mask`, refreshing `model.out_token_ids_host` for contrasted rows.
+    /// Structured cleanly as a single hook so Wave 2 can swap in GPU `encodeLoopCdContrastLogits`.
+    pub fn contrastLoopCdLogits(
+        self: *M82Runtime,
+        model: *graph.GraphModel,
+        m: u32,
+        row_apply_mask: u64,
+    ) void {
+        if (row_apply_mask == 0 or m == 0 or self.loop_cd_weak_logits_off == 0) return;
+        const v: usize = model.config.vocab_size;
+        if (v == 0 or self.loop_cd_strong_f32.len < v or self.loop_cd_weak_f32.len < v) return;
+        const strong_all = model.logitsHostMut();
+        if (strong_all.len < @as(usize, m) * v) return;
+        const weak_all = self.sliceF16(self.loop_cd_weak_logits_off, @as(usize, m) * v);
+
+        for (0..m) |row_idx| {
+            if ((row_apply_mask & (@as(u64, 1) << @intCast(row_idx))) == 0) continue;
+            const strong_row = strong_all[row_idx * v ..][0..v];
+            const weak_row = weak_all[row_idx * v ..][0..v];
+            const allowed_mask: ?[]const u32 = if (self.loop_cd_allowed_mask_cb) |cb|
+                cb.getRowMask(@intCast(row_idx))
+            else
+                null;
+            const new_argmax = loop_cd_mod.applyLoopCdContrastRowF16(
+                strong_row,
+                weak_row,
+                self.loop_cd_strong_f32[0..v],
+                self.loop_cd_weak_f32[0..v],
+                self.loop_cd,
+                allowed_mask,
+            );
+            model.out_token_ids_host[row_idx] = new_argmax;
         }
     }
 
@@ -3253,6 +3817,16 @@ pub const M82Runtime = struct {
         const sring = &(self.sconv_kv_ring.?);
         const slot = if (is_k) step_st.sconv_k_slot else step_st.sconv_v_slot;
         const state_b = try sring.layerBinding(slot, self.buf);
+        const state_out_b = if (self.loop_cd_in_aux_coda) blk_sc: {
+            if (self.loop_cd_shadow_sconv_kv) |*skv| {
+                const sh_slot: u32 = @min(
+                    self.loop_cd_aux_coda_local_idx * 2 + @as(u32, if (is_k) 0 else 1),
+                    skv.spec.num_layers - 1,
+                );
+                break :blk_sc try skv.layerBinding(sh_slot, self.buf);
+            }
+            break :blk_sc state_b;
+        } else state_b;
         const dyn_proj = if (is_k) layer.k_sconv_dyn_proj else layer.v_sconv_dyn_proj;
         const static_w = if (is_k) layer.k_sconv_w else layer.v_sconv_w;
 
@@ -3289,13 +3863,13 @@ pub const M82Runtime = struct {
                 .x = if (!commit_state) self.bindAt(tree_in_off) else kv_bind,
                 .dyn_w = self.bindAt(self.dyn_sconv_w_off),
                 .conv_state_in = state_b,
-                .conv_state_out = state_b,
+                .conv_state_out = state_out_b,
                 .out = kv_bind,
                 .ancestor_masks = if (!commit_state) model.ancestor_masks_bind else null,
                 .m = m,
                 .hidden_dim = kv_dim,
                 .state_pos = self.sconv_pos,
-                .write_state = commit_state,
+                .write_state = commit_state and !self.loop_cd_in_aux_coda,
                 .is_dynamic = true,
                 .apply_rms_norm = false,
                 .apply_silu = false,
@@ -3309,13 +3883,13 @@ pub const M82Runtime = struct {
                 .conv_w = sw,
                 .conv_w_f16 = false,
                 .conv_state_in = state_b,
-                .conv_state_out = state_b,
+                .conv_state_out = state_out_b,
                 .out = kv_bind,
                 .ancestor_masks = if (!commit_state) model.ancestor_masks_bind else null,
                 .m = m,
                 .hidden_dim = kv_dim,
                 .state_pos = self.sconv_pos,
-                .write_state = commit_state,
+                .write_state = commit_state and !self.loop_cd_in_aux_coda,
                 .is_dynamic = false,
                 .apply_rms_norm = false,
                 .apply_silu = false,
@@ -4423,11 +4997,20 @@ pub const M82Runtime = struct {
         if (self.family.isInkling2()) {
             const h = cfg.hidden_size;
             const kv_dim = cfg.kvDim();
+            const ls = cfg.axes.loop_schedule;
+            const core_start: u32 = if (ls.isRecurrent()) ls.start_layer else 0;
+            const core_end: u32 = if (ls.isRecurrent()) (if (ls.end_layer > ls.start_layer) ls.end_layer else cfg.num_hidden_layers) else 0;
+            const core_len: u32 = if (ls.isRecurrent()) (core_end - core_start) else 0;
+            const active_core_end_step: u32 = core_start + @min(ls.max_loops, @max(@as(u32, 1), self.last_active_loops)) * core_len;
+            const coda_step_base: u32 = core_start + ls.max_loops * core_len;
+
             var frame = try model.compute.beginFrame(model.timeout_ms);
             errdefer frame.abort();
             var had_dispatch = false;
 
-            for (self.ink_steps) |*st| {
+            for (self.ink_steps, 0..) |*st, step_idx| {
+                const si: u32 = @intCast(step_idx);
+                if (ls.isRecurrent() and si >= active_core_end_step and si < coda_step_base) continue;
                 const slot0 = try st.kv_ring.slotForPos(base_pos);
                 const end_slot = try st.kv_ring.slotForPos(base_pos + k_len - 1);
                 const wraps_tile = (end_slot.tile_idx != slot0.tile_idx);
@@ -4455,7 +5038,9 @@ pub const M82Runtime = struct {
             const raw = self.arena.bytes();
             if (self.sconv_h_ring) |*sring| {
                 for (self.ink_steps, 0..) |*st, step_idx| {
-                    const phys_l = self.physicalLayerForStep(@intCast(step_idx), cfg);
+                    const si: u32 = @intCast(step_idx);
+                    if (ls.isRecurrent() and si >= active_core_end_step and si < coda_step_base) continue;
+                    const phys_l = self.physicalLayerForStep(si, cfg);
                     const lw = &self.ink_layers[phys_l];
                     if (lw.attn_sconv_w != null) {
                         commitSconvRingAccepted(raw, sring, st.sconv_attn_slot, st.tree_attn_sconv_in_off, self.sconv_pos, accepted_nodes, h);
@@ -4467,7 +5052,9 @@ pub const M82Runtime = struct {
             }
             if (self.sconv_kv_ring) |*kvring| {
                 for (self.ink_steps, 0..) |*st, step_idx| {
-                    const phys_l = self.physicalLayerForStep(@intCast(step_idx), cfg);
+                    const si: u32 = @intCast(step_idx);
+                    if (ls.isRecurrent() and si >= active_core_end_step and si < coda_step_base) continue;
+                    const phys_l = self.physicalLayerForStep(si, cfg);
                     const lw = &self.ink_layers[phys_l];
                     if (lw.k_sconv_w != null or lw.k_sconv_dyn_proj != null) {
                         commitSconvRingAccepted(raw, kvring, st.sconv_k_slot, st.tree_k_sconv_in_off, self.sconv_pos, accepted_nodes, kv_dim);
@@ -4805,6 +5392,17 @@ fn inferHy4IndexDims(cfg: *const graph.GraphConfig, source: *const graph.GraphMo
     return .{ .idx_h = idx_h, .idx_d = idx_d };
 }
 
+fn loopCdMaxBatchM(cfg: *const graph.GraphConfig, max_tree_nodes: u32) u32 {
+    if (cfg.m82_family != .inkling2_loop or !cfg.axes.loop_schedule.isRecurrent()) return 0;
+    const v_bytes: usize = @as(usize, cfg.vocab_size) * @sizeOf(f16);
+    if (v_bytes == 0 or max_tree_nodes == 0) return 0;
+    // Cap weak_logits wired scratch to <= 4 MiB while always supporting M = 1 decode
+    // and M = 1..8 DFlare verify (total LoopCD wired overhead stays <= 8 MiB on 24 GB M4).
+    const cap_by_mem: u32 = @intCast(@max(@as(usize, 1), (4 * 1024 * 1024) / v_bytes));
+    const min_dflare: u32 = @min(max_tree_nodes, @as(u32, 8));
+    return @min(max_tree_nodes, @max(min_dflare, cap_by_mem));
+}
+
 fn computeArenaBytes(
     cfg: *const graph.GraphConfig,
     ctx: M82LoadContext,
@@ -4858,6 +5456,28 @@ fn computeArenaBytes(
             bytes += amf.align64(@as(usize, max_blks) * max_m * h * 4);
             bytes += amf.align64(4 * max_m * h * 4);
             bytes += amf.align64(max_m * @max(@as(usize, m82c.loop_gate_rank), 64) * 4);
+            const lcd_m: usize = loopCdMaxBatchM(cfg, ctx.max_tree_nodes);
+            if (lcd_m > 0) {
+                const ls = cfg.axes.loop_schedule;
+                const ce: u32 = if (ls.end_layer > ls.start_layer) ls.end_layer else cfg.num_hidden_layers;
+                const coda_slots: u32 = @max(@as(u32, 1), cfg.num_hidden_layers -| ce) * 2;
+                bytes += amf.align64(lcd_m * h * @sizeOf(f16)); // loop_cd_pass0_hidden
+                bytes += amf.align64(lcd_m * @as(usize, cfg.vocab_size) * @sizeOf(f16)); // loop_cd_weak_logits
+                bytes += amf.align64(lcd_m * @sizeOf(u32)); // loop_cd_weak_argmax
+                bytes += try ink_gpu.AttnResRingArena.requiredBytes(.{
+                    .max_blocks = max_blks,
+                    .max_tokens = @intCast(lcd_m),
+                    .hidden_dim = cfg.hidden_size,
+                });
+                bytes += try ink_gpu.SconvRingArena.requiredBytes(.{
+                    .num_layers = coda_slots,
+                    .hidden_dim = cfg.hidden_size,
+                });
+                bytes += try ink_gpu.SconvRingArena.requiredBytes(.{
+                    .num_layers = coda_slots,
+                    .hidden_dim = @max(cfg.kvDim(), @as(u32, 4)),
+                });
+            }
             if (ctx.source.find("middle_cycle_cross_pass_queries")) |cpq_e| {
                 bytes += amf.align64(@as(usize, entryElemCount(cpq_e)) * 4);
             }
@@ -5022,6 +5642,18 @@ fn loadInkling2(
     @memset(rt.sconv_h_ring.?.bytes(), 0);
     rt.sconv_kv_ring = try ink_gpu.SconvRingArena.init(&rt.arena, .{ .num_layers = eff_steps * 2, .hidden_dim = @max(kv_dim, @as(u32, 4)) });
     @memset(rt.sconv_kv_ring.?.bytes(), 0);
+    rt.sconv_rollback_h_snap = try allocator.alloc(u8, rt.sconv_h_ring.?.bytes().len);
+    errdefer {
+        allocator.free(rt.sconv_rollback_h_snap);
+        rt.sconv_rollback_h_snap = &.{};
+    }
+    @memset(rt.sconv_rollback_h_snap, 0);
+    rt.sconv_rollback_kv_snap = try allocator.alloc(u8, rt.sconv_kv_ring.?.bytes().len);
+    errdefer {
+        allocator.free(rt.sconv_rollback_kv_snap);
+        rt.sconv_rollback_kv_snap = &.{};
+    }
+    @memset(rt.sconv_rollback_kv_snap, 0);
     const max_blks: u32 = @min(@as(u32, ink_gpu.MAX_ATTN_RES_BLOCKS), (eff_steps / @max(@as(u32, 1), m82c.n_layers_per_attn_res_block)) + 3);
     rt.attn_res_ring = try ink_gpu.AttnResRingArena.init(&rt.arena, .{
         .max_blocks = max_blks,
@@ -5056,6 +5688,46 @@ fn loadInkling2(
         rt.ink_msg_bank_gpu_off = try allocArenaOff(&rt.arena, @as(usize, max_blks) * max_m * h * 4);
         rt.ink_msg_buf_gpu_off = try allocArenaOff(&rt.arena, 4 * @as(usize, max_m) * h * 4);
         rt.ink_ctrl_z_gpu_off = try allocArenaOff(&rt.arena, @as(usize, max_m) * @max(@as(usize, m82c.loop_gate_rank), 64) * 4);
+
+        // Preallocate `D17` LoopCD 16 KiB-aligned wired scratch (`0` hot-path allocs, `<= 8 MiB`).
+        const lcd_m = loopCdMaxBatchM(cfg, max_m);
+        if (lcd_m > 0) {
+            const ls = cfg.axes.loop_schedule;
+            const ce: u32 = if (ls.end_layer > ls.start_layer) ls.end_layer else num_layers;
+            const coda_slots: u32 = @max(@as(u32, 1), num_layers -| ce) * 2;
+            rt.loop_cd_max_m = lcd_m;
+            rt.loop_cd_pass0_hidden_off = try allocArenaOff(&rt.arena, @as(usize, lcd_m) * h * @sizeOf(f16));
+            rt.loop_cd_weak_logits_off = try allocArenaOff(&rt.arena, @as(usize, lcd_m) * @as(usize, cfg.vocab_size) * @sizeOf(f16));
+            rt.loop_cd_weak_argmax_off = try allocArenaOff(&rt.arena, @as(usize, lcd_m) * @sizeOf(u32));
+            rt.loop_cd_shadow_attn_res = try ink_gpu.AttnResRingArena.init(&rt.arena, .{
+                .max_blocks = max_blks,
+                .max_tokens = lcd_m,
+                .hidden_dim = h,
+            });
+            @memset(rt.loop_cd_shadow_attn_res.?.bytes(), 0);
+            rt.loop_cd_shadow_sconv_h = try ink_gpu.SconvRingArena.init(&rt.arena, .{
+                .num_layers = coda_slots,
+                .hidden_dim = h,
+            });
+            @memset(rt.loop_cd_shadow_sconv_h.?.bytes(), 0);
+            rt.loop_cd_shadow_sconv_kv = try ink_gpu.SconvRingArena.init(&rt.arena, .{
+                .num_layers = coda_slots,
+                .hidden_dim = @max(kv_dim, @as(u32, 4)),
+            });
+            @memset(rt.loop_cd_shadow_sconv_kv.?.bytes(), 0);
+            rt.loop_cd_strong_f32 = try allocator.alloc(f32, cfg.vocab_size);
+            errdefer {
+                allocator.free(rt.loop_cd_strong_f32);
+                rt.loop_cd_strong_f32 = &.{};
+            }
+            rt.loop_cd_weak_f32 = try allocator.alloc(f32, cfg.vocab_size);
+            errdefer {
+                allocator.free(rt.loop_cd_weak_f32);
+                rt.loop_cd_weak_f32 = &.{};
+            }
+            @memset(rt.loop_cd_strong_f32, 0.0);
+            @memset(rt.loop_cd_weak_f32, 0.0);
+        }
         if (rt.use_sme2_controllers) {
             rt.sme_dispatcher = try sme.SmeDispatcher.init(allocator, .{});
             const max_kv_h = @max(h, kv_dim);
@@ -6857,4 +7529,78 @@ test "F14 hy4LinearAncestorMask handles ni == 63 without u6 shift overflow" {
     try std.testing.expectEqual(@as(u64, 0b11), M82Runtime.hy4LinearAncestorMask(1));
     try std.testing.expectEqual((@as(u64, 1) << 63) - 1, M82Runtime.hy4LinearAncestorMask(62));
     try std.testing.expectEqual(~@as(u64, 0), M82Runtime.hy4LinearAncestorMask(63));
+}
+
+test "C30 M82Runtime.rollbackBatchSlots handles heterogeneous 1..B accepted counts and think tracker rewind" {
+    var rt: M82Runtime = .{
+        .family = .inkling2_loop,
+        .pipes = undefined,
+        .arena = undefined,
+        .buf = undefined,
+        .max_seq_len = 2048,
+        .max_tree_nodes = 16,
+        .effective_steps = 48,
+    };
+    try rt.configureBatchSlot(0, 10, 1024);
+    try rt.configureBatchSlot(1, 25, 1024);
+    try rt.configureBatchSlot(2, 1020, 1024);
+
+    // Seed slot 0 inside `<think>`, slot 1 outside, slot 2 outside.
+    rt.batchSlotStateMut(0).?.think_tracker.seedFromPromptBytes("<think>reasoning");
+    rt.batchSlotStateMut(1).?.think_tracker.seedFromPromptBytes("answer:");
+    rt.batchSlotStateMut(2).?.think_tracker.seedFromPromptBytes("<think>plan</think>ok");
+
+    // Begin speculative batch with width B = 4 on all 3 active slots.
+    const slot_ids = [_]u32{ 0, 1, 2 };
+    const widths = [_]u32{ 4, 4, 4 };
+    try rt.beginSpeculativeBatchSlots(&slot_ids, &widths);
+
+    // Simulate 4 drafted tokens observed per slot (slot 0 closes `</think>` at step 3, rejected!).
+    const s0 = rt.batchSlotStateMut(0).?;
+    s0.think_tracker.observeBytes("a");
+    s0.think_tracker.observeBytes("b");
+    s0.think_tracker.observeBytes("</think>");
+    s0.think_tracker.observeBytes("ans");
+    s0.seq_len += 4;
+    s0.swa_logical_cursor += 4;
+    s0.sconv_pos += 4;
+
+    const s1 = rt.batchSlotStateMut(1).?;
+    s1.think_tracker.observeBytes("1");
+    s1.think_tracker.observeBytes("<think>");
+    s1.think_tracker.observeBytes("2");
+    s1.think_tracker.observeBytes("3");
+    s1.seq_len += 4;
+    s1.swa_logical_cursor += 4;
+    s1.sconv_pos += 4;
+
+    const s2 = rt.batchSlotStateMut(2).?;
+    for (0..4) |_| s2.think_tracker.observeBytes("z");
+    s2.seq_len += 4;
+    s2.swa_logical_cursor += 4;
+    s2.sconv_pos += 4;
+
+    // Heterogeneous accepted counts: slot 0 accepts 1 (rolls back 3 -> back inside `<think>`!),
+    // slot 1 accepts 3 (rolls back 1 -> still inside `<think>` opened at step 2!),
+    // slot 2 accepts 4 (rolls back 0 -> wraps across 1024 SWA boundary to 1024!).
+    const accepted = [_]u32{ 1, 3, 4 };
+    const sum = try rt.rollbackBatchSlots(&accepted);
+    try std.testing.expectEqual(@as(u32, 3), sum.slots_processed);
+    try std.testing.expectEqual(@as(u32, 8), sum.total_accepted);
+    try std.testing.expectEqual(@as(u32, 4), sum.total_rolled_back);
+
+    try std.testing.expectEqual(@as(u32, 11), rt.batchSlotState(0).?.seq_len);
+    try std.testing.expectEqual(@as(u32, 11), rt.batchSlotState(0).?.swa_logical_cursor);
+    try std.testing.expectEqual(@as(u32, 11), rt.batchSlotState(0).?.sconv_pos);
+    try std.testing.expect(rt.batchSlotState(0).?.think_tracker.inThinking());
+
+    try std.testing.expectEqual(@as(u32, 28), rt.batchSlotState(1).?.seq_len);
+    try std.testing.expectEqual(@as(u32, 28), rt.batchSlotState(1).?.swa_logical_cursor);
+    try std.testing.expectEqual(@as(u32, 28), rt.batchSlotState(1).?.sconv_pos);
+    try std.testing.expect(rt.batchSlotState(1).?.think_tracker.inThinking());
+
+    try std.testing.expectEqual(@as(u32, 1024), rt.batchSlotState(2).?.seq_len);
+    try std.testing.expectEqual(@as(u32, 1024), rt.batchSlotState(2).?.swa_logical_cursor);
+    try std.testing.expectEqual(@as(u32, 1024), rt.batchSlotState(2).?.sconv_pos);
+    try std.testing.expect(!rt.batchSlotState(2).?.think_tracker.inThinking());
 }

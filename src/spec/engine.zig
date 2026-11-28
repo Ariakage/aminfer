@@ -31,6 +31,7 @@ const draft_mod = @import("draft.zig");
 const paths = @import("../platform/paths.zig");
 const dspark_mod = @import("dspark.zig");
 const dflare_dfly = @import("dflare_dfly.zig");
+const loop_cd_mod = @import("loop_cd.zig");
 const amf = @import("../format/amf.zig");
 const ngram_nvme = @import("ngram_nvme.zig");
 const rng_mod = @import("../runtime/rng.zig");
@@ -42,6 +43,8 @@ const sampling_mod = @import("sampling.zig");
 const gpu_sampler_mod = @import("../gpu/sampler.zig");
 
 pub const MAX_TREE_NODES: u16 = tree_mod.MAX_SUPPORTED_NODES;
+pub const LoopCdConfig = loop_cd_mod.LoopCdConfig;
+pub const LoopCdThinkTracker = loop_cd_mod.LoopCdThinkTracker;
 const MAX_PRED_LAYERS: usize = qwen3.MAX_EXPERT_PRED_LAYERS;
 /// Maximum speculated `(prefix_len, bonus_token)` root hypotheses pre-drafted
 /// concurrently by D8 PEARL while `target.verifyTree(T_r)` runs on GPU.
@@ -112,6 +115,8 @@ pub const SpecConfig = struct {
     /// Enable G21 GPU-resident constrained/radix sampler up to 248K vocab when
     /// wired headroom allows (strictly bypassed for unconstrained greedy).
     enable_gpu_sampler: bool = true,
+    /// `D17` training-free `LoopCD` contrastive decoding configuration (`ADR-0027`).
+    loop_cd: loop_cd_mod.LoopCdConfig = .{},
 };
 
 pub const SpecConstraints = struct {
@@ -177,6 +182,9 @@ pub const SpecStats = struct {
     dfly2_inserted_nodes: u64 = 0,
     dfly2_early_stops: u64 = 0,
     dfly2_total_drafted_steps: u64 = 0,
+    // D17 LoopCD speculative verification telemetry (`M9.8`)
+    loop_cd_active_rows: u64 = 0,
+    loop_cd_skipped_thinking_rows: u64 = 0,
 
     pub fn meanAcceptanceLength(self: *const SpecStats) f64 {
         if (self.rounds == 0) return 0.0;
@@ -1805,6 +1813,8 @@ pub const SpecEngine = struct {
     sampling_params: sampling_mod.SamplingParams,
     node_grammar_states: [MAX_TREE_NODES]grammar_mod.GrammarState,
     node_grammar_valid: [MAX_TREE_NODES]bool,
+    loop_cd_think: loop_cd_mod.LoopCdThinkTracker = .{},
+    node_think_states: [MAX_TREE_NODES]loop_cd_mod.LoopCdThinkTracker.State = @splat(.{}),
 
     next_pos: u32,
     last_token: u32,
@@ -1911,6 +1921,10 @@ pub const SpecEngine = struct {
         if (config.l1_max_draft >= MAX_TREE_NODES) return error.InvalidConfig;
         if (!std.math.isFinite(config.temperature) or config.temperature < 0.0) return error.InvalidConfig;
         if (!std.math.isFinite(config.pearl_min_target_us) or config.pearl_min_target_us < 0.0) return error.InvalidConfig;
+        config.loop_cd.validate() catch return error.InvalidConfig;
+        if (target == .graph and (config.loop_cd.enabled or config.loop_cd.max_loops_override > 0)) {
+            target.graph.setLoopCdConfig(config.loop_cd) catch return error.InvalidConfig;
+        }
 
         switch (config.mode) {
             .l1_only => {},
@@ -2276,6 +2290,7 @@ pub const SpecEngine = struct {
             self.grammar_state = gp.initialState();
         }
         self.penalty_tracker.reset();
+        self.loop_cd_think.reset();
         @memset(&self.node_grammar_valid, true);
         if (self.gpu_sampler) |*gs| {
             const slots: usize = gs.workspace.spec.max_batch_slots;
@@ -2394,6 +2409,46 @@ pub const SpecEngine = struct {
             mask_out[words - 1] &= (@as(u32, 1) << rem) - 1;
         }
         return mask_out;
+    }
+
+    pub fn setLoopCdConfig(self: *SpecEngine, cfg: loop_cd_mod.LoopCdConfig) InitError!void {
+        cfg.validate() catch return error.InvalidConfig;
+        self.config.loop_cd = cfg;
+        if (self.target == .graph) {
+            self.target.graph.setLoopCdConfig(cfg) catch return error.InvalidConfig;
+        }
+    }
+
+    pub fn seedLoopCdPromptBytes(self: *SpecEngine, prompt: []const u8) void {
+        self.loop_cd_think.seedFromPromptBytes(prompt);
+        self.syncLoopCdThinkToTarget();
+    }
+
+    fn syncLoopCdThinkToTarget(self: *SpecEngine) void {
+        if (self.target == .graph) {
+            self.target.graph.loop_cd_think = self.loop_cd_think;
+            if (self.target.graph.m82) |rt| {
+                rt.loop_cd_think = self.loop_cd_think;
+            }
+        }
+    }
+
+    fn tokenBytesForLoopCd(self: *const SpecEngine, token_id: u32) ?[]const u8 {
+        if (self.token_slices) |slices| {
+            if (token_id < slices.len) return slices[token_id];
+            return null;
+        }
+        if (self.token_bytes_fn) |get_fn| {
+            return get_fn(self.token_bytes_ctx, token_id);
+        }
+        return null;
+    }
+
+    fn loopCdAllowedMaskCb(ctx: *anyopaque, row_idx: u32) ?[]const u32 {
+        const self: *SpecEngine = @ptrCast(@alignCast(ctx));
+        if (self.grammar_program == null) return null;
+        if (row_idx >= MAX_TREE_NODES or !self.node_grammar_valid[row_idx]) return null;
+        return self.fillBitmaskForState(&self.node_grammar_states[row_idx]);
     }
 
     fn advanceGrammarOnState(self: *const SpecEngine, st: *grammar_mod.GrammarState, token_id: u32) bool {
@@ -2684,6 +2739,14 @@ pub const SpecEngine = struct {
         if (self.sampling_params.hasPenalties()) {
             self.penalty_tracker.recordSlice(prompt_tokens);
         }
+        if (self.token_slices != null or self.token_bytes_fn != null) {
+            for (prompt_tokens) |tid| {
+                if (self.tokenBytesForLoopCd(tid)) |tb| {
+                    self.loop_cd_think.state.observeBytes(tb);
+                }
+            }
+            self.syncLoopCdThinkToTarget();
+        }
 
         const need_top_hidden: bool = if (self.draft_head) |dh|
             (dh.config.format != .eagle3)
@@ -2817,6 +2880,8 @@ pub const SpecEngine = struct {
         self.last_token = first_tok;
         self.has_prefilled = true;
         self.stats.prefill_tokens = prompt_tokens.len;
+        self.loop_cd_think.observeTokenBytes(self.tokenBytesForLoopCd(first_tok));
+        self.syncLoopCdThinkToTarget();
         return first_tok;
     }
 
@@ -3453,12 +3518,57 @@ pub const SpecEngine = struct {
             }
         }
 
-        // 4. L3 GPU Tree Verification (`G5`).
+        // 4. L3 GPU Tree Verification (`G5` + `D17` per-node `<think>...</think>` LoopCD mask).
         const t_verify_start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
         const verified_nodes: u16 = self.draft_tree.count;
         self.draft_tree.fillTokenIds(self.verify_tokens[0..verified_nodes]);
         self.draft_tree.fillPositions(base_pos, self.verify_positions[0..verified_nodes]);
         self.draft_tree.fillAncestorMasks(self.verify_masks[0..verified_nodes]);
+
+        var loop_cd_row_mask: u64 = 0;
+        const loop_cd_verify_active = self.config.loop_cd.enabled and self.target == .graph;
+        if (loop_cd_verify_active) {
+            self.node_think_states[0] = self.loop_cd_think.snapshot();
+            if (self.node_think_states[0].shouldApplyLoopCd(self.config.loop_cd)) {
+                loop_cd_row_mask |= @as(u64, 1);
+            }
+            if (grammar_active) {
+                self.node_grammar_states[0] = self.grammar_state.snapshot();
+                self.node_grammar_valid[0] = true;
+            }
+            for (1..verified_nodes) |ni| {
+                const nd = self.draft_tree.nodes[ni];
+                var st = self.node_think_states[nd.parent];
+                if (self.tokenBytesForLoopCd(nd.token_id)) |tb| {
+                    st.observeBytes(tb);
+                }
+                self.node_think_states[ni] = st;
+                if (st.shouldApplyLoopCd(self.config.loop_cd)) {
+                    loop_cd_row_mask |= (@as(u64, 1) << @intCast(ni));
+                }
+                if (grammar_active) {
+                    if (self.node_grammar_valid[nd.parent]) {
+                        var gs = self.node_grammar_states[nd.parent].snapshot();
+                        if (self.advanceGrammarOnState(&gs, nd.token_id)) {
+                            self.node_grammar_states[ni] = gs;
+                            self.node_grammar_valid[ni] = true;
+                        } else {
+                            self.node_grammar_valid[ni] = false;
+                        }
+                    } else {
+                        self.node_grammar_valid[ni] = false;
+                    }
+                }
+            }
+            const mask_cb: ?loop_cd_mod.AllowedMaskCallback = if (grammar_active) .{
+                .ctx = self,
+                .fill_fn = loopCdAllowedMaskCb,
+            } else null;
+            self.target.graph.setLoopCdRowMaskOverride(loop_cd_row_mask, mask_cb);
+        }
+        defer if (loop_cd_verify_active) {
+            self.target.graph.setLoopCdRowMaskOverride(null, null);
+        };
 
         const vr = try self.target.verifyTree(
             self.verify_tokens[0..verified_nodes],
@@ -3466,6 +3576,11 @@ pub const SpecEngine = struct {
             self.verify_masks[0..verified_nodes],
             base_pos,
         );
+        if (loop_cd_verify_active) {
+            const act_cnt: u64 = @popCount(loop_cd_row_mask);
+            self.stats.loop_cd_active_rows += act_cnt;
+            self.stats.loop_cd_skipped_thinking_rows += @as(u64, verified_nodes) - act_cnt;
+        }
         const t_verify_end = std.Io.Timestamp.now(std.Options.debug_io, .awake);
         const verify_ns: u64 = @intCast(@max(@as(i96, 0), t_verify_start.durationTo(t_verify_end).toNanoseconds()));
         if (pearl_launched and self.config.temperature == 0.0) {
@@ -3543,7 +3658,9 @@ pub const SpecEngine = struct {
                     error.CapacityExceeded => unreachable,
                 };
             }
+            self.loop_cd_think.observeTokenBytes(self.tokenBytesForLoopCd(tok));
         }
+        self.syncLoopCdThinkToTarget();
 
         // C6/C14: Prefetch actual committed context tail if it diverged from speculated tail.
         if (self.ngram_registry) |nr| {
@@ -7757,4 +7874,279 @@ test "F12.2 fillBitmaskForState clamps mismatched vocab and F20.1 verifyConstrai
     );
     try std.testing.expectEqual(@as(u32, 7), eng.grammar_state.dropped_stacks);
     try std.testing.expectEqual(@as(u32, 999), out_toks[0]);
+}
+
+test "D17 loop_cd unit test suite" {
+    comptime {
+        _ = @import("loop_cd.zig");
+    }
+}
+
+test "D17 SpecEngine SelfSpecRecurrent + LoopCD is T=0 bit-exact with single-token LoopCD decode across <think> transitions" {
+    const allocator = std.testing.allocator;
+    var bundle = try graph.buildSynthLoopDenseBundle(allocator, .{ .mode = .native_recurrent, .max_loops = 3 });
+    defer bundle.deinit(allocator);
+
+    const v: usize = bundle.cfg.vocab_size;
+    // Map token 1 -> "<think>", token 2 -> "</think>", others -> "a" so `<think>` transitions happen mid-draft!
+    var tok_slices = try allocator.alloc(?[]const u8, v);
+    defer allocator.free(tok_slices);
+    for (0..v) |i| {
+        tok_slices[i] = switch (i) {
+            1 => "<think>",
+            2 => "</think>",
+            else => "a",
+        };
+    }
+
+    const lcd_cfg: LoopCdConfig = .{
+        .enabled = true,
+        .max_alpha = 0.5,
+        .beta = 0.1,
+        .exclude_thinking = true,
+        .max_loops_override = 2,
+        .adaptive_alpha = true,
+    };
+
+    var ref_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+    });
+    defer ref_model.deinit(allocator);
+
+    var spec_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+    });
+    defer spec_model.deinit(allocator);
+
+    var eng = try SpecEngine.initWithGraph(allocator, &spec_model, null, .{
+        .mode = .self_recurrent,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 3,
+        .branch_width = 2,
+        .top_k_per_node = 2,
+        .temperature = 0.0,
+        .enable_pruning = false,
+        .loop_cd = lcd_cfg,
+    });
+    defer eng.deinit(allocator);
+    eng.setConstraints(.{ .token_slices = tok_slices });
+
+    // Prompt starts inside `<think>` (token 1) then closes `</think>` (token 2) on one test,
+    // and stays inside `<think>` on another.
+    const prompt = [_]u32{ 1, 3, 2, 4 };
+    try ref_model.setLoopCdConfig(lcd_cfg);
+    for (prompt) |tid| {
+        if (tok_slices[tid]) |tb| ref_model.loop_cd_think.state.observeBytes(tb);
+    }
+
+    const ref_first = try ref_model.prefillChunk(&prompt, 0, true);
+    if (tok_slices[ref_first]) |tb| ref_model.observeLoopCdBytes(tb);
+
+    const spec_first = try eng.prefill(&prompt, null);
+    try std.testing.expectEqual(ref_first, spec_first);
+
+    // Run 6 greedy tokens on both reference single-token decode and `SelfSpecRecurrent` SpecEngine.
+    var ref_out: [6]u32 = undefined;
+    var cur_tok = ref_first;
+    var pos: u32 = @intCast(prompt.len);
+    for (0..6) |step| {
+        cur_tok = try ref_model.stepDecode(cur_tok, pos);
+        ref_out[step] = cur_tok;
+        if (tok_slices[cur_tok]) |tb| ref_model.observeLoopCdBytes(tb);
+        pos += 1;
+    }
+
+    var spec_out: [16]u32 = undefined;
+    var got_spec: usize = 0;
+    while (got_spec < 6) {
+        var round_buf: [MAX_TREE_NODES]u32 = undefined;
+        const rs = try eng.stepRound(null, &round_buf);
+        const take = @min(rs.emitted_count, 6 - got_spec);
+        @memcpy(spec_out[got_spec .. got_spec + take], round_buf[0..take]);
+        got_spec += take;
+    }
+    try std.testing.expectEqualSlices(u32, &ref_out, spec_out[0..6]);
+    try std.testing.expect(eng.stats.loop_cd_active_rows > 0);
+}
+
+test "D17 SpecEngine DFlare + LoopCD matches single-token Inkling2 LoopCD decode (T=0 greedy & T>0 stochastic)" {
+    const allocator = std.testing.allocator;
+    var bundle = try graph.buildSynthInkling2LoopBundle(allocator);
+    defer bundle.cfg.deinit(allocator);
+    defer allocator.free(bundle.amf_bytes);
+
+    const h: u32 = bundle.cfg.hidden_size;
+    const v: u32 = bundle.cfg.vocab_size;
+    var tok_slices = try allocator.alloc(?[]const u8, v);
+    defer allocator.free(tok_slices);
+    for (0..v) |i| {
+        tok_slices[i] = switch (i) {
+            1 => "<think>",
+            2 => "</think>",
+            else => "w",
+        };
+    }
+
+    const lcd_cfg: LoopCdConfig = .{
+        .enabled = true,
+        .max_alpha = 0.5,
+        .beta = 0.1,
+        .exclude_thinking = true,
+        .max_loops_override = 2,
+        .adaptive_alpha = true,
+    };
+
+    var ref_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer ref_model.deinit(allocator);
+
+    var spec_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer spec_model.deinit(allocator);
+
+    // Build minimal synthetic 1L DFlare proposer (M = 4..8 batch verify).
+    const df_taps: u8 = @max(@as(u8, 1), bundle.cfg.m82_cfg.dflare_target_layer_count);
+    const df_cfg: dflare_dfly.DFlareConfig = .{
+        .variant = .inkling2_mini_3l,
+        .num_layers = 1,
+        .block_size = 4,
+        .top_k_per_pos = 1,
+        .max_tree_nodes = 8,
+        .hidden_size = h,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 2,
+        .head_dim = h / 2,
+        .intermediate_size = h,
+        .vocab_size = v,
+        .markov_rank = 8,
+        .num_target_taps = df_taps,
+    };
+    var df_ws = try dflare_dfly.DFlareWorkspace.init(df_cfg, null);
+    defer df_ws.deinit();
+
+    const ones_h = try allocator.alloc(f32, h);
+    defer allocator.free(ones_h);
+    @memset(ones_h, 1.0);
+    const zeros_hh = try allocator.alloc(f32, @as(usize, h) * h);
+    defer allocator.free(zeros_hh);
+    @memset(zeros_hh, 0.0);
+    for (0..h) |d| zeros_hh[d * h + d] = 0.1;
+
+    var layer_arr = [_]dflare_dfly.TransformerBlockWeights{.{
+        .in_norm_weight = ones_h,
+        .post_norm_weight = ones_h,
+        .q_proj = zeros_hh,
+        .k_proj = zeros_hh,
+        .v_proj = zeros_hh,
+        .o_proj = zeros_hh,
+        .mlp_gate_proj = zeros_hh,
+        .mlp_up_proj = zeros_hh,
+        .mlp_down_proj = zeros_hh,
+    }};
+    const fc = try allocator.alloc(f32, @as(usize, h) * (@as(usize, df_taps) * h));
+    defer allocator.free(fc);
+    @memset(fc, 0.0);
+    for (0..h) |d| fc[d * (@as(usize, df_taps) * h) + d] = 0.2;
+    const mask_e = try allocator.alloc(f32, h);
+    defer allocator.free(mask_e);
+    @memset(mask_e, 0.05);
+    const tok_e = try allocator.alloc(f32, @as(usize, v) * h);
+    defer allocator.free(tok_e);
+    @memset(tok_e, 0.0);
+    for (0..v) |t| tok_e[t * h + (t % h)] = 0.5;
+    const mw1 = try allocator.alloc(f32, 8 * (2 * @as(usize, h)));
+    defer allocator.free(mw1);
+    @memset(mw1, 0.02);
+    const mrnn = try allocator.alloc(f32, 64);
+    defer allocator.free(mrnn);
+    @memset(mrnn, 0.01);
+    const mw2 = try allocator.alloc(f32, @as(usize, h) * 8);
+    defer allocator.free(mw2);
+    @memset(mw2, 0.02);
+    const lm_h = try allocator.alloc(f32, @as(usize, v) * h);
+    defer allocator.free(lm_h);
+    @memset(lm_h, 0.0);
+    for (0..v) |t| lm_h[t * h + (t % h)] = 1.0;
+
+    var df_proposer = try dflare_dfly.DFlareProposer.init(df_cfg, .{
+        .target_fusion_proj = fc,
+        .mask_embed = mask_e,
+        .tok_embed = tok_e,
+        .layers = &layer_arr,
+        .markov_w1 = mw1,
+        .markov_rnn_proj = mrnn,
+        .markov_w2 = mw2,
+        .lm_head = .{ .dense_f32 = lm_h },
+    }, &df_ws);
+
+    // 1. Greedy (`T = 0`) lossless parity vs sequential single-token `stepDecode` under `LoopCD`!
+    var eng = try SpecEngine.initWithDFlare(allocator, &spec_model, &df_proposer, .{
+        .mode = .dflare,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 4,
+        .temperature = 0.0,
+        .enable_pruning = false,
+        .loop_cd = lcd_cfg,
+    });
+    defer eng.deinit(allocator);
+    eng.setConstraints(.{ .token_slices = tok_slices });
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    try ref_model.setLoopCdConfig(lcd_cfg);
+    for (prompt) |tid| {
+        if (tok_slices[tid]) |tb| ref_model.loop_cd_think.state.observeBytes(tb);
+    }
+    const ref_first = try ref_model.prefillChunk(&prompt, 0, true);
+    if (tok_slices[ref_first]) |tb| ref_model.observeLoopCdBytes(tb);
+    const spec_first = try eng.prefill(&prompt, null);
+    try std.testing.expectEqual(ref_first, spec_first);
+
+    var ref_out: [5]u32 = undefined;
+    var cur = ref_first;
+    var pos: u32 = @intCast(prompt.len);
+    for (0..5) |step| {
+        cur = try ref_model.stepDecode(cur, pos);
+        ref_out[step] = cur;
+        if (tok_slices[cur]) |tb| ref_model.observeLoopCdBytes(tb);
+        pos += 1;
+    }
+
+    var spec_out: [16]u32 = undefined;
+    var got: usize = 0;
+    while (got < 5) {
+        var round_buf: [MAX_TREE_NODES]u32 = undefined;
+        const rs = try eng.stepRound(null, &round_buf);
+        const take = @min(rs.emitted_count, 5 - got);
+        @memcpy(spec_out[got .. got + take], round_buf[0..take]);
+        got += take;
+    }
+    try std.testing.expectEqualSlices(u32, &ref_out, spec_out[0..5]);
+    try std.testing.expect(eng.stats.dflare_rounds >= 1);
+    try std.testing.expect(eng.stats.loop_cd_active_rows > 0);
+
+    // 2. Stochastic (`T = 0.8`) lossless verification under `LoopCD` completes cleanly!
+    var eng_stoch = try SpecEngine.initWithDFlare(allocator, &spec_model, &df_proposer, .{
+        .mode = .dflare,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 4,
+        .temperature = 0.8,
+        .enable_pruning = false,
+        .loop_cd = lcd_cfg,
+    });
+    defer eng_stoch.deinit(allocator);
+    eng_stoch.setConstraints(.{ .token_slices = tok_slices });
+    var prng = std.Random.Xoshiro256.init(0xD17_570C);
+    _ = try eng_stoch.prefill(&prompt, prng.random());
+    var stoch_buf: [MAX_TREE_NODES]u32 = undefined;
+    const srs = try eng_stoch.stepRound(prng.random(), &stoch_buf);
+    try std.testing.expect(srs.emitted_count >= 1);
+    for (stoch_buf[0..srs.emitted_count]) |tid| {
+        try std.testing.expect(tid < v);
+    }
 }

@@ -53,6 +53,7 @@ const expert_parallel = @import("../cluster/expert_parallel.zig");
 const ink_gpu = @import("../gpu/inkling2_hy4.zig");
 const ink_ctrl = @import("../cpu/inkling2_ctrl.zig");
 const dflare_dfly = @import("../spec/dflare_dfly.zig");
+const loop_cd_mod = @import("../spec/loop_cd.zig");
 const m82_rt = @import("m82_runtime.zig");
 
 /// Maximum wired bytes per GPU weight shard (matches `qwen3.zig` to stay below
@@ -2822,6 +2823,7 @@ const LoopAdapterRuntime = struct {
 
 pub const GraphModel = struct {
     config: GraphConfig,
+    configured_max_loops: u32,
     effective_max_loops: u32,
     enable_loop_early_exit: bool,
     early_exit_threshold: f32,
@@ -2877,6 +2879,7 @@ pub const GraphModel = struct {
     ancestor_masks_host: []u64,
     out_token_ids_host: []u32,
     logits_host: []const f16,
+    logits_host_mut: []f16 = &.{},
     topk_host: []moe.TopKCandidate,
     ple_row_indices_host: []u64,
     ple_f16_host: []f16,
@@ -3055,6 +3058,20 @@ pub const GraphModel = struct {
 
     // M8.2 (`Inkling 2` & `Hy4`) unified runtime (`G25`, `C26`, `D14`)
     m82: ?*m82_rt.M82Runtime = null,
+
+    // M9.8 (`D17`) LoopCD runtime config, zero-alloc think tracker & pure-GraphModel scratch
+    loop_cd: loop_cd_mod.LoopCdConfig = .{},
+    loop_cd_think: loop_cd_mod.LoopCdThinkTracker = .{},
+    loop_cd_row_mask_override: ?u64 = null,
+    loop_cd_allowed_mask_cb: ?loop_cd_mod.AllowedMaskCallback = null,
+    loop_cd_active_steps: u64 = 0,
+    loop_cd_skipped_thinking_steps: u64 = 0,
+    loop_cd_max_m: u32 = 0,
+    loop_cd_pass0_x_bind: metal.BufferBinding = undefined,
+    loop_cd_weak_logits_bind: metal.BufferBinding = undefined,
+    loop_cd_weak_logits_host: []f16 = &.{},
+    loop_cd_strong_f32: []f32 = &.{},
+    loop_cd_weak_f32: []f32 = &.{},
 
     // M9.5 (`W30`) Zero-Flush GPU LoRA + DoRA Runtime
     lora_registry: ?*lora.LoraRegistry = null,
@@ -3758,6 +3775,8 @@ pub const GraphModel = struct {
         if (self.last_four_stream_hidden_host.len > 0) allocator.free(self.last_four_stream_hidden_host);
         if (self.qwen4_ple_row_ids_host.len > 0) allocator.free(self.qwen4_ple_row_ids_host);
         if (self.dflare_tap_storage.len > 0) allocator.free(self.dflare_tap_storage);
+        if (self.loop_cd_strong_f32.len > 0) allocator.free(self.loop_cd_strong_f32);
+        if (self.loop_cd_weak_f32.len > 0) allocator.free(self.loop_cd_weak_f32);
         if (self.cluster_assignments.len > 0) allocator.free(self.cluster_assignments);
         if (self.cluster_accum_f32.len > 0) allocator.free(self.cluster_accum_f32);
         if (self.ced_encoder_sum_host.len > 0) allocator.free(self.ced_encoder_sum_host);
@@ -3806,8 +3825,91 @@ pub const GraphModel = struct {
         self.device.close();
     }
 
+    pub fn logitsHostMut(self: *GraphModel) []f16 {
+        return self.logits_host_mut;
+    }
+
+    pub fn setLoopCdConfig(self: *GraphModel, cfg: loop_cd_mod.LoopCdConfig) loop_cd_mod.LoopCdConfig.ValidationError!void {
+        try cfg.validate();
+        self.loop_cd = cfg;
+        self.effective_max_loops = cfg.effectiveMaxLoops(self.configured_max_loops);
+        if (self.m82) |rt| {
+            try rt.setLoopCdConfig(cfg);
+        }
+    }
+
+    pub fn getLoopCdConfig(self: *const GraphModel) loop_cd_mod.LoopCdConfig {
+        return self.loop_cd;
+    }
+
+    pub fn seedLoopCdPromptBytes(self: *GraphModel, prompt: []const u8) void {
+        self.loop_cd_think.seedFromPromptBytes(prompt);
+        if (self.m82) |rt| rt.seedLoopCdPromptBytes(prompt);
+    }
+
+    pub fn observeLoopCdBytes(self: *GraphModel, bytes: []const u8) void {
+        self.loop_cd_think.observeBytes(bytes);
+        if (self.m82) |rt| rt.observeLoopCdBytes(bytes);
+    }
+
+    pub fn setLoopCdRowMaskOverride(
+        self: *GraphModel,
+        row_mask: ?u64,
+        allowed_mask_cb: ?loop_cd_mod.AllowedMaskCallback,
+    ) void {
+        self.loop_cd_row_mask_override = row_mask;
+        self.loop_cd_allowed_mask_cb = allowed_mask_cb;
+        if (self.m82) |rt| rt.setLoopCdRowMaskOverride(row_mask, allowed_mask_cb);
+    }
+
+    pub fn loopCdActiveSteps(self: *const GraphModel) u64 {
+        if (self.m82) |rt| return rt.stats.loop_cd_active_steps;
+        return self.loop_cd_active_steps;
+    }
+
+    pub fn loopCdSkippedThinkingSteps(self: *const GraphModel) u64 {
+        if (self.m82) |rt| return rt.stats.loop_cd_skipped_thinking_steps;
+        return self.loop_cd_skipped_thinking_steps;
+    }
+
+    /// Combines strong logits (`self.logits_host_mut`) with pass-0 auxiliary weak logits
+    /// (`self.loop_cd_weak_logits_host`) on pure `GraphModel` (`LoopSchedule` `R >= 2`)
+    /// active rows, updating `self.out_token_ids_host`.
+    pub fn contrastLoopCdLogits(
+        self: *GraphModel,
+        m: u32,
+        row_apply_mask: u64,
+    ) void {
+        if (row_apply_mask == 0 or m == 0) return;
+        const v: usize = self.config.vocab_size;
+        if (v == 0 or self.loop_cd_strong_f32.len < v or self.loop_cd_weak_f32.len < v) return;
+        if (self.logits_host_mut.len < @as(usize, m) * v or self.loop_cd_weak_logits_host.len < @as(usize, m) * v) return;
+
+        for (0..m) |row_idx| {
+            if ((row_apply_mask & (@as(u64, 1) << @intCast(row_idx))) == 0) continue;
+            const strong_row = self.logits_host_mut[row_idx * v ..][0..v];
+            const weak_row = self.loop_cd_weak_logits_host[row_idx * v ..][0..v];
+            const allowed_mask: ?[]const u32 = if (self.loop_cd_allowed_mask_cb) |cb|
+                cb.getRowMask(@intCast(row_idx))
+            else
+                null;
+            const new_argmax = loop_cd_mod.applyLoopCdContrastRowF16(
+                strong_row,
+                weak_row,
+                self.loop_cd_strong_f32[0..v],
+                self.loop_cd_weak_f32[0..v],
+                self.loop_cd,
+                allowed_mask,
+            );
+            self.out_token_ids_host[row_idx] = new_argmax;
+        }
+    }
+
     pub fn resetKvCache(self: *GraphModel) void {
         if (self.m82) |rt| rt.resetKvCache();
+        self.loop_cd_think.reset();
+        self.loop_cd_row_mask_override = null;
+        self.loop_cd_allowed_mask_cb = null;
         self.seq_len = 0;
         self.ced_encoder_prefix_len = 0;
         self.mrope_next_pos = 0;
@@ -8836,7 +8938,27 @@ pub const GraphModel = struct {
         const m: u32 = @intCast(token_ids.len);
         const h: u32 = self.config.hidden_size;
         const ls = self.config.axes.loop_schedule;
-        const R: u32 = @max(@as(u32, 1), num_loops);
+        const R: u32 = if (ls.isRecurrent())
+            @min(self.configured_max_loops, self.loop_cd.effectiveMaxLoops(num_loops))
+        else
+            @max(@as(u32, 1), num_loops);
+        const can_loop_cd = ls.isRecurrent() and R >= 2 and compute_logits and
+            self.loop_cd.enabled and self.loop_cd_max_m > 0 and m <= self.loop_cd_max_m and
+            self.loop_cd_weak_logits_host.len >= @as(usize, m) * self.config.vocab_size;
+        var loop_cd_row_mask: u64 = 0;
+        if (can_loop_cd) {
+            const mask_m = loop_cd_mod.lowBitsMask(m);
+            loop_cd_row_mask = if (self.loop_cd_row_mask_override) |ov|
+                (ov & mask_m)
+            else if (self.loop_cd_think.shouldApplyLoopCd(self.loop_cd))
+                mask_m
+            else
+                0;
+            const active_rows: u32 = @popCount(loop_cd_row_mask);
+            self.loop_cd_active_steps += active_rows;
+            self.loop_cd_skipped_thinking_steps += m - active_rows;
+        }
+        const run_loop_cd = (loop_cd_row_mask != 0);
         const is_ced = self.config.isCausalEncDec();
         const phase_start: u32 = if (!is_ced)
             0
@@ -8968,6 +9090,7 @@ pub const GraphModel = struct {
 
         // 3. Core recurrent block `[core_start .. core_end) x R`.
         //    Enforces all 4 ADR-0019 loop isolations on `r < R - 1` and skips `lm_head` on `r < R - 1`.
+        var did_early_exit = false;
         var r: u32 = 0;
         while (r < R) : (r += 1) {
             self.loop_stats.total_loop_steps += 1;
@@ -9046,7 +9169,91 @@ pub const GraphModel = struct {
                     if (commit_state_on_final) {
                         try self.commitCoreLayersAfterEarlyExit(&frame_opt, core_start, core_end, base_pos, m);
                     }
+                    did_early_exit = true;
                     break;
+                }
+            }
+
+            // `D17` LoopCD on pure `GraphModel` (`LoopSchedule` `R >= 2`):
+            // capture pass-0 hidden state and run an isolated, read-only auxiliary
+            // `Coda -> final_norm -> lm_head` into `loop_cd_weak_logits_bind` using
+            // `S_tmp` / uncommitted KV views (`is_final_pass = false, commit_state = false`)
+            // inside the SAME Metal 4 frame (`0` mid-pass flushes).
+            if (r == 0 and run_loop_cd and !did_early_exit) {
+                {
+                    const f = try self.ensureFrame(&frame_opt);
+                    if (self.gr_arena) |*gr| {
+                        try self.hybrid_pipes.encodeGrCollapse(f, .{
+                            .stream = gr.binding(self.scratch_buf),
+                            .out = self.loop_cd_pass0_x_bind,
+                            .mode = .mean,
+                            .m = m,
+                            .hidden_dim = h,
+                            .branch_token_stride = self.max_tree_nodes,
+                        }, true);
+                    } else if (self.mhc_arena) |*mhc| {
+                        try self.encodeMhcCollapseAny(f, mhc.binding(self.scratch_buf), self.loop_cd_pass0_x_bind, false, m, true);
+                    } else {
+                        try self.moe_pipes.encodeCopyStrided(f, .{
+                            .src = self.x_bind,
+                            .dst = self.loop_cd_pass0_x_bind,
+                            .num_rows = m,
+                            .copy_cols = h,
+                            .src_stride = h,
+                            .dst_stride = h,
+                        }, true);
+                    }
+                }
+                if (core_end < phase_end and self.gr_arena == null and self.mhc_arena == null and !self.has_qwen4_hc) {
+                    for (core_end..phase_end) |l| {
+                        try self.execLayerEx(
+                            &frame_opt,
+                            l,
+                            token_ids,
+                            ancestor_masks,
+                            base_pos,
+                            m,
+                            0,
+                            false,
+                            false, // strictly read-only `S_tmp` / tree KV
+                            phase,
+                            kv_len_override,
+                        );
+                    }
+                }
+                {
+                    const f = try self.ensureFrame(&frame_opt);
+                    const weak_src: metal.BufferBinding = if (core_end < phase_end and self.gr_arena == null and self.mhc_arena == null and !self.has_qwen4_hc)
+                        self.x_bind
+                    else
+                        self.loop_cd_pass0_x_bind;
+                    const weak_head_in: metal.BufferBinding = if (self.qwen4_hc_mixer != null)
+                        weak_src
+                    else blk_wfn: {
+                        try self.attn_pipes.encodeRmsNorm(f, .{
+                            .x = weak_src,
+                            .w = self.final_norm.binding,
+                            .y = self.x_norm_bind,
+                            .num_rows = m,
+                            .hidden_dim = h,
+                            .eps = self.config.rms_norm_eps,
+                            .w_dtype = self.final_norm.dtype,
+                            .unit_offset = self.config.rmsnorm_unit_offset,
+                        }, true);
+                        break :blk_wfn self.x_norm_bind;
+                    };
+                    try self.encodeLinearBatched(f, self.lm_head, weak_head_in, self.loop_cd_weak_logits_bind, m, true);
+                    // Restore pass-0 `self.x_bind` before `r = 1` begins!
+                    if (core_end < phase_end and self.gr_arena == null and self.mhc_arena == null and !self.has_qwen4_hc) {
+                        try self.moe_pipes.encodeCopyStrided(f, .{
+                            .src = self.loop_cd_pass0_x_bind,
+                            .dst = self.x_bind,
+                            .num_rows = m,
+                            .copy_cols = h,
+                            .src_stride = h,
+                            .dst_stride = h,
+                        }, true);
+                    }
                 }
             }
         }
@@ -9172,6 +9379,9 @@ pub const GraphModel = struct {
         }
 
         try self.flushFrame(&frame_opt);
+        if (compute_logits and run_loop_cd and !did_early_exit) {
+            self.contrastLoopCdLogits(m, loop_cd_row_mask);
+        }
         if (self.has_qwen4_hc and self.last_four_stream_hidden_host.len == 4 * @as(usize, h)) {
             const st_last = self.qwen4_hc_scratch.stream_host[@as(usize, m - 1) * 4 * h ..][0 .. 4 * h];
             for (0..4 * @as(usize, h)) |d| self.last_four_stream_hidden_host[d] = @floatCast(st_last[d]);
@@ -15579,6 +15789,17 @@ pub const GraphModel = struct {
         addAligned(&tree_scratch_bytes, if (is_m82) 64 else @as(usize, config.num_hidden_layers) * max_m * h * 2); // ple_f16
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * h * 2); // x
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * h * 2); // x_init
+        const graph_loop_cd_max_m: u32 = if (config.axes.loop_schedule.isRecurrent() and !is_m82) blk_lcd: {
+            const v_bytes: usize = @as(usize, config.vocab_size) * @sizeOf(f16);
+            if (v_bytes == 0 or max_m == 0) break :blk_lcd 0;
+            const cap_by_mem: u32 = @intCast(@max(@as(usize, 1), (4 * 1024 * 1024) / v_bytes));
+            const min_dflare: u32 = @min(max_m, @as(u32, 8));
+            break :blk_lcd @min(max_m, @max(min_dflare, cap_by_mem));
+        } else 0;
+        if (graph_loop_cd_max_m > 0) {
+            addAligned(&tree_scratch_bytes, @as(usize, graph_loop_cd_max_m) * h * 2); // loop_cd_pass0_x
+            addAligned(&tree_scratch_bytes, @as(usize, graph_loop_cd_max_m) * @as(usize, config.vocab_size) * 2); // loop_cd_weak_logits
+        }
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * h * 2); // x_norm
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * max_q_dim * 2); // q
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * max_kv_dim * 2); // k
@@ -16728,6 +16949,26 @@ pub const GraphModel = struct {
         @memset(ple_f16_raw, 0);
         const x_raw = try tr_arena.allocAligned(@as(usize, max_m) * h * 2, 64);
         const x_init_raw = try tr_arena.allocAligned(@as(usize, max_m) * h * 2, 64);
+        var loop_cd_pass0_x_bind: metal.BufferBinding = .{ .buffer = scratch_buf, .offset = 0 };
+        var loop_cd_weak_logits_bind: metal.BufferBinding = .{ .buffer = scratch_buf, .offset = 0 };
+        var loop_cd_weak_logits_host: []f16 = &.{};
+        var loop_cd_strong_f32: []f32 = &.{};
+        var loop_cd_weak_f32: []f32 = &.{};
+        errdefer {
+            if (loop_cd_strong_f32.len > 0) allocator.free(loop_cd_strong_f32);
+            if (loop_cd_weak_f32.len > 0) allocator.free(loop_cd_weak_f32);
+        }
+        if (graph_loop_cd_max_m > 0) {
+            const lcd_x_raw = try tr_arena.allocAligned(@as(usize, graph_loop_cd_max_m) * h * 2, 64);
+            const lcd_wl_raw = try tr_arena.allocAligned(@as(usize, graph_loop_cd_max_m) * @as(usize, config.vocab_size) * 2, 64);
+            loop_cd_pass0_x_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(lcd_x_raw.ptr) };
+            loop_cd_weak_logits_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(lcd_wl_raw.ptr) };
+            loop_cd_weak_logits_host = @alignCast(std.mem.bytesAsSlice(f16, lcd_wl_raw[0 .. @as(usize, graph_loop_cd_max_m) * config.vocab_size * 2]));
+            loop_cd_strong_f32 = try allocator.alloc(f32, config.vocab_size);
+            loop_cd_weak_f32 = try allocator.alloc(f32, config.vocab_size);
+            @memset(loop_cd_strong_f32, 0.0);
+            @memset(loop_cd_weak_f32, 0.0);
+        }
         const x_norm_raw = try tr_arena.allocAligned(@as(usize, max_m) * h * 2, 64);
         const q_raw = try tr_arena.allocAligned(@as(usize, max_m) * max_q_dim * 2, 64);
         const k_raw = try tr_arena.allocAligned(@as(usize, max_m) * max_kv_dim * 2, 64);
@@ -19189,6 +19430,7 @@ pub const GraphModel = struct {
 
         out.* = .{
             .config = config,
+            .configured_max_loops = effective_max_loops,
             .effective_max_loops = effective_max_loops,
             .enable_loop_early_exit = options.enable_loop_early_exit,
             .early_exit_threshold = options.early_exit_threshold orelse config.axes.loop_schedule.early_exit_threshold,
@@ -19232,6 +19474,7 @@ pub const GraphModel = struct {
             .ancestor_masks_host = @alignCast(std.mem.bytesAsSlice(u64, msk_raw[0 .. @as(usize, max_m) * 8])),
             .out_token_ids_host = @alignCast(std.mem.bytesAsSlice(u32, out_tok_raw[0 .. logits_cap * 4])),
             .logits_host = @alignCast(std.mem.bytesAsSlice(f16, logits_raw[0 .. logits_cap * config.vocab_size * 2])),
+            .logits_host_mut = @alignCast(std.mem.bytesAsSlice(f16, logits_raw[0 .. logits_cap * config.vocab_size * 2])),
             .topk_host = @alignCast(std.mem.bytesAsSlice(moe.TopKCandidate, topk_raw[0 .. @as(usize, max_m) * moe.MAX_TOP_K * @sizeOf(moe.TopKCandidate)])),
             .ple_row_indices_host = ple_row_indices_host,
             .ple_f16_host = if (is_m82) &.{} else @alignCast(std.mem.bytesAsSlice(f16, ple_f16_raw[0 .. @as(usize, config.num_hidden_layers) * max_m * h * 2])),
@@ -19397,6 +19640,12 @@ pub const GraphModel = struct {
             .enable_g18_fusion = options.enable_g18_fusion,
             .g18_qkv_gemm_min_m = options.g18_qkv_gemm_min_m,
             .g18_swiglu_gemm_min_m = options.g18_swiglu_gemm_min_m,
+            .loop_cd_max_m = graph_loop_cd_max_m,
+            .loop_cd_pass0_x_bind = loop_cd_pass0_x_bind,
+            .loop_cd_weak_logits_bind = loop_cd_weak_logits_bind,
+            .loop_cd_weak_logits_host = loop_cd_weak_logits_host,
+            .loop_cd_strong_f32 = loop_cd_strong_f32,
+            .loop_cd_weak_f32 = loop_cd_weak_f32,
             .vision_state = vision_state,
             .qf_pipes = qf_pipes,
             .act_quant_policy = options.act_quant_policy,
@@ -19715,6 +19964,10 @@ const GRAPH_NONE_GROUP: u32 = std.math.maxInt(u32);
 const GraphBatchSlotState = struct {
     in_use: bool = false,
     seq_len: u32 = 0,
+    swa_logical_cursor: u32 = 0,
+    sconv_pos: u32 = 0,
+    spec_base_pos: u32 = 0,
+    spec_draft_width: u32 = 0,
     ced_encoder_prefix_len: u32 = 0,
     matched_prefix_tokens: u32 = 0,
     prefix_cached_full_chunks: u32 = 0,
@@ -19727,12 +19980,34 @@ const GraphBatchSlotState = struct {
     lora_slot: u32 = lora.NO_ADAPTER,
     lora_generation: u64 = 0,
     lora_pinned: bool = false,
+    loop_cd_think: loop_cd_mod.LoopCdThinkTracker = .{},
+    loop_cd_think_snap: loop_cd_mod.LoopCdThinkTracker.State = .{},
 };
 
 /// Preallocated zero-allocation continuous-batching (`C14`) & shared `PrefixCache` +
 /// `GdnSnapshotPool` (`R8`) runtime attached to a loaded hybrid `GraphModel`
 /// (`GDN + QSA/GQA + MoE/Dense + 4-branch GR`).
 pub const GraphBatchRuntime = struct {
+    pub const BatchRollbackError = error{
+        InvalidBatchSize,
+        InvalidSlot,
+        AcceptedExceedsDraft,
+        RollbackUnderflow,
+    };
+
+    pub const BatchRollbackSummary = struct {
+        slots_rolled_back: u32 = 0,
+        total_accepted: u32 = 0,
+        total_rejected: u32 = 0,
+        chunks_released: u32 = 0,
+    };
+
+    pub const SlotRollbackInfo = struct {
+        seq_len: u32,
+        swa_logical_cursor: u32,
+        sconv_pos: u32,
+        in_thinking: bool,
+    };
     model: *GraphModel,
     max_slots: u32,
     max_chunks: u32,
@@ -19810,6 +20085,11 @@ pub const GraphBatchRuntime = struct {
     decode_batch_tokens: u64 = 0,
     teardown_recovery_errors: u64 = 0,
     last_teardown_error: ?anyerror = null,
+    // `C30` per-row batch speculative rollback tracking (zero hot-path alloc)
+    active_spec_slot_ids: [batch_sched.MAX_BATCH_SLOTS]u32 = @splat(0),
+    active_spec_slot_count: u32 = 0,
+    gdn_conv_rollback_snap: []u8 = &.{},
+    gdn_conv_rollback_valid: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -20308,6 +20588,13 @@ pub const GraphBatchRuntime = struct {
         errdefer allocator.free(scratch_evicted_handles);
         const p_res = try allocator.alloc(f32, model.config.vocab_size);
         errdefer allocator.free(p_res);
+        const gdn_conv_snap_bytes: usize = @as(usize, num_gdn_layers) * gdn_conv_layer_stride_bytes;
+        const gdn_conv_rollback_snap: []u8 = if (gdn_conv_snap_bytes > 0)
+            try allocator.alloc(u8, gdn_conv_snap_bytes)
+        else
+            &.{};
+        errdefer if (gdn_conv_rollback_snap.len > 0) allocator.free(gdn_conv_rollback_snap);
+        if (gdn_conv_rollback_snap.len > 0) @memset(gdn_conv_rollback_snap, 0);
 
         return .{
             .model = model,
@@ -20361,11 +20648,13 @@ pub const GraphBatchRuntime = struct {
             .p_res = p_res,
             .gpu_prefill_mode = eff_gpu_prefill_mode,
             .live_admission = live_admission,
+            .gdn_conv_rollback_snap = gdn_conv_rollback_snap,
         };
     }
 
     pub fn deinit(self: *GraphBatchRuntime, allocator: std.mem.Allocator) void {
         for (self.slots) |*slot| self.unpinSlotLora(slot);
+        if (self.gdn_conv_rollback_snap.len > 0) allocator.free(self.gdn_conv_rollback_snap);
         if (self.slot_mla_swa.len > 0) allocator.free(self.slot_mla_swa);
         if (self.slot_csa2_sum.len > 0) allocator.free(self.slot_csa2_sum);
         if (self.slot_mla_kv.len > 0) allocator.free(self.slot_mla_kv);
@@ -20838,6 +21127,12 @@ pub const GraphBatchRuntime = struct {
             slot.chunk_is_shared[c] = false;
         }
         slot.seq_len = 0;
+        slot.swa_logical_cursor = 0;
+        slot.sconv_pos = 0;
+        slot.spec_base_pos = 0;
+        slot.spec_draft_width = 0;
+        slot.loop_cd_think.reset();
+        slot.loop_cd_think_snap = .{};
         slot.ced_encoder_prefix_len = 0;
         slot.matched_prefix_tokens = 0;
         if (self.slot_mla_kv.len > 0) {
@@ -23757,10 +24052,171 @@ pub const GraphBatchRuntime = struct {
                 out_next_tokens[bi] = model.out_token_ids_host[bi];
             }
             self.slots[sid].seq_len = view.seq_positions[bi] + 1;
+            self.slots[sid].swa_logical_cursor = view.seq_positions[bi] + 1;
+            self.slots[sid].sconv_pos = view.seq_positions[bi] + 1;
         }
 
         self.decode_batch_steps += 1;
         self.decode_batch_tokens += b_usize;
+    }
+
+    pub fn slotThinkTracker(self: *const GraphBatchRuntime, slot_id: u32) ?*const loop_cd_mod.LoopCdThinkTracker {
+        if (slot_id >= self.max_slots) return null;
+        return &self.slots[slot_id].loop_cd_think;
+    }
+
+    pub fn slotThinkTrackerMut(self: *GraphBatchRuntime, slot_id: u32) ?*loop_cd_mod.LoopCdThinkTracker {
+        if (slot_id >= self.max_slots) return null;
+        return &self.slots[slot_id].loop_cd_think;
+    }
+
+    pub fn slotRollbackInfo(self: *const GraphBatchRuntime, slot_id: u32) ?SlotRollbackInfo {
+        if (slot_id >= self.max_slots) return null;
+        const slot = &self.slots[slot_id];
+        return .{
+            .seq_len = slot.seq_len,
+            .swa_logical_cursor = slot.swa_logical_cursor,
+            .sconv_pos = slot.sconv_pos,
+            .in_thinking = slot.loop_cd_think.inThinking(),
+        };
+    }
+
+    /// Snapshots per-slot speculative base positions, `LoopCdThinkTracker` states,
+    /// and per-slot GDN/sconv conv1d history before a concurrent `M > 1` draft batch
+    /// (`C30`, zero hot-path heap allocations).
+    pub fn beginSpeculativeBatchSlots(
+        self: *GraphBatchRuntime,
+        slot_ids: []const u32,
+        draft_widths: []const u32,
+    ) BatchRollbackError!void {
+        if (slot_ids.len == 0 or slot_ids.len != draft_widths.len or slot_ids.len > self.max_slots or slot_ids.len > batch_sched.MAX_BATCH_SLOTS) {
+            return error.InvalidBatchSize;
+        }
+        for (slot_ids, draft_widths, 0..) |sid, width, bi| {
+            if (sid >= self.max_slots) return error.InvalidSlot;
+            const slot = &self.slots[sid];
+            slot.in_use = true;
+            slot.spec_base_pos = slot.seq_len;
+            slot.spec_draft_width = width;
+            slot.loop_cd_think_snap = slot.loop_cd_think.snapshot();
+            self.active_spec_slot_ids[bi] = sid;
+        }
+        self.active_spec_slot_count = @intCast(slot_ids.len);
+        if (self.gdn_conv_rollback_snap.len > 0 and self.num_gdn_layers > 0 and self.gdn_conv_layer_stride_bytes > 0) {
+            const raw = self.batch_arena.bytes();
+            const base: usize = @intCast(self.gdn_conv_pool_base_off);
+            if (base + self.gdn_conv_rollback_snap.len <= raw.len) {
+                @memcpy(self.gdn_conv_rollback_snap, raw[base..][0..self.gdn_conv_rollback_snap.len]);
+                self.gdn_conv_rollback_valid = true;
+            }
+        }
+    }
+
+    /// Rolls back heterogeneous per-row accepted counts (`1..B` or `0..B`) across the
+    /// active slots bound by `beginSpeculativeBatchSlots` (or slots `0..accepted_counts.len`
+    /// when called directly), handling full-attention KV chunk trimming, `HybridKvRing`
+    /// SWA logical cursor rollback, `k = 4` `sconv`/conv1d rollback, and `LoopCdThinkTracker`
+    /// state rollback (`C30`, zero hot-path heap allocations).
+    pub fn rollbackBatchSlots(
+        self: *GraphBatchRuntime,
+        accepted_counts: []const u32,
+    ) BatchRollbackError!BatchRollbackSummary {
+        if (accepted_counts.len == 0 or accepted_counts.len > self.max_slots or accepted_counts.len > batch_sched.MAX_BATCH_SLOTS) {
+            return error.InvalidBatchSize;
+        }
+        var default_ids: [batch_sched.MAX_BATCH_SLOTS]u32 = undefined;
+        const slot_ids: []const u32 = if (self.active_spec_slot_count > 0) blk_ids: {
+            if (accepted_counts.len != self.active_spec_slot_count) return error.InvalidBatchSize;
+            break :blk_ids self.active_spec_slot_ids[0..self.active_spec_slot_count];
+        } else blk_def: {
+            for (0..accepted_counts.len) |i| default_ids[i] = @intCast(i);
+            break :blk_def default_ids[0..accepted_counts.len];
+        };
+        return self.rollbackBatchSlotsForIds(slot_ids, accepted_counts);
+    }
+
+    pub fn rollbackBatchSlotsForIds(
+        self: *GraphBatchRuntime,
+        slot_ids: []const u32,
+        accepted_counts: []const u32,
+    ) BatchRollbackError!BatchRollbackSummary {
+        if (slot_ids.len == 0 or slot_ids.len != accepted_counts.len or slot_ids.len > self.max_slots) {
+            return error.InvalidBatchSize;
+        }
+
+        var summary: BatchRollbackSummary = .{};
+        for (slot_ids, accepted_counts) |sid, accepted| {
+            if (sid >= self.max_slots) return error.InvalidSlot;
+            const slot = &self.slots[sid];
+            const width: u32 = if (slot.spec_draft_width > 0)
+                slot.spec_draft_width
+            else if (slot.seq_len >= slot.spec_base_pos)
+                slot.seq_len - slot.spec_base_pos
+            else
+                return error.RollbackUnderflow;
+            if (accepted > width) return error.AcceptedExceedsDraft;
+
+            const rejected: u32 = width - accepted;
+            const target_len: u32 = slot.spec_base_pos + accepted;
+
+            // 1. Full-attention KV length trim + release exclusive tail chunk groups beyond `target_len`.
+            const keep_chunks: u32 = if (target_len == 0)
+                0
+            else
+                (target_len + self.kv_chunk_tokens - 1) / self.kv_chunk_tokens;
+            var c: usize = keep_chunks;
+            while (c < self.max_chunks) : (c += 1) {
+                const g = slot.chunk_group_ids[c];
+                if (g != GRAPH_NONE_GROUP) {
+                    if (!slot.chunk_is_shared[c]) {
+                        self.releaseChunkGroup(g);
+                        summary.chunks_released += 1;
+                    }
+                    slot.chunk_group_ids[c] = GRAPH_NONE_GROUP;
+                    slot.chunk_is_shared[c] = false;
+                    for (0..self.num_kv_layers) |ki| {
+                        self.slotKvTilesSlice(@intCast(ki), sid)[c] = .{ .k_tex_id = 0, .v_tex_id = 0 };
+                    }
+                }
+            }
+            slot.seq_len = target_len;
+            slot.prefix_cached_full_chunks = @min(slot.prefix_cached_full_chunks, target_len / self.kv_chunk_tokens);
+
+            // 2. `HybridKvRing` SWA logical cursor rollback.
+            slot.swa_logical_cursor = target_len;
+
+            // 3. `k = 4` `sconv` / per-slot GDN conv1d ring rollback.
+            slot.sconv_pos = target_len;
+            if (rejected > 0 and self.gdn_conv_rollback_valid and self.gdn_conv_slot_stride_bytes > 0) {
+                const raw = self.batch_arena.bytes();
+                const base: usize = @intCast(self.gdn_conv_pool_base_off);
+                for (0..self.num_gdn_layers) |gi| {
+                    const rel: usize = gi * @as(usize, @intCast(self.gdn_conv_layer_stride_bytes)) +
+                        @as(usize, sid) * @as(usize, @intCast(self.gdn_conv_slot_stride_bytes));
+                    const len: usize = @intCast(self.gdn_conv_slot_stride_bytes);
+                    if (rel + len <= self.gdn_conv_rollback_snap.len and base + rel + len <= raw.len) {
+                        @memcpy(raw[base + rel ..][0..len], self.gdn_conv_rollback_snap[rel..][0..len]);
+                    }
+                }
+            }
+
+            // 4. `LoopCdThinkTracker` state rollback (`<= 64` step ring or pre-draft snapshot).
+            if (rejected > 0) {
+                if (!slot.loop_cd_think.rollbackSteps(rejected)) {
+                    slot.loop_cd_think.restore(slot.loop_cd_think_snap);
+                }
+            }
+
+            slot.spec_base_pos = target_len;
+            slot.spec_draft_width = 0;
+            summary.slots_rolled_back += 1;
+            summary.total_accepted += accepted;
+            summary.total_rejected += rejected;
+        }
+
+        self.active_spec_slot_count = 0;
+        self.gdn_conv_rollback_valid = false;
+        return summary;
     }
 
     fn releaseSlotCb(ctx: *anyopaque, slot_id: u16, prefix_handle: u64) void {
@@ -31628,4 +32084,272 @@ test "L6 F12.3 F14 F22 GraphConfig rejects bits 256 and NaN params, GraphModel r
     _ = try reg.loadAdapterFromBytes(allocator, "bad-dims", bad_amlora);
     try std.testing.expectError(error.DimensionMismatch, model.calibrateLoraDora(allocator));
     try std.testing.expectError(error.DimensionMismatch, model.attachLoraRegistry(&reg));
+}
+
+test "D17 M82Runtime Inkling2 LoopCD zero-flush, KV/sconv/attn_res isolation, thinking skip, max-loops=2, and DFlare parity" {
+    const allocator = std.testing.allocator;
+    var bundle = try buildSynthInkling2LoopBundle(allocator);
+    defer bundle.cfg.deinit(allocator);
+    defer allocator.free(bundle.amf_bytes);
+
+    var base_model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer base_model.deinit(allocator);
+
+    var cd_model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer cd_model.deinit(allocator);
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    const lcd_cfg: loop_cd_mod.LoopCdConfig = .{
+        .enabled = true,
+        .max_alpha = 0.5,
+        .beta = 0.1,
+        .exclude_thinking = true,
+        .max_loops_override = 0,
+        .adaptive_alpha = true,
+    };
+
+    // 1. Verify thinking-block skip produces 0% auxiliary Coda overhead & bit-identical logits.
+    try cd_model.setLoopCdConfig(lcd_cfg);
+    cd_model.seedLoopCdPromptBytes("<think>\n");
+    const base_first = try base_model.prefillChunk(&prompt, 0, true);
+    const cd_think_first = try cd_model.prefillChunk(&prompt, 0, true);
+    try std.testing.expectEqual(base_first, cd_think_first);
+    try std.testing.expectEqual(@as(u64, 0), cd_model.loopCdActiveSteps());
+    try std.testing.expect(cd_model.loopCdSkippedThinkingSteps() >= 1);
+
+    const base_tok1 = try base_model.stepDecode(base_first, 3);
+    const cd_think_tok1 = try cd_model.stepDecode(cd_think_first, 3);
+    try std.testing.expectEqual(base_tok1, cd_think_tok1);
+    try std.testing.expectEqual(@as(u64, 0), cd_model.m82.?.stats.mid_pass_flushes);
+
+    // 2. Verify active non-thinking LoopCD executes with 0 mid-pass flushes AND leaves live
+    //    KV/sconv/attn_res state 100% bit-identical to baseline (verified by turning LoopCD off on next step!).
+    base_model.resetKvCache();
+    cd_model.resetKvCache();
+    try cd_model.setLoopCdConfig(lcd_cfg);
+    cd_model.seedLoopCdPromptBytes("<think>done</think>");
+
+    _ = try base_model.prefillChunk(&prompt, 0, false);
+    _ = try cd_model.prefillChunk(&prompt, 0, false);
+    const cd_active_tok = try cd_model.stepDecode(4, 3);
+    _ = try base_model.stepDecode(4, 3);
+    try std.testing.expect(cd_active_tok < bundle.cfg.vocab_size);
+    try std.testing.expectEqual(@as(u64, 1), cd_model.loopCdActiveSteps());
+    try std.testing.expectEqual(@as(u64, 0), cd_model.m82.?.stats.mid_pass_flushes);
+
+    // Disable LoopCD on step 4 -> if aux Coda mutated ANY live KV/sconv/attn_res state, step 4 logits would diverge!
+    try cd_model.setLoopCdConfig(.{ .enabled = false });
+    const base_after = try base_model.stepDecode(5, 4);
+    const cd_after = try cd_model.stepDecode(5, 4);
+    try std.testing.expectEqual(base_after, cd_after);
+    const v_sz = bundle.cfg.vocab_size;
+    for (0..v_sz) |vi| {
+        try std.testing.expectEqual(base_model.logits_host[vi], cd_model.logits_host[vi]);
+    }
+
+    // 3. Verify `M = 4` DFlare batch verify under LoopCD (with mixed thinking/non-thinking mask)
+    //    matches sequential single-token `stepDecode` under LoopCD (`Core x 3` and `--max-loops 2`)!
+    const loop_overrides = [_]u32{ 0, 2 };
+    for (loop_overrides) |max_l| {
+        const cfg_r: loop_cd_mod.LoopCdConfig = .{
+            .enabled = true,
+            .max_alpha = 0.5,
+            .beta = 0.1,
+            .exclude_thinking = true,
+            .max_loops_override = max_l,
+            .adaptive_alpha = true,
+        };
+        base_model.resetKvCache();
+        cd_model.resetKvCache();
+        try base_model.setLoopCdConfig(cfg_r);
+        try cd_model.setLoopCdConfig(cfg_r);
+        if (max_l == 2) {
+            try std.testing.expectEqual(@as(u32, 2), cd_model.effective_max_loops);
+        }
+
+        _ = try base_model.prefillChunk(&prompt, 0, false);
+        _ = try cd_model.prefillChunk(&prompt, 0, false);
+
+        // Chain of 4 tokens: row 0 inside `<think>` (mask bit 0 = 0), rows 1..3 answer tokens (bits 1..3 = 1).
+        const chain = [_]u32{ 4, 5, 6, 7 };
+        const pos = [_]u32{ 3, 4, 5, 6 };
+        const masks = [_]u64{ 0b0001, 0b0011, 0b0111, 0b1111 };
+
+        // Sequential single-token reference on `base_model`:
+        var seq_argmax: [4]u32 = undefined;
+        base_model.seedLoopCdPromptBytes("<think>x");
+        seq_argmax[0] = try base_model.stepDecode(chain[0], pos[0]);
+        base_model.observeLoopCdBytes("</think>");
+        seq_argmax[1] = try base_model.stepDecode(chain[1], pos[1]);
+        seq_argmax[2] = try base_model.stepDecode(chain[2], pos[2]);
+        seq_argmax[3] = try base_model.stepDecode(chain[3], pos[3]);
+
+        // Batched `M = 4` verifyTree on `cd_model` with per-row mask `0b1110`:
+        cd_model.setLoopCdRowMaskOverride(0b1110, null);
+        defer cd_model.setLoopCdRowMaskOverride(null, null);
+        const vr = try cd_model.verifyTree(&chain, &pos, &masks, 3);
+        try std.testing.expectEqual(@as(u32, 4), vr.num_nodes);
+        try std.testing.expectEqual(@as(u64, 0), cd_model.m82.?.stats.mid_pass_flushes);
+        for (0..4) |ri| {
+            try std.testing.expectEqual(seq_argmax[ri], vr.argmax_tokens[ri]);
+        }
+
+        // Commit accepted nodes `[0, 1, 2, 3]` cleanly even under `--max-loops 2`.
+        const acc_nodes = [_]u16{ 0, 1, 2, 3 };
+        try cd_model.commitTreeKv(3, &acc_nodes);
+    }
+}
+
+test "D17 GraphModel LoopSchedule R>=2 LoopCD + dynamic max_loops_override without reload" {
+    const allocator = std.testing.allocator;
+    var bundle = try buildSynthLoopDenseBundle(allocator, .{ .mode = .native_recurrent, .max_loops = 3 });
+    defer bundle.deinit(allocator);
+
+    var ref_model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer ref_model.deinit(allocator);
+
+    var cd_model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer cd_model.deinit(allocator);
+
+    try std.testing.expect(cd_model.configured_max_loops >= 2);
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    // Dynamic switch to LoopCD + `--max-loops 2` without reloading AMF weights.
+    const cfg: loop_cd_mod.LoopCdConfig = .{
+        .enabled = true,
+        .max_alpha = 0.5,
+        .beta = 0.1,
+        .exclude_thinking = true,
+        .max_loops_override = 2,
+        .adaptive_alpha = true,
+    };
+    try cd_model.setLoopCdConfig(cfg);
+    try std.testing.expectEqual(@as(u32, 2), cd_model.effective_max_loops);
+    try std.testing.expect(cd_model.getLoopCdConfig().enabled);
+
+    _ = try ref_model.prefillChunk(&prompt, 0, false);
+    _ = try cd_model.prefillChunk(&prompt, 0, false);
+
+    // Inside `<think>` -> skipped cleanly (0 active steps, bit-identical to `ref_model` at R=2).
+    try ref_model.setLoopCdConfig(.{ .enabled = false, .max_loops_override = 2 });
+    cd_model.seedLoopCdPromptBytes("<think>");
+    const r_tok = try ref_model.stepDecode(4, 3);
+    const c_tok_skip = try cd_model.stepDecode(4, 3);
+    try std.testing.expectEqual(r_tok, c_tok_skip);
+    try std.testing.expectEqual(@as(u64, 0), cd_model.loopCdActiveSteps());
+    try std.testing.expectEqual(@as(u64, 1), cd_model.loopCdSkippedThinkingSteps());
+
+    // After `</think>` -> LoopCD active, and state remains isolated for subsequent non-LoopCD step!
+    cd_model.observeLoopCdBytes("</think>");
+    const c_tok_active = try cd_model.stepDecode(5, 4);
+    _ = try ref_model.stepDecode(5, 4);
+    try std.testing.expect(c_tok_active < bundle.cfg.vocab_size);
+    try std.testing.expectEqual(@as(u64, 1), cd_model.loopCdActiveSteps());
+
+    try cd_model.setLoopCdConfig(.{ .enabled = false, .max_loops_override = 2 });
+    const r_after = try ref_model.stepDecode(6, 5);
+    const c_after = try cd_model.stepDecode(6, 5);
+    try std.testing.expectEqual(r_after, c_after);
+}
+
+test "C30 GraphBatchRuntime.rollbackBatchSlots handles heterogeneous per-row rollback and chunk release" {
+    const allocator = std.testing.allocator;
+    var bundle = try buildSynthLoopDenseBundle(allocator, .{ .mode = .native_recurrent, .max_loops = 3 });
+    defer bundle.deinit(allocator);
+
+    var model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer model.deinit(allocator);
+
+    var rt = try GraphBatchRuntime.init(allocator, &model, .{
+        .max_slots = 4,
+    });
+    defer rt.deinit(allocator);
+
+    // Initialize 3 active concurrent slots at heterogeneous sequence lengths.
+    rt.slots[0].in_use = true;
+    rt.slots[0].seq_len = 12;
+    rt.slots[0].swa_logical_cursor = 12;
+    rt.slots[0].sconv_pos = 12;
+    rt.slotThinkTrackerMut(0).?.seedFromPromptBytes("<think>abc");
+
+    rt.slots[1].in_use = true;
+    rt.slots[1].seq_len = 20;
+    rt.slots[1].swa_logical_cursor = 20;
+    rt.slots[1].sconv_pos = 20;
+    rt.slotThinkTrackerMut(1).?.seedFromPromptBytes("final:");
+
+    rt.slots[2].in_use = true;
+    rt.slots[2].seq_len = 8;
+    rt.slots[2].swa_logical_cursor = 8;
+    rt.slots[2].sconv_pos = 8;
+    rt.slotThinkTrackerMut(2).?.seedFromPromptBytes("ok");
+
+    const sids = [_]u32{ 0, 1, 2 };
+    const widths = [_]u32{ 4, 4, 4 };
+    try rt.beginSpeculativeBatchSlots(&sids, &widths);
+
+    // Advance speculative draft states by B = 4 tokens per slot.
+    rt.slots[0].seq_len += 4;
+    rt.slots[0].swa_logical_cursor += 4;
+    rt.slots[0].sconv_pos += 4;
+    rt.slotThinkTrackerMut(0).?.observeBytes("x");
+    rt.slotThinkTrackerMut(0).?.observeBytes("</think>");
+    rt.slotThinkTrackerMut(0).?.observeBytes("y");
+    rt.slotThinkTrackerMut(0).?.observeBytes("z");
+
+    rt.slots[1].seq_len += 4;
+    rt.slots[1].swa_logical_cursor += 4;
+    rt.slots[1].sconv_pos += 4;
+    rt.slotThinkTrackerMut(1).?.observeBytes("1");
+    rt.slotThinkTrackerMut(1).?.observeBytes("2");
+    rt.slotThinkTrackerMut(1).?.observeBytes("<think>");
+    rt.slotThinkTrackerMut(1).?.observeBytes("3");
+
+    rt.slots[2].seq_len += 4;
+    rt.slots[2].swa_logical_cursor += 4;
+    rt.slots[2].sconv_pos += 4;
+    for (0..4) |_| rt.slotThinkTrackerMut(2).?.observeBytes("k");
+
+    // Roll back with heterogeneous accepted counts `[1, 2, 4]`:
+    // - slot 0 rejects 3 (including `</think>` at step 2 -> returns to `in_thinking = true`)
+    // - slot 1 rejects 2 (including `<think>` at step 3 -> returns to `in_thinking = false`)
+    // - slot 2 accepts all 4 (0 rejected)
+    const acc = [_]u32{ 1, 2, 4 };
+    const sum = try rt.rollbackBatchSlots(&acc);
+    try std.testing.expectEqual(@as(u32, 3), sum.slots_rolled_back);
+    try std.testing.expectEqual(@as(u32, 7), sum.total_accepted);
+    try std.testing.expectEqual(@as(u32, 5), sum.total_rejected);
+
+    const info0 = rt.slotRollbackInfo(0).?;
+    try std.testing.expectEqual(@as(u32, 13), info0.seq_len);
+    try std.testing.expectEqual(@as(u32, 13), info0.swa_logical_cursor);
+    try std.testing.expectEqual(@as(u32, 13), info0.sconv_pos);
+    try std.testing.expect(info0.in_thinking);
+
+    const info1 = rt.slotRollbackInfo(1).?;
+    try std.testing.expectEqual(@as(u32, 22), info1.seq_len);
+    try std.testing.expectEqual(@as(u32, 22), info1.swa_logical_cursor);
+    try std.testing.expectEqual(@as(u32, 22), info1.sconv_pos);
+    try std.testing.expect(!info1.in_thinking);
+
+    const info2 = rt.slotRollbackInfo(2).?;
+    try std.testing.expectEqual(@as(u32, 12), info2.seq_len);
+    try std.testing.expectEqual(@as(u32, 12), info2.swa_logical_cursor);
+    try std.testing.expectEqual(@as(u32, 12), info2.sconv_pos);
+    try std.testing.expect(!info2.in_thinking);
 }

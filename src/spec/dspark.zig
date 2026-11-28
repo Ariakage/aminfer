@@ -367,6 +367,35 @@ pub const ProposeResult = struct {
     lm_head_sweeps_avoided: u32 = 0,
 };
 
+/// Per-slot input for concurrent `M > 1` batched `DSpark` draft stage evaluation (`C30`).
+pub const BatchSlotDraftRequest = struct {
+    slot_id: u32,
+    root_token: u32,
+    encoder_summary: ?[]const f32 = null,
+    last_decoder_hidden: []const f32,
+    /// Optional multi-layer target hidden taps for `3L` `DSpark3LRuntime`.
+    target_taps: []const []const f32 = &.{},
+    start_pos: u32 = 0,
+    /// Number of draft positions to sample (`1..=MAX_BLOCK_WIDTH`).
+    draft_len: u8 = 4,
+    /// Sampling temperature (`0.0` = masked greedy argmax; `> 0.0` = masked stochastic via `rng`).
+    temperature: f32 = 0.0,
+    /// Per-slot independent `Xoshiro256` RNG (zero syscalls, zero cross-slot interference).
+    rng: ?*std.Random.Xoshiro256 = null,
+    /// Optional `C22` static allowed-token bitmask (`ceil(vocab_size / 32)` u32 words).
+    allowed_bitmask: ?[]const u32 = null,
+    /// Optional full stateful `C22` grammar adapter (advances per drafted token).
+    grammar: ?accept_mod.GrammarTreeAdapter = null,
+};
+
+/// Per-slot output from `DSparkProposer.stepBatchSlots` (`C30`, zero heap alloc).
+pub const BatchSlotDraftResult = struct {
+    slot_id: u32 = 0,
+    draft_count: u8 = 0,
+    draft_tokens: [MAX_BLOCK_WIDTH]u32 = @splat(0),
+    draft_probs: [MAX_BLOCK_WIDTH]f32 = @splat(0.0),
+};
+
 /// Semi-autoregressive DSpark speculative proposer (`D10`).
 /// Supports both legacy M7 `dspark.slot.{s}.*` weights and real-HF `DeepSeek-V4.1`
 /// `3L DSpark` (`mtp.0..2.*`) cold-tiered / quantized / `markov_head` + `confidence_head` runtimes.
@@ -824,7 +853,150 @@ pub const DSparkProposer = struct {
             .expected_tokens = out_tree.expectedTokens(),
         };
     }
+
+    /// Batched multi-slot draft stage evaluation (`C30`, zero hot-path heap allocs):
+    /// evaluates each concurrent request slot's draft stage using its independent
+    /// `Xoshiro256` RNG (when `temperature > 0`) and optional `C22` allowed-token
+    /// bitmask / stateful grammar adapter.
+    pub fn stepBatchSlots(
+        self: *DSparkProposer,
+        requests: []const BatchSlotDraftRequest,
+        out_results: []BatchSlotDraftResult,
+    ) Error!usize {
+        if (requests.len == 0) return 0;
+        if (out_results.len < requests.len) return error.DimensionMismatch;
+        if (self.real_hf_3l) |rt| {
+            const done = try rt.stepBatchSlots(requests, out_results);
+            self.rounds_proposed += done;
+            return done;
+        }
+
+        const v: usize = self.config.vocab_size;
+        const max_w: u8 = self.config.block_width;
+        for (requests, 0..) |req, idx| {
+            if (!std.math.isFinite(req.temperature) or req.temperature < 0.0) return error.InvalidConfig;
+            if (req.root_token >= v) return error.InvalidConfig;
+            try self.predictParallelPositions(req.encoder_summary, req.last_decoder_hidden);
+
+            const steps: u8 = @min(req.draft_len, max_w);
+            var res: BatchSlotDraftResult = .{ .slot_id = req.slot_id };
+            const gram_active = if (req.grammar) |ga| ga.isActive() else false;
+            var gstate: grammar_mod.GrammarState = undefined;
+            if (req.grammar) |ga| {
+                if (ga.isActive()) gstate = ga.state.snapshot();
+            }
+
+            for (0..steps) |pos_usize| {
+                const pos_logits = self.workspace.slot_logits[pos_usize * v ..][0..v];
+                var gram_mask_opt: ?[]const u32 = null;
+                if (gram_active) {
+                    var slot_ga = req.grammar.?;
+                    var tmp_st = gstate.snapshot();
+                    slot_ga.state = &tmp_st;
+                    gram_mask_opt = slot_ga.fillBitmask(v) catch return error.InvalidLogits;
+                }
+                const picked = sampleDraftSlotLogits(
+                    pos_logits,
+                    req.temperature,
+                    req.rng,
+                    req.allowed_bitmask,
+                    gram_mask_opt,
+                ) orelse break;
+
+                if (gram_active) {
+                    if (!req.grammar.?.advanceTokenOnState(&gstate, picked.token_id)) break;
+                }
+                res.draft_tokens[res.draft_count] = picked.token_id;
+                res.draft_probs[res.draft_count] = picked.prob;
+                res.draft_count += 1;
+            }
+            out_results[idx] = res;
+            self.rounds_proposed += 1;
+        }
+        return requests.len;
+    }
 };
+
+fn isAllowedInDualMask(idx: usize, static_mask: ?[]const u32, gram_mask: ?[]const u32) bool {
+    if (static_mask) |m| {
+        const w = idx >> 5;
+        if (w >= m.len or (m[w] & (@as(u32, 1) << @intCast(idx & 31))) == 0) return false;
+    }
+    if (gram_mask) |m| {
+        const w = idx >> 5;
+        if (w >= m.len or (m[w] & (@as(u32, 1) << @intCast(idx & 31))) == 0) return false;
+    }
+    return true;
+}
+
+fn sampleDraftSlotLogits(
+    logits: []const f32,
+    temperature: f32,
+    rng_opt: ?*std.Random.Xoshiro256,
+    static_mask: ?[]const u32,
+    gram_mask: ?[]const u32,
+) ?struct { token_id: u32, prob: f32 } {
+    if (logits.len == 0) return null;
+    const inv_t: f32 = if (temperature > 0.0) (1.0 / temperature) else 1.0;
+
+    var max_v: f32 = -std.math.inf(f32);
+    var best_idx: u32 = 0;
+    var has_allowed = false;
+    for (logits, 0..) |lv, idx| {
+        if (!isAllowedInDualMask(idx, static_mask, gram_mask)) continue;
+        if (!std.math.isFinite(lv)) continue;
+        const scaled = lv * inv_t;
+        if (!has_allowed or scaled > max_v) {
+            max_v = scaled;
+            best_idx = @intCast(idx);
+            has_allowed = true;
+        }
+    }
+    if (!has_allowed) return null;
+
+    var sum_exp: f64 = 0.0;
+    for (logits, 0..) |lv, idx| {
+        if (!isAllowedInDualMask(idx, static_mask, gram_mask)) continue;
+        if (!std.math.isFinite(lv)) continue;
+        const d: f64 = @as(f64, lv * inv_t) - @as(f64, max_v);
+        if (d >= -80.0) sum_exp += @exp(d);
+    }
+    if (!(sum_exp > 0.0) or !std.math.isFinite(sum_exp)) {
+        return .{ .token_id = best_idx, .prob = 1.0 };
+    }
+
+    if (temperature == 0.0 or rng_opt == null) {
+        return .{
+            .token_id = best_idx,
+            .prob = @floatCast(1.0 / sum_exp),
+        };
+    }
+
+    const u: f64 = @as(f64, rng_opt.?.random().float(f32)) * sum_exp;
+    var acc: f64 = 0.0;
+    var last_idx: u32 = best_idx;
+    var last_w: f64 = 1.0;
+    for (logits, 0..) |lv, idx| {
+        if (!isAllowedInDualMask(idx, static_mask, gram_mask)) continue;
+        if (!std.math.isFinite(lv)) continue;
+        const d: f64 = @as(f64, lv * inv_t) - @as(f64, max_v);
+        const w: f64 = if (d >= -80.0) @exp(d) else 0.0;
+        if (w <= 0.0) continue;
+        last_idx = @intCast(idx);
+        last_w = w;
+        acc += w;
+        if (acc >= u) {
+            return .{
+                .token_id = @intCast(idx),
+                .prob = @floatCast(w / sum_exp),
+            };
+        }
+    }
+    return .{
+        .token_id = last_idx,
+        .prob = @floatCast(last_w / sum_exp),
+    };
+}
 
 fn containsNode(haystack: []const u16, needle: u16) bool {
     for (haystack) |item| {
@@ -2749,6 +2921,64 @@ pub const DSpark3LRuntime = struct {
         };
     }
 
+    /// Batched multi-slot draft stage evaluation for `3L` `DSpark3LRuntime` (`C30`, zero alloc).
+    pub fn stepBatchSlots(
+        self: *DSpark3LRuntime,
+        requests: []const BatchSlotDraftRequest,
+        out_results: []BatchSlotDraftResult,
+    ) Error!usize {
+        if (requests.len == 0) return 0;
+        if (out_results.len < requests.len) return error.DimensionMismatch;
+        const v: usize = self.config.vocab_size;
+        const max_w: u8 = self.config.block_size;
+
+        for (requests, 0..) |req, idx| {
+            if (!std.math.isFinite(req.temperature) or req.temperature < 0.0) return error.InvalidConfig;
+            if (req.root_token >= v) return error.InvalidConfig;
+            var fallback_taps: [MAX_DSPARK_TARGET_TAPS][]const f32 = @splat(req.last_decoder_hidden);
+            const eff_taps: []const []const f32 = if (req.target_taps.len > 0)
+                req.target_taps
+            else blk_fb: {
+                if (req.encoder_summary) |es| fallback_taps[0] = es;
+                break :blk_fb fallback_taps[0..self.config.num_target_taps];
+            };
+            _ = try self.predictBlock(req.root_token, eff_taps, req.start_pos);
+
+            const steps: u8 = @min(req.draft_len, max_w);
+            var res: BatchSlotDraftResult = .{ .slot_id = req.slot_id };
+            const gram_active = if (req.grammar) |ga| ga.isActive() else false;
+            var gstate: grammar_mod.GrammarState = undefined;
+            if (req.grammar) |ga| {
+                if (ga.isActive()) gstate = ga.state.snapshot();
+            }
+            for (0..steps) |pos_usize| {
+                const pos_logits = self.workspace.slot_logits[pos_usize * v ..][0..v];
+                var gram_mask_opt: ?[]const u32 = null;
+                if (gram_active) {
+                    var slot_ga = req.grammar.?;
+                    var tmp_st = gstate.snapshot();
+                    slot_ga.state = &tmp_st;
+                    gram_mask_opt = slot_ga.fillBitmask(v) catch return error.InvalidLogits;
+                }
+                const picked = sampleDraftSlotLogits(
+                    pos_logits,
+                    req.temperature,
+                    req.rng,
+                    req.allowed_bitmask,
+                    gram_mask_opt,
+                ) orelse break;
+                if (gram_active) {
+                    if (!req.grammar.?.advanceTokenOnState(&gstate, picked.token_id)) break;
+                }
+                res.draft_tokens[res.draft_count] = picked.token_id;
+                res.draft_probs[res.draft_count] = picked.prob;
+                res.draft_count += 1;
+            }
+            out_results[idx] = res;
+        }
+        return requests.len;
+    }
+
     fn loadInternal(
         allocator: std.mem.Allocator,
         source: DSpark3LAmfSource,
@@ -4351,4 +4581,90 @@ test "M9.4 D10 3L DSpark GSQ-RCO (q4/q3/q2_affine) + full HF mHC [24, 4*H] + D13
     const cos = dot / (@sqrt(na) * @sqrt(nb_sq) + 1e-12);
     try std.testing.expect(cos >= 0.999);
     try std.testing.expectEqual(rt_rm.workspace.slotTokens(0)[0], rt_sme.workspace.slotTokens(0)[0]);
+}
+
+test "C30 DSparkProposer.stepBatchSlots supports per-slot Xoshiro256 RNG and C22 grammar bitmask" {
+    const h: u32 = 8;
+    const v: u32 = 16;
+    const w: u8 = 4;
+    const cfg: DSparkConfig = .{
+        .block_width = w,
+        .top_k_per_pos = 2,
+        .max_tree_nodes = 16,
+        .hidden_size = h,
+        .vocab_size = v,
+    };
+    const need_bytes = try DSparkWorkspace.requiredBytes(cfg);
+    var ws = try DSparkWorkspace.init(cfg, testBudget(need_bytes * 2));
+    defer ws.deinit();
+
+    var slot_projs: [w * h * h]f32 = @splat(0.0);
+    for (0..w) |s| {
+        for (0..h) |d| slot_projs[s * h * h + d * h + d] = 1.0;
+    }
+    var slot_embed: [w * h]f32 = @splat(0.0);
+    for (0..w) |s| {
+        slot_embed[s * h + s * 2] = 2.0;
+        slot_embed[s * h + s * 2 + 1] = 1.8;
+    }
+    var lm_head: [v * h]f32 = @splat(0.0);
+    for (0..w) |s| {
+        lm_head[(2 * s + 1) * h + (2 * s)] = 2.0;
+        lm_head[(2 * s + 2) * h + (2 * s + 1)] = 2.0;
+    }
+    const weights: DSparkWeights = .{
+        .enc_proj = null,
+        .dec_proj = null,
+        .slot_projs = &slot_projs,
+        .slot_embed = &slot_embed,
+        .lm_head = .{ .dense_f32 = &lm_head },
+    };
+    var proposer = try DSparkProposer.init(cfg, weights, &ws);
+
+    const h0: [h]f32 = @splat(0.2);
+    const h1: [h]f32 = @splat(0.5);
+    // Slot 0: greedy + C22 bitmask allowing ONLY even tokens `{2, 4, 6, 8}` (`0b1_0101_0100`).
+    // Slot 1 & 2: identical seeds on independent `Xoshiro256` RNGs must produce bit-identical stochastic draws!
+    const mask_even = [_]u32{0b0000_0001_0101_0100};
+    var rng1 = std.Random.Xoshiro256.init(0xC30_0001);
+    var rng2 = std.Random.Xoshiro256.init(0xC30_0001);
+
+    const reqs = [_]BatchSlotDraftRequest{
+        .{
+            .slot_id = 10,
+            .root_token = 0,
+            .last_decoder_hidden = &h0,
+            .draft_len = 4,
+            .temperature = 0.0,
+            .allowed_bitmask = &mask_even,
+        },
+        .{
+            .slot_id = 11,
+            .root_token = 1,
+            .last_decoder_hidden = &h1,
+            .draft_len = 4,
+            .temperature = 0.9,
+            .rng = &rng1,
+        },
+        .{
+            .slot_id = 12,
+            .root_token = 1,
+            .last_decoder_hidden = &h1,
+            .draft_len = 4,
+            .temperature = 0.9,
+            .rng = &rng2,
+        },
+    };
+    var out: [3]BatchSlotDraftResult = undefined;
+    const processed = try proposer.stepBatchSlots(&reqs, &out);
+    try std.testing.expectEqual(@as(usize, 3), processed);
+    try std.testing.expectEqual(@as(u32, 10), out[0].slot_id);
+    try std.testing.expectEqual(@as(u8, 4), out[0].draft_count);
+    for (0..4) |d| {
+        const expected_even: u32 = @intCast(2 * d + 2);
+        try std.testing.expectEqual(expected_even, out[0].draft_tokens[d]);
+        try std.testing.expect(out[0].draft_probs[d] > 0.0 and out[0].draft_probs[d] <= 1.0);
+    }
+    try std.testing.expectEqual(out[1].draft_count, out[2].draft_count);
+    try std.testing.expectEqualSlices(u32, out[1].draft_tokens[0..out[1].draft_count], out[2].draft_tokens[0..out[2].draft_count]);
 }

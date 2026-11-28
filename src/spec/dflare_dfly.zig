@@ -28,6 +28,7 @@ const sam_mod = @import("sam.zig");
 const tree_mod = @import("tree.zig");
 const grammar_mod = @import("grammar.zig");
 const accept_mod = @import("accept.zig");
+const loop_cd_mod = @import("loop_cd.zig");
 
 /// Default DFlare parallel block length (`Inkling 2` Mini & Small).
 pub const DFLARE_BLOCK_SIZE: u8 = 8;
@@ -2007,6 +2008,32 @@ pub const DFlareProposeResult = struct {
     backbone_runs: u64,
     markov_steps: u64,
     expected_tokens: f32,
+};
+
+/// Per-slot input for concurrent `M > 1` batched `DFlare` draft stage evaluation (`C30`).
+pub const BatchSlotDraftRequest = struct {
+    slot_id: u32,
+    root_token: u32,
+    /// Target hidden taps `[num_taps][H]` for this active request slot.
+    target_hiddens: []const []const f32,
+    /// Number of speculative draft tokens to sample (`1..=block_size`).
+    draft_len: u8 = DFLARE_BLOCK_SIZE,
+    /// Sampling temperature (`0.0` = masked greedy argmax; `> 0.0` = stochastic via `rng`).
+    temperature: f32 = 0.0,
+    /// Per-slot independent `Xoshiro256` RNG (zero syscalls, zero cross-slot interference).
+    rng: ?*std.Random.Xoshiro256 = null,
+    /// Optional `C22` static allowed-token bitmask (`ceil(vocab_size / 32)` u32 words).
+    allowed_bitmask: ?[]const u32 = null,
+    /// Optional full stateful `C22` grammar adapter (advances per drafted token).
+    grammar: ?accept_mod.GrammarTreeAdapter = null,
+};
+
+/// Per-slot output from `DFlareProposer.stepBatchSlots` (`C30`, zero heap alloc).
+pub const BatchSlotDraftResult = struct {
+    slot_id: u32 = 0,
+    draft_count: u8 = 0,
+    draft_tokens: [MAX_BLOCK_SIZE]u32 = @splat(0),
+    draft_probs: [MAX_BLOCK_SIZE]f32 = @splat(0.0),
 };
 
 pub const Core3BatchVerifyResult = struct {
@@ -6062,7 +6089,308 @@ pub const DFlareProposer = struct {
             .accept = acc,
         };
     }
+
+    /// Evaluates batched `M > 1` concurrent request slots (`C30`, zero dynamic heap allocs):
+    /// for each slot, runs the `DFlare` backbone once and steps the draft stage with that
+    /// slot's independent `Xoshiro256` RNG (when `temperature > 0`) and optional `C22`
+    /// allowed-token bitmask / stateful grammar adapter.
+    pub fn stepBatchSlots(
+        self: *DFlareProposer,
+        requests: []const BatchSlotDraftRequest,
+        out_results: []BatchSlotDraftResult,
+    ) Error!usize {
+        if (requests.len == 0) return 0;
+        if (out_results.len < requests.len) return error.BufferTooSmall;
+
+        const h: usize = self.config.hidden_size;
+        const v: usize = self.config.vocab_size;
+        const eff_v: usize = if (self.config.unpadded_vocab_size > 0 and self.config.unpadded_vocab_size < v)
+            self.config.unpadded_vocab_size
+        else
+            v;
+        const w: u8 = self.config.block_size;
+        const mr: usize = self.config.markov_rank;
+
+        var cur_rnn_scratch: [4096]f32 = undefined;
+        var next_rnn_scratch: [4096]f32 = undefined;
+        if (!self.isDirectBlockDiffusion() and mr > cur_rnn_scratch.len) return error.BufferTooSmall;
+
+        for (requests, 0..) |req, idx| {
+            if (!std.math.isFinite(req.temperature) or req.temperature < 0.0) return error.InvalidConfig;
+            if (req.root_token >= v) return error.InvalidConfig;
+
+            var res: BatchSlotDraftResult = .{ .slot_id = req.slot_id };
+            const gram_active = if (req.grammar) |ga| ga.isActive() else false;
+            var gstate: grammar_mod.GrammarState = undefined;
+            if (req.grammar) |ga| {
+                if (ga.isActive()) gstate = ga.state.snapshot();
+            }
+
+            if (self.isDirectBlockDiffusion()) {
+                const draft_slots: usize = if (w > 1) @as(usize, w) - 1 else 1;
+                const slot_offset: usize = if (w > 1) 1 else 0;
+                const steps: usize = @min(@as(usize, req.draft_len), draft_slots);
+                try self.runBlockBackboneOnceForRootImpl(req.root_token, req.target_hiddens, false);
+                try evalLmHead(
+                    self.weights.lm_head,
+                    self.weights.lm_head_raw,
+                    self.workspace.slot_hiddens[slot_offset * h .. (slot_offset + draft_slots) * h],
+                    @intCast(draft_slots),
+                    self.config.hidden_size,
+                    self.config.vocab_size,
+                    self.workspace.base_logits_buf[0 .. draft_slots * v],
+                    self.workspace.cpu_quant_row_scratch,
+                );
+                for (0..steps) |si| {
+                    const row = self.workspace.base_logits_buf[si * v ..][0..eff_v];
+                    if (self.config.output_multiplier != 1.0) {
+                        for (row) |*lv| lv.* *= self.config.output_multiplier;
+                    }
+                    if (self.config.final_logit_softcapping > 0.0) {
+                        const cap = self.config.final_logit_softcapping;
+                        for (row) |*lv| lv.* = std.math.tanh(lv.* / cap) * cap;
+                    }
+                    var gram_mask_opt: ?[]const u32 = null;
+                    if (gram_active) {
+                        var slot_ga = req.grammar.?;
+                        var tmp_st = gstate.snapshot();
+                        slot_ga.state = &tmp_st;
+                        gram_mask_opt = slot_ga.fillBitmask(eff_v) catch return error.InvalidLogits;
+                    }
+                    const picked = sampleBatchDraftLogits(row, req.temperature, req.rng, req.allowed_bitmask, gram_mask_opt) orelse break;
+                    if (gram_active) {
+                        if (!req.grammar.?.advanceTokenOnState(&gstate, picked.token_id)) break;
+                    }
+                    res.draft_tokens[res.draft_count] = picked.token_id;
+                    res.draft_probs[res.draft_count] = picked.prob;
+                    res.draft_count += 1;
+                }
+            } else {
+                try self.runBlockBackboneOnceForRoot(req.root_token, req.target_hiddens);
+                const cur_rnn = cur_rnn_scratch[0..mr];
+                const next_rnn = next_rnn_scratch[0..mr];
+                @memset(cur_rnn, 0.0);
+                var cur_tok = req.root_token;
+                const pos_beg: usize = if (self.isRealGru() and w > 1) 1 else 0;
+                const max_steps: usize = @min(@as(usize, req.draft_len), @as(usize, w) - pos_beg);
+
+                for (0..max_steps) |step| {
+                    const pos: u8 = @intCast(pos_beg + step);
+                    try self.evalMarkovStep(pos, cur_tok, cur_rnn, next_rnn);
+                    var gram_mask_opt: ?[]const u32 = null;
+                    if (gram_active) {
+                        var slot_ga = req.grammar.?;
+                        var tmp_st = gstate.snapshot();
+                        slot_ga.state = &tmp_st;
+                        gram_mask_opt = slot_ga.fillBitmask(v) catch return error.InvalidLogits;
+                    }
+                    const picked = sampleBatchDraftLogits(
+                        self.workspace.logits_buf[0..v],
+                        req.temperature,
+                        req.rng,
+                        req.allowed_bitmask,
+                        gram_mask_opt,
+                    ) orelse break;
+                    if (gram_active) {
+                        if (!req.grammar.?.advanceTokenOnState(&gstate, picked.token_id)) break;
+                    }
+                    res.draft_tokens[res.draft_count] = picked.token_id;
+                    res.draft_probs[res.draft_count] = picked.prob;
+                    res.draft_count += 1;
+                    cur_tok = picked.token_id;
+                    @memcpy(cur_rnn, next_rnn);
+                }
+            }
+
+            out_results[idx] = res;
+        }
+        return requests.len;
+    }
+
+    /// Executes `M <= 64` batched `Core x R` verification with `D17` `LoopCD` contrast
+    /// (respecting per-row `<think>...</think>` `loop_cd_row_mask`) via lossless `D9`
+    /// greedy (`T = 0`) acceptance.
+    pub fn verifyCore3BatchLoopCdGreedy(
+        comptime max_nodes: u16,
+        tree: *const tree_mod.DraftTree(max_nodes),
+        strong_logits_f32: []const f32,
+        weak_logits_f32: []const f32,
+        vocab_size: usize,
+        cfg: loop_cd_mod.LoopCdConfig,
+        loop_cd_row_mask: u64,
+        contrast_scratch: []f32,
+        out_accepted_nodes: []u16,
+        out_tokens: []u32,
+    ) Error!Core3BatchVerifyResult {
+        const m: usize = tree.count;
+        if (m == 0 or vocab_size == 0) return error.InvalidConfig;
+        if (strong_logits_f32.len < m * vocab_size or weak_logits_f32.len < m * vocab_size or contrast_scratch.len < vocab_size) {
+            return error.BufferTooSmall;
+        }
+        var target_argmax: [tree_mod.MAX_SUPPORTED_NODES]u32 = undefined;
+        for (0..m) |ri| {
+            const s_row = strong_logits_f32[ri * vocab_size ..][0..vocab_size];
+            const w_row = weak_logits_f32[ri * vocab_size ..][0..vocab_size];
+            const apply_row = cfg.enabled and ((loop_cd_row_mask & (@as(u64, 1) << @intCast(ri))) != 0);
+            if (apply_row) {
+                loop_cd_mod.applyLoopCdContrastRow(s_row, w_row, contrast_scratch[0..vocab_size], cfg, null);
+            } else {
+                @memcpy(contrast_scratch[0..vocab_size], s_row);
+            }
+            var best_idx: u32 = 0;
+            var best_val: f32 = -std.math.inf(f32);
+            for (contrast_scratch[0..vocab_size], 0..) |lv, vi| {
+                if (std.math.isNan(lv)) continue;
+                if (lv > best_val) {
+                    best_val = lv;
+                    best_idx = @intCast(vi);
+                }
+            }
+            target_argmax[ri] = best_idx;
+        }
+        const acc = try accept_mod.verifyGreedy(max_nodes, tree, target_argmax[0..m], out_accepted_nodes, out_tokens);
+        return .{
+            .batch_size_m = tree.count,
+            .core_passes = @intCast(cfg.effectiveMaxLoops(INKLING2_CORE_PASSES)),
+            .accept = acc,
+        };
+    }
+
+    /// Executes `M <= 64` batched `Core x R` verification with `D17` `LoopCD` contrast
+    /// (respecting per-row `<think>...</think>` `loop_cd_row_mask`) via lossless `D9`
+    /// stochastic (`T > 0`) rejection sampling.
+    pub fn verifyCore3BatchLoopCdStochastic(
+        comptime max_nodes: u16,
+        tree: *const tree_mod.DraftTree(max_nodes),
+        strong_logits_f32: []const f32,
+        weak_logits_f32: []const f32,
+        contrasted_logits_scratch: []f32,
+        draft_probs: ?[]const f32,
+        vocab_size: usize,
+        cfg: loop_cd_mod.LoopCdConfig,
+        loop_cd_row_mask: u64,
+        temperature: f32,
+        rng: std.Random,
+        residual_scratch: []f32,
+        out_accepted_nodes: []u16,
+        out_tokens: []u32,
+    ) Error!Core3BatchVerifyResult {
+        const m: usize = tree.count;
+        if (m == 0 or vocab_size == 0) return error.InvalidConfig;
+        if (strong_logits_f32.len < m * vocab_size or weak_logits_f32.len < m * vocab_size or contrasted_logits_scratch.len < m * vocab_size) {
+            return error.BufferTooSmall;
+        }
+        for (0..m) |ri| {
+            const s_row = strong_logits_f32[ri * vocab_size ..][0..vocab_size];
+            const w_row = weak_logits_f32[ri * vocab_size ..][0..vocab_size];
+            const dst_row = contrasted_logits_scratch[ri * vocab_size ..][0..vocab_size];
+            const apply_row = cfg.enabled and ((loop_cd_row_mask & (@as(u64, 1) << @intCast(ri))) != 0);
+            if (apply_row) {
+                loop_cd_mod.applyLoopCdContrastRow(s_row, w_row, dst_row, cfg, null);
+            } else {
+                @memcpy(dst_row, s_row);
+            }
+        }
+        const acc = try accept_mod.verifyStochasticF32(
+            max_nodes,
+            tree,
+            contrasted_logits_scratch[0 .. m * vocab_size],
+            vocab_size,
+            draft_probs,
+            temperature,
+            rng,
+            residual_scratch,
+            out_accepted_nodes,
+            out_tokens,
+        );
+        return .{
+            .batch_size_m = tree.count,
+            .core_passes = @intCast(cfg.effectiveMaxLoops(INKLING2_CORE_PASSES)),
+            .accept = acc,
+        };
+    }
 };
+
+fn isAllowedBatchDraftMask(idx: usize, static_mask: ?[]const u32, gram_mask: ?[]const u32) bool {
+    if (static_mask) |m| {
+        const w = idx >> 5;
+        if (w >= m.len or (m[w] & (@as(u32, 1) << @intCast(idx & 31))) == 0) return false;
+    }
+    if (gram_mask) |m| {
+        const w = idx >> 5;
+        if (w >= m.len or (m[w] & (@as(u32, 1) << @intCast(idx & 31))) == 0) return false;
+    }
+    return true;
+}
+
+fn sampleBatchDraftLogits(
+    logits: []const f32,
+    temperature: f32,
+    rng_opt: ?*std.Random.Xoshiro256,
+    static_mask: ?[]const u32,
+    gram_mask: ?[]const u32,
+) ?struct { token_id: u32, prob: f32 } {
+    if (logits.len == 0) return null;
+    const inv_t: f32 = if (temperature > 0.0) (1.0 / temperature) else 1.0;
+
+    var max_v: f32 = -std.math.inf(f32);
+    var best_idx: u32 = 0;
+    var has_allowed = false;
+    for (logits, 0..) |lv, idx| {
+        if (!isAllowedBatchDraftMask(idx, static_mask, gram_mask)) continue;
+        if (!std.math.isFinite(lv)) continue;
+        const scaled = lv * inv_t;
+        if (!has_allowed or scaled > max_v) {
+            max_v = scaled;
+            best_idx = @intCast(idx);
+            has_allowed = true;
+        }
+    }
+    if (!has_allowed) return null;
+
+    var sum_exp: f64 = 0.0;
+    for (logits, 0..) |lv, idx| {
+        if (!isAllowedBatchDraftMask(idx, static_mask, gram_mask)) continue;
+        if (!std.math.isFinite(lv)) continue;
+        const d: f64 = @as(f64, lv * inv_t) - @as(f64, max_v);
+        if (d >= -80.0) sum_exp += @exp(d);
+    }
+    if (!(sum_exp > 0.0) or !std.math.isFinite(sum_exp)) {
+        return .{ .token_id = best_idx, .prob = 1.0 };
+    }
+
+    if (temperature == 0.0 or rng_opt == null) {
+        return .{
+            .token_id = best_idx,
+            .prob = @floatCast(1.0 / sum_exp),
+        };
+    }
+
+    const u: f64 = @as(f64, rng_opt.?.random().float(f32)) * sum_exp;
+    var acc: f64 = 0.0;
+    var last_idx: u32 = best_idx;
+    var last_w: f64 = 1.0;
+    for (logits, 0..) |lv, idx| {
+        if (!isAllowedBatchDraftMask(idx, static_mask, gram_mask)) continue;
+        if (!std.math.isFinite(lv)) continue;
+        const d: f64 = @as(f64, lv * inv_t) - @as(f64, max_v);
+        const w: f64 = if (d >= -80.0) @exp(d) else 0.0;
+        if (w <= 0.0) continue;
+        last_idx = @intCast(idx);
+        last_w = w;
+        acc += w;
+        if (acc >= u) {
+            return .{
+                .token_id = @intCast(idx),
+                .prob = @floatCast(w / sum_exp),
+            };
+        }
+    }
+    return .{
+        .token_id = last_idx,
+        .prob = @floatCast(last_w / sum_exp),
+    };
+}
 
 // ============================================================================
 // Standalone `arch = dflash` Bundle Loader
@@ -12078,4 +12406,183 @@ test "DFlareProposer D15 DFlash2 (B=8 & B=16, DFlashGroupedConv + CandidateSelec
         try std.testing.expect(ps.kept_nodes >= 1);
         try std.testing.expectEqual(@as(f32, 0.0), gpu_p.nodeLogProb(0));
     }
+}
+
+test "C30+D17 DFlareProposer.stepBatchSlots (Xoshiro256 + C22 mask) and verifyCore3BatchLoopCd parity" {
+    const gpa = std.testing.allocator;
+    const h: u32 = 8;
+    const v: u32 = 16;
+    const mr: u32 = 8;
+    const taps: u8 = 2;
+
+    const cfg: DFlareConfig = .{
+        .variant = .inkling2_mini_3l,
+        .num_layers = 1,
+        .block_size = 4,
+        .top_k_per_pos = 1,
+        .max_tree_nodes = 16,
+        .hidden_size = h,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 2,
+        .head_dim = 4,
+        .intermediate_size = 8,
+        .vocab_size = v,
+        .markov_rank = mr,
+        .num_target_taps = taps,
+    };
+    const need_bytes = try DFlareWorkspace.requiredBytes(cfg);
+    var ws = try DFlareWorkspace.init(cfg, testBudget(need_bytes * 2));
+    defer ws.deinit();
+
+    var bbuf = try SyntheticBlockBuffers.initZeroed(gpa, cfg.num_layers, h, cfg.intermediate_size, cfg.qDim(), cfg.kvDim());
+    defer bbuf.deinit(gpa);
+
+    const fc = try gpa.alloc(f32, h * (taps * h));
+    defer gpa.free(fc);
+    @memset(fc, 0.0);
+    for (0..h) |d| fc[d * (taps * h) + d] = 1.0;
+
+    var mask_embed: [h]f32 = @splat(0.1);
+    var tok_embed: [v * h]f32 = @splat(0.0);
+    for (0..v) |t| tok_embed[t * h + (t % h)] = 1.0;
+
+    const mw1 = try gpa.alloc(f32, mr * (2 * h));
+    defer gpa.free(mw1);
+    @memset(mw1, 0.0);
+    for (0..mr) |d| mw1[d * (2 * h) + h + d] = 1.0;
+
+    const mr_rnn = try gpa.alloc(f32, mr * mr);
+    defer gpa.free(mr_rnn);
+    @memset(mr_rnn, 0.0);
+    for (0..mr) |d| mr_rnn[d * mr + d] = 0.05;
+
+    const mw2 = try gpa.alloc(f32, h * mr);
+    defer gpa.free(mw2);
+    @memset(mw2, 0.0);
+    for (0..8) |d| mw2[((d + 1) % 8) * mr + d] = 4.0;
+
+    var lm_head: [v * h]f32 = @splat(0.0);
+    for (0..v) |t| lm_head[t * h + (t % h)] = 5.0;
+
+    const weights: DFlareWeights = .{
+        .target_fusion_proj = fc,
+        .mask_embed = &mask_embed,
+        .tok_embed = &tok_embed,
+        .layers = bbuf.layers,
+        .markov_w1 = mw1,
+        .markov_rnn_proj = mr_rnn,
+        .markov_w2 = mw2,
+        .lm_head = .{ .dense_f32 = &lm_head },
+    };
+    var proposer = try DFlareProposer.init(cfg, weights, &ws);
+    const tap_vec: [h]f32 = @splat(0.05);
+    const taps_slice = [_][]const f32{ &tap_vec, &tap_vec };
+
+    // 1. Batched multi-slot draft stage evaluation (`stepBatchSlots`) with per-slot Xoshiro256 RNG & C22 mask.
+    const mask_upper = [_]u32{0b1111_1111_0000_0000}; // allow tokens 8..15 only!
+    var rng_a = std.Random.Xoshiro256.init(0xD17_1234);
+    var rng_b = std.Random.Xoshiro256.init(0xD17_1234);
+    const reqs = [_]BatchSlotDraftRequest{
+        .{
+            .slot_id = 0,
+            .root_token = 0,
+            .target_hiddens = &taps_slice,
+            .draft_len = 4,
+            .temperature = 0.0,
+            .allowed_bitmask = &mask_upper,
+        },
+        .{
+            .slot_id = 1,
+            .root_token = 0,
+            .target_hiddens = &taps_slice,
+            .draft_len = 4,
+            .temperature = 0.8,
+            .rng = &rng_a,
+        },
+        .{
+            .slot_id = 2,
+            .root_token = 0,
+            .target_hiddens = &taps_slice,
+            .draft_len = 4,
+            .temperature = 0.8,
+            .rng = &rng_b,
+        },
+    };
+    var results: [3]BatchSlotDraftResult = undefined;
+    const count = try proposer.stepBatchSlots(&reqs, &results);
+    try std.testing.expectEqual(@as(usize, 3), count);
+    try std.testing.expectEqual(@as(u8, 4), results[0].draft_count);
+    for (0..4) |d| {
+        try std.testing.expect(results[0].draft_tokens[d] >= 8 and results[0].draft_tokens[d] < 16);
+    }
+    try std.testing.expectEqualSlices(
+        u32,
+        results[1].draft_tokens[0..results[1].draft_count],
+        results[2].draft_tokens[0..results[2].draft_count],
+    );
+
+    // 2. Verify `verifyCore3BatchLoopCdGreedy` & `verifyCore3BatchLoopCdStochastic` with mixed think mask!
+    var tree: tree_mod.DraftTree(8) = tree_mod.DraftTree(8).init(0);
+    // Draft chain: root(0) -> tok 0 (child 1) -> tok 2 (child 2).
+    const n1 = tree.insertChild(0, 0, 0.9, .l2).?;
+    _ = tree.insertChild(n1, 2, 0.9, .l2).?;
+    // Row 0 (inside `<think>`, mask bit 0 = 0): strong prefers tok 0 even though LoopCD would flip to tok 1.
+    // Row 1 (after `</think>`, mask bit 1 = 1): strong = [5.0, 4.5, 4.6, 0], weak = [5.0, 4.5, 1.0, 0] -> LoopCD flips argmax to tok 2!
+    // Row 2 (answer, mask bit 2 = 1): LoopCD prefers tok 3 (bonus).
+    const strong = [_]f32{
+        5.0, 4.5, 0.0, 0.0,
+        5.0, 4.5, 4.6, 0.0,
+        5.0, 4.5, 0.0, 4.7,
+    };
+    const weak = [_]f32{
+        5.0, 1.0, 0.0, 0.0,
+        5.0, 4.5, 1.0, 0.0,
+        5.0, 4.5, 0.0, 1.0,
+    };
+    const lcd_cfg: loop_cd_mod.LoopCdConfig = .{
+        .enabled = true,
+        .max_alpha = 0.5,
+        .beta = 0.1,
+        .adaptive_alpha = false,
+        .max_loops_override = 2,
+    };
+    var scratch_row: [4]f32 = undefined;
+    var acc_nodes: [8]u16 = undefined;
+    var out_toks: [8]u32 = undefined;
+    const gres = try DFlareProposer.verifyCore3BatchLoopCdGreedy(
+        8,
+        &tree,
+        &strong,
+        &weak,
+        4,
+        lcd_cfg,
+        0b110, // row 0 skipped (thinking), rows 1 & 2 contrasted!
+        &scratch_row,
+        &acc_nodes,
+        &out_toks,
+    );
+    try std.testing.expectEqual(@as(u8, 2), gres.core_passes);
+    try std.testing.expectEqual(@as(u16, 3), gres.accept.emitted_token_count);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 3 }, out_toks[0..3]);
+
+    var contrasted_all: [12]f32 = undefined;
+    var p_res: [4]f32 = undefined;
+    var prng = std.Random.Xoshiro256.init(42);
+    const sres = try DFlareProposer.verifyCore3BatchLoopCdStochastic(
+        8,
+        &tree,
+        &strong,
+        &weak,
+        &contrasted_all,
+        null,
+        4,
+        lcd_cfg,
+        0b110,
+        0.5,
+        prng.random(),
+        &p_res,
+        &acc_nodes,
+        &out_toks,
+    );
+    try std.testing.expect(sres.accept.emitted_token_count >= 1);
 }
