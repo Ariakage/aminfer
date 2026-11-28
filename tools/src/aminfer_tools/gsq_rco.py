@@ -36,8 +36,9 @@ import pathlib
 import re
 import struct
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.amf import (
@@ -54,6 +55,7 @@ from aminfer_tools.amf import (
     SME2_Q2_GROUP_BYTES,
     SME2_Q3_GROUP_BYTES,
     SME2_Q4_GROUP_BYTES,
+    VISION_BLOCK_DTYPES,
     AmfReader,
     DType,
     PackedTensorMeta,
@@ -72,11 +74,13 @@ from aminfer_tools.amf import (
     _read_exact,
     _set_nocache,
     _ShardReaders,
+    _ShardTensor,
     _should_sme2_pack,
     _stream_entry,
     _AFFINE_BITS_DTYPE,
     META_CONFIG_JSON,
     is_inkling2_controller_tensor,
+    is_vision_pinned_float,
     bf16_bytes_to_f16_bytes,
     bf16_bytes_to_f32_list,
     dequantize_fp8_block_row_f32,
@@ -2636,6 +2640,7 @@ class QuantUnitInput:
     numel: int
     sensitivity: float
     candidates: tuple[QuantUnitCandidate, ...]  # ordered by increasing alg_bytes
+    is_specialist: bool = False
 
 
 @dataclass(frozen=True)
@@ -2702,6 +2707,7 @@ def solve_gsq_allocation(
     pinned_alg_bytes: int = 0,
     enforce_backbone_floor: bool = True,
     max_q2_share: float | None = None,
+    coding_priority: bool = False,
 ) -> GsqAllocationReport:
     """Discrete convex-hull marginal-distortion-per-byte knapsack solver (ADR-0017).
 
@@ -2716,6 +2722,10 @@ def solve_gsq_allocation(
         raise ValueError(f"target_bits must be positive, got {target_bits}")
     if max_q2_share is not None and (not math.isfinite(max_q2_share) or max_q2_share < 0.0 or max_q2_share > 1.0):
         raise ValueError(f"max_q2_share must be in [0.0, 1.0], got {max_q2_share}")
+    if coding_priority:
+        if max_q2_share is not None and max_q2_share > 0.0:
+            raise ValueError(f"coding_priority=True requires max_q2_share == 0.0, got {max_q2_share}")
+        max_q2_share = 0.0
 
     total_weights = pinned_weights + sum(u.numel for u in units)
     if total_weights <= 0:
@@ -2726,11 +2736,15 @@ def solve_gsq_allocation(
     for idx, u in enumerate(units):
         if not u.candidates:
             raise ValueError(f"unit {u.unit_id!r} has no candidate dtypes")
-        if enforce_backbone_floor and u.role in _BACKBONE_PROTECTED_ROLES:
+        if (enforce_backbone_floor and u.role in _BACKBONE_PROTECTED_ROLES) or coding_priority:
             legal_j = next((j for j, c in enumerate(u.candidates) if c.dtype != DType.Q2_AFFINE), -1)
             if legal_j < 0:
+                if enforce_backbone_floor and u.role in _BACKBONE_PROTECTED_ROLES:
+                    raise ValueError(
+                        f"backbone protection floor forbids q2_affine on protected unit {u.unit_id!r} (role={u.role})"
+                    )
                 raise ValueError(
-                    f"backbone protection floor forbids q2_affine on protected unit {u.unit_id!r} (role={u.role})"
+                    f"coding_priority forbids q2_affine on unit {u.unit_id!r} (role={u.role})"
                 )
             chosen_idx[idx] = legal_j
 
@@ -2860,12 +2874,15 @@ def solve_gsq_allocation(
             lambda u: u.role != "moe_expert" and u.layer in (0, max_unit_layer)
         )
     _protect_floor(lambda u: u.role in ("attn_v", "attn_o", "attn_vo", "attn_qk"))
+    if coding_priority:
+        _protect_floor(lambda u: u.role in ("dense_ffn", "ffn_down", "dense"))
+        _protect_floor(lambda u: u.is_specialist)
 
     # Main greedy marginal-distortion-per-byte knapsack over lower convex hull.
     # Tie-break deterministically by (-sensitivity, unit_id).
     heap: list[tuple[float, float, str, int, int, int]] = []
     for idx, u in enumerate(units):
-        forbid_q2 = enforce_backbone_floor and u.role in _BACKBONE_PROTECTED_ROLES
+        forbid_q2 = coding_priority or (enforce_backbone_floor and u.role in _BACKBONE_PROTECTED_ROLES)
         step = _best_hull_step(u.candidates, chosen_idx[idx], forbid_q2=forbid_q2)
         if step is not None:
             gain, target_j = step
@@ -2878,7 +2895,7 @@ def solve_gsq_allocation(
         u = units[idx]
         cur_c = u.candidates[from_j]
         nxt_c = u.candidates[target_j]
-        forbid_q2 = enforce_backbone_floor and u.role in _BACKBONE_PROTECTED_ROLES
+        forbid_q2 = coding_priority or (enforce_backbone_floor and u.role in _BACKBONE_PROTECTED_ROLES)
         if forbid_q2 and nxt_c.dtype == DType.Q2_AFFINE:
             continue
         q2_cap_ok = not (
@@ -3000,6 +3017,9 @@ class _UnifiedSource:
         model_id_override: str | None = None,
         strip_vision: bool = True,
         stats_out: dict[str, int] | None = None,
+        raw_tensors_override: Mapping[str, _ShardTensor] | None = None,
+        qwen4_config: Mapping[str, Any] | None = None,
+        split_stacked_gate_up: bool | None = None,
     ) -> None:
         self.input_path = pathlib.Path(input_path)
         self.group_size = group_size
@@ -3044,11 +3064,15 @@ class _UnifiedSource:
         else:
             resolved = resolve_checkpoint(self.input_path)
             tie = _load_tie_flag(resolved.config_path) if tie_word_embeddings is None else tie_word_embeddings
-            raw_tensors = _collect_tensors(resolved.shard_paths)
+            raw_tensors = (
+                dict(raw_tensors_override)
+                if raw_tensors_override is not None
+                else _collect_tensors(resolved.shard_paths)
+            )
             eff_mimo_cfg = None
             eff_mimo_tp = 1
             eff_qwen35_cfg = None
-            eff_qwen4_cfg = None
+            eff_qwen4_cfg = qwen4_config
             eff_glm5_cfg = None
             eff_ling3_cfg = None
             if resolved.config_path is not None and resolved.config_path.is_file():
@@ -3073,7 +3097,7 @@ class _UnifiedSource:
                         eff_mimo_tp = infer_mimo_qkv_tp_degree(probe_cfg, raw_tensors)
                     elif is_qwen35_config(probe_cfg):
                         eff_qwen35_cfg = _effective_mimo_cfg(probe_cfg)
-                    elif is_qwen4_config(probe_cfg):
+                    elif eff_qwen4_cfg is None and is_qwen4_config(probe_cfg):
                         eff_qwen4_cfg = _effective_text_config(probe_cfg)
             planned = plan_amf_entries(
                 raw_tensors,
@@ -3090,6 +3114,7 @@ class _UnifiedSource:
                 mimo_qkv_tp_degree=eff_mimo_tp,
                 qwen35_config=eff_qwen35_cfg,
                 qwen4_config=eff_qwen4_cfg,
+                split_stacked_gate_up=split_stacked_gate_up,
                 glm5_config=eff_glm5_cfg,
                 ling3_config=eff_ling3_cfg,
             )
@@ -3797,6 +3822,33 @@ def _load_heat_routing_probs(heat_profile_path: pathlib.Path) -> dict[tuple[int,
     return weights
 
 
+def _load_heat_specialist_experts(heat_profile_path: pathlib.Path) -> set[tuple[int, int]]:
+    """Extract niche-language `specialist_experts` `(layer, expert)` pairs from W8/W31 `heat.json`."""
+    raw = json.loads(pathlib.Path(heat_profile_path).read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or raw.get("schema_version") != 1:
+        raise ValueError(f"unsupported heat profile {heat_profile_path} (expected schema_version == 1)")
+    out: set[tuple[int, int]] = set()
+    layers = raw.get("layers")
+    if isinstance(layers, list):
+        for item in layers:
+            if not isinstance(item, dict) or "layer" not in item:
+                continue
+            l_idx = int(item["layer"])
+            specs = item.get("specialist_experts")
+            if isinstance(specs, list):
+                for e_id in specs:
+                    out.add((l_idx, int(e_id)))
+    cov = raw.get("language_expert_coverage")
+    if isinstance(cov, dict) and isinstance(cov.get("specialist_experts"), list):
+        for pair in cov["specialist_experts"]:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                out.add((int(pair[0]), int(pair[1])))
+            elif isinstance(pair, str) and ":" in pair:
+                l_s, e_s = pair.split(":", 1)
+                out.add((int(l_s), int(e_s)))
+    return out
+
+
 def _sample_row_indices(n_rows: int, max_samples: int) -> list[int]:
     if n_rows <= max_samples:
         return list(range(n_rows))
@@ -4494,14 +4546,20 @@ def gsq_convert(
     manifest_path: pathlib.Path | None = None,
     workers: int = 1,
     strip_vision: bool = True,
+    vision_block_dtype: str = "auto",
     imatrix_path: pathlib.Path | None = None,
     enforce_backbone_floor: bool = True,
     max_q2_share: float | None = None,
     allow_lowbit_q2_retranscode: bool = True,
     fine_rungs: bool = False,
     dense_kda_rco_q3: bool | None = None,
+    coding_priority: bool = False,
     meta_blobs: Sequence[tuple[str, bytes]] = (),
     stats_out: dict[str, int] | None = None,
+    raw_tensors_override: Mapping[str, _ShardTensor] | None = None,
+    qwen4_config: Mapping[str, Any] | None = None,
+    split_stacked_gate_up: bool | None = None,
+    prepacked_records: Sequence[tuple] = (),
 ) -> GsqConvertReport:
     """Convert a float/quantized safetensors checkpoint or `.amf` into a GSQ+RCO `.amf` v0.
 
@@ -4514,6 +4572,8 @@ def gsq_convert(
         raise ValueError(f"aminfer GSQ requires group_size in {AFFINE_GROUP_SIZES}, got {group_size}")
     if dtype_mode not in DTYPE_MODES:
         raise ValueError(f"dtype_mode must be one of {DTYPE_MODES}, got {dtype_mode!r}")
+    if vision_block_dtype not in VISION_BLOCK_DTYPES:
+        raise ValueError(f"vision_block_dtype must be one of {VISION_BLOCK_DTYPES}, got {vision_block_dtype!r}")
     if sme2_pack is not None and sme2_pack not in SME2_PACK_MODES:
         raise ValueError(f"sme2_pack must be one of {SME2_PACK_MODES}, got {sme2_pack!r}")
     if target_bits is not None and (not math.isfinite(target_bits) or target_bits <= 0.0):
@@ -4522,6 +4582,10 @@ def gsq_convert(
         raise ValueError(f"target_wired_gib must be positive, got {target_wired_gib}")
     if max_q2_share is not None and (not math.isfinite(max_q2_share) or max_q2_share < 0.0 or max_q2_share > 1.0):
         raise ValueError(f"max_q2_share must be in [0.0, 1.0], got {max_q2_share}")
+    if coding_priority:
+        if max_q2_share is not None and max_q2_share > 0.0:
+            raise ValueError(f"coding_priority=True requires max_q2_share == 0.0, got {max_q2_share}")
+        max_q2_share = 0.0
 
     imatrix_raw: dict[str, list[float]] = {}
     imatrix_mults: dict[str, float] = {}
@@ -4532,9 +4596,12 @@ def gsq_convert(
 
     effective_cold: set[tuple[int, int]] = set(cold_experts)
     heat_probs: dict[tuple[int, int], float] = {}
+    specialist_experts: set[tuple[int, int]] = set()
     if heat_profile is not None:
         hp_path = pathlib.Path(heat_profile)
         heat_probs = _load_heat_routing_probs(hp_path)
+        if coding_priority:
+            specialist_experts = _load_heat_specialist_experts(hp_path)
         effective_cold.update(
             load_cold_experts_from_heat_profile(
                 hp_path,
@@ -4555,6 +4622,9 @@ def gsq_convert(
         model_id_override=model_id,
         strip_vision=strip_vision,
         stats_out=stats_out,
+        raw_tensors_override=raw_tensors_override,
+        qwen4_config=qwen4_config,
+        split_stacked_gate_up=split_stacked_gate_up,
     )
     try:
         if sme2_pack is None:
@@ -4667,10 +4737,14 @@ def gsq_convert(
                 )
             )
             is_ctrl = is_inkling2_controller_tensor(t.name) and t.layer != NO_LAYER
+            is_vis_pinned = (not strip_vision) and is_vision_tensor(t.name) and (
+                is_vision_pinned_float(t.name, t.shape) or vision_block_dtype in ("f16", "bf16")
+            )
             is_quantizable = (
                 len(t.shape) == 2
                 and not is_pinned_inkling_table
                 and not is_pinned_gdn_gate
+                and not is_vis_pinned
                 and t.kind not in (TensorKind.NORM, TensorKind.SPARSE_TABLE, TensorKind.LOOP_ADAPTER, TensorKind.METADATA)
                 and (t.dtype in _QUANTIZABLE_SRC_DTYPES or t.dtype >= DType.GGUF_Q4_0)
                 and t.shape[1] > 0
@@ -4689,9 +4763,11 @@ def gsq_convert(
         if target_bits is None:
             eff_target_bits = 3.50 if is_moe else 4.15
             eff_max_q2_share = (0.0 if max_q2_share is None else max_q2_share) if not is_moe else max_q2_share
+            if coding_priority:
+                eff_max_q2_share = 0.0
         else:
             eff_target_bits = float(target_bits)
-            eff_max_q2_share = max_q2_share
+            eff_max_q2_share = 0.0 if coding_priority else max_q2_share
 
         expert_im_mults = _compute_layer_expert_im_mults(imatrix_raw, expert_groups) if imatrix_raw else {}
 
@@ -4752,6 +4828,18 @@ def gsq_convert(
                     return
                 if cdt in _QUANT_DTYPES and any(m.shape[1] % gs != 0 for m in members):
                     return
+                if coding_priority and cdt != src_dt:
+                    # Coding-priority mode enforces >= q3_affine across ALL units (0% Q2) and keeps
+                    # backbone roles at >= q4_affine / bf16 whenever source precision allows.
+                    if cdt == DType.Q2_AFFINE:
+                        return
+                    if (
+                        role not in ("moe_expert", "kda_dense_proj")
+                        and (is_moe or target_bits is None or float(target_bits) >= 4.5)
+                        and cdt == DType.Q3_AFFINE
+                        and src_dt not in (DType.Q2_AFFINE, DType.Q3_AFFINE)
+                    ):
+                        return
                 if enforce_backbone_floor and cdt != src_dt:
                     if role in _BACKBONE_PROTECTED_ROLES and cdt == DType.Q2_AFFINE:
                         return
@@ -4772,7 +4860,11 @@ def gsq_convert(
                 seen_specs.add((cdt, gs))
                 cand_specs.append((cdt, gs))
 
-            if eff_dense_kda_rco_q3 and role == "kda_dense_proj":
+            if not strip_vision and role == "vision" and vision_block_dtype == "q4_affine" and max_bits >= 4 and all(
+                m.shape[1] % group_size == 0 for m in members
+            ):
+                _add_spec(DType.Q4_AFFINE, group_size)
+            elif eff_dense_kda_rco_q3 and role == "kda_dense_proj":
                 # RCO-Q3 dense-KDA compression profile: keep KDA dense linear projections in
                 # calibrated Q3_AFFINE (forbidding Q2_AFFINE and without lifting to Q4/BF16),
                 # while keeping 9L global Gated MLA protected at >= Q4_AFFINE.
@@ -4899,6 +4991,9 @@ def gsq_convert(
             heat_mult = 1.0
             if role == "moe_expert" and (layer, expert) in heat_probs:
                 heat_mult = 0.25 + 2.5 * heat_probs[(layer, expert)]
+            is_spec_unit = bool(coding_priority and role == "moe_expert" and (layer, expert) in specialist_experts)
+            if is_spec_unit:
+                heat_mult = max(heat_mult, 2.5) * 2.0
 
             im_mult = 1.0
             if role == "moe_expert" and (layer, expert) in expert_im_mults:
@@ -4964,6 +5059,7 @@ def gsq_convert(
                 numel=total_numel,
                 sensitivity=sensitivity,
                 candidates=tuple(candidates),
+                is_specialist=is_spec_unit,
             )
 
         for t in standalone_quant:
@@ -4984,6 +5080,23 @@ def gsq_convert(
                 numel_t *= d
             pinned_weights += numel_t
             pinned_alg_bytes += _algorithmic_bytes(t.dtype, t.shape, t.group_size or group_size)
+
+        existing_names = {t.name for t in src.tensors}
+        prepacked_list = list(prepacked_records)
+        prepacked_bytes_total = 0
+        for rec in prepacked_list:
+            rec_name = rec[0]
+            if rec_name in existing_names:
+                raise ValueError(f"duplicate tensor name between backbone and prepacked record: {rec_name!r}")
+            existing_names.add(rec_name)
+            numel_r = 1
+            for d in rec[7]:
+                numel_r *= d
+            pinned_weights += numel_r
+            pinned_alg_bytes += len(rec[8]) + len(rec[9])
+            p_off_r = _align_up(len(rec[8]), 64) if rec[9] else 0
+            content_r = (p_off_r + len(rec[9])) if rec[9] else len(rec[8])
+            prepacked_bytes_total += _align_up(max(content_r, 1), APPLE_PAGE_SIZE)
 
         total_w = pinned_weights + sum(u.numel for u in unit_inputs)
         if not allow_lowbit_q2_retranscode:
@@ -5030,8 +5143,20 @@ def gsq_convert(
             merged_meta_map[m_name] = bytes(m_bytes)
         eff_meta_blobs = list(merged_meta_map.items())
 
-        existing_names = {t.name for t in src.tensors}
-        tensor_count = len(src.tensors) + len(eff_meta_blobs)
+        if target_bits is None and target_wired_gib is None and coding_priority and total_w > 0:
+            min_alg_b = pinned_alg_bytes + sum(
+                min(
+                    (c.alg_bytes for c in u.candidates if c.dtype != DType.Q2_AFFINE),
+                    default=u.candidates[0].alg_bytes,
+                )
+                for u in unit_inputs
+            )
+            max_alg_b = pinned_alg_bytes + sum(u.candidates[-1].alg_bytes for u in unit_inputs)
+            min_bpw = (8.0 * min_alg_b) / total_w
+            max_bpw = (8.0 * max_alg_b) / total_w
+            eff_target_bits = min(max_bpw, max(3.85 if is_moe else 4.25, min_bpw + 0.15))
+
+        tensor_count = len(src.tensors) + len(prepacked_list) + len(eff_meta_blobs)
         dir_offset = APPLE_PAGE_SIZE
         dir_raw_len = tensor_count * ENTRY_STRUCT.size
         dir_bytes = 0 if tensor_count == 0 else _align_up(dir_raw_len, APPLE_PAGE_SIZE)
@@ -5168,7 +5293,13 @@ def gsq_convert(
         if target_wired_gib is not None:
             target_wired_bytes = int(target_wired_gib * (1024**3))
             if target_bits is None:
-                overhead_est = dir_offset + dir_bytes + meta_blob_total + len(src.tensors) * (APPLE_PAGE_SIZE // 2)
+                overhead_est = (
+                    dir_offset
+                    + dir_bytes
+                    + prepacked_bytes_total
+                    + meta_blob_total
+                    + len(src.tensors) * (APPLE_PAGE_SIZE // 2)
+                )
                 avail_w_bytes = target_wired_bytes - overhead_est
                 if avail_w_bytes <= 0:
                     raise ValueError(
@@ -5184,13 +5315,14 @@ def gsq_convert(
             pinned_alg_bytes=pinned_alg_bytes,
             enforce_backbone_floor=enforce_backbone_floor,
             max_q2_share=eff_max_q2_share,
+            coding_priority=coding_priority,
         )
         out_specs, cursor = _plan_layout({u.unit_id: (u.chosen_dtype, u.group_size) for u in alloc.units})
 
         if target_wired_gib is not None:
             target_wired_bytes = int(target_wired_gib * (1024**3))
             for _ in range(6):
-                total_planned_bytes = cursor + meta_blob_total
+                total_planned_bytes = cursor + prepacked_bytes_total + meta_blob_total
                 if total_planned_bytes <= target_wired_bytes:
                     break
                 excess_bytes = total_planned_bytes - target_wired_bytes
@@ -5203,13 +5335,28 @@ def gsq_convert(
                     pinned_alg_bytes=pinned_alg_bytes,
                     enforce_backbone_floor=enforce_backbone_floor,
                     max_q2_share=eff_max_q2_share,
+                    coding_priority=coding_priority,
                 )
                 out_specs, cursor = _plan_layout({u.unit_id: (u.chosen_dtype, u.group_size) for u in alloc.units})
-            if cursor + meta_blob_total > target_wired_bytes:
+            if cursor + prepacked_bytes_total + meta_blob_total > target_wired_bytes:
                 raise ValueError(
                     f"unable to fit .amf within target_wired_gib={target_wired_gib:.3f} "
-                    f"(planned {(cursor + meta_blob_total) / (1024**3):.3f} GiB)"
+                    f"(planned {(cursor + prepacked_bytes_total + meta_blob_total) / (1024**3):.3f} GiB)"
                 )
+
+        prepacked_layouts: list[tuple[tuple, int, int, int, int, int]] = []
+        for rec in prepacked_list:
+            data = rec[8]
+            params = rec[9]
+            if params:
+                p_off = _align_up(len(data), 64)
+                content = p_off + len(params)
+            else:
+                p_off = 0
+                content = len(data)
+            blob_b = _align_up(max(content, 1), APPLE_PAGE_SIZE)
+            prepacked_layouts.append((rec, cursor, blob_b, len(data), p_off, len(params)))
+            cursor += blob_b
 
         m_offsets: list[tuple[str, bytes, int, int]] = []
         for m_name, m_bytes in eff_meta_blobs:
@@ -5361,6 +5508,37 @@ def gsq_convert(
                             blob_crc32=w.crc & 0xFFFFFFFF,
                             layout=layout,
                             quant_param_kind=param_kind,
+                        )
+                    )
+
+                for rec, blob_offset, blob_b, data_b, p_off, p_b in prepacked_layouts:
+                    r_name, r_kind, r_dt, r_qb, r_gs, r_layer, r_exp, r_shape, r_data, r_params, r_layout, r_pk = rec
+                    if out_fh.tell() != blob_offset:
+                        raise AssertionError(f"planned prepacked offset {blob_offset} != pos {out_fh.tell()} for {r_name}")
+                    rw = _BlobWriter(out_fh)
+                    rw.write(r_data)
+                    if r_params:
+                        rw.zeros(p_off - len(r_data))
+                        rw.write(r_params)
+                    rw.zeros(blob_b - rw.written)
+                    metas.append(
+                        PackedTensorMeta(
+                            name=r_name,
+                            kind=r_kind,
+                            dtype=r_dt,
+                            quant_bits=r_qb,
+                            group_size=r_gs,
+                            layer=r_layer,
+                            expert=r_exp,
+                            shape=r_shape,
+                            blob_offset=blob_offset,
+                            blob_bytes=blob_b,
+                            data_bytes=data_b,
+                            params_offset=p_off,
+                            params_bytes=p_b,
+                            blob_crc32=rw.crc & 0xFFFFFFFF,
+                            layout=r_layout,
+                            quant_param_kind=r_pk,
                         )
                     )
 

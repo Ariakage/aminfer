@@ -29,14 +29,22 @@ from aminfer_tools.amf import (
     embed_metadata_into_amf,
     generate_synth_vit_amf,
     gsq_convert_with_vision,
+    is_vision_tensor,
     load_cold_experts_from_heat_profile,
     pack_amf_from_safetensors,
     pack_vision_tower_amf,
     repack_amf_sme2,
     resolve_checkpoint,
+    resolve_vision_mode,
     retag_amf_cold_experts,
 )
 from aminfer_tools.chat_template import compile_chat_template_bytes
+from aminfer_tools.coding_calib import (
+    CALIB_LANGUAGES,
+    collect_router_traces,
+    export_calibration_corpus_jsonl,
+    run_multilang_coding_suite,
+)
 from aminfer_tools.gguf import pack_amf_from_gguf
 from aminfer_tools.inkling2 import (
     INKLING2_SYNTH_PRESETS,
@@ -195,6 +203,14 @@ def _add_gsq_safety_args(subparser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Enable intermediate g32 and q5/q6/q8_affine GSQ rungs (MoE layers capped <= 5 schemes)",
     )
+    subparser.add_argument(
+        "--coding-priority",
+        action="store_true",
+        help=(
+            "Coding-priority GSQ-RCO v2 profile: forces max_q2_share=0.0 (hard >= q3_affine floor on ALL MoE experts, "
+            ">= q4_affine/bf16 on backbone roles) and boosts niche-language specialist_experts from --heat-profile"
+        ),
+    )
 
 
 def _is_moe_checkpoint_input(path: pathlib.Path) -> bool:
@@ -237,8 +253,15 @@ def _resolve_cli_gsq_safety_flags(
 ) -> tuple[bool, float | None, bool, bool]:
     if args.max_q2_share is not None and not (0.0 <= args.max_q2_share <= 1.0):
         parser.error(f"--max-q2-share must be in [0.0, 1.0], got {args.max_q2_share}")
+    coding_priority = bool(getattr(args, "coding_priority", False))
+    if coding_priority and args.allow_unsafe_q2:
+        parser.error("--coding-priority cannot be combined with --allow-unsafe-q2")
+    if coding_priority and args.max_q2_share is not None and args.max_q2_share > 0.0:
+        parser.error(f"--coding-priority requires --max-q2-share 0.0, got {args.max_q2_share}")
     enforce_backbone_floor = not args.allow_unsafe_q2
-    if args.allow_unsafe_q2:
+    if coding_priority:
+        max_q2_share = 0.0
+    elif args.allow_unsafe_q2:
         max_q2_share = 1.0 if args.max_q2_share is None else args.max_q2_share
     elif args.max_q2_share is not None:
         max_q2_share = args.max_q2_share
@@ -1453,8 +1476,10 @@ def _build_parser() -> argparse.ArgumentParser:
     heat.add_argument(
         "--calibration-jsonl",
         type=pathlib.Path,
+        nargs="+",
+        action="append",
         default=None,
-        help="Optional JSONL calibration file (router trace {'layer','experts'} or token IDs {'token_ids'})",
+        help="Optional JSONL calibration file(s) or directory (router trace {'layer','experts'} or token IDs {'token_ids'})",
     )
     heat.add_argument(
         "--top-k",
@@ -1745,6 +1770,66 @@ def _build_parser() -> argparse.ArgumentParser:
     svit.add_argument("--model-id", default="synth-vit-tower", help="Model identifier stored in .amf header")
     svit.add_argument("--seed", type=int, default=42, help="Deterministic PRNG seed (default: 42)")
     svit.add_argument("--embed-metadata", action="store_true", help="Embed vision_config JSON inside __meta.config_json")
+
+    exp_calib = sub.add_parser(
+        "export-calib-corpus",
+        help="Export the deterministic 90-prompt multi-language coding calibration corpus as JSONL (W31, ADR-0028)",
+    )
+    exp_calib.add_argument("--output", required=True, type=pathlib.Path, help="Output JSONL path")
+    exp_calib.add_argument(
+        "--languages",
+        nargs="+",
+        default=None,
+        help=f"Optional language filter (subset of {', '.join(CALIB_LANGUAGES)})",
+    )
+    exp_calib.add_argument("--mode", choices=("direct", "think"), default=None, help="Filter by prompt mode")
+    exp_calib.add_argument("--limit", type=int, default=None, help="Optional maximum prompt count")
+
+    coll_trace = sub.add_parser(
+        "collect-router-trace",
+        help="Run `aminfer decode --dump-router-trace` over W31 coding corpus and compute ExpertHeatProfile",
+    )
+    coll_trace.add_argument("--aminfer-bin", required=True, type=pathlib.Path, help="Path to compiled `aminfer` binary")
+    coll_trace.add_argument("-m", "--amf", "--model", dest="model", required=True, type=pathlib.Path, help="Input .amf model path")
+    coll_trace.add_argument("--output-trace", required=True, type=pathlib.Path, help="Output tagged router-trace JSONL path")
+    coll_trace.add_argument("--heat-output", type=pathlib.Path, default=None, help="Optional output schema-v1 heat JSON path")
+    coll_trace.add_argument("-c", "--config", type=pathlib.Path, default=None, help="Optional config.json override")
+    coll_trace.add_argument("-k", "--tokenizer", type=pathlib.Path, default=None, help="Optional tokenizer.json override")
+    coll_trace.add_argument("--languages", nargs="+", default=None, help="Optional language filter")
+    coll_trace.add_argument("--mode", choices=("direct", "think"), default=None, help="Filter by prompt mode")
+    coll_trace.add_argument("--limit", type=int, default=None, help="Optional maximum prompt count")
+    coll_trace.add_argument("--max-tokens", type=int, default=32, help="Tokens to decode per prompt (default: 32)")
+    coll_trace.add_argument("--temperature", type=float, default=0.0, help="Decode temperature (default: 0.0)")
+    coll_trace.add_argument("--seed", type=int, default=None, help="Optional RNG seed")
+    coll_trace.add_argument("--loop-cd", action="store_true", help="Enable LoopCD during router-trace collection")
+    coll_trace.add_argument("--max-loops", type=int, default=None, help="Optional --max-loops override for LoopLM models")
+    coll_trace.add_argument("--top-k", type=int, default=None, help="Optional MoE top-k override")
+    coll_trace.add_argument("--cold-experts-per-layer", type=int, default=None, help="Optional coldest experts per layer")
+    coll_trace.add_argument("--wired-budget-mib", type=float, default=None, help="Optional wired RAM budget in MiB")
+    coll_trace.add_argument("--model-id", default=None, help="Optional model_id override in heat JSON")
+    coll_trace.add_argument("--group-size", type=int, default=64, help="Quantization group size (default: 64)")
+    coll_trace.add_argument("--timeout", type=float, default=120.0, help="Per-prompt timeout in seconds (default: 120)")
+
+    eval_suite = sub.add_parser(
+        "eval-coding-suite",
+        help="Run the 10-task multi-language compile-and-run coding + T=0.6 expr_eval regression suite (W31, ADR-0028)",
+    )
+    eval_suite.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Validate canonical reference solutions across all local compilers/interpreters",
+    )
+    eval_suite.add_argument("--aminfer-bin", type=pathlib.Path, default=None, help="Path to compiled `aminfer` binary")
+    eval_suite.add_argument("-m", "--amf", "--model", dest="model", type=pathlib.Path, default=None, help="Input .amf model path")
+    eval_suite.add_argument("-c", "--config", type=pathlib.Path, default=None, help="Optional config.json override")
+    eval_suite.add_argument("-k", "--tokenizer", type=pathlib.Path, default=None, help="Optional tokenizer.json override")
+    eval_suite.add_argument("--loop-cd", action="store_true", help="Enable LoopCD during model decode")
+    eval_suite.add_argument("--max-loops", type=int, default=None, help="Optional --max-loops override")
+    eval_suite.add_argument("--max-tokens", type=int, default=1024, help="Max decode tokens per task (default: 1024)")
+    eval_suite.add_argument("--languages", nargs="+", default=None, help="Optional language subset filter")
+    eval_suite.add_argument("--task-timeout", type=float, default=20.0, help="Per-task compile/run timeout in seconds (default: 20)")
+    eval_suite.add_argument("--infer-timeout", type=float, default=180.0, help="Per-task aminfer decode timeout in seconds (default: 180)")
+    eval_suite.add_argument("--output", type=pathlib.Path, default=None, help="Optional JSON summary output path")
     return parser
 
 
@@ -1889,16 +1974,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if gguf_stats.get("deduplicated_layers", 0) > 0:
                 extra_notes.append(f"dedup_layers={gguf_stats['deduplicated_layers']}")
         elif use_qwen4_pipeline:
-            if (
-                args.max_q2_share is not None
-                or args.allow_unsafe_q2
-                or args.allow_retranscode_lowbit
-                or args.fine_rungs
-            ):
-                parser.error(
-                    "--max-q2-share, --allow-unsafe-q2, --allow-retranscode-lowbit, and --fine-rungs "
-                    "are not yet supported with qwen4 PLE/MTP/adapter pipeline flags; run `gsq-convert` separately"
+            eff_quant_profile = "gsq-rco" if args.coding_priority else args.quant_profile
+            if eff_quant_profile == "gsq-rco":
+                enforce_floor, max_q2, allow_lowbit, fine_rungs = _resolve_cli_gsq_safety_flags(
+                    parser, args, args.input
                 )
+            else:
+                enforce_floor, max_q2, allow_lowbit, fine_rungs = True, None, True, False
             rep_q4 = pack_qwen4_checkpoint(
                 args.input,
                 args.output,
@@ -1913,7 +1995,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cold_experts_per_layer=args.cold_experts_per_layer,
                 sme2_pack=args.sme2_pack or "none",
                 lut16_sme2=args.lut16_sme2,
-                quant_profile=args.quant_profile,
+                quant_profile=eff_quant_profile,
                 target_bits=args.target_bits,
                 use_rco=not args.no_rco,
                 manifest_path=args.manifest,
@@ -1930,6 +2012,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config_output=args.config_output,
                 target_tier=args.target_tier,
                 host_ram_gib=args.host_ram_gib,
+                imatrix_path=args.imatrix,
+                enforce_backbone_floor=enforce_floor,
+                max_q2_share=max_q2,
+                allow_lowbit_q2_retranscode=allow_lowbit,
+                fine_rungs=fine_rungs,
+                coding_priority=bool(args.coding_priority),
             )
             metas = rep_q4.metas
             if args.embed_metadata or args.config is not None or args.tokenizer is not None:
@@ -1955,47 +2043,128 @@ def main(argv: Sequence[str] | None = None) -> int:
                 extra_notes.append(f"loop_adapters={rep_q4.loop_adapter_count}")
         else:
             stats_map: dict[str, int] = {}
-            if args.quant_profile == "gsq-rco":
+            eff_quant_profile = "gsq-rco" if args.coding_priority else args.quant_profile
+            if eff_quant_profile == "gsq-rco":
                 enforce_floor, max_q2, allow_lowbit, fine_rungs = _resolve_cli_gsq_safety_flags(
                     parser, args, args.input
                 )
             else:
                 enforce_floor, max_q2, allow_lowbit, fine_rungs = True, None, True, False
-            metas = pack_amf_from_safetensors(
-                args.input,
-                args.output,
-                model_id=args.model_id,
-                group_size=args.group_size,
-                cold_experts=cold,
-                all_experts_cold=args.all_experts_cold,
-                dtype_mode=args.dtype,
-                tie_word_embeddings=args.tie_word_embeddings,
-                exclude_tensors=excludes,
-                heat_profile=args.heat_profile,
-                cold_experts_per_layer=args.cold_experts_per_layer,
-                sme2_pack=args.sme2_pack,
-                lut16_sme2=args.lut16_sme2,
-                quant_profile=args.quant_profile,
-                target_bits=args.target_bits,
-                use_rco=not args.no_rco,
-                manifest_path=args.manifest,
-                workers=args.workers,
-                strip_vision=strip_vis,
-                include_vision=inc_vis,
-                vision_sidecar=args.vision_sidecar,
-                vision_block_dtype=args.vision_block_dtype,
-                embed_metadata=args.embed_metadata,
-                config_path=args.config,
-                tokenizer_path=args.tokenizer,
-                chat_template_path=args.chat_template,
-                imatrix_path=args.imatrix,
-                enforce_backbone_floor=enforce_floor,
-                max_q2_share=max_q2,
-                allow_lowbit_q2_retranscode=allow_lowbit,
-                fine_rungs=fine_rungs,
-                dense_kda_rco_q3=args.dense_kda_rco_q3,
-                stats_out=stats_map,
-            )
+            if eff_quant_profile == "gsq-rco" and args.coding_priority:
+                in_p = pathlib.Path(args.input)
+                eff_gs = args.group_size or 64
+                if in_p.is_file() and in_p.suffix == ".amf":
+                    with AmfReader(in_p, verify_header_crc=False, verify_dir_crc=False) as vrdr:
+                        all_names = [m.name for m in vrdr.entries if m.kind != TensorKind.METADATA]
+                else:
+                    all_names = list(_collect_tensors(resolve_checkpoint(in_p).shard_paths))
+                vis_mode = resolve_vision_mode(
+                    all_names,
+                    include_vision=inc_vis,
+                    strip_vision=strip_vis,
+                    vision_sidecar=args.vision_sidecar,
+                )
+                has_vis = any(is_vision_tensor(n) for n in all_names)
+                if vis_mode == "sidecar" and args.vision_sidecar is not None and has_vis:
+                    vis_side_metas = pack_vision_tower_amf(
+                        in_p,
+                        args.vision_sidecar,
+                        model_id=f"{(args.model_id or args.output.stem)[:55]}-vision",
+                        dtype_mode=args.dtype,
+                        quant_profile="gsq-rco",
+                        vision_block_dtype=args.vision_block_dtype,
+                        group_size=eff_gs,
+                        use_rco=not args.no_rco,
+                        workers=args.workers,
+                    )
+                    stats_map["sidecar_vision_tensors"] = len(vis_side_metas)
+                rep_cp = gsq_convert(
+                    in_p,
+                    args.output,
+                    target_bits=args.target_bits,
+                    model_id=args.model_id,
+                    group_size=eff_gs,
+                    dtype_mode=args.dtype,
+                    heat_profile=args.heat_profile,
+                    cold_experts=cold,
+                    cold_experts_per_layer=args.cold_experts_per_layer,
+                    all_experts_cold=args.all_experts_cold,
+                    tie_word_embeddings=args.tie_word_embeddings,
+                    exclude_tensors=excludes,
+                    sme2_pack=args.sme2_pack,
+                    lut16_sme2=args.lut16_sme2,
+                    use_rco=not args.no_rco,
+                    manifest_path=args.manifest,
+                    workers=args.workers,
+                    strip_vision=(vis_mode in ("strip", "sidecar")),
+                    vision_block_dtype=args.vision_block_dtype,
+                    imatrix_path=args.imatrix,
+                    enforce_backbone_floor=enforce_floor,
+                    max_q2_share=max_q2,
+                    allow_lowbit_q2_retranscode=allow_lowbit,
+                    fine_rungs=fine_rungs,
+                    dense_kda_rco_q3=args.dense_kda_rco_q3,
+                    coding_priority=True,
+                    stats_out=stats_map,
+                )
+                metas = rep_cp.metas
+                if (
+                    args.embed_metadata
+                    or args.config is not None
+                    or args.tokenizer is not None
+                    or args.chat_template is not None
+                ):
+                    base_dir = in_p if in_p.is_dir() else in_p.parent
+                    cfg_p = args.config if args.config is not None else (base_dir / "config.json")
+                    tok_p = args.tokenizer if args.tokenizer is not None else (base_dir / "tokenizer.json")
+                    ct_bytes = (
+                        compile_chat_template_bytes(args.chat_template)
+                        if args.chat_template is not None
+                        else None
+                    )
+                    metas = embed_metadata_into_amf(
+                        args.output,
+                        config_bytes=cfg_p.read_bytes() if cfg_p.is_file() else None,
+                        tokenizer_bytes=tok_p.read_bytes() if tok_p.is_file() else None,
+                        chat_template_bytes=ct_bytes,
+                        output_path=args.output,
+                    )
+            else:
+                metas = pack_amf_from_safetensors(
+                    args.input,
+                    args.output,
+                    model_id=args.model_id,
+                    group_size=args.group_size,
+                    cold_experts=cold,
+                    all_experts_cold=args.all_experts_cold,
+                    dtype_mode=args.dtype,
+                    tie_word_embeddings=args.tie_word_embeddings,
+                    exclude_tensors=excludes,
+                    heat_profile=args.heat_profile,
+                    cold_experts_per_layer=args.cold_experts_per_layer,
+                    sme2_pack=args.sme2_pack,
+                    lut16_sme2=args.lut16_sme2,
+                    quant_profile=eff_quant_profile,
+                    target_bits=args.target_bits,
+                    use_rco=not args.no_rco,
+                    manifest_path=args.manifest,
+                    workers=args.workers,
+                    strip_vision=strip_vis,
+                    include_vision=inc_vis,
+                    vision_sidecar=args.vision_sidecar,
+                    vision_block_dtype=args.vision_block_dtype,
+                    embed_metadata=args.embed_metadata,
+                    config_path=args.config,
+                    tokenizer_path=args.tokenizer,
+                    chat_template_path=args.chat_template,
+                    imatrix_path=args.imatrix,
+                    enforce_backbone_floor=enforce_floor,
+                    max_q2_share=max_q2,
+                    allow_lowbit_q2_retranscode=allow_lowbit,
+                    fine_rungs=fine_rungs,
+                    dense_kda_rco_q3=args.dense_kda_rco_q3,
+                    stats_out=stats_map,
+                )
             stripped_vision = stats_map.get("stripped_vision_tensors", 0)
             if stats_map.get("sidecar_vision_tensors", 0) > 0:
                 extra_notes.append(f"vision_sidecar={stats_map['sidecar_vision_tensors']}")
@@ -2036,6 +2205,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         started = time.monotonic()
         use_vision_wrapper = (
             args.target_wired_gib is None
+            and not args.coding_priority
             and (
                 inc_vis is True
                 or args.vision_sidecar is not None
@@ -2100,16 +2270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"in {elapsed:.1f} s [{dtype_summary}]"
             )
             return 0
-        if args.target_wired_gib is not None and args.vision_sidecar is not None:
-            from aminfer_tools.amf import (
-                AmfReader,
-                TensorKind,
-                _collect_tensors,
-                is_vision_tensor,
-                pack_vision_tower_amf,
-                resolve_checkpoint,
-            )
-
+        if (args.target_wired_gib is not None or args.coding_priority) and args.vision_sidecar is not None:
             in_p = pathlib.Path(args.input)
             if in_p.is_file() and in_p.suffix == ".amf":
                 with AmfReader(in_p, verify_header_crc=False, verify_dir_crc=False) as vrdr:
@@ -2152,12 +2313,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest_path=args.manifest,
             workers=args.workers,
             strip_vision=(inc_vis is not True),
+            vision_block_dtype=args.vision_block_dtype,
             imatrix_path=args.imatrix,
             enforce_backbone_floor=enforce_floor,
             max_q2_share=max_q2,
             allow_lowbit_q2_retranscode=allow_lowbit,
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=args.dense_kda_rco_q3,
+            coding_priority=bool(args.coding_priority),
         )
         elapsed = time.monotonic() - started
         total_bytes = args.output.stat().st_size
@@ -2223,9 +2386,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "expert-heat":
         started = time.monotonic()
+        cal_inputs: pathlib.Path | list[pathlib.Path] | None = None
+        if args.calibration_jsonl:
+            flat_cal = [p for grp in args.calibration_jsonl for p in grp]
+            cal_inputs = flat_cal[0] if len(flat_cal) == 1 else flat_cal
         profile = compute_expert_heat(
             args.input,
-            calibration_jsonl=args.calibration_jsonl,
+            calibration_jsonl=cal_inputs,
             top_k=args.top_k,
             cold_experts_per_layer=args.cold_experts_per_layer,
             wired_budget_mib=args.wired_budget_mib,
@@ -2253,6 +2420,68 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(json.dumps(profile.to_dict(), indent=2))
         return 0
+
+    if args.command == "export-calib-corpus":
+        out_p = export_calibration_corpus_jsonl(
+            args.output,
+            languages=args.languages,
+            mode=args.mode,
+            limit=args.limit,
+        )
+        line_count = len([ln for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()])
+        print(f"exported {line_count} coding calibration prompts to {out_p}")
+        return 0
+
+    if args.command == "collect-router-trace":
+        started = time.monotonic()
+        profile = collect_router_traces(
+            args.aminfer_bin,
+            args.model,
+            args.output_trace,
+            heat_output_path=args.heat_output,
+            config_path=args.config,
+            tokenizer_path=args.tokenizer,
+            languages=args.languages,
+            mode=args.mode,
+            limit=args.limit,
+            max_tokens=args.max_tokens,
+            temperature=args.temperature,
+            seed=args.seed,
+            loop_cd=args.loop_cd,
+            max_loops=args.max_loops,
+            top_k=args.top_k,
+            cold_experts_per_layer=args.cold_experts_per_layer,
+            wired_budget_mib=args.wired_budget_mib,
+            model_id=args.model_id,
+            group_size=args.group_size,
+            timeout_s=args.timeout,
+        )
+        elapsed = time.monotonic() - started
+        print(
+            f"collected router traces for {profile.model_id} ({profile.num_layers} layers x {profile.num_experts} experts, "
+            f"tokens={profile.sample_tokens}) into {args.output_trace} in {elapsed:.2f} s"
+        )
+        return 0
+
+    if args.command == "eval-coding-suite":
+        if not args.self_test and (args.aminfer_bin is None or args.model is None):
+            parser.error("eval-coding-suite requires either --self-test or both --aminfer-bin and -m/--model")
+        report = run_multilang_coding_suite(
+            self_test=args.self_test,
+            aminfer_bin=args.aminfer_bin,
+            model_path=args.model,
+            config_path=args.config,
+            tokenizer_path=args.tokenizer,
+            loop_cd=args.loop_cd,
+            max_loops=args.max_loops,
+            max_tokens=args.max_tokens,
+            languages=args.languages,
+            task_timeout_s=args.task_timeout,
+            infer_timeout_s=args.infer_timeout,
+            output_path=args.output,
+        )
+        print(json.dumps(report.to_dict(), indent=2))
+        return 0 if report.all_passed else 1
 
     if args.command == "export-coreml":
         started = time.monotonic()

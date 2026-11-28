@@ -24,10 +24,11 @@ import os
 import pathlib
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.amf import (
+    META_CONFIG_JSON,
     NO_EXPERT,
     NO_LAYER,
     AmfReader,
@@ -82,6 +83,9 @@ class LayerHeatProfile:
     frequencies: tuple[float, ...]
     ranked_hot_to_cold: tuple[int, ...]
     cold_experts: tuple[int, ...]
+    dead_experts: tuple[int, ...] = ()
+    specialist_experts: tuple[int, ...] = ()
+    language_expert_coverage: dict[str, dict[str, object]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -91,6 +95,9 @@ class LayerHeatProfile:
             "frequencies": list(self.frequencies),
             "ranked_hot_to_cold": list(self.ranked_hot_to_cold),
             "cold_experts": list(self.cold_experts),
+            "dead_experts": list(self.dead_experts),
+            "specialist_experts": list(self.specialist_experts),
+            "language_expert_coverage": self.language_expert_coverage,
         }
 
 
@@ -112,6 +119,9 @@ class ExpertHeatProfile:
     estimated_cold_bytes: int
     cold_spec_arg: str
     layers: tuple[LayerHeatProfile, ...]
+    dead_experts: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    specialist_experts: dict[int, tuple[int, ...]] = field(default_factory=dict)
+    language_expert_coverage: dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -130,6 +140,9 @@ class ExpertHeatProfile:
             "estimated_wired_bytes": self.estimated_wired_bytes,
             "estimated_cold_bytes": self.estimated_cold_bytes,
             "cold_spec_arg": self.cold_spec_arg,
+            "dead_experts": {str(l): list(es) for l, es in self.dead_experts.items()},
+            "specialist_experts": {str(l): list(es) for l, es in self.specialist_experts.items()},
+            "language_expert_coverage": self.language_expert_coverage,
             "layers": [lp.to_dict() for lp in self.layers],
         }
 
@@ -217,6 +230,7 @@ class _ModelHeatSource:
         self.non_expert_bytes: int = 0
         self.expert_bytes: dict[tuple[int, int], int] = {}
         self.default_top_k: int | None = None
+        self.loop_schedule: tuple[int, int, int] | None = None
 
         if self.path.is_file() and self.path.suffix.lower() == ".amf":
             self._init_from_amf(model_id)
@@ -226,10 +240,34 @@ class _ModelHeatSource:
         if not self.layer_ids:
             raise ValueError(f"no MoE router tensors (layers.*.mlp.gate) found in {self.path}")
 
+    @staticmethod
+    def _extract_loop_schedule_from_cfg(cfg: object) -> tuple[int, int, int] | None:
+        if not isinstance(cfg, dict):
+            return None
+        tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+        lc = tc.get("loop_config") or cfg.get("loop_schedule")
+        if not isinstance(lc, dict):
+            return None
+        cs = int(lc.get("core_start", lc.get("start_layer", 0)) or 0)
+        ce = int(lc.get("core_end", lc.get("end_layer", 0)) or 0)
+        np = int(lc.get("num_passes", lc.get("max_loops", 1)) or 1)
+        if ce > cs and np > 1:
+            return (cs, ce, np)
+        return None
+
     def _init_from_amf(self, model_id_override: str | None) -> None:
         self._amf = AmfReader(self.path)
         self.model_id = model_id_override or self._amf.header.model_id or self.path.stem
         for entry in self._amf.entries:
+            if entry.kind == TensorKind.METADATA and entry.name == META_CONFIG_JSON:
+                try:
+                    cfg_obj = json.loads(self._amf.read_metadata_bytes(META_CONFIG_JSON).decode("utf-8"))
+                    self.loop_schedule = self._extract_loop_schedule_from_cfg(cfg_obj)
+                    if isinstance(cfg_obj, dict) and "num_experts_per_tok" in cfg_obj:
+                        self.default_top_k = int(cfg_obj["num_experts_per_tok"])
+                except (UnicodeDecodeError, ValueError):
+                    pass
+                continue
             if entry.kind == TensorKind.ROUTER:
                 if entry.name.endswith(".bias") and len(entry.shape) == 1:
                     pass
@@ -246,6 +284,16 @@ class _ModelHeatSource:
                 self.expert_bytes[key] = self.expert_bytes.get(key, 0) + entry.blob_bytes
             else:
                 self.non_expert_bytes += entry.blob_bytes
+
+        if self.loop_schedule is None:
+            sibling_cfg = self.path.parent / "config.json"
+            if sibling_cfg.is_file():
+                try:
+                    self.loop_schedule = self._extract_loop_schedule_from_cfg(
+                        json.loads(sibling_cfg.read_text(encoding="utf-8"))
+                    )
+                except (OSError, ValueError):
+                    pass
 
         self.layer_ids = sorted(self._amf_routers.keys())
         if self.layer_ids:
@@ -268,6 +316,7 @@ class _ModelHeatSource:
         if resolved.config_path is not None:
             cfg = json.loads(resolved.config_path.read_text(encoding="utf-8"))
             if isinstance(cfg, dict):
+                self.loop_schedule = self._extract_loop_schedule_from_cfg(cfg)
                 if "num_experts_per_tok" in cfg:
                     self.default_top_k = int(cfg["num_experts_per_tok"])
                 qcfg = cfg.get("quantization") or cfg.get("quantization_config")
@@ -440,98 +489,156 @@ class _ModelHeatSource:
         return self._read_st_rows_f32(self._st_embed, token_ids)
 
 
-def _parse_calibration_jsonl(
-    path: pathlib.Path,
-) -> tuple[str, dict[int, list[tuple[list[int], int]]], collections.Counter[int]]:
-    """Parse calibration JSONL into either router traces or token-ID frequencies.
+def _resolve_calibration_paths(
+    calibration_jsonl: pathlib.Path | str | Sequence[pathlib.Path | str],
+) -> list[pathlib.Path]:
+    raw_items: Sequence[pathlib.Path | str]
+    if isinstance(calibration_jsonl, (str, pathlib.Path)):
+        raw_items = (calibration_jsonl,)
+    else:
+        raw_items = calibration_jsonl
+    resolved: list[pathlib.Path] = []
+    for item in raw_items:
+        p = pathlib.Path(item)
+        if p.is_dir():
+            files = sorted(f for f in p.glob("*.jsonl") if f.is_file())
+            if not files:
+                raise ValueError(f"calibration directory {p} contains no *.jsonl files")
+            resolved.extend(files)
+        else:
+            if not p.is_file():
+                raise ValueError(f"calibration JSONL path does not exist: {p}")
+            resolved.append(p)
+    if not resolved:
+        raise ValueError("calibration_jsonl must specify at least one file or directory")
+    return resolved
 
-    Returns `(mode, router_traces, token_counter)` where `mode` is
+
+def _fold_loop_layer(layer_idx: int, loop_schedule: tuple[int, int, int] | None) -> int:
+    if loop_schedule is None:
+        return layer_idx
+    core_start, core_end, num_passes = loop_schedule
+    core_len = core_end - core_start
+    if core_len <= 0 or num_passes <= 1 or layer_idx < core_start:
+        return layer_idx
+    loop_end_step = core_start + core_len * num_passes
+    if layer_idx < loop_end_step:
+        return core_start + ((layer_idx - core_start) % core_len)
+    return core_end + (layer_idx - loop_end_step)
+
+
+def _parse_calibration_jsonl(
+    calibration_jsonl: pathlib.Path | str | Sequence[pathlib.Path | str],
+) -> tuple[
+    str,
+    dict[int, list[tuple[list[int], int]]],
+    collections.Counter[int],
+    dict[str, dict[int, list[tuple[list[int], int]]]],
+]:
+    """Parse calibration JSONL file(s) or directory into router traces or token-ID frequencies.
+
+    Returns `(mode, router_traces, token_counter, lang_router_traces)` where `mode` is
     `"router_trace"` or `"token_jsonl"`.
     """
+    paths = _resolve_calibration_paths(calibration_jsonl)
     router_traces: dict[int, list[tuple[list[int], int]]] = collections.defaultdict(list)
+    lang_router_traces: dict[str, dict[int, list[tuple[list[int], int]]]] = collections.defaultdict(
+        lambda: collections.defaultdict(list)
+    )
     token_counter: collections.Counter[int] = collections.Counter()
     mode: str | None = None
 
-    with pathlib.Path(path).open("r", encoding="utf-8") as fh:
-        for line_no, raw_line in enumerate(fh, start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"{path}:{line_no}: invalid JSON: {exc}") from exc
+    for path in paths:
+        with path.open("r", encoding="utf-8") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"{path}:{line_no}: invalid JSON: {exc}") from exc
 
-            if isinstance(obj, list):
-                if mode is None:
-                    mode = "token_jsonl"
-                elif mode != "token_jsonl":
-                    raise ValueError(f"{path}:{line_no}: cannot mix router-trace and token-ID records")
-                for tok in obj:
-                    if not isinstance(tok, int) or isinstance(tok, bool) or tok < 0:
-                        raise ValueError(f"{path}:{line_no}: invalid token ID {tok!r}")
-                    token_counter[tok] += 1
-                continue
+                if isinstance(obj, list):
+                    if mode is None:
+                        mode = "token_jsonl"
+                    elif mode != "token_jsonl":
+                        raise ValueError(f"{path}:{line_no}: cannot mix router-trace and token-ID records")
+                    for tok in obj:
+                        if not isinstance(tok, int) or isinstance(tok, bool) or tok < 0:
+                            raise ValueError(f"{path}:{line_no}: invalid token ID {tok!r}")
+                        token_counter[tok] += 1
+                    continue
 
-            if not isinstance(obj, dict):
-                raise ValueError(f"{path}:{line_no}: expected JSON object or int list")
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{path}:{line_no}: expected JSON object or int list")
 
-            if "layer" in obj and "experts" in obj:
-                if mode is None:
-                    mode = "router_trace"
-                elif mode != "router_trace":
-                    raise ValueError(f"{path}:{line_no}: cannot mix router-trace and token-ID records")
-                layer = int(obj["layer"])
-                weight = int(obj.get("weight", obj.get("count", 1)))
-                if weight <= 0:
-                    raise ValueError(f"{path}:{line_no}: weight/count must be positive, got {weight}")
-                raw_experts = obj["experts"]
-                if not isinstance(raw_experts, list):
-                    raise ValueError(f"{path}:{line_no}: 'experts' must be a list")
-                if raw_experts and isinstance(raw_experts[0], list):
-                    for sub in raw_experts:
-                        if not isinstance(sub, list):
-                            raise ValueError(f"{path}:{line_no}: malformed nested 'experts' list")
-                        router_traces[layer].append(([int(e) for e in sub], weight))
-                else:
-                    router_traces[layer].append(([int(e) for e in raw_experts], weight))
-                continue
+                if "layer" in obj and "experts" in obj:
+                    if mode is None:
+                        mode = "router_trace"
+                    elif mode != "router_trace":
+                        raise ValueError(f"{path}:{line_no}: cannot mix router-trace and token-ID records")
+                    layer = int(obj["layer"])
+                    weight = int(obj.get("weight", obj.get("count", 1)))
+                    if weight <= 0:
+                        raise ValueError(f"{path}:{line_no}: weight/count must be positive, got {weight}")
+                    raw_lang = obj.get("language")
+                    lang: str | None = None
+                    if isinstance(raw_lang, str) and raw_lang.strip():
+                        lang = raw_lang.strip().lower()
+                    raw_experts = obj["experts"]
+                    if not isinstance(raw_experts, list):
+                        raise ValueError(f"{path}:{line_no}: 'experts' must be a list")
+                    if raw_experts and isinstance(raw_experts[0], list):
+                        for sub in raw_experts:
+                            if not isinstance(sub, list):
+                                raise ValueError(f"{path}:{line_no}: malformed nested 'experts' list")
+                            ex_list = [int(e) for e in sub]
+                            router_traces[layer].append((ex_list, weight))
+                            if lang is not None:
+                                lang_router_traces[lang][layer].append((ex_list, weight))
+                    else:
+                        ex_list = [int(e) for e in raw_experts]
+                        router_traces[layer].append((ex_list, weight))
+                        if lang is not None:
+                            lang_router_traces[lang][layer].append((ex_list, weight))
+                    continue
 
-            tok_key = None
-            for candidate in ("token_ids", "tokens", "input_ids"):
-                if candidate in obj:
-                    tok_key = candidate
-                    break
-            if tok_key is not None:
-                if mode is None:
-                    mode = "token_jsonl"
-                elif mode != "token_jsonl":
-                    raise ValueError(f"{path}:{line_no}: cannot mix router-trace and token-ID records")
-                raw_toks = obj[tok_key]
-                if not isinstance(raw_toks, list):
-                    raise ValueError(f"{path}:{line_no}: {tok_key!r} must be a list of token IDs")
-                weight = int(obj.get("weight", obj.get("count", 1)))
-                if weight <= 0:
-                    raise ValueError(f"{path}:{line_no}: weight/count must be positive, got {weight}")
-                for tok in raw_toks:
-                    if not isinstance(tok, int) or isinstance(tok, bool) or tok < 0:
-                        raise ValueError(f"{path}:{line_no}: invalid token ID {tok!r}")
-                    token_counter[tok] += weight
-                continue
+                tok_key = None
+                for candidate in ("token_ids", "tokens", "input_ids"):
+                    if candidate in obj:
+                        tok_key = candidate
+                        break
+                if tok_key is not None:
+                    if mode is None:
+                        mode = "token_jsonl"
+                    elif mode != "token_jsonl":
+                        raise ValueError(f"{path}:{line_no}: cannot mix router-trace and token-ID records")
+                    raw_toks = obj[tok_key]
+                    if not isinstance(raw_toks, list):
+                        raise ValueError(f"{path}:{line_no}: {tok_key!r} must be a list of token IDs")
+                    weight = int(obj.get("weight", obj.get("count", 1)))
+                    if weight <= 0:
+                        raise ValueError(f"{path}:{line_no}: weight/count must be positive, got {weight}")
+                    for tok in raw_toks:
+                        if not isinstance(tok, int) or isinstance(tok, bool) or tok < 0:
+                            raise ValueError(f"{path}:{line_no}: invalid token ID {tok!r}")
+                        token_counter[tok] += weight
+                    continue
 
-            raise ValueError(
-                f"{path}:{line_no}: expected {{'layer', 'experts'}} or {{'token_ids'|'tokens'|'input_ids'}}"
-            )
+                raise ValueError(
+                    f"{path}:{line_no}: expected {{'layer', 'experts'}} or {{'token_ids'|'tokens'|'input_ids'}}"
+                )
 
     if mode is None:
-        raise ValueError(f"calibration JSONL {path} contains no records")
-    return mode, router_traces, token_counter
+        raise ValueError(f"calibration JSONL {paths[0]} contains no records")
+    return mode, router_traces, token_counter, lang_router_traces
 
 
 def compute_expert_heat(
     input_path: pathlib.Path,
     *,
-    calibration_jsonl: pathlib.Path | None = None,
+    calibration_jsonl: pathlib.Path | str | Sequence[pathlib.Path | str] | None = None,
     top_k: int | None = None,
     cold_experts_per_layer: int | None = None,
     wired_budget_mib: float | None = None,
@@ -559,15 +666,36 @@ def compute_expert_heat(
 
         counts_by_layer: dict[int, list[int]] = {l: [0] * src.num_experts for l in src.layer_ids}
         norms_by_layer: dict[int, list[float]] = {l: [0.0] * src.num_experts for l in src.layer_ids}
+        lang_counts: dict[str, dict[int, list[int]]] = {}
 
         if calibration_jsonl is not None:
-            cal_mode, router_traces, token_counter = _parse_calibration_jsonl(calibration_jsonl)
+            cal_mode, router_traces, token_counter, lang_router_traces = _parse_calibration_jsonl(calibration_jsonl)
         else:
             cal_mode = "builtin_sample"
             router_traces = {}
             token_counter = collections.Counter()
+            lang_router_traces = {}
 
         if cal_mode == "router_trace":
+            eff_loop_sched = src.loop_schedule
+            if eff_loop_sched is None and router_traces:
+                if any(lid not in counts_by_layer for lid in router_traces):
+                    if max(router_traces) == 47 and src.layer_ids == list(range(24)):
+                        eff_loop_sched = (6, 18, 3)
+
+            if eff_loop_sched is not None and any(lid not in counts_by_layer for lid in router_traces):
+                folded_traces: dict[int, list[tuple[list[int], int]]] = collections.defaultdict(list)
+                for raw_lid, entries in router_traces.items():
+                    folded_traces[_fold_loop_layer(raw_lid, eff_loop_sched)].extend(entries)
+                router_traces = folded_traces
+                folded_lang: dict[str, dict[int, list[tuple[list[int], int]]]] = collections.defaultdict(
+                    lambda: collections.defaultdict(list)
+                )
+                for lang, l_map in lang_router_traces.items():
+                    for raw_lid, entries in l_map.items():
+                        folded_lang[lang][_fold_loop_layer(raw_lid, eff_loop_sched)].extend(entries)
+                lang_router_traces = folded_lang
+
             total_sample_tokens = 0
             for layer_id, entries in router_traces.items():
                 if layer_id not in counts_by_layer:
@@ -583,6 +711,17 @@ def compute_expert_heat(
                                 f"router trace expert index {e} out of range 0..{src.num_experts - 1}"
                             )
                         layer_counts[e] += weight
+            for lang, l_map in lang_router_traces.items():
+                lc = {l: [0] * src.num_experts for l in src.layer_ids}
+                for layer_id, entries in l_map.items():
+                    if layer_id not in lc:
+                        continue
+                    dst_l = lc[layer_id]
+                    for experts, weight in entries:
+                        for e in experts:
+                            if 0 <= e < src.num_experts:
+                                dst_l[e] += weight
+                lang_counts[lang] = lc
             # Still use router L2 norms as a deterministic secondary tie-breaker for zero-count experts.
             for layer_id in src.layer_ids:
                 router = src.read_router_f32(layer_id)
@@ -690,6 +829,20 @@ def compute_expert_heat(
         total_hot = 0
         est_cold_bytes = 0
         est_hot_expert_bytes = 0
+        dead_by_layer: dict[int, tuple[int, ...]] = {}
+        spec_by_layer: dict[int, tuple[int, ...]] = {}
+        lang_summary: dict[str, dict[str, object]] = {
+            lang: {
+                "total_activations": 0,
+                "unique_experts": 0,
+                "_union_ids": set(),
+                "per_layer_unique_experts": {},
+                "specialist_experts": [],
+                "specialist_experts_by_layer": {},
+            }
+            for lang in sorted(lang_counts)
+        }
+
         for layer_id in src.layer_ids:
             counts = counts_by_layer[layer_id]
             freqs = freq_by_layer[layer_id]
@@ -706,16 +859,76 @@ def compute_expert_heat(
                     est_hot_expert_bytes += eb
             for e in cold_list:
                 cold_spec_parts.append(f"{layer_id}:{e}")
+
+            dead_l = tuple(e for e in range(src.num_experts) if counts[e] == 0)
+            dead_by_layer[layer_id] = dead_l
+            corpus_total_l = sum(counts)
+            layer_lang_cov: dict[str, dict[str, object]] = {}
+            layer_spec_set: set[int] = set()
+
+            for lang in sorted(lang_counts):
+                lc_l = lang_counts[lang][layer_id]
+                lang_total_l = sum(lc_l)
+                active_e = [e for e in range(src.num_experts) if lc_l[e] > 0]
+                lang_spec_l: list[int] = []
+                if lang_total_l > 0 and corpus_total_l > 0:
+                    for e in active_e:
+                        # Specialist expert: activation share in a single niche language >= 2.5x corpus-wide mean share.
+                        if 2 * lc_l[e] * corpus_total_l >= 5 * counts[e] * lang_total_l:
+                            lang_spec_l.append(e)
+                            layer_spec_set.add(e)
+                layer_lang_cov[lang] = {
+                    "total_activations": lang_total_l,
+                    "unique_experts": len(active_e),
+                    "coverage_ratio": round(len(active_e) / max(1, src.num_experts), 6),
+                    "active_experts": active_e,
+                    "specialist_experts": lang_spec_l,
+                }
+                ls_entry = lang_summary[lang]
+                ls_entry["total_activations"] = int(ls_entry["total_activations"]) + lang_total_l
+                ls_entry["unique_experts"] = int(ls_entry["unique_experts"]) + len(active_e)
+                ls_entry["_union_ids"].update(active_e)
+                ls_entry["per_layer_unique_experts"][str(layer_id)] = len(active_e)
+                if lang_spec_l:
+                    ls_entry["specialist_experts"].extend([layer_id, e] for e in lang_spec_l)
+                    ls_entry["specialist_experts_by_layer"][str(layer_id)] = lang_spec_l
+
+            spec_l = tuple(sorted(layer_spec_set))
+            spec_by_layer[layer_id] = spec_l
             layer_profiles.append(
                 LayerHeatProfile(
                     layer=layer_id,
-                    total_activations=sum(counts),
+                    total_activations=corpus_total_l,
                     counts=tuple(counts),
                     frequencies=tuple(freqs),
                     ranked_hot_to_cold=tuple(ranked),
                     cold_experts=tuple(cold_list),
+                    dead_experts=dead_l,
+                    specialist_experts=spec_l,
+                    language_expert_coverage=layer_lang_cov,
                 )
             )
+
+        total_slots = max(1, len(src.layer_ids) * src.num_experts)
+        clean_lang_summary: dict[str, object] = {}
+        for lang, ls_entry in lang_summary.items():
+            union_ids = ls_entry.pop("_union_ids")
+            ls_entry["unique_expert_ids"] = len(union_ids)
+            ls_entry["coverage_ratio"] = round(int(ls_entry["unique_experts"]) / total_slots, 6)
+            clean_lang_summary[lang] = ls_entry
+
+        all_dead_pairs = [[l, e] for l in src.layer_ids for e in dead_by_layer[l]]
+        all_spec_pairs = [[l, e] for l in src.layer_ids for e in spec_by_layer[l]]
+        top_lang_coverage: dict[str, object] = {
+            "languages": clean_lang_summary,
+            "dead_experts": all_dead_pairs,
+            "dead_experts_by_layer": {str(l): list(es) for l, es in dead_by_layer.items() if es},
+            "dead_expert_count": len(all_dead_pairs),
+            "specialist_experts": all_spec_pairs,
+            "specialist_experts_by_layer": {str(l): list(es) for l, es in spec_by_layer.items() if es},
+            "specialist_expert_count": len(all_spec_pairs),
+            "specialist_threshold_ratio": 2.5,
+        }
 
         return ExpertHeatProfile(
             schema_version=HEAT_SCHEMA_VERSION,
@@ -734,6 +947,9 @@ def compute_expert_heat(
             estimated_cold_bytes=est_cold_bytes,
             cold_spec_arg=",".join(cold_spec_parts),
             layers=tuple(layer_profiles),
+            dead_experts=dead_by_layer,
+            specialist_experts=spec_by_layer,
+            language_expert_coverage=top_lang_coverage,
         )
 
 

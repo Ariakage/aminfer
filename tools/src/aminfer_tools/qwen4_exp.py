@@ -1134,6 +1134,12 @@ def pack_qwen4_checkpoint(
     target_tier: str = "auto",
     host_ram_gib: float | None = None,
     split_stacked_gate_up: bool | None = None,
+    imatrix_path: pathlib.Path | None = None,
+    enforce_backbone_floor: bool = True,
+    max_q2_share: float | None = None,
+    allow_lowbit_q2_retranscode: bool = True,
+    fine_rungs: bool = False,
+    coding_priority: bool = False,
 ) -> Qwen4PackReport:
     """Import a `qwen4_exp` / `Qwen3.8` / `Qwen3-VL` or native/adapter-extended `LoopLM` safetensors checkpoint.
 
@@ -1365,36 +1371,45 @@ def pack_qwen4_checkpoint(
                 force_zero_r0_alpha=force_zero_r0_alpha,
             )
 
-        if quant_profile == "gsq-rco" and not adapter_records and not ple_tensors and not mtp_tensors:
+        if quant_profile == "gsq-rco":
+            from aminfer_tools.gsq_rco import gsq_convert
+
             stats_map: dict[str, int] = {}
-            metas = pack_amf_from_safetensors(
+            rep_gsq = gsq_convert(
                 input_path,
                 out_path,
+                target_bits=eff_target_bits,
                 model_id=model_id,
                 group_size=group_size,
-                cold_experts=effective_cold,
-                all_experts_cold=all_experts_cold,
                 dtype_mode=dtype_mode,
+                heat_profile=heat_profile,
+                cold_experts=effective_cold,
+                cold_experts_per_layer=cold_experts_per_layer,
+                all_experts_cold=all_experts_cold,
                 tie_word_embeddings=tie,
                 exclude_tensors=exclude_tensors,
-                heat_profile=heat_profile,
-                cold_experts_per_layer=cold_experts_per_layer,
                 sme2_pack=sme2_pack,
                 lut16_sme2=lut16_sme2,
-                quant_profile="gsq-rco",
-                target_bits=eff_target_bits,
                 use_rco=use_rco,
                 manifest_path=manifest_path,
                 workers=workers,
-                strip_vision=(vision_mode in ("strip", "sidecar")),
-                include_vision=(vision_mode == "include"),
+                strip_vision=(vision_mode != "include"),
                 vision_block_dtype=vision_block_dtype,
+                imatrix_path=imatrix_path,
+                enforce_backbone_floor=enforce_backbone_floor,
+                max_q2_share=max_q2_share,
+                allow_lowbit_q2_retranscode=allow_lowbit_q2_retranscode,
+                fine_rungs=fine_rungs,
+                coding_priority=coding_priority,
                 stats_out=stats_map,
+                raw_tensors_override=backbone_tensors,
                 qwen4_config=eff_qwen4_cfg,
                 split_stacked_gate_up=eff_split_gate_up,
+                prepacked_records=adapter_records,
             )
+            metas = rep_gsq.metas
             if vision_mode == "strip":
-                stripped_vision = stats_map.get("stripped_vision_tensors", stripped_vision)
+                stripped_vision = max(stripped_vision, stats_map.get("stripped_vision_tensors", 0))
         else:
             eff_sme2 = "all-linear" if (lut16_sme2 and sme2_pack == "none") else sme2_pack
             backbone_plan = plan_amf_entries(
@@ -1419,29 +1434,6 @@ def pack_qwen4_checkpoint(
                 lut16_sme2=lut16_sme2,
                 workers=workers,
             )
-            if quant_profile == "gsq-rco":
-                metas = gsq_convert_with_vision(
-                    out_path,
-                    out_path,
-                    target_bits=eff_target_bits,
-                    model_id=model_id,
-                    group_size=group_size,
-                    dtype_mode=dtype_mode,
-                    heat_profile=heat_profile,
-                    cold_experts=effective_cold,
-                    cold_experts_per_layer=cold_experts_per_layer,
-                    all_experts_cold=all_experts_cold,
-                    sme2_pack=sme2_pack,
-                    lut16_sme2=lut16_sme2,
-                    use_rco=use_rco,
-                    manifest_path=manifest_path,
-                    workers=workers,
-                    include_vision=(vision_mode == "include"),
-                    strip_vision=(vision_mode != "include"),
-                    vision_block_dtype=vision_block_dtype,
-                    qwen4_config=eff_qwen4_cfg,
-                    split_stacked_gate_up=eff_split_gate_up,
-                )
     finally:
         readers.close()
 

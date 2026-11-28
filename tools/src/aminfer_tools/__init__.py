@@ -2,6 +2,22 @@
 
 APPLE_PAGE_SIZE: int = 16384
 
+from aminfer_tools.coding_calib import (
+    CALIB_LANGUAGES,
+    CALIBRATION_CORPUS,
+    CORPUS_VERSION,
+    MULTILANG_EVAL_TASKS,
+    CalibrationPrompt,
+    CodingEvalTask,
+    CodingSuiteReport,
+    CodingTaskResult,
+    collect_router_traces,
+    export_calibration_corpus_jsonl,
+    extract_code_block,
+    get_calibration_corpus,
+    run_multilang_coding_suite,
+    strip_thinking_blocks,
+)
 from aminfer_tools.glm5 import (
     GLM5_SYNTH_PRESETS,
     GLM5_TIER_PROFILES,
@@ -105,4 +121,18 @@ __all__ = [
     "export_ling3_mtp",
     "generate_synth_ling3_bundle",
     "validate_ling3_metadata_dir",
+    "CALIB_LANGUAGES",
+    "CALIBRATION_CORPUS",
+    "CORPUS_VERSION",
+    "MULTILANG_EVAL_TASKS",
+    "CalibrationPrompt",
+    "CodingEvalTask",
+    "CodingSuiteReport",
+    "CodingTaskResult",
+    "collect_router_traces",
+    "export_calibration_corpus_jsonl",
+    "extract_code_block",
+    "get_calibration_corpus",
+    "run_multilang_coding_suite",
+    "strip_thinking_blocks",
 ]
