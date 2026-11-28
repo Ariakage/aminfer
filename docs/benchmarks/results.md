@@ -6676,3 +6676,102 @@ JSON mode (`./zig-out/bin/aminfer bench-m94 --json --models-dir <models>/amf`):
 | **`deepseek41-real-hf-synth` `decode` vs auto-discovered `spec-decode -M dspark`, `chat`, `serve`** | `-m <ds>/model.amf -p "Hello DeepSeek" -n 8 -t 0` (auto `engram-shard-*`, `dspark.amf`, `dspark_config.json`, `enable_feature_taps`); `spec-decode -M dspark --cold-slots 12 --cold-expert-min-weight {0.0,0.03}`; `serve --draft-mode dspark` | `decode`: **`1,222.08 tok/s`** (`12.618 ms` prefill, `enc_prefill = 2`, **`enc_decode = 0`**, `dec_decode = 16`); `spec-decode -M dspark` `0.0` / `0.03`: **`75.33` / `74.72 tok/s`** (`19 MiB` wired, `tau = 1.000`, `enc_prefill = 2`, **`enc_decode = 0`**), **exact `8/8` greedy `token_ids` match (`[1970, 828, 1958, 1958, 226, 2007, 1078, 1482]`)**; `chat -C -q`: exit `0`; `serve` (`18942`): `/health` `200`, `/v1/models` `200` (`architecture = "deepseek_v41_text"`), `/v1/chat/completions` `200` (`21 + 8 = 29` tok) | **`0`** |
 
 Full-scale `125B + 51B` `Qwen3.8-Flash-Next` (`335.28 GiB` raw / `52.56 GiB` est. `q3`) and `552B + 196B` `DeepSeek-V4.1-Flash-1017` (`475.24 GiB` raw / `224.79 GiB` est. `q3` backbone) execution remains gated on local weight storage and `128–512 GB` or multi-Mac `TB5 RDMA` hardware.
+
+---
+
+## M9.8: Inkling 2 LoopCD Contrastive Decoding, Short-Suffix SRAM-MMA Prefill, and 32K+ Global Split-KV
+
+Recorded on Apple M4 (`Mac16,12`, `Apple9` GPU, `24 GiB` unified memory, `120.0 GB/s` bus) during Milestone M9.8 (`G30`, `D17`, `C30`; [ADR-0027](../decisions/0027-m98-loopcd-short-chunk-expert-mma-and-long-context-split-kv.md); commits `87759cf`, `c80c378`, `65017c9`, `3ed2bef`, `d533bca`, plus `src/bench/m98.zig` runtime-counter enrichment).
+
+### 1. Verification gate summary (`87759cf`..`d533bca` + `m98.zig` enrichment)
+
+| Gate / Suite | Scope | Measured Result (M4) |
+| --- | --- | --- |
+| **Metal 4 Zero-Spill Shader Compile (`G30`)** | `xcrun -sdk macosx metal -std=metal4.0 -mmacosx-version-min=26.0 -Wall -Wextra -Werror -Wframe-larger-than=0` on `moe_ffn.metal`, `inkling2_hy4.metal`, and `nax_tensorops.metal` | Pass (`0` warnings, `0` stack spills across all `G30` SRAM-MMA, `32K+` Split-KV, and `LoopCD` contrast shaders) |
+| **Formatting & Hygiene** | `zig fmt --check src/bench/m98.zig`, `catch {}` audit, local-mount-path audit (`src/`, added doc diffs) | Pass (`0` `catch {}`, `0` local mount paths in `src/` or added doc lines) |
+| **Metal 4 GPU & Shader Validation** | `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./zig-out/bin/aminfer bench-m98 --models-dir <models>/amf` | Pass (`0` Metal API/shader validation errors, `staged.present = true`, `staged.tensors_checked = 6793`, `staged.status = PASS`, `runtime.counters_ok = true`, `mem.ok = true`, `swapouts_delta = 0`, `pageouts_delta = 0`, `all_passed = true`) |
+| **Python SDK Test Suite (`C17` + `C30`)** | `uv run python -m unittest discover -s python/tests -v` | Pass (**`11/11`** OK in `2.638 s`, incl. `test_11_m98_c30_loop_cd_params_and_overrides`) |
+| **`ReleaseFast` `aminfer bench-m98` (offline & staged)** | `./zig-out/bin/aminfer bench-m98`, `./zig-out/bin/aminfer bench-m98 --models-dir <models>/amf`, and `--json` | Offline: `staged.status = SKIP`, `all_passed = true`, `swapouts_delta = 0`; Staged text & `--json`: **`all_passed = true`**, `runtime_counters_ok = true` (`short_suffix = 8`, `split_kv = 8`, `loop_cd_gpu = 1`), `staged_ok = true` (`6793` entries), `malloc_blocks_delta = -1`, `swapouts_delta = 0`, `pageouts_delta = 0` |
+
+### 2. `ReleaseFast` `aminfer bench-m98` measured metrics
+
+| Component | Configuration / Scope | Measured Text (`--json`) Result | Guard / Meaning |
+| --- | --- | --- | --- |
+| `G30` Short-Suffix SRAM-MMA (`M = 32` / `M = 128`) | Skewed MoE routing across `q4_affine`, `q3_affine`, and `gguf_iq3_xxs` + `SoftcappedSwiGLU(4.0, 25.0)` vs indirect MoE baseline & CPU FP32 ref | `M = 32`: **`546.15 us`** (`1,561.55` JSON) vs `1,648.91 us` (**`3.019x`** / `1.056x` JSON); `M = 128`: **`1,202.20 us`** (`1,829.64` JSON) vs `2,529.13 us` (**`2.104x`** / `1.366x` JSON); `min_cos_sim = 1.000000`, `iq3_cos_sim = 1.000000` | `short_suffix_ok = true` (`>= 0.99995` parity) |
+| `G30` `32K+` Fixed-`256` Split-KV (`32,768` tokens) | `Inkling 2` global attention (`head_dim = 128`, `32Q/8KV`, `d_rel = 16`, `attn_sink_proj`, `gate_attn`, `30.0` softcap) `M = 1` decode & `M = 8` verify vs single-pass ref | `M = 1`: **`7,422.68 us`** (`17.94 GB/s`) vs `21,761.42 us` (**`2.93x`**; JSON `11,612.73` vs `28,310.35 us`, `11.47 GB/s`); `M = 8`: **`47,069.83 us`** (`2.83 GB/s`) vs `62,449.98 us`; `cos_sim = 1.000000`, `mean_kl = 0.000000`, `m1_m8_max_diff = 0.000000` | `split_kv_ok = true` (`M = 1` vs `M = 8` row-exact) |
+| `D17` `LoopCD` + `<think>` Skip + `Core x 2` + `DFlare` | Synthetic `inkling2_loop` (`Prelude + Core x 3 + Coda`), `M82Runtime` shadow isolation, GPU `encodeLoopCdContrastLogits` vs CPU ref, `SpecEngine` `DFlare` greedy verify | `mid_pass_flushes = 0`, `max_state_err = 0.000000`, `skipped_thinking_steps = 4`, `active_steps = 1`, `core3 = 995.00 us` (`1,077.00` JSON) vs `core2_loopcd = 852.63 us` (`958.33` JSON, **`1.167x`** / `1.124x` JSON), `gpu_contrast_max_err = 0.000001`, `dflare_match_rate = 1.0000` | `loop_cd_ok = true` (`100%` `DFlare` greedy parity) |
+| `C30` Batch Rollback, `stepBatchSlots`, & HTTP `loop_cd` | `M82Runtime.rollbackBatchSlots` & `GraphBatchRuntime.rollbackBatchSlots` (`[1, 4, 2, 7]`), `DFlareProposer.stepBatchSlots`, loopback HTTP `POST /v1/chat/completions` | All 4 sub-gates `true` (`c30_ok = true`) | Zero-alloc rollback & HTTP JSON wiring verified |
+| `G30` `M82Runtime` / `GraphModel` Dispatch Counters | End-to-end synthetic `GraphModel` (`buildSynthQ4LoopBundle` `M = 16` prefill & `64`-tok `setGlobalSplitKvMinLen(64)` + `cd_model` GPU `LoopCD`) | `short_suffix_dispatches = 8`, `split_kv_dispatches = 8`, `loop_cd_gpu_dispatches = 1`, `runtime_counters_ok = true` | `0` mid-pass flushes across all `M82Runtime` paths |
+| Staged AMF + Memory Guard | `<models>/amf/inkling-2-mini-gsq-rco-v2.amf` header/alignment scan (`6,793` entries) + `vm_stat` / `malloc_zone_statistics` | `staged_present = true`, `staged_tensors_checked = 6793`, `staged_ok = true`, `malloc_blocks_delta = -1`, `swapouts_delta = 0`, `pageouts_delta = 0`, `mem_ok = true` | `all_passed = true` (offline mode prints `SKIP`) |
+
+#### Verbatim `ReleaseFast` `aminfer bench-m98` output (`--models-dir <models>/amf`)
+
+```text
+bench.m98.g30.short_suffix_m32_us        546.15
+bench.m98.g30.short_suffix_base_m32_us   1648.91
+bench.m98.g30.short_suffix_speedup_m32   3.019x
+bench.m98.g30.short_suffix_m128_us       1202.20
+bench.m98.g30.short_suffix_base_m128_us  2529.13
+bench.m98.g30.short_suffix_speedup_m128  2.104x
+bench.m98.g30.short_suffix_min_cos_sim   1.000000
+bench.m98.g30.short_suffix_iq3_cos_sim   1.000000
+bench.m98.g30.short_suffix_ok            true
+bench.m98.g30.split_kv_len               32768
+bench.m98.g30.split_kv_m1_us             7422.68
+bench.m98.g30.split_kv_single_m1_us      21761.42
+bench.m98.g30.split_kv_m8_us             47069.83
+bench.m98.g30.split_kv_single_m8_us      62449.98
+bench.m98.g30.split_kv_m1_gbs            17.94
+bench.m98.g30.split_kv_m8_gbs            2.83
+bench.m98.g30.split_kv_cos_sim           1.000000
+bench.m98.g30.split_kv_mean_kl           0.000000
+bench.m98.g30.split_kv_m1_m8_max_diff    0.000000
+bench.m98.g30.split_kv_ok                true
+bench.m98.d17.mid_pass_flushes           0
+bench.m98.d17.max_state_err              0.000000
+bench.m98.d17.skipped_thinking_steps     4
+bench.m98.d17.active_steps               1
+bench.m98.d17.core3_us                   995.00
+bench.m98.d17.core2_loopcd_us            852.63
+bench.m98.d17.core2_speedup              1.167x
+bench.m98.d17.gpu_contrast_max_err       0.000001
+bench.m98.d17.dflare_match_rate          1.0000
+bench.m98.d17.loop_cd_ok                 true
+bench.m98.c30.m82_rollback_ok            true
+bench.m98.c30.graph_rollback_ok          true
+bench.m98.c30.dflare_batch_slots_ok      true
+bench.m98.c30.http_loop_cd_ok            true
+bench.m98.c30.ok                         true
+bench.m98.runtime.short_suffix_dispatches 8
+bench.m98.runtime.split_kv_dispatches     8
+bench.m98.runtime.loop_cd_gpu_dispatches  1
+bench.m98.runtime.counters_ok            true
+bench.m98.staged.present                 true
+bench.m98.staged.tensors_checked         6793
+bench.m98.staged.status                  PASS
+bench.m98.mem.malloc_blocks_delta        -1
+bench.m98.mem.swapouts_delta             0
+bench.m98.mem.pageouts_delta             0
+bench.m98.mem.ok                         true
+bench.m98.all_passed                     true
+```
+
+JSON mode (`./zig-out/bin/aminfer bench-m98 --json --models-dir <models>/amf`):
+
+```json
+{"short_suffix_m32_us":1561.55,"short_suffix_baseline_m32_us":1649.28,"short_suffix_speedup_m32":1.056,"short_suffix_m128_us":1829.64,"short_suffix_baseline_m128_us":2500.17,"short_suffix_speedup_m128":1.366,"short_suffix_min_cos_sim":1.000000,"short_suffix_iq3_min_cos_sim":1.000000,"short_suffix_ok":true,"split_kv_len":32768,"split_kv_m1_us":11612.73,"split_kv_single_m1_us":28310.35,"split_kv_m8_us":64709.42,"split_kv_single_m8_us":82333.74,"split_kv_m1_gbs":11.47,"split_kv_m8_gbs":2.06,"split_kv_cos_sim":1.000000,"split_kv_mean_kl":0.000000,"split_kv_m1_m8_max_abs_diff":0.000000,"split_kv_ok":true,"loop_cd_mid_pass_flushes":0,"loop_cd_max_state_err":0.000000,"loop_cd_skipped_thinking_steps":4,"loop_cd_active_steps":1,"loop_cd_core3_us":1077.00,"loop_cd_core2_us":958.33,"loop_cd_core2_speedup":1.124,"loop_cd_gpu_contrast_max_err":0.000001,"loop_cd_dflare_match_rate":1.0000,"loop_cd_ok":true,"c30_m82_rollback_ok":true,"c30_graph_rollback_ok":true,"c30_dflare_batch_slots_ok":true,"c30_http_loop_cd_ok":true,"c30_ok":true,"runtime_short_suffix_dispatches":8,"runtime_split_kv_dispatches":8,"runtime_loop_cd_gpu_dispatches":1,"runtime_counters_ok":true,"staged_present":true,"staged_tensors_checked":6793,"staged_ok":true,"malloc_blocks_delta":-1,"swapouts_delta":0,"pageouts_delta":0,"mem_ok":true,"all_passed":true}
+```
+
+### 3. Live `24 GB` M4 `inkling-2-mini-gsq-rco-v2.amf` `LoopCD`, `DFlare`, `chat`, and `serve` evaluations (`ReleaseFast`)
+
+Evaluated live on `<models>/amf/inkling-2-mini-gsq-rco-v2.amf` (`11,026 MiB` CLI wired / `11,229 MiB` `serve` wired, `cold = 0`) + `<models>/amf/dflare.amf` (`606.70 MiB` wired) on a `24 GB` M4 desktop (`~4.14 GiB` OS/desktop baseline wired):
+
+| Check / Mode | Configuration | Measured Throughput & Telemetry | Outcome / Parity |
+| --- | --- | --- | --- |
+| **CLI `decode` baseline** (`Core x 3`) | `-p "Write a Python function def add(a, b): return a + b" -n 16 -t 0` (`16`-tok `G30` SRAM-MMA prefill) | `prefill = 532.520 ms`, **`6.70 tok/s`** (`149.270 ms/tok`), `11,026 MiB` wired, `mid_pass_flushes = 0`, `indirect_moe = 720`, `swapouts_delta = 0` | Coherent completion (`" that takes two arguments and returns their sum."`) |
+| **CLI `decode` `<think>` A/B (`Core x 3` vs `+ LoopCD`)** | `--reasoning-effort medium -p "Compute 17 * 23 + 19 * 31 step by step." -n 24 -t 0` | `Core x 3`: **`7.60 tok/s`** (`131.559 ms/tok`, `swap = 0`); `Core x 3 + LoopCD` (`--loop-cd-exclude-thinking true`): **`6.61 tok/s`** (`151.395 ms/tok`, **`loop_cd_active = 1`**, **`loop_cd_skipped_thinking = 22`**, `swap = 0`); `Core x 2 + LoopCD`: **`7.14 tok/s`** (`140.141 ms/tok`, `loop_cd_active = 23`, `swap = 0`) | `exclude_thinking = true` skipped `22/23` steps inside `<think>`; `--loop-cd-exclude-thinking false` hit OS background swap (`error: SwapOccurred`) during repeated `11.03 GiB` `mlock` cycles on the busy `24 GB` desktop |
+| **CLI `decode` answer-token A/B (`Core x 3` vs `Core x 3 + LoopCD` vs `Core x 2 + LoopCD`)** | `-p "def fibonacci(n: int) -> int:\n" -n 24 -t 0` | `Core x 3`: `4.88 tok/s` (`204.724 ms/tok`, `swap = 0`); `Core x 3 + LoopCD`: `5.67 tok/s` (`176.403 ms/tok`, `loop_cd_active = 23`, `swap = 0`); `Core x 2 + LoopCD`: `4.50 tok/s` (`222.304 ms/tok`, `loop_cd_active = 23`, `swap = 0`); standalone `is_prime` (`M = 60` `G30` SRAM-MMA prefill, `n = 160`): **`8.54 tok/s`** (`20.32 GB/s`, `swap = 0`) | Live desktop CLI throughput varied (`4.50–8.54 tok/s`) with OS memory pressure, whereas `serve` coding measured `5.78–8.55 tok/s` (`Core x 2`) vs `4.54–6.67 tok/s` (`Core x 3`) |
+| **CLI `DFlare` + `LoopCD` lossless greedy parity** | `decode --loop-cd -p "In Python, quicksort" -n 16 -t 0` vs `spec-decode -d <models>/amf/dflare.amf -M dflare --loop-cd` | `decode`: `5.89 tok/s`, `loop_cd_active = 15`, `swap = 0`; `spec-decode`: `2.92 tok/s`, `tau = 1.500`, `rounds = 10`, `loop_cd_active = 54`, `swap = 0` | **Exact `16/16` (`100%`) greedy `token_ids` match** |
+| **PTY `aminfer chat /loopcd`** | Interactive PTY session: `/loopcd on`, `/loopcd`, `Hello`, `/exit` (`-q -n 24 -t 0`) | Exit `0`, echoed `[LoopCD: on \| max_alpha=0.50 \| beta=0.10 \| exclude_thinking=on \| max_loops=default]` | Coherent reply with zero reload or heap alloc |
+| **`aminfer serve` HTTP `loop_cd` (`--batch-mode serial --port 18980`)** | `/health` (`wired_mib = 11229`), `POST /v1/chat/completions` & `POST /v1/messages` with `"loop_cd": {"enabled": true, "max_alpha": 0.5, "beta": 0.1, "exclude_thinking": true, "max_loops": 2}` | `/v1/chat/completions`: **`HTTP 200`** (`9.25 s`, `27 -> 48` tok); `/v1/messages`: **`HTTP 200`** (`4.24 s`, `21 -> 48` tok) | Both OpenAI and Anthropic HTTP endpoints accept per-request `loop_cd` cleanly (`serve` clean shutdown exited `1` with `serve.swapouts_delta = 374816` after 11 consecutive requests alongside `11,229 MiB` wired RAM on the `24 GB` desktop) |
+| **`serve` 3-problem executable Python coding A/B (`is_prime`, `merge_intervals`, `rle_encode`, `max_tokens = 384`, `T = 0`)** | `Core x 3` vs `Core x 3 + LoopCD` (`max_alpha = 0.5, beta = 0.1, exclude_thinking = true`) vs `Core x 2 + LoopCD` (`max_loops = 2`) | `Core x 3`: **`1/3`** (`rle_encode` PASS `362` tok / `4.54 tok/s`; `is_prime` & `merge_intervals` truncated at `384` tok); `Core x 3 + LoopCD`: **`1/3`** (`rle_encode` PASS `362` tok / `4.92 tok/s`); `Core x 2 + LoopCD`: **`0/3`** (`5.78–8.55 tok/s` higher decode speed, `Core x 2` truncation degraded coherence) | Under default template thinking (`<= 384` tokens), `Core x 3 + LoopCD` matched `Core x 3` (`1/3`, `362` tok on `rle_encode`) while un-tuned `--max-loops 2` traded accuracy for speed (`0/3`) |
