@@ -66,6 +66,7 @@ const usage =
     \\                    [-h] [--ref <ref.amf> --cand <cand.amf>] [-c|--config <path>] [-k|--tokenizer <path>]
     \\                    [--act-quant <none|emulate|mxfp8_g32|fp8_g128|nvfp4_g16|fouroversix_mae>]
     \\                    [--cold-expert-min-weight <float>] [--steps N] [--no-synthetic]
+    \\                    [--multilang-coding] [--require-zero-q2] [--thinking-eval]
     \\  bench             run full M1–M8.1 benchmark suites
     \\  bench-m1          run M1 C9 kernel bandwidth calibration and Spike S2 hot-path probe
     \\  bench-m2          run M2 Spike S1, G3 MoE, G4 GQA and end-to-end .amf decode benchmarks
@@ -101,6 +102,8 @@ const usage =
     \\  bench-m97         run M9.7 Inkling 2 23L ViT (CLS/pos-embed/LayerScale/2D-RoPE/GELU) GPU vs CPU parity benchmark
     \\                    [-h] [--json]
     \\  bench-m98         run M9.8 Inkling 2 LoopCD, short-suffix expert-grouped SRAM-MMA & 32K+ global Split-KV benchmark
+    \\                    [-h] [--json] [--models-dir <dir>]
+    \\  bench-m99         run M9.9 W31 multi-language router-trace, zero-q2 vs q2 coding KL & thinking-eval benchmark
     \\                    [-h] [--json] [--models-dir <dir>]
     \\  bench-m91         run M9.1 MiMo-V2.6 & Qwen3.5 G26 192/128 SWA, D15 3L MTP/DFlash+D7 & W30 parity benchmark
     \\                    [-h] [--json]
@@ -362,6 +365,12 @@ pub fn main(init: std.process.Init) !void {
             try out.writeAll(usage);
         } else {
             try runBenchM98(arena, args[2..], out);
+        }
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "bench-m99")) {
+        if (hasHelpFlag(args[2..])) {
+            try out.writeAll(usage);
+        } else {
+            try runBenchM99(arena, args[2..], out);
         }
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "bench-m91")) {
         if (hasHelpFlag(args[2..])) {
@@ -3908,6 +3917,20 @@ fn runBenchM98(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out
     if (!report.all_passed) return error.BenchmarkGateFailed;
 }
 
+fn runBenchM99(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
+    const cli = try parseBenchM99Args(raw_args);
+    const report = try aminfer.bench_m99.runM99WithConfig(allocator, .{
+        .models_dir = cli.models_dir,
+    });
+    if (cli.json) {
+        try report.writeJson(out);
+    } else {
+        try report.write(out);
+    }
+    try out.flush();
+    if (!report.all_passed) return error.BenchmarkGateFailed;
+}
+
 fn runBenchM91(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
     const cli = try parseBenchJsonArgs(raw_args);
     const report = try aminfer.bench_m91.runM91WithConfig(allocator, .{});
@@ -3974,6 +3997,7 @@ fn parseBenchDirJsonArgs(raw_args: []const [:0]const u8) !BenchDirJsonCliArgs {
 const parseBenchM93Args = parseBenchDirJsonArgs;
 const parseBenchM94Args = parseBenchDirJsonArgs;
 const parseBenchM98Args = parseBenchDirJsonArgs;
+const parseBenchM99Args = parseBenchDirJsonArgs;
 
 fn runBenchM93(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
     const cli = try parseBenchM93Args(raw_args);
@@ -4046,6 +4070,12 @@ fn parseQualityGateArgs(args: []const [:0]const u8) !aminfer.bench.QualityGateCo
             cfg.steps = n;
         } else if (std.mem.eql(u8, flag, "--no-synthetic")) {
             cfg.include_synthetic_sweep = false;
+        } else if (std.mem.eql(u8, flag, "--multilang-coding")) {
+            cfg.multilang_coding = true;
+        } else if (std.mem.eql(u8, flag, "--require-zero-q2")) {
+            cfg.require_zero_q2 = true;
+        } else if (std.mem.eql(u8, flag, "--thinking-eval")) {
+            cfg.thinking_eval = true;
         } else {
             return error.UnknownFlag;
         }
@@ -4060,6 +4090,8 @@ fn runQualityGate(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, 
     const cfg = try parseQualityGateArgs(raw_args);
     const report = try aminfer.bench.runQualityGate(allocator, cfg);
     try report.write(out);
+    try out.flush();
+    if (!report.gate_passed) return error.QualityGateFailed;
 }
 
 const PeerWorkerCliArgs = struct {
@@ -13029,6 +13061,32 @@ test "M9.8 C30 CLI parsers (decode, spec-decode, chat, serve) parse LoopCD flags
     const bm98_args = try parseBenchM98Args(&.{ "--json", "--models-dir", "/tmp/m98_models" });
     try std.testing.expect(bm98_args.json);
     try std.testing.expectEqualStrings("/tmp/m98_models", bm98_args.models_dir.?);
+
+    // 8. bench-m99 and W31 quality-gate CLI parsers + help docs.
+    try std.testing.expect(std.mem.indexOf(u8, usage, "bench-m99") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "--multilang-coding") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "--require-zero-q2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, usage, "--thinking-eval") != null);
+
+    const bm99_def = try parseBenchM99Args(&.{});
+    try std.testing.expect(!bm99_def.json);
+    try std.testing.expect(bm99_def.models_dir == null);
+    const bm99_args = try parseBenchM99Args(&.{ "--json", "--models-dir", "/tmp/m99_models" });
+    try std.testing.expect(bm99_args.json);
+    try std.testing.expectEqualStrings("/tmp/m99_models", bm99_args.models_dir.?);
+    try std.testing.expectError(error.MissingFlagValue, parseBenchM99Args(&.{"--models-dir"}));
+    try std.testing.expectError(error.UnknownFlag, parseBenchM99Args(&.{"--bogus"}));
+
+    const qg_w31 = try parseQualityGateArgs(&.{
+        "--multilang-coding",
+        "--require-zero-q2",
+        "--thinking-eval",
+        "--no-synthetic",
+    });
+    try std.testing.expect(qg_w31.multilang_coding);
+    try std.testing.expect(qg_w31.require_zero_q2);
+    try std.testing.expect(qg_w31.thinking_eval);
+    try std.testing.expect(!qg_w31.include_synthetic_sweep);
 
     const cli_cfg = loopCdConfigFromCli(dec.loop_cd, dec.m6.max_loops);
     try std.testing.expect(cli_cfg.enabled);

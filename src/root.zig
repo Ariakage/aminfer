@@ -49,6 +49,7 @@ pub const bench_m94 = @import("bench/m94.zig");
 pub const bench_m95_m96 = @import("bench/m95_m96.zig");
 pub const bench_m97 = @import("bench/m97.zig");
 pub const bench_m98 = @import("bench/m98.zig");
+pub const bench_m99 = @import("bench/m99.zig");
 pub const sam = @import("spec/sam.zig");
 pub const tree = @import("spec/tree.zig");
 pub const accept = @import("spec/accept.zig");
@@ -126,6 +127,7 @@ test {
     _ = bench_m95_m96;
     _ = bench_m97;
     _ = bench_m98;
+    _ = bench_m99;
     _ = sam;
     _ = tree;
     _ = accept;

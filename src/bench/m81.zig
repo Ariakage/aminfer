@@ -22,6 +22,7 @@ const sme = @import("../cpu/sme.zig");
 const qwen3 = @import("../model/qwen3.zig");
 const graph = @import("../model/graph.zig");
 const draft_mod = @import("../spec/draft.zig");
+const sampling = @import("../spec/sampling.zig");
 const tokenizer_mod = @import("../model/tokenizer.zig");
 const chat_template_mod = @import("../model/chat_template.zig");
 const server_mod = @import("../server/http_sse.zig");
@@ -180,6 +181,116 @@ pub fn computeLogitsKlAndTop1F16(ref_logits: []const f16, cand_logits: []const f
     };
 }
 
+pub const MULTILANG_COUNT: usize = 9;
+
+pub const MultiLangProbe = struct {
+    lang: []const u8,
+    prompt: []const u8,
+    fallback_tokens: [8]u32,
+};
+
+pub const MULTILANG_CODING_PROBES = [MULTILANG_COUNT]MultiLangProbe{
+    .{
+        .lang = "python",
+        .prompt = "def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:\n    intervals.sort(key=lambda x: x[0])\n    out = []\n    for lo, hi in intervals:\n        if not out or out[-1][1] < lo:\n            ",
+        .fallback_tokens = .{ 11, 27, 43, 59, 75, 91, 107, 123 },
+    },
+    .{
+        .lang = "typescript",
+        .prompt = "export function debounce<T extends (...args: unknown[]) => void>(fn: T, waitMs: number): T {\n  let timer: ReturnType<typeof setTimeout> | undefined;\n  return ((...args: Parameters<T>) => {\n    if (timer) clearTimeout(timer);\n    ",
+        .fallback_tokens = .{ 13, 31, 49, 67, 85, 103, 121, 139 },
+    },
+    .{
+        .lang = "rust",
+        .prompt = "pub fn split_prefix<'a>(buf: &'a [u8], delim: u8) -> (&'a [u8], &'a [u8]) {\n    match buf.iter().position(|&b| b == delim) {\n        Some(idx) => (&buf[..idx], ",
+        .fallback_tokens = .{ 17, 37, 57, 77, 97, 117, 137, 157 },
+    },
+    .{
+        .lang = "cpp",
+        .prompt = "template <typename T, std::size_t N>\nconstexpr T dot_product(const std::array<T, N>& a, const std::array<T, N>& b) noexcept {\n    T acc{};\n    for (std::size_t i = 0; i < N; ++i) {\n        ",
+        .fallback_tokens = .{ 19, 41, 63, 85, 107, 129, 151, 173 },
+    },
+    .{
+        .lang = "go",
+        .prompt = "func workerPool(ctx context.Context, jobs <-chan int, out chan<- int) {\n\tfor {\n\t\tselect {\n\t\tcase <-ctx.Done():\n\t\t\treturn\n\t\tcase j, ok := <-jobs:\n\t\t\t",
+        .fallback_tokens = .{ 23, 47, 71, 95, 119, 143, 167, 191 },
+    },
+    .{
+        .lang = "zig",
+        .prompt = "pub fn alignUp(comptime T: type, value: T, align_bytes: T) T {\n    std.debug.assert(align_bytes > 0 and (align_bytes & (align_bytes - 1)) == 0);\n    const mask = align_bytes - 1;\n    return ",
+        .fallback_tokens = .{ 29, 53, 77, 101, 125, 149, 173, 197 },
+    },
+    .{
+        .lang = "sql",
+        .prompt = "SELECT department_id, employee_id, salary,\n       RANK() OVER (PARTITION BY department_id ORDER BY salary DESC) AS dept_rank\nFROM employees\nWHERE ",
+        .fallback_tokens = .{ 31, 61, 91, 121, 151, 181, 211, 241 },
+    },
+    .{
+        .lang = "shell",
+        .prompt = "#!/usr/bin/env bash\nset -euo pipefail\nfind \"${1:-.}\" -type f -name '*.amf' -print0 | while IFS= read -r -d '' f; do\n    ",
+        .fallback_tokens = .{ 37, 69, 101, 133, 165, 197, 229, 251 },
+    },
+    .{
+        .lang = "metal",
+        .prompt = "kernel void rms_norm_f16(\n    device const half *x [[buffer(0)]],\n    device half *y [[buffer(1)]],\n    constant uint &dim [[buffer(2)]],\n    uint tid [[thread_position_in_grid]]) {\n    ",
+        .fallback_tokens = .{ 41, 73, 105, 137, 169, 201, 233, 247 },
+    },
+};
+
+pub const MultiLangResult = struct {
+    lang: []const u8 = "",
+    steps_evaluated: u32 = 0,
+    top1_matches: u32 = 0,
+    top1_agreement_pct: f64 = 0.0,
+    mean_kl: f64 = 0.0,
+    max_kl: f64 = 0.0,
+    cand_max_4gram_repeats: u32 = 0,
+    fail_repetition_loop: bool = false,
+    all_finite: bool = true,
+    executed: bool = false,
+};
+
+pub const AmfSchemeAudit = struct {
+    q2_affine_tensors: u32 = 0,
+    q2_tensors: u32 = 0,
+    q3_tensors: u32 = 0,
+    q4_plus_tensors: u32 = 0,
+    total_weight_tensors: u32 = 0,
+    wired_bytes: u64 = 0,
+};
+
+pub fn inspectAmfSchemeAudit(af: *const amf.AmfFile) AmfSchemeAudit {
+    var audit: AmfSchemeAudit = .{};
+    for (af.parsed.entries) |*e| {
+        if (amf.isMetaEntry(e)) continue;
+        const tk = e.tensorKind() catch continue;
+        if (tk == .metadata) continue;
+        if (tk != .cold_expert and tk != .sparse_table) {
+            audit.wired_bytes += e.blob_bytes;
+        }
+        if (tk == .norm) continue;
+        const dt = e.dataType() catch continue;
+        audit.total_weight_tensors += 1;
+        switch (dt) {
+            .q2_affine => {
+                audit.q2_affine_tensors += 1;
+                audit.q2_tensors += 1;
+            },
+            .gguf_q2_0, .gguf_q2_k, .gguf_iq2_xxs, .gguf_iq2_xs, .gguf_iq2_s, .gguf_iq1_s, .gguf_iq1_m, .gguf_tq1_0, .gguf_tq2_0 => {
+                audit.q2_tensors += 1;
+            },
+            .q3_affine, .gguf_q3_k, .gguf_iq3_xxs, .gguf_iq3_s => {
+                audit.q3_tensors += 1;
+            },
+            .f16, .f32, .bf16, .q4_affine, .q5_affine, .q6_affine, .q8_affine, .fp8_e4m3_block, .fp8_e4m3_row, .fp8_e4m3_tensor, .mxfp8_g32, .nvfp4_g16, .gguf_q4_0, .gguf_q4_1, .gguf_q5_0, .gguf_q5_1, .gguf_q8_0, .gguf_q4_k, .gguf_q5_k, .gguf_q6_k, .gguf_iq4_nl, .gguf_iq4_xs, .gguf_mxfp4 => {
+                audit.q4_plus_tensors += 1;
+            },
+            .u32 => {},
+        }
+    }
+    return audit;
+}
+
 pub const QualityGatePairResult = struct {
     label_buf: [64]u8 = @splat(0),
     label_len: usize = 0,
@@ -201,10 +312,27 @@ pub const QualityGatePairResult = struct {
     reasoning_greedy_matches: u32 = 0,
     cand_max_4gram_repeats: u32 = 0,
     repetition_loop_detected: bool = false,
+    fail_repetition_loop: bool = false,
     tokenizer_resolved: bool = false,
     all_finite: bool = true,
     executed: bool = false,
     status: []const u8 = "ok",
+    q2_count: u32 = 0,
+    q3_count: u32 = 0,
+    q4_plus_count: u32 = 0,
+    zero_q2_ok: bool = true,
+    multilang_count: usize = 0,
+    multilang_results: [MULTILANG_COUNT]MultiLangResult = @splat(.{}),
+    multilang_mean_kl: f64 = 0.0,
+    multilang_max_kl: f64 = 0.0,
+    multilang_top1_agreement: f64 = 0.0,
+    multilang_fail_repetition_loop: bool = false,
+    thinking_eval_executed: bool = false,
+    thinking_eval_steps: u32 = 0,
+    thinking_post_think_bytes: u32 = 0,
+    thinking_post_think_non_empty: bool = false,
+    thinking_fail_repetition_loop: bool = false,
+    thinking_eval_ok: bool = true,
 
     pub fn label(self: *const QualityGatePairResult) []const u8 {
         return self.label_buf[0..self.label_len];
@@ -228,6 +356,9 @@ pub const QualityGateConfig = struct {
     max_seq_len: u32 = 256,
     prompt_tokens: ?[]const u32 = null,
     include_synthetic_sweep: bool = true,
+    multilang_coding: bool = false,
+    require_zero_q2: bool = false,
+    thinking_eval: bool = false,
 };
 
 pub const MAX_SYNTH_QUALITY_PAIRS: usize = 12;
@@ -238,6 +369,13 @@ pub const QualityGateReport = struct {
     file_pair: ?QualityGatePairResult = null,
     vm_before: vmstat.Snapshot = undefined,
     vm_after: vmstat.Snapshot = undefined,
+    multilang_coding: bool = false,
+    require_zero_q2: bool = false,
+    thinking_eval: bool = false,
+    zero_q2_passed: bool = true,
+    thinking_eval_passed: bool = true,
+    fail_repetition_loop: bool = false,
+    gate_passed: bool = true,
 
     pub fn write(self: *const QualityGateReport, w: *Io.Writer) !void {
         try w.print("quality_gate.swapouts_delta      {d}\n", .{
@@ -284,6 +422,67 @@ pub const QualityGateReport = struct {
                     if (fp.tokenizer_resolved) "resolved" else "fallback",
                     fp.act_quant.label(),
                     if (fp.all_finite) "yes" else "no",
+                },
+            );
+            for (fp.multilang_results[0..fp.multilang_count]) |ml| {
+                try w.print(
+                    "quality_gate.multilang.{s:<12} mean_kl={d:.6} max_kl={d:.6} top1={d:.1}% ({d}/{d}) fail_repetition_loop={s} finite={s}\n",
+                    .{
+                        ml.lang,
+                        ml.mean_kl,
+                        ml.max_kl,
+                        ml.top1_agreement_pct,
+                        ml.top1_matches,
+                        ml.steps_evaluated,
+                        if (ml.fail_repetition_loop) "true" else "false",
+                        if (ml.all_finite) "yes" else "no",
+                    },
+                );
+            }
+            if (fp.multilang_count > 0) {
+                try w.print(
+                    "quality_gate.multilang.aggregate    langs={d} mean_kl={d:.6} max_kl={d:.6} top1={d:.1}% fail_repetition_loop={s}\n",
+                    .{
+                        fp.multilang_count,
+                        fp.multilang_mean_kl,
+                        fp.multilang_max_kl,
+                        fp.multilang_top1_agreement,
+                        if (fp.multilang_fail_repetition_loop) "true" else "false",
+                    },
+                );
+            }
+            if (fp.thinking_eval_executed) {
+                try w.print(
+                    "quality_gate.thinking.expr_eval    steps={d} post_think_bytes={d} post_think_non_empty={s} fail_repetition_loop={s} ok={s}\n",
+                    .{
+                        fp.thinking_eval_steps,
+                        fp.thinking_post_think_bytes,
+                        if (fp.thinking_post_think_non_empty) "true" else "false",
+                        if (fp.thinking_fail_repetition_loop) "true" else "false",
+                        if (fp.thinking_eval_ok) "true" else "false",
+                    },
+                );
+            }
+            if (self.require_zero_q2 or fp.q2_count > 0) {
+                try w.print(
+                    "quality_gate.scheme_audit          q2_count={d} q3_count={d} q4_plus_count={d} zero_q2_passed={s}\n",
+                    .{
+                        fp.q2_count,
+                        fp.q3_count,
+                        fp.q4_plus_count,
+                        if (self.zero_q2_passed) "true" else "false",
+                    },
+                );
+            }
+        }
+        if (self.multilang_coding or self.require_zero_q2 or self.thinking_eval) {
+            try w.print(
+                "quality_gate.policy                zero_q2_passed={s} thinking_eval_passed={s} fail_repetition_loop={s} gate_passed={s}\n",
+                .{
+                    if (self.zero_q2_passed) "true" else "false",
+                    if (self.thinking_eval_passed) "true" else "false",
+                    if (self.fail_repetition_loop) "true" else "false",
+                    if (self.gate_passed) "true" else "false",
                 },
             );
         }
@@ -1081,8 +1280,29 @@ pub fn runFileQualityGateWithMinWeight(
     max_seq_len: u32,
     explicit_tokens: ?[]const u32,
 ) !QualityGatePairResult {
+    return runFileQualityGateWithOptions(allocator, .{
+        .ref_amf_path = ref_amf_path,
+        .cand_amf_path = cand_amf_path,
+        .config_path = config_path,
+        .tokenizer_path = tokenizer_path,
+        .act_quant_policy = act_quant_policy,
+        .cold_expert_min_weight = cold_expert_min_weight,
+        .steps = steps_in,
+        .max_seq_len = max_seq_len,
+        .prompt_tokens = explicit_tokens,
+        .include_synthetic_sweep = false,
+    });
+}
+
+pub fn runFileQualityGateWithOptions(
+    allocator: std.mem.Allocator,
+    cfg_in: QualityGateConfig,
+) !QualityGatePairResult {
+    const ref_amf_path = cfg_in.ref_amf_path orelse return error.MissingRequiredFlag;
+    const cand_amf_path = cfg_in.cand_amf_path orelse return error.MissingRequiredFlag;
+
     var res: QualityGatePairResult = .{
-        .act_quant = act_quant_policy,
+        .act_quant = cfg_in.act_quant_policy,
         .status = "skipped_missing",
     };
     var dyn_label_buf: [64]u8 = undefined;
@@ -1091,7 +1311,6 @@ pub fn runFileQualityGateWithMinWeight(
     const dyn_label = std.fmt.bufPrint(&dyn_label_buf, "{s}_vs_{s}", .{ ref_stem, cand_stem }) catch ref_stem;
     res.setLabel(dyn_label);
 
-    // Check file existence cleanly before touching Metal or wired memory.
     var ref_file = amf.AmfFile.open(allocator, ref_amf_path) catch {
         res.status = "skipped_ref_missing";
         return res;
@@ -1101,7 +1320,7 @@ pub fn runFileQualityGateWithMinWeight(
         allocator,
         &ref_file,
         ref_amf_path,
-        if (config_path) |cp| @as([]const u8, cp) else null,
+        if (cfg_in.config_path) |cp| @as([]const u8, cp) else null,
     ) catch {
         ref_file.close(allocator);
         res.status = "skipped_config_missing";
@@ -1109,7 +1328,7 @@ pub fn runFileQualityGateWithMinWeight(
     };
     defer cfg_meta.deinit(allocator);
 
-    const tok_path_opt: ?[]const u8 = if (tokenizer_path) |tp| @as([]const u8, tp) else null;
+    const tok_path_opt: ?[]const u8 = if (cfg_in.tokenizer_path) |tp| @as([]const u8, tp) else null;
     var tok_meta_opt: ?amf.ResolvedMetadata = if (amf.resolveTokenizerJsonAlloc(
         allocator,
         &ref_file,
@@ -1129,6 +1348,12 @@ pub fn runFileQualityGateWithMinWeight(
         res.status = "skipped_cand_missing";
         return res;
     };
+    const cand_audit = inspectAmfSchemeAudit(&cand_file);
+    res.q2_count = cand_audit.q2_affine_tensors;
+    res.q3_count = cand_audit.q3_tensors;
+    res.q4_plus_count = cand_audit.q4_plus_tensors;
+    res.zero_q2_ok = (cand_audit.q2_affine_tensors == 0);
+
     const cand_wired_bytes = computeAmfWiredBytes(&cand_file);
     if (tok_meta_opt == null) {
         tok_meta_opt = if (amf.resolveTokenizerJsonAlloc(
@@ -1146,7 +1371,11 @@ pub fn runFileQualityGateWithMinWeight(
     }
     cand_file.close(allocator);
 
-    // R9 live zero-swap RAM headroom check (`>= max(ref_wired, cand_wired) + 512 MiB`).
+    if (cfg_in.require_zero_q2 and !res.zero_q2_ok) {
+        res.status = "fail_q2_affine";
+        return res;
+    }
+
     const vm_now = try vmstat.Snapshot.capture();
     const live_avail = vm_now.liveZeroSwapReclaimableBytes();
     const peak_need = @max(ref_wired_bytes, cand_wired_bytes) + (512 * 1024 * 1024);
@@ -1155,88 +1384,105 @@ pub fn runFileQualityGateWithMinWeight(
         return res;
     }
 
-    // Dispatch to `GraphModel` when the config belongs to `M8.2` (`Inkling 2` / `Hy4`) or non-Qwen3 graph arch.
-    const use_graph_model = graph.GraphConfig.isGraphConfigJson(cfg_meta.bytes);
-    if (use_graph_model) {
-        return runGraphFileQualityGate(
+    const tok_bytes_opt: ?[]const u8 = if (tok_meta_opt) |tm| tm.bytes else null;
+    if (graph.GraphConfig.isGraphConfigJson(cfg_meta.bytes)) {
+        var gcfg = try graph.GraphConfig.fromJson(allocator, cfg_meta.bytes);
+        defer gcfg.deinit(allocator);
+        const seq_cap: u32 = @min(gcfg.max_position_embeddings, @max(cfg_in.max_seq_len, 256));
+        const vocab: usize = if (gcfg.m82_cfg.unpadded_vocab_size > 0 and gcfg.m82_cfg.unpadded_vocab_size < gcfg.vocab_size)
+            gcfg.m82_cfg.unpadded_vocab_size
+        else
+            gcfg.vocab_size;
+
+        const Loader = struct {
+            path: [:0]const u8,
+            gcfg: graph.GraphConfig,
+            seq_cap: u32,
+            cold_min: f32,
+            act_q: quant_formats.ActQuantPolicy,
+            fn load(self: @This(), alloc: std.mem.Allocator) !graph.GraphModel {
+                return graph.GraphModel.loadFromFile(alloc, self.path, self.gcfg, .{
+                    .max_seq_len = self.seq_cap,
+                    .max_tree_nodes = 1,
+                    .startup_canary = false,
+                    .cold_slot_count = 64,
+                    .cold_expert_min_weight = self.cold_min,
+                    .act_quant_policy = self.act_q,
+                });
+            }
+        };
+        return runPairSequentialGeneric(
+            graph.GraphModel,
             allocator,
-            ref_amf_path,
-            cand_amf_path,
-            cfg_meta.bytes,
-            if (tok_meta_opt) |tm| tm.bytes else null,
-            act_quant_policy,
-            cold_expert_min_weight,
-            steps_in,
-            max_seq_len,
-            explicit_tokens,
+            Loader{ .path = ref_amf_path, .gcfg = gcfg, .seq_cap = seq_cap, .cold_min = 0.0, .act_q = .none },
+            Loader{ .path = cand_amf_path, .gcfg = gcfg, .seq_cap = seq_cap, .cold_min = cfg_in.cold_expert_min_weight, .act_q = cfg_in.act_quant_policy },
+            vocab,
+            tok_bytes_opt,
+            cfg_in,
             res,
         );
     }
 
-    const cfg = try qwen3.ModelConfig.fromJson(allocator, cfg_meta.bytes);
-    const steps: u32 = @max(@as(u32, 1), @min(steps_in, 48));
-    const seq_cap: u32 = @min(cfg.max_position_embeddings, @max(max_seq_len, 128));
+    const qcfg = try qwen3.ModelConfig.fromJson(allocator, cfg_meta.bytes);
+    const seq_cap: u32 = @min(qcfg.max_position_embeddings, @max(cfg_in.max_seq_len, 128));
+    const Loader = struct {
+        path: [:0]const u8,
+        qcfg: qwen3.ModelConfig,
+        seq_cap: u32,
+        cold_min: f32,
+        act_q: quant_formats.ActQuantPolicy,
+        fn load(self: @This(), alloc: std.mem.Allocator) !qwen3.Qwen3Model {
+            return qwen3.Qwen3Model.loadFromFile(alloc, self.path, self.qcfg, .{
+                .max_seq_len = self.seq_cap,
+                .max_tree_nodes = 1,
+                .verify_crcs = false,
+                .startup_canary = false,
+                .gpu_prefill_mode = .tree64,
+                .cold_slot_count = 64,
+                .cold_expert_min_weight = self.cold_min,
+                .act_quant_policy = self.act_q,
+            });
+        }
+    };
+    return runPairSequentialGeneric(
+        qwen3.Qwen3Model,
+        allocator,
+        Loader{ .path = ref_amf_path, .qcfg = qcfg, .seq_cap = seq_cap, .cold_min = 0.0, .act_q = .none },
+        Loader{ .path = cand_amf_path, .qcfg = qcfg, .seq_cap = seq_cap, .cold_min = cfg_in.cold_expert_min_weight, .act_q = cfg_in.act_quant_policy },
+        qcfg.vocab_size,
+        tok_bytes_opt,
+        cfg_in,
+        res,
+    );
+}
 
-    // Resolve deterministic multi-prompt math + code + conceptual reasoning eval tokens
-    // (via explicit `-k`, embedded `__meta.tokenizer_json`, or sidecar `tokenizer.json`).
-    var owned_math_prompt: ?[]u32 = null;
-    defer if (owned_math_prompt) |op| allocator.free(op);
-    var owned_code_prompt: ?[]u32 = null;
-    defer if (owned_code_prompt) |op| allocator.free(op);
-    var owned_reason_prompt: ?[]u32 = null;
-    defer if (owned_reason_prompt) |op| allocator.free(op);
-
-    const fallback_math = [_]u32{ 1, 17, 23, 42, 100 };
-    const fallback_code = [_]u32{ 2, 11, 29, 53, 89 };
-    const fallback_reason = [_]u32{ 3, 13, 31, 61, 97 };
-    var math_slice: []const u32 = explicit_tokens orelse &fallback_math;
-    var code_slice: []const u32 = explicit_tokens orelse &fallback_code;
-    var reason_slice: []const u32 = explicit_tokens orelse &fallback_reason;
-
-    if (explicit_tokens == null) {
-        if (tok_meta_opt) |tm| {
-            if (tokenizer_mod.Tokenizer.fromHuggingFaceJson(allocator, tm.bytes)) |tok_val| {
-                var tok = tok_val;
-                defer tok.deinit(allocator);
-                res.tokenizer_resolved = true;
-                var scratch = try tokenizer_mod.EncodeScratch.init(allocator, 4096);
-                defer scratch.deinit(allocator);
-                var ids_buf: [96]u32 = undefined;
-                const math_text = "Compute 17 * 23 = ";
-                if (tok.encodeWithScratch(&scratch, math_text, &ids_buf)) |encoded| {
-                    if (encoded.len > 0) {
+fn encodeOrFallbackPrompt(
+    allocator: std.mem.Allocator,
+    tok_opt: ?*const tokenizer_mod.Tokenizer,
+    scratch_opt: ?*tokenizer_mod.EncodeScratch,
+    text: []const u8,
+    fallback_seed: []const u32,
+    vocab: usize,
+    owned_list: *std.ArrayList([]u32),
+) ![]const u32 {
+    if (tok_opt) |tok| {
+        if (scratch_opt) |scratch| {
+            var ids_buf: [256]u32 = undefined;
+            if (tok.encodeWithScratch(scratch, text, &ids_buf)) |encoded| {
+                if (encoded.len > 0) {
+                    var valid = true;
+                    for (encoded) |tid| {
+                        if (tid >= vocab) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (valid) {
                         const copy = try allocator.alloc(u32, encoded.len);
                         @memcpy(copy, encoded);
-                        owned_math_prompt = copy;
-                        math_slice = copy;
+                        try owned_list.append(allocator, copy);
+                        return copy;
                     }
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
-                }
-                const code_text = "def fib(n):\n    if n <= 1:\n        return n\n    return ";
-                if (tok.encodeWithScratch(&scratch, code_text, &ids_buf)) |encoded| {
-                    if (encoded.len > 0) {
-                        const copy = try allocator.alloc(u32, encoded.len);
-                        @memcpy(copy, encoded);
-                        owned_code_prompt = copy;
-                        code_slice = copy;
-                    }
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
-                }
-                const reason_text = "The Riemann zeta function zeta(s) has a simple pole at s = 1 and its nontrivial zeros are conjectured to satisfy Re(s) = ";
-                if (tok.encodeWithScratch(&scratch, reason_text, &ids_buf)) |encoded| {
-                    if (encoded.len > 0) {
-                        const copy = try allocator.alloc(u32, encoded.len);
-                        @memcpy(copy, encoded);
-                        owned_reason_prompt = copy;
-                        reason_slice = copy;
-                    }
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
                 }
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1244,306 +1490,297 @@ pub fn runFileQualityGateWithMinWeight(
             }
         }
     }
-
-    var math_steps: u32 = steps;
-    var code_steps: u32 = 0;
-    var reason_steps: u32 = 0;
-    if (explicit_tokens == null and steps >= 3) {
-        math_steps = (steps + 2) / 3;
-        code_steps = (steps - math_steps + 1) / 2;
-        reason_steps = steps - math_steps - code_steps;
-    } else if (explicit_tokens == null and steps == 2) {
-        math_steps = 1;
-        code_steps = 1;
+    const copy = try allocator.alloc(u32, fallback_seed.len);
+    for (fallback_seed, 0..) |raw_tid, idx| {
+        copy[idx] = @intCast(raw_tid % @max(@as(usize, 1), vocab));
     }
-    const prompt_slices = [_][]const u32{ math_slice, code_slice, reason_slice };
-    const prompt_steps = [_]u32{ math_steps, code_steps, reason_steps };
-    const prompt_count: usize = if (reason_steps > 0) 3 else if (code_steps > 0) 2 else 1;
-
-    const vocab: usize = cfg.vocab_size;
-    const ref_logits_all = try allocator.alloc(f32, @as(usize, steps) * vocab);
-    defer allocator.free(ref_logits_all);
-    const ref_greedy = try allocator.alloc(u32, steps);
-    defer allocator.free(ref_greedy);
-    const cand_greedy = try allocator.alloc(u32, steps);
-    defer allocator.free(cand_greedy);
-
-    // Phase 1: Load reference, record teacher-forced logits & greedy rollouts across
-    // math + code prompts, then DEINIT immediately!
-    {
-        var ref_model = try qwen3.Qwen3Model.loadFromFile(allocator, ref_amf_path, cfg, .{
-            .max_seq_len = seq_cap,
-            .max_tree_nodes = 1,
-            .verify_crcs = false,
-            .startup_canary = false,
-            .gpu_prefill_mode = .tree64,
-            .cold_slot_count = 64,
-        });
-        defer ref_model.deinit(allocator);
-
-        var step_off: usize = 0;
-        for (0..prompt_count) |pi| {
-            ref_model.resetKvCache();
-            const pslice = prompt_slices[pi];
-            const psteps = prompt_steps[pi];
-            var pos: u32 = 0;
-            var last_tok: u32 = pslice[0];
-            for (pslice) |tid| {
-                last_tok = try ref_model.stepDecode(tid, pos);
-                pos += 1;
-            }
-            for (0..psteps) |s| {
-                const lg = ref_model.readLastLogitsF16();
-                for (0..vocab) |v| ref_logits_all[(step_off + s) * vocab + v] = @floatCast(lg[v]);
-                ref_greedy[step_off + s] = last_tok;
-                if (s + 1 < psteps) {
-                    last_tok = try ref_model.stepDecode(last_tok, pos);
-                    pos += 1;
-                }
-            }
-            step_off += psteps;
-        }
-    }
-
-    // Phase 2: Load candidate sequentially (zero overlap with ref wired memory!).
-    {
-        var cand_model = try qwen3.Qwen3Model.loadFromFile(allocator, cand_amf_path, cfg, .{
-            .max_seq_len = seq_cap,
-            .max_tree_nodes = 1,
-            .verify_crcs = false,
-            .startup_canary = false,
-            .gpu_prefill_mode = .tree64,
-            .cold_slot_count = 64,
-            .cold_expert_min_weight = cold_expert_min_weight,
-            .act_quant_policy = act_quant_policy,
-        });
-        defer cand_model.deinit(allocator);
-
-        var sum_kl: f64 = 0.0;
-        var max_kl: f64 = 0.0;
-        var top1_matches: u32 = 0;
-        var greedy_matches: u32 = 0;
-        var math_matches: u32 = 0;
-        var code_matches: u32 = 0;
-        var reason_matches: u32 = 0;
-        var max_4gram_rep: u32 = 0;
-        var loop_detected = false;
-        var all_finite = true;
-        const cand_tmp = try allocator.alloc(f32, vocab);
-        defer allocator.free(cand_tmp);
-
-        var step_off: usize = 0;
-        for (0..prompt_count) |pi| {
-            const pslice = prompt_slices[pi];
-            const psteps = prompt_steps[pi];
-
-            // Teacher-forced KL divergence & top-1 agreement on this prompt.
-            cand_model.resetKvCache();
-            var pos: u32 = 0;
-            var cand_tok: u32 = pslice[0];
-            for (pslice) |tid| {
-                cand_tok = try cand_model.stepDecode(tid, pos);
-                pos += 1;
-            }
-            for (0..psteps) |s| {
-                const lg = cand_model.readLastLogitsF16();
-                for (0..vocab) |v| cand_tmp[v] = @floatCast(lg[v]);
-                const m = computeLogitsKlAndTop1F32(ref_logits_all[(step_off + s) * vocab ..][0..vocab], cand_tmp);
-                if (!m.all_finite) all_finite = false;
-                sum_kl += m.kl_divergence;
-                if (m.kl_divergence > max_kl) max_kl = m.kl_divergence;
-                if (m.top1_match) top1_matches += 1;
-                if (s + 1 < psteps) {
-                    cand_tok = try cand_model.stepDecode(ref_greedy[step_off + s], pos);
-                    pos += 1;
-                }
-            }
-
-            // Free-running greedy rollout parity + n-gram loop detection on this prompt.
-            cand_model.resetKvCache();
-            pos = 0;
-            var free_tok: u32 = pslice[0];
-            for (pslice) |tid| {
-                free_tok = try cand_model.stepDecode(tid, pos);
-                pos += 1;
-            }
-            var p_greedy: u32 = 0;
-            for (0..psteps) |s| {
-                cand_greedy[step_off + s] = free_tok;
-                if (free_tok == ref_greedy[step_off + s]) p_greedy += 1;
-                if (s + 1 < psteps) {
-                    free_tok = try cand_model.stepDecode(free_tok, pos);
-                    pos += 1;
-                }
-            }
-            const ref_seg = ref_greedy[step_off .. step_off + psteps];
-            const cand_seg = cand_greedy[step_off .. step_off + psteps];
-            const seg_4g = computeMaxNgramRepeatCount(cand_seg, 4);
-            if (seg_4g > max_4gram_rep) max_4gram_rep = seg_4g;
-            if (hasDegenerateRepetitionLoop(ref_seg, cand_seg)) {
-                loop_detected = true;
-            }
-            greedy_matches += p_greedy;
-            if (pi == 0) {
-                math_matches = p_greedy;
-            } else if (pi == 1) {
-                code_matches = p_greedy;
-            } else {
-                reason_matches = p_greedy;
-            }
-            step_off += psteps;
-        }
-
-        res.steps_evaluated = steps;
-        res.top1_matches = top1_matches;
-        res.top1_agreement_pct = 100.0 * @as(f64, @floatFromInt(top1_matches)) / @as(f64, @floatFromInt(steps));
-        res.mean_kl = sum_kl / @as(f64, @floatFromInt(steps));
-        res.max_kl = max_kl;
-        res.greedy_rollout_steps = steps;
-        res.greedy_rollout_matches = greedy_matches;
-        res.math_greedy_steps = math_steps;
-        res.math_greedy_matches = math_matches;
-        res.code_greedy_steps = code_steps;
-        res.code_greedy_matches = code_matches;
-        res.reasoning_greedy_steps = reason_steps;
-        res.reasoning_greedy_matches = reason_matches;
-        res.cand_max_4gram_repeats = max_4gram_rep;
-        res.repetition_loop_detected = loop_detected;
-        res.all_finite = all_finite;
-        res.executed = true;
-        res.status = if (loop_detected) "fail_repetition_loop" else "ok";
-    }
-
-    return res;
+    try owned_list.append(allocator, copy);
+    return copy;
 }
 
-fn computeAmfWiredBytes(af: *const amf.AmfFile) u64 {
-    var total: u64 = 0;
-    for (af.parsed.entries) |*e| {
-        if (amf.isMetaEntry(e)) continue;
-        const tk = e.tensorKind() catch continue;
-        if (tk == .cold_expert) continue;
-        total += e.blob_bytes;
-    }
-    return total;
-}
-
-fn runGraphFileQualityGate(
+fn runThinkingExprEval(
     allocator: std.mem.Allocator,
-    ref_amf_path: [:0]const u8,
-    cand_amf_path: [:0]const u8,
-    cfg_bytes: []const u8,
+    model: anytype,
+    vocab: usize,
+    tok_opt: ?*const tokenizer_mod.Tokenizer,
+    scratch_opt: ?*tokenizer_mod.EncodeScratch,
+    res: *QualityGatePairResult,
+) !void {
+    var owned_tmp: std.ArrayList([]u32) = .empty;
+    defer {
+        for (owned_tmp.items) |s| allocator.free(s);
+        owned_tmp.deinit(allocator);
+    }
+
+    const expr_prompt =
+        "Evaluate the integer expression: (17 * 23) + (42 - 9). " ++
+        "Think step by step inside <think>...</think> and then output only the integer answer.\n<think>\n";
+    const expr_fallback = [_]u32{ 5, 19, 37, 53, 71, 89, 107, 131 };
+    const close_fallback = [_]u32{ 13, 29 };
+
+    const prompt_ids = try encodeOrFallbackPrompt(
+        allocator,
+        tok_opt,
+        scratch_opt,
+        expr_prompt,
+        &expr_fallback,
+        vocab,
+        &owned_tmp,
+    );
+    const close_ids = try encodeOrFallbackPrompt(
+        allocator,
+        tok_opt,
+        scratch_opt,
+        "\n</think>\n",
+        &close_fallback,
+        vocab,
+        &owned_tmp,
+    );
+
+    const logits_f32 = try allocator.alloc(f32, vocab);
+    defer allocator.free(logits_f32);
+    const cand_ids = try allocator.alloc(u32, vocab);
+    defer allocator.free(cand_ids);
+    const scratch: sampling.SamplerScratch = .{
+        .logits_f32 = logits_f32,
+        .cand_ids = cand_ids,
+    };
+    const top_k: u32 = @intCast(@min(vocab, 40));
+    const params: sampling.SamplingParams = .{
+        .temperature = 0.6,
+        .top_p = 0.95,
+        .top_k = if (top_k > 1) top_k else 0,
+    };
+    var rng = std.Random.Xoshiro256.init(0xD11_0099_2026);
+
+    var gen_tokens: [32]u32 = undefined;
+    var gen_len: usize = 0;
+    var post_start_idx: ?usize = null;
+    var all_finite = true;
+
+    model.resetKvCache();
+    var pos: u32 = 0;
+    for (prompt_ids) |tid| {
+        _ = try model.stepDecode(tid, pos);
+        pos += 1;
+    }
+
+    const phase1_steps: usize = 12;
+    var decode_buf: [2048]u8 = undefined;
+    for (0..phase1_steps) |_| {
+        const out_s = sampling.sampleToken(f16, model.readLastLogitsF16(), params, &.{}, &rng, scratch) catch |err| switch (err) {
+            error.InvalidLogits => {
+                all_finite = false;
+                break;
+            },
+            else => return err,
+        };
+        gen_tokens[gen_len] = out_s.token_id;
+        gen_len += 1;
+        _ = try model.stepDecode(out_s.token_id, pos);
+        pos += 1;
+
+        if (tok_opt) |tok| {
+            const dec = decodeTokensLossy(tok, gen_tokens[0..gen_len], &decode_buf);
+            if (std.mem.indexOf(u8, dec, "</think>")) |_| {
+                post_start_idx = gen_len;
+            }
+        }
+    }
+
+    const post_steps: usize = 8;
+    if (post_start_idx == null and all_finite) {
+        for (close_ids) |tid| {
+            _ = try model.stepDecode(tid, pos);
+            pos += 1;
+        }
+        post_start_idx = gen_len;
+        for (0..post_steps) |_| {
+            const out_s = sampling.sampleToken(f16, model.readLastLogitsF16(), params, &.{}, &rng, scratch) catch |err| switch (err) {
+                error.InvalidLogits => {
+                    all_finite = false;
+                    break;
+                },
+                else => return err,
+            };
+            gen_tokens[gen_len] = out_s.token_id;
+            gen_len += 1;
+            _ = try model.stepDecode(out_s.token_id, pos);
+            pos += 1;
+        }
+    }
+
+    const post_slice = if (post_start_idx) |psi| gen_tokens[psi..gen_len] else &[_]u32{};
+    var post_non_empty = false;
+    var post_bytes: u32 = 0;
+    if (tok_opt) |tok| {
+        const dec_post = decodeTokensLossy(tok, post_slice, &decode_buf);
+        const trimmed = std.mem.trim(u8, dec_post, " \t\r\n");
+        post_bytes = @intCast(trimmed.len);
+        post_non_empty = (trimmed.len > 0);
+    } else {
+        post_bytes = @intCast(post_slice.len);
+        post_non_empty = (post_slice.len > 0);
+    }
+
+    const empty_ref = [_]u32{};
+    const loop_detected = hasDegenerateRepetitionLoop(&empty_ref, gen_tokens[0..gen_len]);
+    res.thinking_eval_executed = true;
+    res.thinking_eval_steps = @intCast(gen_len);
+    res.thinking_post_think_bytes = post_bytes;
+    res.thinking_post_think_non_empty = post_non_empty;
+    res.thinking_fail_repetition_loop = loop_detected or !all_finite;
+    res.thinking_eval_ok = (!res.thinking_fail_repetition_loop) and res.thinking_post_think_non_empty and all_finite;
+    if (!all_finite) res.all_finite = false;
+    if (res.thinking_fail_repetition_loop) {
+        res.repetition_loop_detected = true;
+        res.fail_repetition_loop = true;
+    }
+}
+
+fn decodeTokensLossy(tok: *const tokenizer_mod.Tokenizer, ids: []const u32, out: []u8) []const u8 {
+    var pos: usize = 0;
+    var one_buf: [128]u8 = undefined;
+    for (ids) |tid| {
+        const piece = tok.decode(&.{tid}, &one_buf) catch |err| switch (err) {
+            error.UnknownTokenId, error.BufferTooSmall => continue,
+        };
+        const take = @min(piece.len, out.len - pos);
+        @memcpy(out[pos .. pos + take], piece[0..take]);
+        pos += take;
+        if (pos >= out.len) break;
+    }
+    return out[0..pos];
+}
+
+fn runPairSequentialGeneric(
+    comptime ModelT: type,
+    allocator: std.mem.Allocator,
+    ref_loader: anytype,
+    cand_loader: anytype,
+    vocab: usize,
     tok_bytes_opt: ?[]const u8,
-    act_quant_policy: quant_formats.ActQuantPolicy,
-    cold_expert_min_weight: f32,
-    steps_in: u32,
-    max_seq_len: u32,
-    explicit_tokens: ?[]const u32,
+    cfg_in: QualityGateConfig,
     res_in: QualityGatePairResult,
 ) !QualityGatePairResult {
     var res = res_in;
-    var gcfg = try graph.GraphConfig.fromJson(allocator, cfg_bytes);
-    defer gcfg.deinit(allocator);
+    const steps_base: u32 = @max(@as(u32, 1), @min(cfg_in.steps, 48));
 
-    const steps: u32 = @max(@as(u32, 1), @min(steps_in, 48));
-    const seq_cap: u32 = @min(gcfg.max_position_embeddings, @max(max_seq_len, 256));
+    var owned_tok: ?tokenizer_mod.Tokenizer = null;
+    defer if (owned_tok) |*t| t.deinit(allocator);
+    var owned_scratch: ?tokenizer_mod.EncodeScratch = null;
+    defer if (owned_scratch) |*s| s.deinit(allocator);
 
-    var owned_math_prompt: ?[]u32 = null;
-    defer if (owned_math_prompt) |op| allocator.free(op);
-    var owned_code_prompt: ?[]u32 = null;
-    defer if (owned_code_prompt) |op| allocator.free(op);
-    var owned_reason_prompt: ?[]u32 = null;
-    defer if (owned_reason_prompt) |op| allocator.free(op);
+    if (tok_bytes_opt) |tb| {
+        if (tokenizer_mod.Tokenizer.fromHuggingFaceJson(allocator, tb)) |tok_val| {
+            owned_tok = tok_val;
+            owned_scratch = try tokenizer_mod.EncodeScratch.init(allocator, 4096);
+            res.tokenizer_resolved = true;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        }
+    }
+    const tok_ptr: ?*const tokenizer_mod.Tokenizer = if (owned_tok) |*t| t else null;
+    const scratch_ptr: ?*tokenizer_mod.EncodeScratch = if (owned_scratch) |*s| s else null;
 
-    const fallback_math = [_]u32{ 1, 17, 23, 42, 100 };
-    const fallback_code = [_]u32{ 2, 11, 29, 53, 89 };
-    const fallback_reason = [_]u32{ 3, 13, 31, 61, 97 };
-    var math_slice: []const u32 = explicit_tokens orelse &fallback_math;
-    var code_slice: []const u32 = explicit_tokens orelse &fallback_code;
-    var reason_slice: []const u32 = explicit_tokens orelse &fallback_reason;
+    var owned_prompts: std.ArrayList([]u32) = .empty;
+    defer {
+        for (owned_prompts.items) |p| allocator.free(p);
+        owned_prompts.deinit(allocator);
+    }
 
-    if (explicit_tokens == null) {
-        if (tok_bytes_opt) |tb| {
-            if (tokenizer_mod.Tokenizer.fromHuggingFaceJson(allocator, tb)) |tok_val| {
-                var tok = tok_val;
-                defer tok.deinit(allocator);
-                res.tokenizer_resolved = true;
-                var scratch = try tokenizer_mod.EncodeScratch.init(allocator, 4096);
-                defer scratch.deinit(allocator);
-                var ids_buf: [96]u32 = undefined;
-                if (tok.encodeWithScratch(&scratch, "Compute 17 * 23 = ", &ids_buf)) |encoded| {
-                    if (encoded.len > 0) {
-                        const copy = try allocator.alloc(u32, encoded.len);
-                        @memcpy(copy, encoded);
-                        owned_math_prompt = copy;
-                        math_slice = copy;
-                    }
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
-                }
-                if (tok.encodeWithScratch(&scratch, "def fib(n):\n    if n <= 1:\n        return n\n    return ", &ids_buf)) |encoded| {
-                    if (encoded.len > 0) {
-                        const copy = try allocator.alloc(u32, encoded.len);
-                        @memcpy(copy, encoded);
-                        owned_code_prompt = copy;
-                        code_slice = copy;
-                    }
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
-                }
-                if (tok.encodeWithScratch(&scratch, "The Riemann zeta function zeta(s) has a simple pole at s = 1 and its nontrivial zeros are conjectured to satisfy Re(s) = ", &ids_buf)) |encoded| {
-                    if (encoded.len > 0) {
-                        const copy = try allocator.alloc(u32, encoded.len);
-                        @memcpy(copy, encoded);
-                        owned_reason_prompt = copy;
-                        reason_slice = copy;
-                    }
-                } else |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => {},
-                }
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
-            }
+    const max_prompts: usize = 3 + MULTILANG_COUNT;
+    var prompt_slices: [max_prompts][]const u32 = undefined;
+    var prompt_steps: [max_prompts]u32 = undefined;
+    var prompt_is_ml: [max_prompts]bool = @splat(false);
+    var prompt_ml_idx: [max_prompts]usize = @splat(0);
+    var prompt_count: usize = 0;
+    var math_steps: u32 = 0;
+    var code_steps: u32 = 0;
+    var reason_steps: u32 = 0;
+
+    if (!cfg_in.multilang_coding or cfg_in.prompt_tokens != null) {
+        math_steps = steps_base;
+        if (cfg_in.prompt_tokens == null and steps_base >= 3) {
+            math_steps = (steps_base + 2) / 3;
+            code_steps = (steps_base - math_steps + 1) / 2;
+            reason_steps = steps_base - math_steps - code_steps;
+        } else if (cfg_in.prompt_tokens == null and steps_base == 2) {
+            math_steps = 1;
+            code_steps = 1;
+        }
+        const fallback_math = [_]u32{ 1, 17, 23, 42, 100 };
+        const fallback_code = [_]u32{ 2, 11, 29, 53, 89 };
+        const fallback_reason = [_]u32{ 3, 13, 31, 61, 97 };
+
+        const math_slice = if (cfg_in.prompt_tokens) |pt|
+            pt
+        else
+            try encodeOrFallbackPrompt(allocator, tok_ptr, scratch_ptr, "Compute 17 * 23 = ", &fallback_math, vocab, &owned_prompts);
+        prompt_slices[prompt_count] = math_slice;
+        prompt_steps[prompt_count] = math_steps;
+        prompt_count += 1;
+
+        if (code_steps > 0) {
+            prompt_slices[prompt_count] = try encodeOrFallbackPrompt(
+                allocator,
+                tok_ptr,
+                scratch_ptr,
+                "def fib(n):\n    if n <= 1:\n        return n\n    return ",
+                &fallback_code,
+                vocab,
+                &owned_prompts,
+            );
+            prompt_steps[prompt_count] = code_steps;
+            prompt_count += 1;
+        }
+        if (reason_steps > 0) {
+            prompt_slices[prompt_count] = try encodeOrFallbackPrompt(
+                allocator,
+                tok_ptr,
+                scratch_ptr,
+                "The Riemann zeta function zeta(s) has a simple pole at s = 1 and its nontrivial zeros are conjectured to satisfy Re(s) = ",
+                &fallback_reason,
+                vocab,
+                &owned_prompts,
+            );
+            prompt_steps[prompt_count] = reason_steps;
+            prompt_count += 1;
         }
     }
 
-    var math_steps: u32 = steps;
-    var code_steps: u32 = 0;
-    var reason_steps: u32 = 0;
-    if (explicit_tokens == null and steps >= 3) {
-        math_steps = (steps + 2) / 3;
-        code_steps = (steps - math_steps + 1) / 2;
-        reason_steps = steps - math_steps - code_steps;
-    } else if (explicit_tokens == null and steps == 2) {
-        math_steps = 1;
-        code_steps = 1;
+    if (cfg_in.multilang_coding) {
+        const ml_steps: u32 = @max(@as(u32, 4), @min(steps_base, 12));
+        for (MULTILANG_CODING_PROBES, 0..) |probe, li| {
+            prompt_slices[prompt_count] = try encodeOrFallbackPrompt(
+                allocator,
+                tok_ptr,
+                scratch_ptr,
+                probe.prompt,
+                &probe.fallback_tokens,
+                vocab,
+                &owned_prompts,
+            );
+            prompt_steps[prompt_count] = ml_steps;
+            prompt_is_ml[prompt_count] = true;
+            prompt_ml_idx[prompt_count] = li;
+            prompt_count += 1;
+        }
     }
-    const prompt_slices = [_][]const u32{ math_slice, code_slice, reason_slice };
-    const prompt_steps = [_]u32{ math_steps, code_steps, reason_steps };
-    const prompt_count: usize = if (reason_steps > 0) 3 else if (code_steps > 0) 2 else 1;
 
-    const vocab: usize = if (gcfg.m82_cfg.unpadded_vocab_size > 0 and gcfg.m82_cfg.unpadded_vocab_size < gcfg.vocab_size)
-        gcfg.m82_cfg.unpadded_vocab_size
-    else
-        gcfg.vocab_size;
-    const ref_logits_all = try allocator.alloc(f32, @as(usize, steps) * vocab);
+    var total_steps: u32 = 0;
+    for (prompt_steps[0..prompt_count]) |ps| total_steps += ps;
+
+    const ref_logits_all = try allocator.alloc(f32, @as(usize, total_steps) * vocab);
     defer allocator.free(ref_logits_all);
-    const ref_greedy = try allocator.alloc(u32, steps);
+    const ref_greedy = try allocator.alloc(u32, total_steps);
     defer allocator.free(ref_greedy);
-    const cand_greedy = try allocator.alloc(u32, steps);
+    const cand_greedy = try allocator.alloc(u32, total_steps);
     defer allocator.free(cand_greedy);
 
     {
-        var ref_model = try graph.GraphModel.loadFromFile(allocator, ref_amf_path, gcfg, .{
-            .max_seq_len = seq_cap,
-            .max_tree_nodes = 1,
-            .startup_canary = false,
-            .cold_slot_count = 64,
-        });
+        var ref_model: ModelT = try ref_loader.load(allocator);
         defer ref_model.deinit(allocator);
 
         var step_off: usize = 0;
@@ -1571,14 +1808,7 @@ fn runGraphFileQualityGate(
     }
 
     {
-        var cand_model = try graph.GraphModel.loadFromFile(allocator, cand_amf_path, gcfg, .{
-            .max_seq_len = seq_cap,
-            .max_tree_nodes = 1,
-            .startup_canary = false,
-            .cold_slot_count = 64,
-            .cold_expert_min_weight = cold_expert_min_weight,
-            .act_quant_policy = act_quant_policy,
-        });
+        var cand_model: ModelT = try cand_loader.load(allocator);
         defer cand_model.deinit(allocator);
 
         var sum_kl: f64 = 0.0;
@@ -1591,6 +1821,11 @@ fn runGraphFileQualityGate(
         var max_4gram_rep: u32 = 0;
         var loop_detected = false;
         var all_finite = true;
+        var ml_sum_kl: f64 = 0.0;
+        var ml_max_kl: f64 = 0.0;
+        var ml_top1_matches: u32 = 0;
+        var ml_steps_total: u32 = 0;
+        var ml_loop_detected = false;
         const cand_tmp = try allocator.alloc(f32, vocab);
         defer allocator.free(cand_tmp);
 
@@ -1605,14 +1840,26 @@ fn runGraphFileQualityGate(
                 _ = try cand_model.stepDecode(tid, pos);
                 pos += 1;
             }
+            var p_sum_kl: f64 = 0.0;
+            var p_max_kl: f64 = 0.0;
+            var p_top1: u32 = 0;
+            var p_finite = true;
             for (0..psteps) |s| {
                 const lg = cand_model.readLastLogitsF16();
                 for (0..vocab) |v| cand_tmp[v] = @floatCast(lg[v]);
                 const m = computeLogitsKlAndTop1F32(ref_logits_all[(step_off + s) * vocab ..][0..vocab], cand_tmp);
-                if (!m.all_finite) all_finite = false;
+                if (!m.all_finite) {
+                    all_finite = false;
+                    p_finite = false;
+                }
                 sum_kl += m.kl_divergence;
+                p_sum_kl += m.kl_divergence;
                 if (m.kl_divergence > max_kl) max_kl = m.kl_divergence;
-                if (m.top1_match) top1_matches += 1;
+                if (m.kl_divergence > p_max_kl) p_max_kl = m.kl_divergence;
+                if (m.top1_match) {
+                    top1_matches += 1;
+                    p_top1 += 1;
+                }
                 if (s + 1 < psteps) {
                     _ = try cand_model.stepDecode(ref_greedy[step_off + s], pos);
                     pos += 1;
@@ -1639,11 +1886,33 @@ fn runGraphFileQualityGate(
             const cand_seg = cand_greedy[step_off .. step_off + psteps];
             const seg_4g = computeMaxNgramRepeatCount(cand_seg, 4);
             if (seg_4g > max_4gram_rep) max_4gram_rep = seg_4g;
-            if (hasDegenerateRepetitionLoop(ref_seg, cand_seg)) {
-                loop_detected = true;
-            }
+            const seg_loop = hasDegenerateRepetitionLoop(ref_seg, cand_seg);
+            if (seg_loop) loop_detected = true;
+
             greedy_matches += p_greedy;
-            if (pi == 0) {
+            if (prompt_is_ml[pi]) {
+                const li = prompt_ml_idx[pi];
+                const p_mean_kl = p_sum_kl / @as(f64, @floatFromInt(psteps));
+                const p_top1_pct = 100.0 * @as(f64, @floatFromInt(p_top1)) / @as(f64, @floatFromInt(psteps));
+                res.multilang_results[li] = .{
+                    .lang = MULTILANG_CODING_PROBES[li].lang,
+                    .steps_evaluated = psteps,
+                    .top1_matches = p_top1,
+                    .top1_agreement_pct = p_top1_pct,
+                    .mean_kl = p_mean_kl,
+                    .max_kl = p_max_kl,
+                    .cand_max_4gram_repeats = seg_4g,
+                    .fail_repetition_loop = seg_loop,
+                    .all_finite = p_finite,
+                    .executed = true,
+                };
+                res.multilang_count = @max(res.multilang_count, li + 1);
+                ml_sum_kl += p_sum_kl;
+                if (p_max_kl > ml_max_kl) ml_max_kl = p_max_kl;
+                ml_top1_matches += p_top1;
+                ml_steps_total += psteps;
+                if (seg_loop) ml_loop_detected = true;
+            } else if (pi == 0) {
                 math_matches = p_greedy;
             } else if (pi == 1) {
                 code_matches = p_greedy;
@@ -1653,12 +1922,12 @@ fn runGraphFileQualityGate(
             step_off += psteps;
         }
 
-        res.steps_evaluated = steps;
+        res.steps_evaluated = total_steps;
         res.top1_matches = top1_matches;
-        res.top1_agreement_pct = 100.0 * @as(f64, @floatFromInt(top1_matches)) / @as(f64, @floatFromInt(steps));
-        res.mean_kl = sum_kl / @as(f64, @floatFromInt(steps));
+        res.top1_agreement_pct = 100.0 * @as(f64, @floatFromInt(top1_matches)) / @as(f64, @floatFromInt(total_steps));
+        res.mean_kl = sum_kl / @as(f64, @floatFromInt(total_steps));
         res.max_kl = max_kl;
-        res.greedy_rollout_steps = steps;
+        res.greedy_rollout_steps = total_steps;
         res.greedy_rollout_matches = greedy_matches;
         res.math_greedy_steps = math_steps;
         res.math_greedy_matches = math_matches;
@@ -1668,12 +1937,43 @@ fn runGraphFileQualityGate(
         res.reasoning_greedy_matches = reason_matches;
         res.cand_max_4gram_repeats = max_4gram_rep;
         res.repetition_loop_detected = loop_detected;
+        res.fail_repetition_loop = loop_detected;
         res.all_finite = all_finite;
         res.executed = true;
-        res.status = if (loop_detected) "fail_repetition_loop" else "ok";
+
+        if (ml_steps_total > 0) {
+            res.multilang_mean_kl = ml_sum_kl / @as(f64, @floatFromInt(ml_steps_total));
+            res.multilang_max_kl = ml_max_kl;
+            res.multilang_top1_agreement = 100.0 * @as(f64, @floatFromInt(ml_top1_matches)) / @as(f64, @floatFromInt(ml_steps_total));
+            res.multilang_fail_repetition_loop = ml_loop_detected;
+        }
+
+        if (cfg_in.thinking_eval) {
+            try runThinkingExprEval(allocator, &cand_model, vocab, tok_ptr, scratch_ptr, &res);
+        }
+
+        res.status = if (res.fail_repetition_loop)
+            "fail_repetition_loop"
+        else if (cfg_in.thinking_eval and !res.thinking_eval_ok)
+            "fail_thinking_eval"
+        else if (!res.all_finite)
+            "fail_non_finite"
+        else
+            "ok";
     }
 
     return res;
+}
+
+fn computeAmfWiredBytes(af: *const amf.AmfFile) u64 {
+    var total: u64 = 0;
+    for (af.parsed.entries) |*e| {
+        if (amf.isMetaEntry(e)) continue;
+        const tk = e.tensorKind() catch continue;
+        if (tk == .cold_expert) continue;
+        total += e.blob_bytes;
+    }
+    return total;
 }
 
 const SynthGateSpec = struct {
@@ -1697,8 +1997,40 @@ const DEFAULT_SYNTH_SPECS = [_]SynthGateSpec{
     .{ .name = "gguf_q2_0", .dtype = .gguf_q2_0, .group_size = 64 },
 };
 
+pub fn buildInlineThinkingTokenizerJsonAlloc(allocator: std.mem.Allocator) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.appendSlice(allocator, "{\"version\":\"1.0\",\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    var bl_buf: [8]u8 = undefined;
+    for (0..256) |b| {
+        if (b > 0) try out.append(allocator, ',');
+        const bl = try tokenizer_mod.encodeByteLevelString(&.{@intCast(b)}, &bl_buf);
+        try appendJsonStringM81(allocator, &out, bl);
+        try out.print(allocator, ":{d}", .{b});
+    }
+    var tok_buf: [32]u8 = undefined;
+    for (256..510) |id| {
+        const tok_s = try std.fmt.bufPrint(&tok_buf, "tok_{d}", .{id});
+        try out.append(allocator, ',');
+        try appendJsonStringM81(allocator, &out, tok_s);
+        try out.print(allocator, ":{d}", .{id});
+    }
+    try out.appendSlice(
+        allocator,
+        ",\"<think>\":510,\"</think>\":511},\"merges\":[]}," ++
+            "\"pre_tokenizer\":{\"type\":\"ByteLevel\",\"add_prefix_space\":false,\"trim_offsets\":false,\"use_regex\":false}," ++
+            "\"added_tokens\":[{\"id\":510,\"content\":\"<think>\",\"special\":true},{\"id\":511,\"content\":\"</think>\",\"special\":true}]}",
+    );
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn runQualityGate(allocator: std.mem.Allocator, cfg: QualityGateConfig) !QualityGateReport {
-    var report: QualityGateReport = .{};
+    var report: QualityGateReport = .{
+        .multilang_coding = cfg.multilang_coding,
+        .require_zero_q2 = cfg.require_zero_q2,
+        .thinking_eval = cfg.thinking_eval,
+    };
     report.vm_before = try vmstat.Snapshot.capture();
 
     if (cfg.include_synthetic_sweep) {
@@ -1745,18 +2077,69 @@ pub fn runQualityGate(allocator: std.mem.Allocator, cfg: QualityGateConfig) !Qua
     }
 
     if (cfg.ref_amf_path != null and cfg.cand_amf_path != null) {
-        report.file_pair = try runFileQualityGateWithMinWeight(
+        const fp = try runFileQualityGateWithOptions(allocator, cfg);
+        report.file_pair = fp;
+        if (cfg.require_zero_q2 and !fp.zero_q2_ok) report.zero_q2_passed = false;
+        if (cfg.thinking_eval and !fp.thinking_eval_ok) report.thinking_eval_passed = false;
+        if (fp.fail_repetition_loop) report.fail_repetition_loop = true;
+        if (!fp.zero_q2_ok and cfg.require_zero_q2) report.gate_passed = false;
+        if (cfg.thinking_eval and !fp.thinking_eval_ok) report.gate_passed = false;
+        if (fp.fail_repetition_loop or !fp.all_finite) report.gate_passed = false;
+    } else if (cfg.multilang_coding or cfg.thinking_eval) {
+        const scfg = syntheticMultiFormatDenseConfig();
+        const seed: u64 = 0x99_2026_0001;
+        const ref_bytes = try buildSyntheticMultiFormatDenseAmf(allocator, scfg, .bf16, 0, null, seed);
+        defer allocator.free(ref_bytes);
+        const cand_bytes = try buildSyntheticMultiFormatDenseAmf(allocator, scfg, .q3_affine, 64, null, seed);
+        defer allocator.free(cand_bytes);
+        const tok_json = try buildInlineThinkingTokenizerJsonAlloc(allocator);
+        defer allocator.free(tok_json);
+
+        var init_res: QualityGatePairResult = .{
+            .dtype = .q3_affine,
+            .group_size = 64,
+            .act_quant = cfg.act_quant_policy,
+            .q2_count = 0,
+            .q3_count = 1,
+            .zero_q2_ok = true,
+        };
+        init_res.setLabel("synth_bf16_vs_q3_affine");
+
+        const BytesLoader = struct {
+            bytes: []const u8,
+            qcfg: qwen3.ModelConfig,
+            act_q: quant_formats.ActQuantPolicy,
+            fn load(self: @This(), alloc: std.mem.Allocator) !qwen3.Qwen3Model {
+                return qwen3.Qwen3Model.loadFromBytes(alloc, self.bytes, self.qcfg, .{
+                    .max_seq_len = 256,
+                    .max_tree_nodes = 1,
+                    .verify_crcs = true,
+                    .startup_canary = false,
+                    .gpu_prefill_mode = .tree64,
+                    .act_quant_policy = self.act_q,
+                });
+            }
+        };
+        const fp = try runPairSequentialGeneric(
+            qwen3.Qwen3Model,
             allocator,
-            cfg.ref_amf_path.?,
-            cfg.cand_amf_path.?,
-            cfg.config_path,
-            cfg.tokenizer_path,
-            cfg.act_quant_policy,
-            cfg.cold_expert_min_weight,
-            cfg.steps,
-            cfg.max_seq_len,
-            cfg.prompt_tokens,
+            BytesLoader{ .bytes = ref_bytes, .qcfg = scfg, .act_q = .none },
+            BytesLoader{ .bytes = cand_bytes, .qcfg = scfg, .act_q = cfg.act_quant_policy },
+            scfg.vocab_size,
+            tok_json,
+            cfg,
+            init_res,
         );
+        report.file_pair = fp;
+        if (cfg.thinking_eval and !fp.thinking_eval_ok) {
+            report.thinking_eval_passed = false;
+            report.gate_passed = false;
+        }
+        if (fp.fail_repetition_loop) {
+            report.fail_repetition_loop = true;
+            report.gate_passed = false;
+        }
+        if (!fp.all_finite) report.gate_passed = false;
     }
 
     report.vm_after = try vmstat.Snapshot.capture();
@@ -3096,4 +3479,83 @@ test "W24 quality-gate n-gram repetition loop detector flags degenerate candidat
 
     const stutter_cand = [_]u32{ 10, 11, 77, 77, 77, 77, 77, 77, 12, 13 };
     try std.testing.expect(hasDegenerateRepetitionLoop(&clean_ref, &stutter_cand));
+}
+
+test "W31 quality-gate multilang-coding, zero-q2 scheme audit, and thinking-eval modes" {
+    const gpa = std.testing.allocator;
+    const scfg = syntheticMultiFormatDenseConfig();
+    const seed: u64 = 0x31_2026_0007;
+
+    const cfg_json =
+        \\{"model_type":"qwen3","hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"intermediate_size":512,"vocab_size":512,"tie_word_embeddings":false,"rms_norm_eps":1e-6,"rope_theta":10000.0}
+    ;
+    const tok_json = try buildInlineThinkingTokenizerJsonAlloc(gpa);
+    defer gpa.free(tok_json);
+
+    const ref_raw = try buildSyntheticMultiFormatDenseAmf(gpa, scfg, .bf16, 0, null, seed);
+    defer gpa.free(ref_raw);
+    const q3_raw = try buildSyntheticMultiFormatDenseAmf(gpa, scfg, .q3_affine, 64, null, seed);
+    defer gpa.free(q3_raw);
+    const q2_raw = try buildSyntheticMultiFormatDenseAmf(gpa, scfg, .q2_affine, 64, null, seed);
+    defer gpa.free(q2_raw);
+
+    const meta = [_]amf.MetadataAttachment{
+        .{ .name = amf.META_CONFIG_JSON, .payload = cfg_json },
+        .{ .name = amf.META_TOKENIZER_JSON, .payload = tok_json },
+    };
+    const ref_sf = try amf.embedMetadataIntoAmfBytes(gpa, ref_raw, &meta);
+    defer gpa.free(ref_sf);
+    const q3_sf = try amf.embedMetadataIntoAmfBytes(gpa, q3_raw, &meta);
+    defer gpa.free(q3_sf);
+    const q2_sf = try amf.embedMetadataIntoAmfBytes(gpa, q2_raw, &meta);
+    defer gpa.free(q2_sf);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ref.amf", .data = ref_sf });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "q3.amf", .data = q3_sf });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "q2.amf", .data = q2_sf });
+
+    var ref_pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var q3_pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var q2_pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const ref_s = try std.fmt.bufPrint(ref_pbuf[0 .. ref_pbuf.len - 1], ".zig-cache/tmp/{s}/ref.amf", .{tmp.sub_path});
+    ref_pbuf[ref_s.len] = 0;
+    const q3_s = try std.fmt.bufPrint(q3_pbuf[0 .. q3_pbuf.len - 1], ".zig-cache/tmp/{s}/q3.amf", .{tmp.sub_path});
+    q3_pbuf[q3_s.len] = 0;
+    const q2_s = try std.fmt.bufPrint(q2_pbuf[0 .. q2_pbuf.len - 1], ".zig-cache/tmp/{s}/q2.amf", .{tmp.sub_path});
+    q2_pbuf[q2_s.len] = 0;
+
+    // 1. q3_affine passes --require-zero-q2 + --multilang-coding + --thinking-eval.
+    const q3_rep = try runQualityGate(gpa, .{
+        .ref_amf_path = ref_pbuf[0..ref_s.len :0],
+        .cand_amf_path = q3_pbuf[0..q3_s.len :0],
+        .include_synthetic_sweep = false,
+        .multilang_coding = true,
+        .require_zero_q2 = true,
+        .thinking_eval = true,
+        .steps = 6,
+    });
+    try std.testing.expect(q3_rep.zero_q2_passed);
+    try std.testing.expect(q3_rep.thinking_eval_passed);
+    try std.testing.expect(!q3_rep.fail_repetition_loop);
+    try std.testing.expect(q3_rep.gate_passed);
+    const q3_fp = q3_rep.file_pair.?;
+    try std.testing.expectEqual(@as(u32, 0), q3_fp.q2_count);
+    try std.testing.expectEqual(MULTILANG_COUNT, q3_fp.multilang_count);
+    try std.testing.expect(q3_fp.thinking_eval_executed);
+    try std.testing.expect(q3_fp.thinking_post_think_non_empty);
+
+    // 2. q2_affine fails --require-zero-q2 immediately.
+    const q2_blocked = try runQualityGate(gpa, .{
+        .ref_amf_path = ref_pbuf[0..ref_s.len :0],
+        .cand_amf_path = q2_pbuf[0..q2_s.len :0],
+        .include_synthetic_sweep = false,
+        .require_zero_q2 = true,
+        .steps = 4,
+    });
+    try std.testing.expect(!q2_blocked.zero_q2_passed);
+    try std.testing.expect(!q2_blocked.gate_passed);
+    try std.testing.expect(q2_blocked.file_pair.?.q2_count > 0);
+    try std.testing.expectEqualStrings("fail_q2_affine", q2_blocked.file_pair.?.status);
 }
