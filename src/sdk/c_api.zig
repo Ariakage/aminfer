@@ -33,6 +33,7 @@ const sampler_mod = aminfer.sampler;
 const sampling_mod = aminfer.sampling;
 const draft_mod = aminfer.draft;
 const dflare_dfly = aminfer.dflare_dfly;
+const loop_cd_mod = aminfer.loop_cd;
 const spec_engine = aminfer.engine;
 
 // ---------------------------------------------------------------------------
@@ -297,6 +298,62 @@ pub fn resolveLoopCdParams(params: *const GenParams) ResolvedLoopCdParams {
         .exclude_thinking = params.loop_cd_exclude_thinking != 0,
         .max_loops = params.max_loops,
     };
+}
+
+fn loopCdConfigFromGenParams(params: *const GenParams) loop_cd_mod.LoopCdConfig {
+    const r = resolveLoopCdParams(params);
+    return .{
+        .enabled = r.enabled,
+        .max_alpha = r.max_alpha,
+        .beta = if (r.beta <= 0.0) 0.1 else r.beta,
+        .exclude_thinking = r.exclude_thinking,
+        .max_loops_override = r.max_loops,
+        .adaptive_alpha = true,
+    };
+}
+
+fn sdkTokenBytesForSpec(ctx: ?*const anyopaque, token_id: u32) ?[]const u8 {
+    const stok: *const SdkTokenizer = @ptrCast(@alignCast(ctx orelse return null));
+    if (token_id >= stok.tok.vocabSize()) return null;
+    return stok.tok.tokenBytes(token_id) catch |err| switch (err) {
+        error.UnknownTokenId, error.BufferTooSmall => null,
+    };
+}
+
+fn observeSdkLoopCdToken(gm: *graph.GraphModel, eng: *const SdkEngine, tid: u32) void {
+    const stok = eng.owned_tokenizer orelse return;
+    if (tid >= stok.tok.vocabSize()) return;
+    if (stok.tok.tokenBytes(tid)) |tb| {
+        gm.observeLoopCdBytes(tb);
+    } else |err| switch (err) {
+        error.UnknownTokenId, error.BufferTooSmall => {},
+    }
+}
+
+fn seedGraphSdkLoopCd(
+    gm: *graph.GraphModel,
+    eng: *const SdkEngine,
+    prompt_ids: []const u32,
+    prompt_utf8: ?[]const u8,
+    params: *const GenParams,
+) void {
+    if (prompt_utf8) |ptext| {
+        if (params.reset_kv_cache != 0) {
+            gm.seedLoopCdPromptBytes(ptext);
+        } else {
+            gm.observeLoopCdBytes(ptext);
+        }
+        return;
+    }
+    if (params.reset_kv_cache != 0) {
+        gm.seedLoopCdPromptBytes("");
+    }
+    if (eng.owned_tokenizer != null) {
+        for (prompt_ids) |tid| observeSdkLoopCdToken(gm, eng, tid);
+    }
+    if (params.start_in_think != 0 and !gm.loop_cd_think.inThinking()) {
+        gm.observeLoopCdBytes("<think>");
+    }
 }
 
 pub const StreamEvent = extern struct {
@@ -1615,6 +1672,8 @@ fn mapRuntimeError(err: anytype) Status {
         error.Overflow,
         error.ZeroLength,
         error.InvalidAlignment,
+        error.InvalidMaxAlpha,
+        error.InvalidBeta,
         => AMI_SDK_ERR_INVALID_ARGUMENT,
         error.VisionFailed,
         error.UnsupportedVisionFormat,
@@ -3580,6 +3639,7 @@ fn generateTokensSpeculativeImpl(
     eng: *SdkEngine,
     se: *spec_engine.SpecEngine,
     prompt_ids: []const u32,
+    prompt_utf8: ?[]const u8,
     params: *const GenParams,
     stream_cb: ?StreamCallback,
     user_data: ?*anyopaque,
@@ -3592,6 +3652,22 @@ fn generateTokensSpeculativeImpl(
 
     if (eng.isCallCancelled(params.cancel_token)) {
         return fail(AMI_SDK_ERR_CANCELLED, "generation cancelled");
+    }
+
+    const lcd_cfg = loopCdConfigFromGenParams(params);
+    se.setLoopCdConfig(lcd_cfg) catch |err| return mapRuntimeError(err);
+    if (eng.owned_tokenizer) |stok| {
+        se.setConstraints(.{
+            .token_bytes_fn = sdkTokenBytesForSpec,
+            .token_bytes_ctx = stok,
+            .sampling = .{ .temperature = params.temperature },
+        });
+    } else {
+        se.clearConstraints();
+    }
+    defer se.clearConstraints();
+    if (prompt_utf8) |ptext| {
+        se.seedLoopCdPromptBytes(ptext);
     }
 
     se.config.temperature = params.temperature;
@@ -3715,6 +3791,7 @@ fn generateTokensSpeculativeImpl(
 fn generateTokensImpl(
     eng: *SdkEngine,
     prompt_ids: []const u32,
+    prompt_utf8: ?[]const u8,
     params: *const GenParams,
     stream_cb: ?StreamCallback,
     user_data: ?*anyopaque,
@@ -3723,6 +3800,11 @@ fn generateTokensImpl(
 ) Status {
     const param_st = validateGenParams(params);
     if (param_st != AMI_SDK_OK) return param_st;
+
+    const lcd_cfg = loopCdConfigFromGenParams(params);
+    if (eng.backend == .graph) {
+        eng.backend.graph.setLoopCdConfig(lcd_cfg) catch |err| return mapRuntimeError(err);
+    }
 
     if (eng.spec_eng) |se| {
         const spec_compatible = prompt_ids.len > 0 and
@@ -3735,7 +3817,7 @@ fn generateTokensImpl(
             params.presence_penalty == 0.0 and
             params.frequency_penalty == 0.0;
         if (spec_compatible) {
-            return generateTokensSpeculativeImpl(eng, se, prompt_ids, params, stream_cb, user_data, out_token_ids, out_result);
+            return generateTokensSpeculativeImpl(eng, se, prompt_ids, prompt_utf8, params, stream_cb, user_data, out_token_ids, out_result);
         }
     }
 
@@ -3743,12 +3825,16 @@ fn generateTokensImpl(
     var req_rng = rng_mod.RequestRng.init(explicit_seed) catch |err| return mapRuntimeError(err);
 
     const t0 = vmstat.nowNs() catch |err| return mapVmstatError(err);
+    if (params.reset_kv_cache != 0) eng.resetKv();
+    if (eng.backend == .graph) {
+        seedGraphSdkLoopCd(&eng.backend.graph, eng, prompt_ids, prompt_utf8, params);
+    }
     var greedy_first: u32 = 0;
     const pre_st = prefillTokensInternal(
         eng,
         prompt_ids,
         true,
-        params.reset_kv_cache != 0,
+        false,
         params.cancel_token,
         &greedy_first,
     );
@@ -3798,6 +3884,9 @@ fn generateTokensImpl(
             if (generated < dst.len) dst[generated] = sampled;
         }
         eng.recordToken(sampled);
+        if (eng.backend == .graph) {
+            observeSdkLoopCdToken(&eng.backend.graph, eng, sampled);
+        }
         const cur_step = generated;
         generated += 1;
 
@@ -3909,7 +3998,7 @@ pub export fn ami_sdk_generate_tokens(
     defer eng.endExclusiveCall();
 
     const out_slice: ?[]u32 = if (out_token_ids) |p| p[0..out_token_cap] else null;
-    return generateTokensImpl(eng, pids[0..prompt_len], params, stream_cb, user_data, out_slice, out_result);
+    return generateTokensImpl(eng, pids[0..prompt_len], null, params, stream_cb, user_data, out_slice, out_result);
 }
 
 fn sdkReasoningEffortToTemplate(effort: u32, effort_val: f32) ?chat_template_mod.ReasoningEffort {
@@ -4006,7 +4095,7 @@ pub export fn ami_sdk_generate_text(
     if (tok_len == 0) return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "prompt tokenized to 0 tokens");
 
     const out_slice: ?[]u32 = if (out_token_ids) |p| p[0..out_token_cap] else null;
-    return generateTokensImpl(eng, eng.prompt_ids_scratch[0..tok_len], &eff_params, stream_cb, user_data, out_slice, out_result);
+    return generateTokensImpl(eng, eng.prompt_ids_scratch[0..tok_len], effective_prompt, &eff_params, stream_cb, user_data, out_slice, out_result);
 }
 
 // ---------------------------------------------------------------------------
@@ -7452,5 +7541,206 @@ test "sdk.c_api: M9.8 C30 LoopCD GenParams ABI layout, defaults, zero-init fallb
             AMI_SDK_ERR_INVALID_ARGUMENT,
             ami_sdk_generate_tokens(eng, &prompt, prompt.len, &gp, null, null, &out_toks, out_toks.len, &gres),
         );
+    }
+}
+
+test "sdk.c_api: M9.8 C30 LoopCD end-to-end GraphModel + SpecEngine generation, exclude_thinking, and reset" {
+    const ta = std.testing.allocator;
+    const vocab_size: u32 = 264;
+    var loop_bundle = try graph.buildSynthLoopDenseBundle(ta, .{
+        .vocab_size = vocab_size,
+        .mode = .native_recurrent,
+        .max_loops = 3,
+    });
+    defer loop_bundle.deinit(ta);
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen3",
+        \\  "architectures": ["Qwen3ForCausalLM"],
+        \\  "vocab_size": 264,
+        \\  "hidden_size": 64,
+        \\  "num_hidden_layers": 4,
+        \\  "num_attention_heads": 2,
+        \\  "num_key_value_heads": 1,
+        \\  "head_dim": 64,
+        \\  "intermediate_size": 128,
+        \\  "rms_norm_eps": 1e-6,
+        \\  "rope_theta": 10000.0,
+        \\  "max_position_embeddings": 256,
+        \\  "tie_word_embeddings": false,
+        \\  "loop_schedule": {
+        \\    "mode": "native_recurrent",
+        \\    "start_layer": 1,
+        \\    "end_layer": 3,
+        \\    "max_loops": 3,
+        \\    "inject_x_init": true
+        \\  }
+        \\}
+    ;
+
+    var tok_aw: std.Io.Writer.Allocating = .init(ta);
+    defer tok_aw.deinit();
+    const tw = &tok_aw.writer;
+    try tw.writeAll("{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    for (0..256) |b| {
+        if (b > 0) try tw.writeAll(",");
+        var u_buf: [4]u8 = undefined;
+        const u_len = try std.unicode.utf8Encode(tokenizer_mod.BYTE_TO_UNICODE[b], &u_buf);
+        try tw.writeAll("\"");
+        for (u_buf[0..u_len]) |ch| {
+            if (ch == '"' or ch == '\\') try tw.writeByte('\\');
+            try tw.writeByte(ch);
+        }
+        try tw.print("\":{d}", .{b});
+    }
+    try tw.writeAll(",\"<|im_start|>\":256,\"<|im_end|>\":257,\"<think>\":258,\"</think>\":259,\"<pad0>\":260,\"<pad1>\":261,\"<pad2>\":262,\"<pad3>\":263},\"merges\":[]},\"added_tokens\":[{\"id\":256,\"content\":\"<|im_start|>\",\"special\":true},{\"id\":257,\"content\":\"<|im_end|>\",\"special\":true},{\"id\":258,\"content\":\"<think>\",\"special\":true},{\"id\":259,\"content\":\"</think>\",\"special\":true}]}");
+
+    const sf_bytes = try amf_mod.embedMetadataIntoAmfBytes(ta, loop_bundle.amf_bytes, &.{
+        .{ .name = amf_mod.META_CONFIG_JSON, .payload = cfg_json },
+        .{ .name = amf_mod.META_TOKENIZER_JSON, .payload = tok_aw.written() },
+    });
+    defer ta.free(sf_bytes);
+
+    const tmp_root_z = std.c.getenv("TMPDIR") orelse "/tmp";
+    const tmp_root = std.mem.span(tmp_root_z);
+    const pid: u32 = @bitCast(std.c.getpid());
+    var amf_path_buf: [512:0]u8 = undefined;
+    const path_slice = try std.fmt.bufPrint(&amf_path_buf, "{s}/ami_sdk_loopcd_e2e_{d}.amf", .{ std.mem.trimEnd(u8, tmp_root, "/"), pid });
+    amf_path_buf[path_slice.len] = 0;
+    {
+        const fd = std.c.open(&amf_path_buf, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        var written: usize = 0;
+        while (written < sf_bytes.len) {
+            const rc = std.c.write(fd, sf_bytes.ptr + written, sf_bytes.len - written);
+            try std.testing.expect(rc > 0);
+            written += @intCast(rc);
+        }
+    }
+    defer _ = std.c.unlink(&amf_path_buf);
+
+    var opts: EngineOptions = undefined;
+    ami_sdk_engine_options_init(&opts);
+    opts.amf_path = &amf_path_buf;
+    opts.max_seq_len = 128;
+    opts.startup_canary = 0;
+
+    var eng_opt: ?*SdkEngine = null;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_create(&opts, &eng_opt));
+    defer ami_sdk_engine_destroy(eng_opt);
+    const eng = eng_opt.?;
+    try std.testing.expect(eng.backend == .graph);
+    const gm = &eng.backend.graph;
+    try std.testing.expectEqual(@as(u32, 3), gm.configured_max_loops);
+    try std.testing.expect(!gm.getLoopCdConfig().enabled);
+
+    var out_toks: [8]u32 = undefined;
+    var gres: GenResult = undefined;
+
+    // 1. ami_sdk_generate_tokens with loop_cd = 1, max_loops = 2.
+    {
+        var gp: GenParams = undefined;
+        ami_sdk_gen_params_init(&gp);
+        gp.max_tokens = 3;
+        gp.loop_cd = 1;
+        gp.loop_cd_exclude_thinking = 1;
+        gp.max_loops = 2;
+        gp.loop_cd_max_alpha = 0.5;
+        gp.loop_cd_beta = 0.1;
+        const prompt_ids = [_]u32{ 65, 66, 67 };
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_generate_tokens(eng, &prompt_ids, prompt_ids.len, &gp, null, null, &out_toks, out_toks.len, &gres),
+        );
+        try std.testing.expectEqual(@as(u32, 3), gres.generated_tokens);
+        try std.testing.expect(gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 2), gm.effective_max_loops);
+        try std.testing.expect(gm.loopCdActiveSteps() >= 1);
+    }
+
+    // 2. Subsequent call with loop_cd = 0 resets LoopCD to disabled and restores configured max_loops = 3.
+    {
+        var gp_off: GenParams = undefined;
+        ami_sdk_gen_params_init(&gp_off);
+        gp_off.max_tokens = 2;
+        const prompt_ids = [_]u32{ 65, 66, 67 };
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_generate_tokens(eng, &prompt_ids, prompt_ids.len, &gp_off, null, null, &out_toks, out_toks.len, &gres),
+        );
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
+    }
+
+    // 3. ami_sdk_generate_text with <think>...</think> tracking + streaming callback.
+    {
+        const StreamCount = struct {
+            events: u32 = 0,
+            fn cb(_: *const StreamEvent, ud: ?*anyopaque) callconv(.c) i32 {
+                const self: *@This() = @ptrCast(@alignCast(ud.?));
+                self.events += 1;
+                return 0;
+            }
+        };
+        var sc: StreamCount = .{};
+        var gp_think: GenParams = undefined;
+        ami_sdk_gen_params_init(&gp_think);
+        gp_think.max_tokens = 2;
+        gp_think.loop_cd = 1;
+        gp_think.loop_cd_exclude_thinking = 1;
+        gp_think.max_loops = 2;
+
+        const prev_skip = gm.loopCdSkippedThinkingSteps();
+        const think_prompt = "<think>reasoning";
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_generate_text(eng, think_prompt.ptr, think_prompt.len, &gp_think, StreamCount.cb, &sc, &out_toks, out_toks.len, &gres),
+        );
+        try std.testing.expect(sc.events >= 1);
+        try std.testing.expect(gm.loopCdSkippedThinkingSteps() > prev_skip);
+
+        const prev_active = gm.loopCdActiveSteps();
+        const ans_prompt = "<think>done</think>final";
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_generate_text(eng, ans_prompt.ptr, ans_prompt.len, &gp_think, null, null, &out_toks, out_toks.len, &gres),
+        );
+        try std.testing.expect(gm.loopCdActiveSteps() > prev_active);
+    }
+
+    // 4. SpecEngine (.l1) LoopCD activation & clean reset on subsequent loop_cd = 0 call.
+    {
+        var sopts: SpecOptions = undefined;
+        ami_sdk_spec_options_init(&sopts);
+        sopts.draft_mode = @backingInt(DraftMode.l1);
+        sopts.max_tree_nodes = 8;
+        try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_configure_speculative(eng, &sopts));
+
+        var gp_spec: GenParams = undefined;
+        ami_sdk_gen_params_init(&gp_spec);
+        gp_spec.max_tokens = 3;
+        gp_spec.loop_cd = 1;
+        gp_spec.max_loops = 2;
+        const ans_prompt = "<think>done</think>spec";
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_generate_text(eng, ans_prompt.ptr, ans_prompt.len, &gp_spec, null, null, &out_toks, out_toks.len, &gres),
+        );
+        try std.testing.expect(eng.spec_eng.?.config.loop_cd.enabled);
+        try std.testing.expectEqual(@as(u32, 2), gm.effective_max_loops);
+        try std.testing.expect(eng.spec_eng.?.stats.loop_cd_active_rows >= 1);
+
+        var gp_spec_off: GenParams = undefined;
+        ami_sdk_gen_params_init(&gp_spec_off);
+        gp_spec_off.max_tokens = 2;
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_generate_text(eng, ans_prompt.ptr, ans_prompt.len, &gp_spec_off, null, null, &out_toks, out_toks.len, &gres),
+        );
+        try std.testing.expect(!eng.spec_eng.?.config.loop_cd.enabled);
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
     }
 }
