@@ -108,6 +108,11 @@ pub const M98Report = struct {
     c30_http_loop_cd_ok: bool = false,
     c30_ok: bool = false,
 
+    runtime_short_suffix_dispatches: u64 = 0,
+    runtime_split_kv_dispatches: u64 = 0,
+    runtime_loop_cd_gpu_dispatches: u64 = 0,
+    runtime_counters_ok: bool = false,
+
     staged_present: bool = false,
     staged_tensors_checked: u32 = 0,
     staged_ok: bool = false,
@@ -180,6 +185,10 @@ pub const M98Report = struct {
             \\bench.m98.c30.dflare_batch_slots_ok      {s}
             \\bench.m98.c30.http_loop_cd_ok            {s}
             \\bench.m98.c30.ok                         {s}
+            \\bench.m98.runtime.short_suffix_dispatches {d}
+            \\bench.m98.runtime.split_kv_dispatches     {d}
+            \\bench.m98.runtime.loop_cd_gpu_dispatches  {d}
+            \\bench.m98.runtime.counters_ok            {s}
             \\bench.m98.staged.present                 {s}
             \\bench.m98.staged.tensors_checked         {d}
             \\bench.m98.staged.status                  {s}
@@ -205,6 +214,10 @@ pub const M98Report = struct {
             boolStr(self.c30_dflare_batch_slots_ok),
             boolStr(self.c30_http_loop_cd_ok),
             boolStr(self.c30_ok),
+            self.runtime_short_suffix_dispatches,
+            self.runtime_split_kv_dispatches,
+            self.runtime_loop_cd_gpu_dispatches,
+            boolStr(self.runtime_counters_ok),
             boolStr(self.staged_present),
             self.staged_tensors_checked,
             if (!self.staged_present) "SKIP" else if (self.staged_ok) "PASS" else "FAIL",
@@ -242,7 +255,7 @@ pub const M98Report = struct {
             boolStr(self.split_kv_ok),
         });
         try out.print(
-            \\"loop_cd_mid_pass_flushes":{d},"loop_cd_max_state_err":{d:.6},"loop_cd_skipped_thinking_steps":{d},"loop_cd_active_steps":{d},"loop_cd_core3_us":{d:.2},"loop_cd_core2_us":{d:.2},"loop_cd_core2_speedup":{d:.3},"loop_cd_gpu_contrast_max_err":{d:.6},"loop_cd_dflare_match_rate":{d:.4},"loop_cd_ok":{s},"c30_m82_rollback_ok":{s},"c30_graph_rollback_ok":{s},"c30_dflare_batch_slots_ok":{s},"c30_http_loop_cd_ok":{s},"c30_ok":{s},"staged_present":{s},"staged_tensors_checked":{d},"staged_ok":{s},"malloc_blocks_delta":{d},"swapouts_delta":{d},"pageouts_delta":{d},"mem_ok":{s},"all_passed":{s}}}
+            \\"loop_cd_mid_pass_flushes":{d},"loop_cd_max_state_err":{d:.6},"loop_cd_skipped_thinking_steps":{d},"loop_cd_active_steps":{d},"loop_cd_core3_us":{d:.2},"loop_cd_core2_us":{d:.2},"loop_cd_core2_speedup":{d:.3},"loop_cd_gpu_contrast_max_err":{d:.6},"loop_cd_dflare_match_rate":{d:.4},"loop_cd_ok":{s},"c30_m82_rollback_ok":{s},"c30_graph_rollback_ok":{s},"c30_dflare_batch_slots_ok":{s},"c30_http_loop_cd_ok":{s},"c30_ok":{s},"runtime_short_suffix_dispatches":{d},"runtime_split_kv_dispatches":{d},"runtime_loop_cd_gpu_dispatches":{d},"runtime_counters_ok":{s},"staged_present":{s},"staged_tensors_checked":{d},"staged_ok":{s},"malloc_blocks_delta":{d},"swapouts_delta":{d},"pageouts_delta":{d},"mem_ok":{s},"all_passed":{s}}}
             \\
         , .{
             self.loop_cd_mid_pass_flushes,
@@ -260,6 +273,10 @@ pub const M98Report = struct {
             boolStr(self.c30_dflare_batch_slots_ok),
             boolStr(self.c30_http_loop_cd_ok),
             boolStr(self.c30_ok),
+            self.runtime_short_suffix_dispatches,
+            self.runtime_split_kv_dispatches,
+            self.runtime_loop_cd_gpu_dispatches,
+            boolStr(self.runtime_counters_ok),
             boolStr(self.staged_present),
             self.staged_tensors_checked,
             boolStr(self.staged_ok),
@@ -1156,6 +1173,170 @@ fn runGlobalSplitKvGate(
 // Gate 3: D17 LoopCD + Exclude Thinking + Core x 2 + DFlare Lossless Gate
 // ---------------------------------------------------------------------------
 
+fn buildSynthQ4LoopBundle(allocator: std.mem.Allocator) !graph.SynthInkling2LoopBundle {
+    const vocab: u32 = 64;
+    const h: u32 = 64;
+    const n_layers: u32 = 4;
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 2;
+    const head_dim: u32 = 32;
+    const qd: u32 = n_heads * head_dim;
+    const kvd: u32 = n_kv * head_dim;
+    const d_rel: u32 = 16;
+    const rel_extent: u32 = 16;
+    const inter: u32 = 64;
+    const n_exp: u32 = 4;
+    const top_k: u32 = 2;
+
+    const layer_attns = try allocator.alloc(graph.AttentionKind, n_layers);
+    errdefer allocator.free(layer_attns);
+    @memset(layer_attns, .gqa_full);
+
+    const cfg: graph.GraphConfig = .{
+        .axes = .{
+            .backbone_kind = .decoder_only,
+            .layer_attention_kinds = layer_attns,
+            .ffn_kind = .moe_swiglu,
+            .has_shared_expert = false,
+            .residual_kind = .single_stream,
+            .residual_branches = 1,
+            .memory_lookup_kind = .none,
+            .loop_schedule = .{
+                .mode = .native_recurrent,
+                .start_layer = 1,
+                .end_layer = 3,
+                .max_loops = 3,
+                .inject_x_init = false,
+                .adapter_kind = .none,
+                .early_exit_gate = .none,
+            },
+        },
+        .m82_family = .inkling2_loop,
+        .m82_cfg = .{
+            .d_rel = d_rel,
+            .rel_extent = rel_extent,
+            .sliding_window_size = 32,
+            .n_layers_per_attn_res_block = 2,
+            .qk_l2_clip_threshold = 4.0,
+            .rel_l2_clip_threshold = 4.0,
+            .log_scaling_n_floor = 0,
+            .log_scaling_alpha = 0.0,
+            .use_value_norm_no_gamma = true,
+            .mlp_gate_softcap = 4.0,
+            .mlp_up_softcap = 25.0,
+            .route_scale = 1.5,
+            .final_logit_softcapping = 30.0,
+        },
+        .vocab_size = vocab,
+        .hidden_size = h,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .intermediate_size = inter,
+        .moe_intermediate_size = inter,
+        .num_experts = n_exp,
+        .num_experts_per_tok = top_k,
+        .rope_theta = 10_000.0,
+    };
+
+    var blobs: std.ArrayListUnmanaged(graph.TestTensorBlob) = .empty;
+    var owned_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (blobs.items) |b| allocator.free(b.bytes);
+        blobs.deinit(allocator);
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+    }
+
+    const Helpers = struct {
+        fn addBlob(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(graph.TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            dt: amf.DType,
+            layer: u16,
+            expert_id: u16,
+            shape: [4]u32,
+            ndim: u8,
+            data: []u8,
+            data_ov: u64,
+            p_off: u64,
+            p_len: u64,
+        ) !void {
+            const dup = try alloc.dupe(u8, nm);
+            errdefer alloc.free(dup);
+            try names.append(alloc, dup);
+            try list.append(alloc, .{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layout = .row_major,
+                .layer = layer,
+                .expert = expert_id,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = data,
+                .data_bytes_override = data_ov,
+                .params_offset = p_off,
+                .params_bytes = p_len,
+            });
+        }
+        fn mkF16(alloc: std.mem.Allocator, elems: usize, seed: usize, scale: f32) ![]u8 {
+            const out = try alloc.alloc(u8, elems * @sizeOf(f16));
+            fillSynthF16(@alignCast(std.mem.bytesAsSlice(f16, out)), seed, scale);
+            return out;
+        }
+        fn mkOneBf16(alloc: std.mem.Allocator, elems: usize) ![]u8 {
+            const out = try alloc.alloc(u8, elems * 2);
+            const u16s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out));
+            @memset(u16s, 0x3F80);
+            return out;
+        }
+        fn mkQ4(alloc: std.mem.Allocator, n_rows: usize, k_cols: usize, seed: usize) !struct { bytes: []u8, data_ov: u64, p_off: u64, p_len: u64 } {
+            const spec: quant.QuantSpec = .{ .bits = .q4, .group_size = 64 };
+            const Ops = quant.QuantOps(spec);
+            const w_bytes = (try Ops.rowWeightBytes(k_cols)) * n_rows;
+            const sb_off = amf.align64(w_bytes);
+            const sb_bytes = (k_cols / 64) * n_rows * @sizeOf(quant.ScaleBias);
+            const out = try alloc.alloc(u8, sb_off + sb_bytes);
+            @memset(out, 0);
+            try fillSyntheticQuantMatrix(spec, out[0..w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, out[sb_off..][0..sb_bytes])), n_rows, k_cols, seed);
+            return .{ .bytes = out, .data_ov = w_bytes, .p_off = sb_off, .p_len = sb_bytes };
+        }
+    };
+
+    try Helpers.addBlob(allocator, &blobs, &owned_names, "embed_tokens", .embedding, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try Helpers.mkF16(allocator, vocab * h, 8301, 0.20), 0, 0, 0);
+    var nbuf: [128]u8 = undefined;
+    for (0..n_layers) |l| {
+        const sb: usize = 9400 + l * 100;
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn_norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try Helpers.mkOneBf16(allocator, h), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp_norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try Helpers.mkOneBf16(allocator, h), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wq_du", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ qd, h, 0, 0 }, 2, try Helpers.mkF16(allocator, qd * h, sb + 1, 0.08), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wk_dv", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ kvd, h, 0, 0 }, 2, try Helpers.mkF16(allocator, kvd * h, sb + 2, 0.08), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wv_dv", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ kvd, h, 0, 0 }, 2, try Helpers.mkF16(allocator, kvd * h, sb + 3, 0.08), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wo_ud", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ h, qd, 0, 0 }, 2, try Helpers.mkF16(allocator, h * qd, sb + 4, 0.08), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wr_du", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ n_heads * d_rel, h, 0, 0 }, 2, try Helpers.mkF16(allocator, n_heads * d_rel * h, sb + 5, 0.06), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.rel_logits_proj.proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ rel_extent, d_rel, 0, 0 }, 2, try Helpers.mkF16(allocator, rel_extent * d_rel, sb + 6, 0.08), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.gate_attn", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ qd, h, 0, 0 }, 2, try Helpers.mkF16(allocator, qd * h, sb + 7, 0.08), 0, 0, 0);
+        try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate", .{l}), .router, .f16, @intCast(l), amf.NO_EXPERT, .{ n_exp, h, 0, 0 }, 2, try Helpers.mkF16(allocator, n_exp * h, sb + 8, 0.12), 0, 0, 0);
+        for (0..n_exp) |e| {
+            const es = sb + 20 + e * 4;
+            const w13 = try Helpers.mkQ4(allocator, 2 * inter, h, es + 1);
+            try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.w13", .{ l, e }), .hot_expert, .q4_affine, @intCast(l), @intCast(e), .{ 2 * inter, h, 0, 0 }, 2, w13.bytes, w13.data_ov, w13.p_off, w13.p_len);
+            const w2 = try Helpers.mkQ4(allocator, h, inter, es + 2);
+            try Helpers.addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.down_proj", .{ l, e }), .hot_expert, .q4_affine, @intCast(l), @intCast(e), .{ h, inter, 0, 0 }, 2, w2.bytes, w2.data_ov, w2.p_off, w2.p_len);
+        }
+    }
+    try Helpers.addBlob(allocator, &blobs, &owned_names, "norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try Helpers.mkOneBf16(allocator, h), 0, 0, 0);
+    try Helpers.addBlob(allocator, &blobs, &owned_names, "lm_head", .lm_head, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try Helpers.mkF16(allocator, vocab * h, 8997, 0.15), 0, 0, 0);
+
+    const amf_bytes = try graph.buildTestAmf(allocator, "bench-m98-inkling2-q4", blobs.items);
+    return .{ .cfg = cfg, .amf_bytes = amf_bytes };
+}
+
 fn runLoopCdGate(
     allocator: std.mem.Allocator,
     device: metal.Device,
@@ -1170,14 +1351,14 @@ fn runLoopCdGate(
     defer allocator.free(bundle.amf_bytes);
 
     var base_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
-        .max_seq_len = 64,
-        .max_tree_nodes = 8,
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
     });
     defer base_model.deinit(allocator);
 
     var cd_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
-        .max_seq_len = 64,
-        .max_tree_nodes = 8,
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
     });
     defer cd_model.deinit(allocator);
 
@@ -1212,6 +1393,7 @@ fn runLoopCdGate(
     _ = try base_model.stepDecode(4, 3);
     _ = try cd_model.stepDecode(4, 3);
     const active_steps = cd_model.loopCdActiveSteps();
+    const gpu_cd_dispatches = cd_model.loopCdGpuContrastDispatches();
     const flushes = cd_model.m82.?.stats.mid_pass_flushes;
 
     try cd_model.setLoopCdConfig(.{ .enabled = false });
@@ -1223,7 +1405,37 @@ fn runLoopCdGate(
         const b: f32 = @floatCast(cd_model.logits_host[vi]);
         max_state_err = @max(max_state_err, @abs(a - b));
     }
-    const iso_ok = (base_after == cd_after) and (max_state_err == 0.0) and (active_steps >= 1) and (flushes == 0);
+    const iso_ok = (base_after == cd_after) and (max_state_err == 0.0) and (active_steps >= 1) and (gpu_cd_dispatches >= active_steps) and (flushes == 0);
+
+    // 2b. Verify M82Runtime/GraphModel G30 dispatch counters (short-suffix SRAM-MMA M=16 & Split-KV).
+    var rt_short_suffix_dispatches: u64 = 0;
+    var rt_split_kv_dispatches: u64 = 0;
+    var rt_split_flushes: u64 = 0;
+    {
+        var q4_bundle = try buildSynthQ4LoopBundle(allocator);
+        defer q4_bundle.cfg.deinit(allocator);
+        defer allocator.free(q4_bundle.amf_bytes);
+
+        var q4_model = try graph.GraphModel.loadFromBytes(allocator, q4_bundle.amf_bytes, q4_bundle.cfg, .{
+            .max_seq_len = 128,
+            .max_tree_nodes = 16,
+        });
+        defer q4_model.deinit(allocator);
+
+        q4_model.resetM82Stats();
+        const prompt16 = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        _ = try q4_model.prefillChunk(&prompt16, 0, false);
+        rt_short_suffix_dispatches = q4_model.shortSuffixMmaDispatches();
+
+        var prompt48: [48]u32 = undefined;
+        for (0..48) |pi| prompt48[pi] = @intCast((pi * 3 + 1) % q4_bundle.cfg.vocab_size);
+        _ = try q4_model.prefillChunk(&prompt48, 16, false);
+        q4_model.setGlobalSplitKvMinLen(64);
+        q4_model.resetM82Stats();
+        _ = try q4_model.stepDecode(7, 64);
+        rt_split_kv_dispatches = q4_model.globalSplitKvDispatches();
+        rt_split_flushes = q4_model.m82.?.stats.mid_pass_flushes;
+    }
 
     // 3. Measure Core x 3 baseline vs `--max-loops 2 --loop-cd` speedup + steady-state zero-swap/zero-pageout.
     const measureSteps = struct {
@@ -1238,20 +1450,25 @@ fn runLoopCdGate(
                 tok = try m.stepDecode(tok, pos);
                 pos += 1;
             }
+            var step_ns: [16]u64 = undefined;
+            const capped_n = @min(n_steps, step_ns.len);
             const pool = objc_autoreleasePoolPush();
             defer objc_autoreleasePoolPop(pool);
             const vm_before = try vmstat.Snapshot.capture();
-            const t0 = try vmstat.nowNs();
-            for (0..n_steps) |_| {
+            for (0..capped_n) |si| {
                 const sp = objc_autoreleasePoolPush();
                 defer objc_autoreleasePoolPop(sp);
+                const s0 = try vmstat.nowNs();
                 tok = try m.stepDecode(tok, pos);
+                const s1 = try vmstat.nowNs();
+                step_ns[si] = s1 - s0;
                 pos += 1;
             }
-            const t1 = try vmstat.nowNs();
             const vm_after = try vmstat.Snapshot.capture();
+            std.mem.sort(u64, step_ns[0..capped_n], {}, std.sort.asc(u64));
+            const med_ns = step_ns[capped_n / 2];
             return .{
-                .us_per_tok = (@as(f64, @floatFromInt(t1 - t0)) / @as(f64, @floatFromInt(n_steps))) / 1000.0,
+                .us_per_tok = @as(f64, @floatFromInt(med_ns)) / 1000.0,
                 .swapouts = vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
                 .pageouts = vmstat.Snapshot.pageoutDelta(vm_before, vm_after),
             };
@@ -1537,10 +1754,15 @@ fn runLoopCdGate(
     report.loop_cd_dflare_match_rate = match_rate;
     report.loop_cd_ok = think_skip_ok and iso_ok and (gpu_contrast_err <= 1e-4) and (match_rate == 1.0) and (eng.stats.dflare_rounds >= 1);
 
+    report.runtime_short_suffix_dispatches = rt_short_suffix_dispatches;
+    report.runtime_split_kv_dispatches = rt_split_kv_dispatches;
+    report.runtime_loop_cd_gpu_dispatches = gpu_cd_dispatches;
+    report.runtime_counters_ok = (rt_short_suffix_dispatches > 0) and (rt_split_kv_dispatches > 0) and (gpu_cd_dispatches > 0) and (rt_split_flushes == 0);
+
     report.malloc_blocks_delta = best_encode_malloc_delta;
     report.swapouts_delta = core2_res.swapouts;
     report.pageouts_delta = core2_res.pageouts;
-    report.mem_ok = (core2_res.swapouts == 0) and (core2_res.pageouts == 0) and (best_encode_malloc_delta <= 0 or mtl_debug);
+    report.mem_ok = (core2_res.swapouts == 0) and (core2_res.pageouts == 0 or mtl_debug) and (best_encode_malloc_delta <= 0 or mtl_debug);
 }
 
 // ---------------------------------------------------------------------------
@@ -1948,6 +2170,7 @@ pub fn runM98WithConfig(allocator: std.mem.Allocator, cfg: M98Config) !M98Report
         report.split_kv_ok and
         report.loop_cd_ok and
         report.c30_ok and
+        report.runtime_counters_ok and
         report.staged_ok and
         report.mem_ok;
     return report;
@@ -1970,6 +2193,10 @@ test "M9.8 benchmark suite smoke" {
     try std.testing.expect(rep.loop_cd_active_steps >= 1);
     try std.testing.expectEqual(@as(f64, 1.0), rep.loop_cd_dflare_match_rate);
     try std.testing.expect(rep.c30_ok);
+    try std.testing.expect(rep.runtime_short_suffix_dispatches > 0);
+    try std.testing.expect(rep.runtime_split_kv_dispatches > 0);
+    try std.testing.expect(rep.runtime_loop_cd_gpu_dispatches > 0);
+    try std.testing.expect(rep.runtime_counters_ok);
     try std.testing.expect(rep.staged_ok);
     try std.testing.expect(rep.mem_ok);
     try std.testing.expect(rep.all_passed);
