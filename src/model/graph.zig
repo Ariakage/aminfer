@@ -3058,6 +3058,8 @@ pub const GraphModel = struct {
 
     // M8.2 (`Inkling 2` & `Hy4`) unified runtime (`G25`, `C26`, `D14`)
     m82: ?*m82_rt.M82Runtime = null,
+    enable_short_suffix_mma: bool = true,
+    global_split_kv_min_len: u32 = ink_gpu.INKLING2_SPLIT_KV_DEFAULT_MIN_LEN,
 
     // M9.8 (`D17`) LoopCD runtime config, zero-alloc think tracker & pure-GraphModel scratch
     loop_cd: loop_cd_mod.LoopCdConfig = .{},
@@ -3870,6 +3872,41 @@ pub const GraphModel = struct {
     pub fn loopCdSkippedThinkingSteps(self: *const GraphModel) u64 {
         if (self.m82) |rt| return rt.stats.loop_cd_skipped_thinking_steps;
         return self.loop_cd_skipped_thinking_steps;
+    }
+
+    pub fn setShortSuffixMmaEnabled(self: *GraphModel, enabled: bool) void {
+        self.enable_short_suffix_mma = enabled;
+        if (self.m82) |rt| rt.setShortSuffixMmaEnabled(enabled);
+    }
+
+    pub fn shortSuffixMmaEnabled(self: *const GraphModel) bool {
+        if (self.m82) |rt| return rt.shortSuffixMmaEnabled();
+        return self.enable_short_suffix_mma;
+    }
+
+    pub fn shortSuffixMmaDispatches(self: *const GraphModel) u64 {
+        if (self.m82) |rt| return rt.shortSuffixMmaDispatches();
+        return 0;
+    }
+
+    pub fn setGlobalSplitKvMinLen(self: *GraphModel, min_len: u32) void {
+        self.global_split_kv_min_len = min_len;
+        if (self.m82) |rt| rt.setGlobalSplitKvMinLen(min_len);
+    }
+
+    pub fn globalSplitKvMinLen(self: *const GraphModel) u32 {
+        if (self.m82) |rt| return rt.globalSplitKvMinLen();
+        return self.global_split_kv_min_len;
+    }
+
+    pub fn globalSplitKvDispatches(self: *const GraphModel) u64 {
+        if (self.m82) |rt| return rt.globalSplitKvDispatches();
+        return 0;
+    }
+
+    pub fn loopCdGpuContrastDispatches(self: *const GraphModel) u64 {
+        if (self.m82) |rt| return rt.loopCdGpuContrastDispatches();
+        return 0;
     }
 
     /// Combines strong logits (`self.logits_host_mut`) with pass-0 auxiliary weak logits
@@ -32352,4 +32389,450 @@ test "C30 GraphBatchRuntime.rollbackBatchSlots handles heterogeneous per-row rol
     try std.testing.expectEqual(@as(u32, 12), info2.swa_logical_cursor);
     try std.testing.expectEqual(@as(u32, 12), info2.sconv_pos);
     try std.testing.expect(!info2.in_thinking);
+}
+
+fn cosineSimilarityF16(a: []const f16, b: []const f16) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |va, vb| {
+        const fa: f64 = @floatCast(va);
+        const fb: f64 = @floatCast(vb);
+        if (!std.math.isFinite(fa) or !std.math.isFinite(fb)) continue;
+        dot += fa * fb;
+        na += fa * fa;
+        nb += fb * fb;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    if (denom <= 0.0) return 0.0;
+    return dot / denom;
+}
+
+fn buildSynthInkling2LoopG30Bundle(
+    allocator: std.mem.Allocator,
+    hetero_q4_q3: bool,
+) !SynthInkling2LoopBundle {
+    const vocab: u32 = 64;
+    const h: u32 = 64;
+    const n_layers: u32 = 4;
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 2;
+    const head_dim: u32 = 32;
+    const qd: u32 = n_heads * head_dim;
+    const kvd: u32 = n_kv * head_dim;
+    const d_rel: u32 = 16;
+    const rel_extent: u32 = 16;
+    const inter: u32 = 64;
+    const n_exp: u32 = 4;
+    const top_k: u32 = 2;
+
+    const layer_attns = try allocator.alloc(AttentionKind, n_layers);
+    errdefer allocator.free(layer_attns);
+    @memset(layer_attns, .gqa_full);
+
+    // Layers 0, 2 are local SWA; layers 1, 3 are global full-attention (mirrors 40/48 SWA + 8/48 global).
+    const local_flags = try allocator.alloc(bool, n_layers);
+    errdefer allocator.free(local_flags);
+    local_flags[0] = true;
+    local_flags[1] = false;
+    local_flags[2] = true;
+    local_flags[3] = false;
+
+    const cfg: GraphConfig = .{
+        .axes = .{
+            .backbone_kind = .decoder_only,
+            .layer_attention_kinds = layer_attns,
+            .ffn_kind = .moe_swiglu,
+            .has_shared_expert = false,
+            .residual_kind = .single_stream,
+            .residual_branches = 1,
+            .memory_lookup_kind = .none,
+            .loop_schedule = .{
+                .mode = .native_recurrent,
+                .start_layer = 1,
+                .end_layer = 3,
+                .max_loops = 3,
+                .inject_x_init = false,
+                .adapter_kind = .none,
+                .early_exit_gate = .none,
+            },
+        },
+        .m82_family = .inkling2_loop,
+        .m82_cfg = .{
+            .d_rel = d_rel,
+            .rel_extent = rel_extent,
+            .sliding_window_size = 32,
+            .local_layer_flags = local_flags,
+            .n_layers_per_attn_res_block = 2,
+            .qk_l2_clip_threshold = 4.0,
+            .rel_l2_clip_threshold = 4.0,
+            .log_scaling_n_floor = 0,
+            .log_scaling_alpha = 0.0,
+            .use_value_norm_no_gamma = true,
+            .mlp_gate_softcap = 4.0,
+            .mlp_up_softcap = 25.0,
+            .route_scale = 1.5,
+            .final_logit_softcapping = 30.0,
+        },
+        .vocab_size = vocab,
+        .hidden_size = h,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .intermediate_size = inter,
+        .moe_intermediate_size = inter,
+        .num_experts = n_exp,
+        .num_experts_per_tok = top_k,
+        .rope_theta = 10_000.0,
+    };
+
+    var blobs: std.ArrayListUnmanaged(TestTensorBlob) = .empty;
+    var owned_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (blobs.items) |b| allocator.free(b.bytes);
+        blobs.deinit(allocator);
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+    }
+
+    const addBlob = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            dt: amf.DType,
+            layer: u16,
+            expert_id: u16,
+            shape: [4]u32,
+            ndim: u8,
+            data: []u8,
+            data_bytes_ov: u64,
+            params_off: u64,
+            params_len: u64,
+        ) !void {
+            const dup = try alloc.dupe(u8, nm);
+            try names.append(alloc, dup);
+            try list.append(alloc, .{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layout = .row_major,
+                .layer = layer,
+                .expert = expert_id,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = data,
+                .data_bytes_override = data_bytes_ov,
+                .params_offset = params_off,
+                .params_bytes = params_len,
+            });
+        }
+    }.call;
+
+    try addBlob(allocator, &blobs, &owned_names, "embed_tokens", .embedding, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try fillDeterministicF16(allocator, 8301, vocab * h, 0.20), 0, 0, 0);
+
+    var nbuf: [128]u8 = undefined;
+    for (0..n_layers) |l| {
+        const sb: u64 = 9400 + l * 100;
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn_norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, h, 1.0), 0, 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp_norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, h, 1.0), 0, 0, 0);
+
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wq_du", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ qd, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 1, qd * h, 0.08), 0, 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wk_dv", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ kvd, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 2, kvd * h, 0.08), 0, 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wv_dv", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ kvd, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 3, kvd * h, 0.08), 0, 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wo_ud", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ h, qd, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 4, h * qd, 0.08), 0, 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.wr_du", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ n_heads * d_rel, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 5, n_heads * d_rel * h, 0.06), 0, 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.rel_logits_proj.proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ rel_extent, d_rel, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 6, rel_extent * d_rel, 0.08), 0, 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.gate_attn", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ qd, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 7, qd * h, 0.08), 0, 0, 0);
+
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate", .{l}), .router, .f16, @intCast(l), amf.NO_EXPERT, .{ n_exp, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 8, n_exp * h, 0.12), 0, 0, 0);
+        for (0..n_exp) |e| {
+            const es: u64 = sb + 20 + e * 4;
+            if (hetero_q4_q3 and (e % 2) == 1) {
+                const w13 = try fillDeterministicQ3(allocator, es + 1, 2 * inter, h, 0.08);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.w13", .{ l, e }), .hot_expert, .q3_affine, @intCast(l), @intCast(e), .{ 2 * inter, h, 0, 0 }, 2, w13.bytes, w13.data_bytes, w13.params_offset, w13.params_bytes);
+                const w2 = try fillDeterministicQ3(allocator, es + 2, h, inter, 0.08);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.down_proj", .{ l, e }), .hot_expert, .q3_affine, @intCast(l), @intCast(e), .{ h, inter, 0, 0 }, 2, w2.bytes, w2.data_bytes, w2.params_offset, w2.params_bytes);
+            } else {
+                const w13 = try fillDeterministicQ4(allocator, es + 1, 2 * inter, h, 0.08);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.w13", .{ l, e }), .hot_expert, .q4_affine, @intCast(l), @intCast(e), .{ 2 * inter, h, 0, 0 }, 2, w13.bytes, w13.data_bytes, w13.params_offset, w13.params_bytes);
+                const w2 = try fillDeterministicQ4(allocator, es + 2, h, inter, 0.08);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.down_proj", .{ l, e }), .hot_expert, .q4_affine, @intCast(l), @intCast(e), .{ h, inter, 0, 0 }, 2, w2.bytes, w2.data_bytes, w2.params_offset, w2.params_bytes);
+            }
+        }
+    }
+
+    try addBlob(allocator, &blobs, &owned_names, "norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, h, 1.0), 0, 0, 0);
+    try addBlob(allocator, &blobs, &owned_names, "lm_head", .lm_head, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try fillDeterministicF16(allocator, 8997, vocab * h, 0.15), 0, 0, 0);
+
+    const amf_bytes = try buildTestAmf(allocator, "test-inkling2-loop-g30", blobs.items);
+    return .{ .cfg = cfg, .amf_bytes = amf_bytes };
+}
+
+test "G30 M82Runtime Inkling2 short-suffix SRAM-MMA M=32 prefill parity (uniform Q4 and hetero Q4/Q3)" {
+    const allocator = std.testing.allocator;
+    const hetero_modes = [_]bool{ false, true };
+
+    var prompt32: [32]u32 = undefined;
+    for (0..32) |i| prompt32[i] = @intCast((i * 5 + 3) % 64);
+
+    for (hetero_modes) |is_hetero| {
+        var bundle = try buildSynthInkling2LoopG30Bundle(allocator, is_hetero);
+        defer bundle.cfg.deinit(allocator);
+        defer allocator.free(bundle.amf_bytes);
+
+        var model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 32,
+        });
+        defer model.deinit(allocator);
+
+        // 1. Default enabled (`setShortSuffixMmaEnabled(true)`): `M = 16` prefill runs with
+        //    `0` mid-pass flushes, and `M = 32` prefill uses G30 SRAM-MMA with zero extra MoE flushes.
+        try std.testing.expect(model.shortSuffixMmaEnabled());
+        _ = try model.prefillChunk(prompt32[0..16], 0, true);
+        try std.testing.expect(model.shortSuffixMmaDispatches() > 0);
+        try std.testing.expectEqual(@as(u64, 0), model.m82.?.stats.mid_pass_flushes);
+
+        model.resetKvCache();
+        model.resetM82Stats();
+        const mma_tok = try model.prefillChunk(&prompt32, 0, true);
+        try std.testing.expect(model.shortSuffixMmaDispatches() > 0);
+        const mma_flushes = model.m82.?.stats.mid_pass_flushes;
+
+        const v_sz = bundle.cfg.vocab_size;
+        var mma_logits: [64]f16 = undefined;
+        @memcpy(mma_logits[0..v_sz], model.readLastLogitsF16()[0..v_sz]);
+
+        // 2. Toggle off (`setShortSuffixMmaEnabled(false)`): verify counter reset + G29 reference parity.
+        model.resetKvCache();
+        model.resetM82Stats();
+        try std.testing.expectEqual(@as(u64, 0), model.shortSuffixMmaDispatches());
+
+        model.setShortSuffixMmaEnabled(false);
+        try std.testing.expect(!model.shortSuffixMmaEnabled());
+        const ref_tok = try model.prefillChunk(&prompt32, 0, true);
+        try std.testing.expectEqual(@as(u64, 0), model.shortSuffixMmaDispatches());
+        try std.testing.expectEqual(model.m82.?.stats.mid_pass_flushes, mma_flushes);
+
+        const cos = cosineSimilarityF16(mma_logits[0..v_sz], model.readLastLogitsF16()[0..v_sz]);
+        try std.testing.expect(cos >= 0.9999);
+        try std.testing.expectEqual(ref_tok, mma_tok);
+    }
+}
+
+test "G30 M82Runtime Inkling2 fixed-256 Split-KV global attention (M=1 decode & M=4 verify exact row parity)" {
+    const allocator = std.testing.allocator;
+    var bundle = try buildSynthInkling2LoopG30Bundle(allocator, false);
+    defer bundle.cfg.deinit(allocator);
+    defer allocator.free(bundle.amf_bytes);
+
+    var split_model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 32,
+    });
+    defer split_model.deinit(allocator);
+
+    var ref_model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 32,
+    });
+    defer ref_model.deinit(allocator);
+
+    try std.testing.expectEqual(ink_gpu.INKLING2_SPLIT_KV_DEFAULT_MIN_LEN, ref_model.globalSplitKvMinLen());
+    split_model.setGlobalSplitKvMinLen(64);
+    try std.testing.expectEqual(@as(u32, 64), split_model.globalSplitKvMinLen());
+
+    var prompt64: [64]u32 = undefined;
+    for (0..64) |i| prompt64[i] = @intCast((i * 7 + 1) % 64);
+
+    // Prefill 64 tokens so logical KV length >= 64 on the next decode/verify steps.
+    _ = try split_model.prefillChunk(&prompt64, 0, false);
+    _ = try ref_model.prefillChunk(&prompt64, 0, false);
+    split_model.resetM82Stats();
+    ref_model.resetM82Stats();
+
+    const chain = [_]u32{ 7, 13, 21, 29 };
+    const pos = [_]u32{ 64, 65, 66, 67 };
+    const masks = [_]u64{ 0b0001, 0b0011, 0b0111, 0b1111 };
+    const v_sz = bundle.cfg.vocab_size;
+
+    // 1. Sequential `M = 1` decode under Split-KV (`min_len = 64`) vs single-pass (`min_len = 32768`).
+    var split_m1_argmax: [4]u32 = undefined;
+    var split_m1_logits: [4][64]f16 = undefined;
+    for (0..4) |ri| {
+        const s_tok = try split_model.stepDecode(chain[ri], pos[ri]);
+        const r_tok = try ref_model.stepDecode(chain[ri], pos[ri]);
+        split_m1_argmax[ri] = s_tok;
+        @memcpy(split_m1_logits[ri][0..v_sz], split_model.readLastLogitsF16()[0..v_sz]);
+
+        const cos = cosineSimilarityF16(split_model.readLastLogitsF16()[0..v_sz], ref_model.readLastLogitsF16()[0..v_sz]);
+        try std.testing.expect(cos >= 0.9999);
+        try std.testing.expectEqual(r_tok, s_tok);
+    }
+    try std.testing.expect(split_model.globalSplitKvDispatches() > 0);
+    try std.testing.expectEqual(@as(u64, 0), ref_model.globalSplitKvDispatches());
+    try std.testing.expectEqual(@as(u64, 0), split_model.m82.?.stats.mid_pass_flushes);
+
+    // 2. Batched `M = 4` verifyTree under Split-KV vs single-pass & exact row parity against `M = 1` Split-KV!
+    split_model.resetKvCache();
+    ref_model.resetKvCache();
+    _ = try split_model.prefillChunk(&prompt64, 0, false);
+    _ = try ref_model.prefillChunk(&prompt64, 0, false);
+    split_model.resetM82Stats();
+    ref_model.resetM82Stats();
+
+    const vr_split = try split_model.verifyTree(&chain, &pos, &masks, 64);
+    const vr_ref = try ref_model.verifyTree(&chain, &pos, &masks, 64);
+    try std.testing.expectEqual(@as(u32, 4), vr_split.num_nodes);
+    try std.testing.expect(split_model.globalSplitKvDispatches() > 0);
+    try std.testing.expectEqual(@as(u64, 0), ref_model.globalSplitKvDispatches());
+    try std.testing.expectEqual(@as(u64, 0), split_model.m82.?.stats.mid_pass_flushes);
+
+    for (0..4) |ri| {
+        const split_row = vr_split.logits_f16[ri * v_sz ..][0..v_sz];
+        const ref_row = vr_ref.logits_f16[ri * v_sz ..][0..v_sz];
+        const cos_vs_ref = cosineSimilarityF16(split_row, ref_row);
+        const cos_vs_m1 = cosineSimilarityF16(split_row, split_m1_logits[ri][0..v_sz]);
+        try std.testing.expect(cos_vs_ref >= 0.9999);
+        try std.testing.expect(cos_vs_m1 >= 0.99999);
+        try std.testing.expectEqual(vr_ref.argmax_tokens[ri], vr_split.argmax_tokens[ri]);
+        try std.testing.expectEqual(split_m1_argmax[ri], vr_split.argmax_tokens[ri]);
+    }
+
+    // 3. Commit verified nodes `[0, 1, 2, 3]` and confirm next decode step stays coherent.
+    const acc = [_]u16{ 0, 1, 2, 3 };
+    try split_model.commitTreeKv(64, &acc);
+    try ref_model.commitTreeKv(64, &acc);
+    const next_split = try split_model.stepDecode(31, 68);
+    const next_ref = try ref_model.stepDecode(31, 68);
+    try std.testing.expectEqual(next_ref, next_split);
+    try std.testing.expect(cosineSimilarityF16(split_model.readLastLogitsF16()[0..v_sz], ref_model.readLastLogitsF16()[0..v_sz]) >= 0.9999);
+}
+
+test "G30 M82Runtime Inkling2 single-frame GPU LoopCD contrast parity vs CPU and C22 grammar fallback" {
+    const allocator = std.testing.allocator;
+    var bundle = try buildSynthInkling2LoopBundle(allocator);
+    defer bundle.cfg.deinit(allocator);
+    defer allocator.free(bundle.amf_bytes);
+
+    var gpu_model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer gpu_model.deinit(allocator);
+
+    var cpu_model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer cpu_model.deinit(allocator);
+
+    const MaskCtx = struct {
+        words: [2]u32,
+        fn cb(ctx: *anyopaque, _: u32) ?[]const u32 {
+            const self_ptr: *@This() = @ptrCast(@alignCast(ctx));
+            return self_ptr.words[0..];
+        }
+    };
+    var allow_all: MaskCtx = .{ .words = .{ 0xFFFF_FFFF, 0xFFFF_FFFF } };
+    const allow_all_cb: loop_cd_mod.AllowedMaskCallback = .{
+        .ctx = &allow_all,
+        .fill_fn = MaskCtx.cb,
+    };
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    const v_sz = bundle.cfg.vocab_size;
+
+    for ([_]bool{ true, false }) |adaptive| {
+        const lcd_cfg: loop_cd_mod.LoopCdConfig = .{
+            .enabled = true,
+            .max_alpha = 0.5,
+            .beta = 0.1,
+            .exclude_thinking = true,
+            .max_loops_override = 0,
+            .adaptive_alpha = adaptive,
+        };
+        gpu_model.resetKvCache();
+        cpu_model.resetKvCache();
+        gpu_model.resetM82Stats();
+        cpu_model.resetM82Stats();
+        try gpu_model.setLoopCdConfig(lcd_cfg);
+        try cpu_model.setLoopCdConfig(lcd_cfg);
+        gpu_model.seedLoopCdPromptBytes("<think>done</think>");
+        cpu_model.seedLoopCdPromptBytes("<think>done</think>");
+
+        _ = try gpu_model.prefillChunk(&prompt, 0, false);
+        _ = try cpu_model.prefillChunk(&prompt, 0, false);
+
+        // 1. `M = 1` decode: GPU fast path (`allowed_mask_cb == null`) vs CPU `applyLoopCdContrastRow` (`allow_all_cb`).
+        gpu_model.setLoopCdRowMaskOverride(null, null);
+        cpu_model.setLoopCdRowMaskOverride(0b1, allow_all_cb);
+        const gpu_tok = try gpu_model.stepDecode(4, 3);
+        const cpu_tok = try cpu_model.stepDecode(4, 3);
+        try std.testing.expectEqual(@as(u64, 1), gpu_model.loopCdGpuContrastDispatches());
+        try std.testing.expectEqual(@as(u64, 0), cpu_model.loopCdGpuContrastDispatches());
+        try std.testing.expectEqual(@as(u64, 0), gpu_model.m82.?.stats.mid_pass_flushes);
+        try std.testing.expectEqual(cpu_tok, gpu_tok);
+
+        const gpu_row = gpu_model.readLastLogitsF16()[0..v_sz];
+        const cpu_row = cpu_model.readLastLogitsF16()[0..v_sz];
+        var masked_idx: ?u32 = null;
+        for (0..v_sz) |vi| {
+            const gf: f32 = @floatCast(gpu_row[vi]);
+            const cf: f32 = @floatCast(cpu_row[vi]);
+            const g_fin = std.math.isFinite(gf);
+            const c_fin = std.math.isFinite(cf);
+            try std.testing.expectEqual(c_fin, g_fin);
+            if (g_fin) {
+                try std.testing.expectApproxEqAbs(cf, gf, 5e-2);
+            } else if (masked_idx == null) {
+                masked_idx = @intCast(vi);
+            }
+        }
+        try std.testing.expect(cosineSimilarityF16(gpu_row, cpu_row) >= 0.9999);
+
+        // 2. `M = 4` verifyTree with mixed mask `0b1110` (row 0 untouched, rows 1..3 contrasted).
+        const chain = [_]u32{ 5, 6, 7, 8 };
+        const pos = [_]u32{ 4, 5, 6, 7 };
+        const masks = [_]u64{ 0b0001, 0b0011, 0b0111, 0b1111 };
+
+        gpu_model.setLoopCdRowMaskOverride(0b1110, null);
+        cpu_model.setLoopCdRowMaskOverride(0b1110, allow_all_cb);
+        defer {
+            gpu_model.setLoopCdRowMaskOverride(null, null);
+            cpu_model.setLoopCdRowMaskOverride(null, null);
+        }
+
+        const vr_gpu = try gpu_model.verifyTree(&chain, &pos, &masks, 4);
+        const vr_cpu = try cpu_model.verifyTree(&chain, &pos, &masks, 4);
+        try std.testing.expectEqual(@as(u64, 2), gpu_model.loopCdGpuContrastDispatches());
+        try std.testing.expectEqual(@as(u64, 0), cpu_model.loopCdGpuContrastDispatches());
+        try std.testing.expectEqual(@as(u64, 0), gpu_model.m82.?.stats.mid_pass_flushes);
+
+        for (0..4) |ri| {
+            try std.testing.expectEqual(vr_cpu.argmax_tokens[ri], vr_gpu.argmax_tokens[ri]);
+            const gr = vr_gpu.logits_f16[ri * v_sz ..][0..v_sz];
+            const cr = vr_cpu.logits_f16[ri * v_sz ..][0..v_sz];
+            try std.testing.expect(cosineSimilarityF16(gr, cr) >= 0.9999);
+        }
+
+        // 3. `C22` grammar fallback (`V_head ∩ allowed == ∅`): force CPU fallback allowing ONLY a masked token.
+        if (masked_idx) |only_tok| {
+            var single_mask: MaskCtx = .{ .words = .{ 0, 0 } };
+            single_mask.words[only_tok >> 5] = @as(u32, 1) << @intCast(only_tok & 31);
+            const single_cb: loop_cd_mod.AllowedMaskCallback = .{
+                .ctx = &single_mask,
+                .fill_fn = MaskCtx.cb,
+            };
+            cpu_model.setLoopCdRowMaskOverride(0b1, single_cb);
+            const fb_tok = try cpu_model.stepDecode(5, 4);
+            try std.testing.expectEqual(@as(u64, 0), cpu_model.loopCdGpuContrastDispatches());
+            try std.testing.expectEqual(only_tok, fb_tok);
+        }
+    }
 }

@@ -423,6 +423,12 @@ pub const M82Stats = struct {
     loop_cd_active_steps: u64 = 0,
     /// `D17`: decode / verify rows skipped because `exclude_thinking` was active inside `<think>`.
     loop_cd_skipped_thinking_steps: u64 = 0,
+    /// `G30`: short-suffix `(expert, 16 pairs, 64 outputs)` SRAM-MMA MoE prefill dispatches.
+    short_suffix_mma_dispatches: u64 = 0,
+    /// `G30`: `32K+` fixed-`256` Split-KV global full-attention dispatches (`M = 1..8`).
+    global_split_kv_dispatches: u64 = 0,
+    /// `G30`: single-frame GPU `encodeLoopCdContrastLogits` dispatches (`allowed_mask_cb == null`).
+    loop_cd_gpu_contrast_dispatches: u64 = 0,
 
     pub fn resetCounters(self: *M82Stats) void {
         const swa = self.inkling2_swa_kv_bytes;
@@ -1392,10 +1398,15 @@ pub const M82Runtime = struct {
     effective_steps: u32,
     use_sme2_controllers: bool = false,
     enable_router_trace: bool = false,
+    enable_short_suffix_mma: bool = true,
+    global_split_kv_min_len: u32 = ink_gpu.INKLING2_SPLIT_KV_DEFAULT_MIN_LEN,
+    global_split_kv_scratch_off: u64 = 0,
+    global_split_kv_max_batch_m: u32 = 0,
+    global_split_kv_max_seq_len: u32 = 0,
     sconv_pos: u32 = 0,
     stats: M82Stats = .{},
 
-    // `D17` LoopCD runtime configuration, zero-alloc think tracker, and preallocated scratch
+    // `D17` / `G30` LoopCD runtime configuration, zero-alloc think tracker, and preallocated scratch
     loop_cd: loop_cd_mod.LoopCdConfig = .{},
     loop_cd_think: loop_cd_mod.LoopCdThinkTracker = .{},
     loop_cd_row_mask_override: ?u64 = null,
@@ -1406,6 +1417,8 @@ pub const M82Runtime = struct {
     loop_cd_pass0_hidden_off: u64 = 0,
     loop_cd_weak_logits_off: u64 = 0,
     loop_cd_weak_argmax_off: u64 = 0,
+    loop_cd_out_f32_off: u64 = 0,
+    loop_cd_out_f32_max_m: u32 = 0,
     loop_cd_shadow_attn_res: ?ink_gpu.AttnResRingArena = null,
     loop_cd_shadow_sconv_h: ?ink_gpu.SconvRingArena = null,
     loop_cd_shadow_sconv_kv: ?ink_gpu.SconvRingArena = null,
@@ -1751,6 +1764,37 @@ pub const M82Runtime = struct {
         self.loop_cd_allowed_mask_cb = allowed_mask_cb;
     }
 
+    /// Toggles `G30` short-suffix `(expert, 16 pairs, 64 outputs)` SRAM-MMA prefill (`M = 16..768`).
+    pub fn setShortSuffixMmaEnabled(self: *M82Runtime, enabled: bool) void {
+        self.enable_short_suffix_mma = enabled;
+    }
+
+    pub fn shortSuffixMmaEnabled(self: *const M82Runtime) bool {
+        return self.enable_short_suffix_mma;
+    }
+
+    pub fn shortSuffixMmaDispatches(self: *const M82Runtime) u64 {
+        return self.stats.short_suffix_mma_dispatches;
+    }
+
+    /// Configures the minimum logical KV length for `G30` fixed-`256` global Split-KV attention
+    /// (default `32,768`; lower e.g. to `64` or `512` in tests/benchmarks).
+    pub fn setGlobalSplitKvMinLen(self: *M82Runtime, min_len: u32) void {
+        self.global_split_kv_min_len = min_len;
+    }
+
+    pub fn globalSplitKvMinLen(self: *const M82Runtime) u32 {
+        return self.global_split_kv_min_len;
+    }
+
+    pub fn globalSplitKvDispatches(self: *const M82Runtime) u64 {
+        return self.stats.global_split_kv_dispatches;
+    }
+
+    pub fn loopCdGpuContrastDispatches(self: *const M82Runtime) u64 {
+        return self.stats.loop_cd_gpu_contrast_dispatches;
+    }
+
     /// Configures a batch slot's rollback cursors (`C30`, zero heap allocs).
     pub fn configureBatchSlot(
         self: *M82Runtime,
@@ -2070,8 +2114,8 @@ pub const M82Runtime = struct {
         }
 
         // Compute exact wired arena capacity needed for M8.2 scratch, rings, small converted weights & Hy4 KV.
-        const arena_bytes = try computeArenaBytes(cfg, ctx, eff_steps);
-        var arena = try arena_mod.WiredArena.init(arena_bytes, ctx.wired_budget);
+        const arena_plan = try computeArenaPlan(cfg, ctx, eff_steps);
+        var arena = try arena_mod.WiredArena.init(arena_plan.arena_bytes, ctx.wired_budget);
         errdefer arena.deinit();
         const buf = try metal.Buffer.wrap(ctx.device, arena.bytes());
         errdefer buf.close();
@@ -2132,7 +2176,7 @@ pub const M82Runtime = struct {
         }
 
         if (family.isInkling2()) {
-            try loadInkling2(allocator, rt, ctx, &f32_pool, q_dim, kv_dim, eff_steps);
+            try loadInkling2(allocator, rt, ctx, &f32_pool, q_dim, kv_dim, eff_steps, arena_plan.split_kv);
         } else if (family.isHy4()) {
             try loadHy4(allocator, rt, ctx, &f32_pool);
         } else {
@@ -2578,13 +2622,18 @@ pub const M82Runtime = struct {
         }
         try self.maybeCaptureDFlareTap(model, &frame_opt, eff_step, m, model.x_norm_bind);
 
-        // Execute `lm_head` + SINGLE end-of-forward commit+wait.
-        const res = try self.finalizeLogits(model, &frame_opt, m, compute_logits, m82c.final_logit_softcapping, m82c.unpadded_vocab_size, true);
-
-        // Unified memory is now coherent: apply `D17` LoopCD contrast on active non-thinking rows.
-        if (run_loop_cd) {
-            self.contrastLoopCdLogits(model, m, row_apply_mask);
-        }
+        // Execute `lm_head` + softcap + single-frame GPU `LoopCD` contrast & argmax
+        // (with CPU `C22` fallback when `allowed_mask_cb != null`) + SINGLE end-of-forward commit+wait.
+        const res = try self.finalizeLogits(
+            model,
+            &frame_opt,
+            m,
+            compute_logits,
+            m82c.final_logit_softcapping,
+            m82c.unpadded_vocab_size,
+            true,
+            if (run_loop_cd) row_apply_mask else 0,
+        );
 
         // Unified memory is now coherent: harvest zero-flush GPU router-trace selections (if enabled).
         if (self.enable_router_trace and self.router_trace_gpu_mask != 0 and self.router_trace_gpu_off > 0) {
@@ -2639,7 +2688,6 @@ pub const M82Runtime = struct {
         kv_dim: u32,
         msg_bank_len: usize,
     ) graph.GraphStepError!void {
-        _ = positions;
         _ = q_dim;
         const cfg = &model.config;
         const m82c = &cfg.m82_cfg;
@@ -2979,10 +3027,34 @@ pub const M82Runtime = struct {
             }, true);
         }
 
-        // --- E. KV Cache Write / Tree Scratch + Single-Pass `G25` `encodeInkling2RelGqaAttn` + `wo_ud` ---
+        // --- E. KV Cache Write / Tree Scratch + `G25` / `G30` Split-KV Relative-Position GQA + `wo_ud` ---
         {
             const f = try ensureFrame(model, frame_opt);
             const kv_ring = &step_st.kv_ring;
+            const total_kv_len: u32 = base_pos + m;
+            var linear_chain_ok = true;
+            for (0..m) |i| {
+                if (positions[i] != base_pos + @as(u32, @intCast(i))) {
+                    linear_chain_ok = false;
+                    break;
+                }
+                if (!commit_state and model.ancestor_masks_host[i] != hy4LinearAncestorMask(i)) {
+                    linear_chain_ok = false;
+                    break;
+                }
+            }
+            const kv_ring_linear_cap: u64 = @as(u64, kv_ring.k_tiles.len) * @as(u64, kv_ring.chunk_tokens);
+            const use_global_split_kv = (!step_st.is_local) and
+                (kv_ring.mode == .full_chunk_512) and
+                (!self.loop_cd_in_aux_coda) and
+                linear_chain_ok and
+                (m >= 1 and m <= ink_gpu.INKLING2_SPLIT_KV_MAX_BATCH_M) and
+                (m <= self.global_split_kv_max_batch_m) and
+                (self.global_split_kv_scratch_off > 0) and
+                (total_kv_len <= self.global_split_kv_max_seq_len) and
+                (@as(u64, total_kv_len) <= kv_ring_linear_cap) and
+                ink_gpu.shouldUseGlobalSplitKv(total_kv_len, self.global_split_kv_min_len);
+
             if (commit_state) {
                 try model.hybrid_pipes.encodeQsaPrefillKvRingCommit(f, .{
                     .k = model.k_bind,
@@ -2996,30 +3068,64 @@ pub const M82Runtime = struct {
                     .ring_capacity = kv_ring.ring_capacity,
                 }, true);
 
-                try self.pipes.encodeInkling2RelGqaAttn(f, .{
-                    .q = model.q_bind,
-                    .q_rel = if (layer.wr != null and layer.rel_emb_f16 != null) self.bindAt(self.q_rel_off) else null,
-                    .rel_emb = if (layer.wr != null) layer.rel_emb_f16 else null,
-                    .kv_ring = kv_ring,
-                    .kv_ring_buf = self.buf,
-                    .sink_logits = if (layer.attn_sink_proj != null) self.bindAt(self.sink_f32_off) else null,
-                    .sink_per_token = true,
-                    .gate_attn = if (layer.gate_attn != null) self.bindAt(self.gate_attn_off) else null,
-                    .gate_mode = .sigmoid,
-                    .out = model.attn_out_bind,
-                    .num_nodes = m,
-                    .num_q_heads = cfg.num_attention_heads,
-                    .kv_len = base_pos + m,
-                    .causal_q_start_pos = base_pos,
-                    .d_rel = if (layer.wr != null and layer.rel_emb_f16 != null) m82c.d_rel else 0,
-                    .rel_extent = m82c.rel_extent,
-                    .rel_zero_oob = true,
-                    .use_log_scaling = false,
-                    .qk_l2_clip = 0.0,
-                    .rel_l2_clip = 0.0,
-                    .rel_scale = 1.0,
-                    .attn_softcap = 0.0,
-                }, true);
+                if (use_global_split_kv) {
+                    try self.pipes.encodeInkling2GlobalSplitKv(f, .{
+                        .q = model.q_bind,
+                        .q_rel = if (layer.wr != null and layer.rel_emb_f16 != null) self.bindAt(self.q_rel_off) else null,
+                        .rel_emb = if (layer.wr != null) layer.rel_emb_f16 else null,
+                        .kv_ring = kv_ring,
+                        .kv_ring_buf = self.buf,
+                        .sink_logits = if (layer.attn_sink_proj != null) self.bindAt(self.sink_f32_off) else null,
+                        .sink_per_token = true,
+                        .gate_attn = if (layer.gate_attn != null) self.bindAt(self.gate_attn_off) else null,
+                        .gate_mode = .sigmoid,
+                        .scratch = self.bindAt(self.global_split_kv_scratch_off),
+                        .scratch_max_seq_len = self.global_split_kv_max_seq_len,
+                        .out = model.attn_out_bind,
+                        .num_q = m,
+                        .base_pos = base_pos,
+                        .kv_len = total_kv_len,
+                        .num_q_heads = cfg.num_attention_heads,
+                        .num_kv_heads = cfg.num_key_value_heads,
+                        .head_dim = cfg.head_dim,
+                        .chunk_tokens = kv_ring.chunk_tokens,
+                        .d_rel = if (layer.wr != null and layer.rel_emb_f16 != null) m82c.d_rel else 0,
+                        .rel_extent = m82c.rel_extent,
+                        .rel_zero_oob = true,
+                        .use_log_scaling = false,
+                        .qk_l2_clip = 0.0,
+                        .rel_l2_clip = 0.0,
+                        .rel_scale = 1.0,
+                        .attn_softcap = 0.0,
+                        .split_kv_min_len = self.global_split_kv_min_len,
+                    }, true);
+                    self.stats.global_split_kv_dispatches += 1;
+                } else {
+                    try self.pipes.encodeInkling2RelGqaAttn(f, .{
+                        .q = model.q_bind,
+                        .q_rel = if (layer.wr != null and layer.rel_emb_f16 != null) self.bindAt(self.q_rel_off) else null,
+                        .rel_emb = if (layer.wr != null) layer.rel_emb_f16 else null,
+                        .kv_ring = kv_ring,
+                        .kv_ring_buf = self.buf,
+                        .sink_logits = if (layer.attn_sink_proj != null) self.bindAt(self.sink_f32_off) else null,
+                        .sink_per_token = true,
+                        .gate_attn = if (layer.gate_attn != null) self.bindAt(self.gate_attn_off) else null,
+                        .gate_mode = .sigmoid,
+                        .out = model.attn_out_bind,
+                        .num_nodes = m,
+                        .num_q_heads = cfg.num_attention_heads,
+                        .kv_len = total_kv_len,
+                        .causal_q_start_pos = base_pos,
+                        .d_rel = if (layer.wr != null and layer.rel_emb_f16 != null) m82c.d_rel else 0,
+                        .rel_extent = m82c.rel_extent,
+                        .rel_zero_oob = true,
+                        .use_log_scaling = false,
+                        .qk_l2_clip = 0.0,
+                        .rel_l2_clip = 0.0,
+                        .rel_scale = 1.0,
+                        .attn_softcap = 0.0,
+                    }, true);
+                }
             } else {
                 const tk_bind = self.bindAt(step_st.tree_k_off);
                 const tv_bind = self.bindAt(step_st.tree_v_off);
@@ -3040,32 +3146,81 @@ pub const M82Runtime = struct {
                     .dst_stride = kv_dim,
                 }, false);
 
-                try self.pipes.encodeInkling2RelGqaAttn(f, .{
-                    .q = model.q_bind,
-                    .q_rel = if (layer.wr != null and layer.rel_emb_f16 != null) self.bindAt(self.q_rel_off) else null,
-                    .rel_emb = if (layer.wr != null) layer.rel_emb_f16 else null,
-                    .kv_ring = kv_ring,
-                    .kv_ring_buf = self.buf,
-                    .k_tree = tk_bind,
-                    .v_tree = tv_bind,
-                    .ancestor_masks = model.ancestor_masks_bind,
-                    .sink_logits = if (layer.attn_sink_proj != null) self.bindAt(self.sink_f32_off) else null,
-                    .sink_per_token = true,
-                    .gate_attn = if (layer.gate_attn != null) self.bindAt(self.gate_attn_off) else null,
-                    .gate_mode = .sigmoid,
-                    .out = model.attn_out_bind,
-                    .num_nodes = m,
-                    .num_q_heads = cfg.num_attention_heads,
-                    .kv_len = base_pos,
-                    .d_rel = if (layer.wr != null and layer.rel_emb_f16 != null) m82c.d_rel else 0,
-                    .rel_extent = m82c.rel_extent,
-                    .rel_zero_oob = true,
-                    .use_log_scaling = false,
-                    .qk_l2_clip = 0.0,
-                    .rel_l2_clip = 0.0,
-                    .rel_scale = 1.0,
-                    .attn_softcap = 0.0,
-                }, true);
+                if (use_global_split_kv) {
+                    // Stage speculative linear-chain K/V into the uncommitted tail
+                    // `[base_pos .. base_pos + m)` of the non-wrapping global `HybridKvRing`
+                    // so `G30` fixed-`256` Split-KV executes with bit-exact `M = 1` vs `M = 8`
+                    // row parity while leaving committed `[0 .. base_pos)` & `tree_{k,v}` intact.
+                    try model.hybrid_pipes.encodeQsaPrefillKvRingCommit(f, .{
+                        .k = model.k_bind,
+                        .v = model.v_bind,
+                        .kv_tiles = kv_ring.tileTableBinding(self.buf),
+                        .num_tokens = m,
+                        .num_kv_heads = cfg.num_key_value_heads,
+                        .head_dim = cfg.head_dim,
+                        .start_pos = base_pos,
+                        .chunk_tokens = kv_ring.chunk_tokens,
+                        .ring_capacity = kv_ring.ring_capacity,
+                    }, true);
+                    try self.pipes.encodeInkling2GlobalSplitKv(f, .{
+                        .q = model.q_bind,
+                        .q_rel = if (layer.wr != null and layer.rel_emb_f16 != null) self.bindAt(self.q_rel_off) else null,
+                        .rel_emb = if (layer.wr != null) layer.rel_emb_f16 else null,
+                        .kv_ring = kv_ring,
+                        .kv_ring_buf = self.buf,
+                        .sink_logits = if (layer.attn_sink_proj != null) self.bindAt(self.sink_f32_off) else null,
+                        .sink_per_token = true,
+                        .gate_attn = if (layer.gate_attn != null) self.bindAt(self.gate_attn_off) else null,
+                        .gate_mode = .sigmoid,
+                        .scratch = self.bindAt(self.global_split_kv_scratch_off),
+                        .scratch_max_seq_len = self.global_split_kv_max_seq_len,
+                        .out = model.attn_out_bind,
+                        .num_q = m,
+                        .base_pos = base_pos,
+                        .kv_len = total_kv_len,
+                        .num_q_heads = cfg.num_attention_heads,
+                        .num_kv_heads = cfg.num_key_value_heads,
+                        .head_dim = cfg.head_dim,
+                        .chunk_tokens = kv_ring.chunk_tokens,
+                        .d_rel = if (layer.wr != null and layer.rel_emb_f16 != null) m82c.d_rel else 0,
+                        .rel_extent = m82c.rel_extent,
+                        .rel_zero_oob = true,
+                        .use_log_scaling = false,
+                        .qk_l2_clip = 0.0,
+                        .rel_l2_clip = 0.0,
+                        .rel_scale = 1.0,
+                        .attn_softcap = 0.0,
+                        .split_kv_min_len = self.global_split_kv_min_len,
+                    }, true);
+                    self.stats.global_split_kv_dispatches += 1;
+                } else {
+                    try self.pipes.encodeInkling2RelGqaAttn(f, .{
+                        .q = model.q_bind,
+                        .q_rel = if (layer.wr != null and layer.rel_emb_f16 != null) self.bindAt(self.q_rel_off) else null,
+                        .rel_emb = if (layer.wr != null) layer.rel_emb_f16 else null,
+                        .kv_ring = kv_ring,
+                        .kv_ring_buf = self.buf,
+                        .k_tree = tk_bind,
+                        .v_tree = tv_bind,
+                        .ancestor_masks = model.ancestor_masks_bind,
+                        .sink_logits = if (layer.attn_sink_proj != null) self.bindAt(self.sink_f32_off) else null,
+                        .sink_per_token = true,
+                        .gate_attn = if (layer.gate_attn != null) self.bindAt(self.gate_attn_off) else null,
+                        .gate_mode = .sigmoid,
+                        .out = model.attn_out_bind,
+                        .num_nodes = m,
+                        .num_q_heads = cfg.num_attention_heads,
+                        .kv_len = base_pos,
+                        .d_rel = if (layer.wr != null and layer.rel_emb_f16 != null) m82c.d_rel else 0,
+                        .rel_extent = m82c.rel_extent,
+                        .rel_zero_oob = true,
+                        .use_log_scaling = false,
+                        .qk_l2_clip = 0.0,
+                        .rel_l2_clip = 0.0,
+                        .rel_scale = 1.0,
+                        .attn_softcap = 0.0,
+                    }, true);
+                }
             }
             self.stats.inkling2_rel_gqa_dispatches += 1;
 
@@ -3247,51 +3402,142 @@ pub const M82Runtime = struct {
             (self.ink_moe_ws != null);
 
         if (use_indirect_moe) {
-            // Zero-CPU-readback `G29` indirect Softcap MoE (`cold == 0`, 0 mid-pass flushes!).
+            // Zero-CPU-readback `G30` short-suffix SRAM-MMA or `G29` indirect Softcap MoE (`cold == 0`, 0 mid-pass flushes!).
             const f = try ensureFrame(model, frame_opt);
             const im = layer.indirect_moe.?;
             const ws = &(self.ink_moe_ws.?);
-            try self.pipes.encodeInkling2MoeLayerIndirect(f, .{
-                .moe_pipes = &model.moe_pipes,
-                .qf_pipes = qf_ptr,
-                .dequant_pipes = &model.dequant_pipes,
-                .x = model.x_norm_bind,
-                .router = .{ .logits = .{
-                    .binding = self.bindAt(self.router_logits_off),
-                    .f16 = true,
-                } },
-                .bias = if (m82c.use_gate_bias) layer.router_bias_f32 else null,
-                .bias_f16 = false,
-                .bias_add_to_logits = false,
-                .scoring_sigmoid = true,
-                .norm_topk_prob = cfg.norm_topk_prob,
-                .route_scale = m82c.route_scale,
-                .router_softcap = 0.0,
-                .gate_softcap = m82c.mlp_gate_softcap,
-                .up_softcap = m82c.mlp_up_softcap,
-                .pair_interleaved = im.pair_interleaved,
-                .bucket_pair_interleaved = im.bucket_pair_interleaved,
-                .weights_base = im.weights_base,
-                .expert_table = im.expert_table,
-                .workspace = ws,
-                .workspace_buf = self.buf,
-                .is_heterogeneous = im.is_heterogeneous,
-                .expert_schemes = im.expert_schemes,
-                .scheme_counts = im.scheme_counts,
-                .scheme_descs = im.scheme_descs,
-                .residual = null,
-                .out = model.proj_out_bind,
-                .m = m,
-                .num_experts = cfg.num_experts,
-                .top_k = top_k,
-                .hidden_size = h,
-                .intermediate_size = inter,
-                .act_quant_policy = model.act_quant_policy,
-                .act_scratch = act_b,
-                .act_scratch_bytes = model.act_quant_bytes,
-                .router_tile_f16 = tile_b,
-                .router_tile_f16_bytes = model.qf_tile_bytes,
-            }, true);
+            const use_short_suffix = self.enable_short_suffix_mma and
+                canUseShortSuffixMma(im, m, cfg.num_experts, top_k, h, inter, qf_ptr, model.act_quant_policy);
+
+            if (use_short_suffix) {
+                try self.pipes.encodeInkling2MoeRouteCsr(f, .{
+                    .logits = self.bindAt(self.router_logits_off),
+                    .logits_f16 = true,
+                    .bias = if (m82c.use_gate_bias) layer.router_bias_f32 else null,
+                    .bias_f16 = false,
+                    .bias_add_to_logits = false,
+                    .scoring_sigmoid = true,
+                    .workspace = ws,
+                    .workspace_buf = self.buf,
+                    .m = m,
+                    .num_experts = cfg.num_experts,
+                    .top_k = top_k,
+                    .hidden_size = h,
+                    .intermediate_size = inter,
+                    .norm_topk_prob = cfg.norm_topk_prob,
+                    .route_scale = m82c.route_scale,
+                    .router_softcap = 0.0,
+                    .is_heterogeneous = im.is_heterogeneous,
+                    .expert_schemes = im.expert_schemes,
+                }, true);
+
+                const base_moe: moe.MoELayerArgs = .{
+                    .x = model.x_norm_bind,
+                    .router = .{ .logits = .{
+                        .binding = self.bindAt(self.router_logits_off),
+                        .dtype = .f16,
+                    } },
+                    .weights_base = im.weights_base,
+                    .expert_table = im.expert_table,
+                    .workspace = ws,
+                    .workspace_buf = self.buf,
+                    .residual = null,
+                    .out = model.proj_out_bind,
+                    .m = m,
+                    .num_experts = cfg.num_experts,
+                    .top_k = top_k,
+                    .hidden_size = h,
+                    .intermediate_size = inter,
+                    .norm_topk_prob = cfg.norm_topk_prob,
+                    .skip_routing = true,
+                };
+
+                if (im.is_heterogeneous) {
+                    var last_bucket: usize = 0;
+                    for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+                        if (im.scheme_counts[s_idx] > 0) last_bucket = s_idx;
+                    }
+                    for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+                        if (im.scheme_counts[s_idx] == 0) continue;
+                        const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
+                        const desc = im.scheme_descs[s_idx];
+                        const gu_fmt = moe.ShortSuffixWeightFormat.fromAmfDType(desc.gate_up_dtype) orelse unreachable;
+                        const dn_fmt = moe.ShortSuffixWeightFormat.fromAmfDType(desc.down_dtype) orelse unreachable;
+                        const pair_i = if (im.bucket_pair_interleaved) |bp| bp[s_idx] else im.pair_interleaved;
+                        try model.moe_pipes.encodeMoEShortSuffixMma(f, .{
+                            .base = base_moe,
+                            .gate_up_format = gu_fmt,
+                            .down_format = dn_fmt,
+                            .pair_interleaved = pair_i,
+                            .gate_softcap = m82c.mlp_gate_softcap,
+                            .up_softcap = m82c.mlp_up_softcap,
+                            .mlp_softcap = 0.0,
+                            .scheme_bucket = scheme,
+                            .qf_pipes = qf_ptr,
+                            .skip_reduce = (s_idx != last_bucket),
+                        }, true);
+                    }
+                } else {
+                    const desc = im.scheme_descs[0];
+                    const gu_fmt = moe.ShortSuffixWeightFormat.fromAmfDType(desc.gate_up_dtype) orelse unreachable;
+                    const dn_fmt = moe.ShortSuffixWeightFormat.fromAmfDType(desc.down_dtype) orelse unreachable;
+                    try model.moe_pipes.encodeMoEShortSuffixMma(f, .{
+                        .base = base_moe,
+                        .gate_up_format = gu_fmt,
+                        .down_format = dn_fmt,
+                        .pair_interleaved = im.pair_interleaved,
+                        .gate_softcap = m82c.mlp_gate_softcap,
+                        .up_softcap = m82c.mlp_up_softcap,
+                        .mlp_softcap = 0.0,
+                        .scheme_bucket = null,
+                        .qf_pipes = qf_ptr,
+                        .skip_reduce = false,
+                    }, true);
+                }
+                self.stats.short_suffix_mma_dispatches += 1;
+            } else {
+                try self.pipes.encodeInkling2MoeLayerIndirect(f, .{
+                    .moe_pipes = &model.moe_pipes,
+                    .qf_pipes = qf_ptr,
+                    .dequant_pipes = &model.dequant_pipes,
+                    .x = model.x_norm_bind,
+                    .router = .{ .logits = .{
+                        .binding = self.bindAt(self.router_logits_off),
+                        .f16 = true,
+                    } },
+                    .bias = if (m82c.use_gate_bias) layer.router_bias_f32 else null,
+                    .bias_f16 = false,
+                    .bias_add_to_logits = false,
+                    .scoring_sigmoid = true,
+                    .norm_topk_prob = cfg.norm_topk_prob,
+                    .route_scale = m82c.route_scale,
+                    .router_softcap = 0.0,
+                    .gate_softcap = m82c.mlp_gate_softcap,
+                    .up_softcap = m82c.mlp_up_softcap,
+                    .pair_interleaved = im.pair_interleaved,
+                    .bucket_pair_interleaved = im.bucket_pair_interleaved,
+                    .weights_base = im.weights_base,
+                    .expert_table = im.expert_table,
+                    .workspace = ws,
+                    .workspace_buf = self.buf,
+                    .is_heterogeneous = im.is_heterogeneous,
+                    .expert_schemes = im.expert_schemes,
+                    .scheme_counts = im.scheme_counts,
+                    .scheme_descs = im.scheme_descs,
+                    .residual = null,
+                    .out = model.proj_out_bind,
+                    .m = m,
+                    .num_experts = cfg.num_experts,
+                    .top_k = top_k,
+                    .hidden_size = h,
+                    .intermediate_size = inter,
+                    .act_quant_policy = model.act_quant_policy,
+                    .act_scratch = act_b,
+                    .act_scratch_bytes = model.act_quant_bytes,
+                    .router_tile_f16 = tile_b,
+                    .router_tile_f16_bytes = model.qf_tile_bytes,
+                }, true);
+            }
             if (!self.loop_cd_in_aux_coda and self.enable_router_trace and m == 1 and eff_step < self.router_trace_valid.len and eff_step < 64 and top_k <= self.router_trace_top_k and self.router_trace_gpu_off > 0) {
                 const dst_off = self.router_trace_gpu_off + @as(u64, eff_step) * @as(u64, self.router_trace_top_k) * @sizeOf(u32);
                 try model.moe_pipes.encodeCopyStrided(f, .{
@@ -4079,7 +4325,7 @@ pub const M82Runtime = struct {
             self.refreshDFly2TargetKvViews(cfg, base_pos + m);
         }
 
-        return self.finalizeLogits(model, &frame_opt, m, compute_logits, 0.0, 0, false);
+        return self.finalizeLogits(model, &frame_opt, m, compute_logits, 0.0, 0, false, 0);
     }
 
     fn execHy4Layer(
@@ -5127,6 +5373,22 @@ pub const M82Runtime = struct {
     // Logits Finalization & Helpers
     // ------------------------------------------------------------------------
 
+    fn canUseGpuLoopCdContrast(
+        self: *const M82Runtime,
+        model: *const graph.GraphModel,
+        m: u32,
+        loop_cd_row_mask: u64,
+    ) bool {
+        if (loop_cd_row_mask == 0 or self.loop_cd_allowed_mask_cb != null) return false;
+        if (m == 0 or m > self.loop_cd_out_f32_max_m or m > ink_gpu.LOOPCD_MAX_BATCH_M) return false;
+        if (self.loop_cd_weak_logits_off == 0 or self.loop_cd_out_f32_off == 0) return false;
+        const v = model.config.vocab_size;
+        if (v == 0 or v > ink_gpu.LOOPCD_MAX_VOCAB_SIZE) return false;
+        if (!std.math.isFinite(self.loop_cd.max_alpha) or self.loop_cd.max_alpha < 0.0) return false;
+        if (!std.math.isFinite(self.loop_cd.beta) or self.loop_cd.beta <= 0.0 or self.loop_cd.beta > 1.0) return false;
+        return true;
+    }
+
     fn finalizeLogits(
         self: *M82Runtime,
         model: *graph.GraphModel,
@@ -5136,6 +5398,7 @@ pub const M82Runtime = struct {
         logit_softcap: f32,
         unpadded_vocab_size: u32,
         already_normed: bool,
+        loop_cd_row_mask: u64,
     ) graph.GraphStepError!qwen3.VerifyTreeResult {
         const cfg = &model.config;
         const h = cfg.hidden_size;
@@ -5154,6 +5417,7 @@ pub const M82Runtime = struct {
         }
 
         const eff_vocab: u32 = if (unpadded_vocab_size > 0 and unpadded_vocab_size < v) unpadded_vocab_size else v;
+        const use_gpu_loop_cd = self.canUseGpuLoopCdContrast(model, m, loop_cd_row_mask);
 
         {
             const f = try ensureFrame(model, frame_opt);
@@ -5179,8 +5443,65 @@ pub const M82Runtime = struct {
                 .eff_vocab = eff_vocab,
                 .logit_softcap = logit_softcap,
             }, true);
+
+            // `G30`: Single-frame GPU `LoopCD` contrast + FP32 GPU argmax directly inside
+            // the active Metal 4 frame BEFORE end-of-forward commit (`mid_pass_flushes == 0`,
+            // unconstrained `allowed_mask_cb == null` fast path).
+            if (use_gpu_loop_cd) {
+                const out_f32_bind = self.bindAt(self.loop_cd_out_f32_off);
+                try self.pipes.encodeLoopCdContrastLogits(f, .{
+                    .strong_logits = model.logits_bind,
+                    .weak_logits = self.bindAt(self.loop_cd_weak_logits_off),
+                    .out_logits = out_f32_bind,
+                    .m = m,
+                    .vocab_size = v,
+                    .eff_vocab = eff_vocab,
+                    .max_alpha = self.loop_cd.max_alpha,
+                    .beta = self.loop_cd.beta,
+                    .row_active_mask = @intCast(loop_cd_row_mask & 0xFFFF),
+                    .adaptive_alpha = self.loop_cd.adaptive_alpha,
+                    .input_dtype = .f16,
+                }, true);
+                self.stats.loop_cd_gpu_contrast_dispatches += 1;
+                try model.moe_pipes.encodeArgmaxRows(f, .{
+                    .logits = out_f32_bind,
+                    .out_token_ids = model.out_token_id_bind,
+                    .num_rows = m,
+                    .vocab_size = v,
+                    .logits_dtype = .f32,
+                }, true);
+            }
         }
         try flushFrame(model, frame_opt);
+
+        // Unified memory is now coherent:
+        // - GPU fast path: mirror active contrasted FP32 rows into `model.logits_host_mut` (`f16`)
+        //   for downstream `T > 0` samplers / `DFlare` stochastic verification while preserving
+        //   the GPU-computed `model.out_token_ids_host` argmax directly.
+        // - `C22` grammar callback (`allowed_mask_cb != null`) or oversized fallback: run CPU
+        //   `applyLoopCdContrastRow` so `V_head ∩ allowed == ∅` grammar fallback stays 100% intact.
+        if (use_gpu_loop_cd) {
+            const v_us: usize = v;
+            const strong_all = model.logitsHostMut();
+            const out_f32_all = self.sliceF32(self.loop_cd_out_f32_off, @as(usize, m) * v_us);
+            if (strong_all.len >= @as(usize, m) * v_us) {
+                for (0..m) |row_idx| {
+                    if ((loop_cd_row_mask & (@as(u64, 1) << @intCast(row_idx))) == 0) continue;
+                    const dst_row = strong_all[row_idx * v_us ..][0..v_us];
+                    const src_row = out_f32_all[row_idx * v_us ..][0..v_us];
+                    for (0..v_us) |vi| {
+                        const val = src_row[vi];
+                        if (val <= -1.0e29 or !std.math.isFinite(val)) {
+                            dst_row[vi] = -std.math.inf(f16);
+                        } else {
+                            dst_row[vi] = @floatCast(std.math.clamp(val, @as(f32, -65504.0), @as(f32, 65504.0)));
+                        }
+                    }
+                }
+            }
+        } else if (loop_cd_row_mask != 0) {
+            self.contrastLoopCdLogits(model, m, loop_cd_row_mask);
+        }
 
         model.last_logits_row = if (m > 0) (m - 1) else 0;
         return .{
@@ -5392,6 +5713,53 @@ fn inferHy4IndexDims(cfg: *const graph.GraphConfig, source: *const graph.GraphMo
     return .{ .idx_h = idx_h, .idx_d = idx_d };
 }
 
+fn canUseShortSuffixSchemeDesc(
+    desc: moe.MoeSchemeDesc,
+    hidden_size: u32,
+    intermediate_size: u32,
+    qf_pipes: ?*const quant_formats.QuantFormatPipelines,
+    act_quant_policy: quant_formats.ActQuantPolicy,
+) bool {
+    const gu_fmt = moe.ShortSuffixWeightFormat.fromAmfDType(desc.gate_up_dtype) orelse return false;
+    const dn_fmt = moe.ShortSuffixWeightFormat.fromAmfDType(desc.down_dtype) orelse return false;
+    if (act_quant_policy.resolveForTensor(desc.gate_up_dtype, hidden_size) != .none) return false;
+    if (act_quant_policy.resolveForTensor(desc.down_dtype, intermediate_size) != .none) return false;
+    switch (gu_fmt) {
+        .q4_affine, .q3_affine, .q2_affine => if (desc.gate_up_group_size != 64) return false,
+        .gguf_iq3_xxs => if (qf_pipes == null or (hidden_size % 256) != 0) return false,
+    }
+    switch (dn_fmt) {
+        .q4_affine, .q3_affine, .q2_affine => if (desc.down_group_size != 64) return false,
+        .gguf_iq3_xxs => if (qf_pipes == null or (intermediate_size % 256) != 0) return false,
+    }
+    return true;
+}
+
+fn canUseShortSuffixMma(
+    im: Inkling2IndirectMoeMeta,
+    m: u32,
+    num_experts: u32,
+    top_k: u32,
+    hidden_size: u32,
+    intermediate_size: u32,
+    qf_pipes: ?*const quant_formats.QuantFormatPipelines,
+    act_quant_policy: quant_formats.ActQuantPolicy,
+) bool {
+    if (!moe.isShortSuffixMmaEligible(m, num_experts, top_k, hidden_size, intermediate_size)) return false;
+    if (im.is_heterogeneous) {
+        var any_bucket = false;
+        for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+            if (im.scheme_counts[s_idx] == 0) continue;
+            any_bucket = true;
+            if (!canUseShortSuffixSchemeDesc(im.scheme_descs[s_idx], hidden_size, intermediate_size, qf_pipes, act_quant_policy)) {
+                return false;
+            }
+        }
+        return any_bucket;
+    }
+    return canUseShortSuffixSchemeDesc(im.scheme_descs[0], hidden_size, intermediate_size, qf_pipes, act_quant_policy);
+}
+
 fn loopCdMaxBatchM(cfg: *const graph.GraphConfig, max_tree_nodes: u32) u32 {
     if (cfg.m82_family != .inkling2_loop or !cfg.axes.loop_schedule.isRecurrent()) return 0;
     const v_bytes: usize = @as(usize, cfg.vocab_size) * @sizeOf(f16);
@@ -5403,11 +5771,99 @@ fn loopCdMaxBatchM(cfg: *const graph.GraphConfig, max_tree_nodes: u32) u32 {
     return @min(max_tree_nodes, @max(min_dflare, cap_by_mem));
 }
 
-fn computeArenaBytes(
+fn loopCdGpuOutMaxM(cfg: *const graph.GraphConfig, lcd_m: u32) u32 {
+    if (lcd_m == 0 or cfg.vocab_size == 0 or cfg.vocab_size > ink_gpu.LOOPCD_MAX_VOCAB_SIZE) return 0;
+    const row_bytes: usize = @as(usize, cfg.vocab_size) * @sizeOf(f32);
+    const max_m: u32 = @min(lcd_m, ink_gpu.LOOPCD_MAX_BATCH_M);
+    // Cap GPU FP32 contrasted logits scratch to <= 6 MiB while guaranteeing M = 1..8 DFlare verify.
+    const cap_by_mem: u32 = @intCast(@max(@as(usize, 1), (6 * 1024 * 1024) / row_bytes));
+    const min_dflare: u32 = @min(max_m, @as(u32, 8));
+    return @min(max_m, @max(min_dflare, cap_by_mem));
+}
+
+const GlobalSplitKvScratchSpec = struct {
+    max_batch_m: u32 = 0,
+    max_seq_len: u32 = 0,
+    bytes: usize = 0,
+};
+
+const ArenaPlan = struct {
+    arena_bytes: usize,
+    split_kv: GlobalSplitKvScratchSpec = .{},
+};
+
+fn globalSplitKvScratchSpec(
+    cfg: *const graph.GraphConfig,
+    ctx: M82LoadContext,
+    base_arena_bytes: usize,
+) GlobalSplitKvScratchSpec {
+    if (!cfg.m82_family.isInkling2()) return .{};
+    if (cfg.num_attention_heads == 0 or cfg.head_dim == 0 or ctx.max_seq_len == 0) return .{};
+    if ((cfg.head_dim % 4) != 0 or cfg.head_dim > ink_gpu.MAX_INKLING2_HEAD_DIM) return .{};
+
+    const m82c = &cfg.m82_cfg;
+    var has_global = false;
+    for (0..cfg.num_hidden_layers) |l| {
+        const is_local = (l < m82c.local_layer_flags.len and m82c.local_layer_flags[l]);
+        if (!is_local) {
+            has_global = true;
+            break;
+        }
+    }
+    if (!has_global) return .{};
+
+    const split_m: u32 = @min(@max(ctx.max_tree_nodes, @as(u32, 1)), ink_gpu.INKLING2_SPLIT_KV_MAX_BATCH_M);
+    const full_bytes = ink_gpu.splitKvScratchBytes(split_m, cfg.num_attention_heads, cfg.head_dim, ctx.max_seq_len);
+
+    // Cap safely against remaining wired budget headroom and a 64 MiB ceiling so tiny-budget
+    // tests still pass while 32K..128K Split-KV runs cleanly inside wired RAM on 24 GB M4.
+    const used_now: u64 = if (ctx.wired_budget.enforce_process_ledger)
+        budget_mod.currentProcessWiredBytes()
+    else
+        0;
+    const base_with_slack: u64 = @as(u64, base_arena_bytes) + 256 * 1024;
+    const avail_raw: u64 = if (ctx.wired_budget.limit_bytes > used_now + base_with_slack)
+        ctx.wired_budget.limit_bytes - (used_now + base_with_slack)
+    else
+        0;
+    const scratch_cap: usize = @intCast(@min(@as(u64, 64 * 1024 * 1024), avail_raw / 4));
+    if (full_bytes <= scratch_cap) {
+        return .{
+            .max_batch_m = split_m,
+            .max_seq_len = ctx.max_seq_len,
+            .bytes = full_bytes,
+        };
+    }
+
+    const one_split_bytes = ink_gpu.splitKvScratchBytes(
+        split_m,
+        cfg.num_attention_heads,
+        cfg.head_dim,
+        ink_gpu.INKLING2_SPLIT_KV_SIZE,
+    );
+    if (one_split_bytes == 0 or scratch_cap < one_split_bytes) return .{};
+    const max_possible_splits: usize = (@as(usize, ctx.max_seq_len) + ink_gpu.INKLING2_SPLIT_KV_SIZE - 1) / ink_gpu.INKLING2_SPLIT_KV_SIZE;
+    var fits_splits: u32 = @intCast(@min(max_possible_splits, scratch_cap / @max(one_split_bytes, 64)));
+    while (fits_splits > 0) {
+        const cap_seq = @min(ctx.max_seq_len, fits_splits * ink_gpu.INKLING2_SPLIT_KV_SIZE);
+        const need = ink_gpu.splitKvScratchBytes(split_m, cfg.num_attention_heads, cfg.head_dim, cap_seq);
+        if (need <= scratch_cap) {
+            return .{
+                .max_batch_m = split_m,
+                .max_seq_len = cap_seq,
+                .bytes = need,
+            };
+        }
+        fits_splits -= 1;
+    }
+    return .{};
+}
+
+fn computeArenaPlan(
     cfg: *const graph.GraphConfig,
     ctx: M82LoadContext,
     eff_steps: u32,
-) !usize {
+) !ArenaPlan {
     const m82c = &cfg.m82_cfg;
     const h: usize = cfg.hidden_size;
     const max_m: usize = ctx.max_tree_nodes;
@@ -5464,6 +5920,10 @@ fn computeArenaBytes(
                 bytes += amf.align64(lcd_m * h * @sizeOf(f16)); // loop_cd_pass0_hidden
                 bytes += amf.align64(lcd_m * @as(usize, cfg.vocab_size) * @sizeOf(f16)); // loop_cd_weak_logits
                 bytes += amf.align64(lcd_m * @sizeOf(u32)); // loop_cd_weak_argmax
+                const lcd_out_m: usize = loopCdGpuOutMaxM(cfg, @intCast(lcd_m));
+                if (lcd_out_m > 0) {
+                    bytes += amf.align64(lcd_out_m * @as(usize, cfg.vocab_size) * @sizeOf(f32)); // loop_cd_out_f32
+                }
                 bytes += try ink_gpu.AttnResRingArena.requiredBytes(.{
                     .max_blocks = max_blks,
                     .max_tokens = @intCast(lcd_m),
@@ -5596,8 +6056,17 @@ fn computeArenaBytes(
         }
     }
 
+    // Optional `G30` 32K+ global Split-KV scratch capped safely within wired budget.
+    const split_kv = globalSplitKvScratchSpec(cfg, ctx, bytes);
+    if (split_kv.bytes > 0) {
+        bytes += amf.align64(split_kv.bytes) + 64;
+    }
+
     // Add 128 KiB alignment slack and round up to 16 KiB page boundary.
-    return page.alignUp(bytes + 128 * 1024);
+    return .{
+        .arena_bytes = try page.alignUp(bytes + 128 * 1024),
+        .split_kv = split_kv,
+    };
 }
 
 fn loadInkling2(
@@ -5608,6 +6077,7 @@ fn loadInkling2(
     q_dim: u32,
     kv_dim: u32,
     eff_steps: u32,
+    split_kv: GlobalSplitKvScratchSpec,
 ) !void {
     const cfg = ctx.config;
     const m82c = &cfg.m82_cfg;
@@ -5628,6 +6098,11 @@ fn loadInkling2(
     rt.dyn_sconv_w_off = try allocArenaOff(&rt.arena, @as(usize, max_m) * kv_dim * 4 * 2);
     const dyn_proj_max: usize = @max(@as(usize, cfg.num_key_value_heads) * 4, @as(usize, 4));
     rt.dyn_sconv_proj_off = try allocArenaOff(&rt.arena, @as(usize, max_m) * dyn_proj_max * 2);
+    if (split_kv.bytes > 0) {
+        rt.global_split_kv_scratch_off = try allocArenaOff(&rt.arena, split_kv.bytes);
+        rt.global_split_kv_max_batch_m = split_kv.max_batch_m;
+        rt.global_split_kv_max_seq_len = split_kv.max_seq_len;
+    }
 
     rt.ink_moe_ws = try moe.MoeWorkspace.init(&rt.arena, .{
         .max_tokens = max_m,
@@ -5699,6 +6174,11 @@ fn loadInkling2(
             rt.loop_cd_pass0_hidden_off = try allocArenaOff(&rt.arena, @as(usize, lcd_m) * h * @sizeOf(f16));
             rt.loop_cd_weak_logits_off = try allocArenaOff(&rt.arena, @as(usize, lcd_m) * @as(usize, cfg.vocab_size) * @sizeOf(f16));
             rt.loop_cd_weak_argmax_off = try allocArenaOff(&rt.arena, @as(usize, lcd_m) * @sizeOf(u32));
+            const lcd_out_m = loopCdGpuOutMaxM(cfg, lcd_m);
+            if (lcd_out_m > 0) {
+                rt.loop_cd_out_f32_off = try allocArenaOff(&rt.arena, @as(usize, lcd_out_m) * @as(usize, cfg.vocab_size) * @sizeOf(f32));
+                rt.loop_cd_out_f32_max_m = lcd_out_m;
+            }
             rt.loop_cd_shadow_attn_res = try ink_gpu.AttnResRingArena.init(&rt.arena, .{
                 .max_blocks = max_blks,
                 .max_tokens = lcd_m,
