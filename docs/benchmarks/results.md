@@ -6775,3 +6775,135 @@ Evaluated live on `<models>/amf/inkling-2-mini-gsq-rco-v2.amf` (`11,026 MiB` CLI
 | **PTY `aminfer chat /loopcd`** | Interactive PTY session: `/loopcd on`, `/loopcd`, `Hello`, `/exit` (`-q -n 24 -t 0`) | Exit `0`, echoed `[LoopCD: on \| max_alpha=0.50 \| beta=0.10 \| exclude_thinking=on \| max_loops=default]` | Coherent reply with zero reload or heap alloc |
 | **`aminfer serve` HTTP `loop_cd` (`--batch-mode serial --port 18980`)** | `/health` (`wired_mib = 11229`), `POST /v1/chat/completions` & `POST /v1/messages` with `"loop_cd": {"enabled": true, "max_alpha": 0.5, "beta": 0.1, "exclude_thinking": true, "max_loops": 2}` | `/v1/chat/completions`: **`HTTP 200`** (`9.25 s`, `27 -> 48` tok); `/v1/messages`: **`HTTP 200`** (`4.24 s`, `21 -> 48` tok) | Both OpenAI and Anthropic HTTP endpoints accept per-request `loop_cd` cleanly (`serve` clean shutdown exited `1` with `serve.swapouts_delta = 374816` after 11 consecutive requests alongside `11,229 MiB` wired RAM on the `24 GB` desktop) |
 | **`serve` 3-problem executable Python coding A/B (`is_prime`, `merge_intervals`, `rle_encode`, `max_tokens = 384`, `T = 0`)** | `Core x 3` vs `Core x 3 + LoopCD` (`max_alpha = 0.5, beta = 0.1, exclude_thinking = true`) vs `Core x 2 + LoopCD` (`max_loops = 2`) | `Core x 3`: **`1/3`** (`rle_encode` PASS `362` tok / `4.54 tok/s`; `is_prime` & `merge_intervals` truncated at `384` tok); `Core x 3 + LoopCD`: **`1/3`** (`rle_encode` PASS `362` tok / `4.92 tok/s`); `Core x 2 + LoopCD`: **`0/3`** (`5.78–8.55 tok/s` higher decode speed, `Core x 2` truncation degraded coherence) | Under default template thinking (`<= 384` tokens), `Core x 3 + LoopCD` matched `Core x 3` (`1/3`, `362` tok on `rle_encode`) while un-tuned `--max-loops 2` traded accuracy for speed (`0/3`) |
+
+---
+
+## M9.9: Multi-Language Coding Calibration, Zero-q2 GSQ-RCO v2, and Executable Coding Suite
+
+Recorded on Apple M4 (`Mac16,12`, `Apple9` GPU, `24 GiB` unified memory, `120.0 GB/s` bus) during Milestone M9.9 (`W31`, `W8`, `W14`, `W24`; [ADR-0028](../decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `13d9995`, `6e543c8`).
+
+### 1. Verification gate summary (`13d9995`, `6e543c8`, and Wave 2 live M4 runs)
+
+| Gate / Suite | Scope | Measured Result (M4) |
+| --- | --- | --- |
+| **Python Calibration & Coding Suite Tests (`13d9995`)** | `test_m99_multilang_calib_and_eval.py` and full `tools/tests` suite (`uv --directory tools run python -m unittest discover -s tests`) | Pass (`7/7` in `test_m99_multilang_calib_and_eval.py`; `186` ran OK, `1` skipped across `tools/tests`) |
+| **Formatting, Hygiene & Zig Test Suites (`6e543c8`)** | `zig fmt --check`, `0` `catch {}`, `0` local mount paths in `src/`/`tools/`, `src/main.zig` (`24/24` Debug & `ReleaseSafe`), `zig build test -j1` (Debug & `ReleaseSafe`), and `quality-gate --no-synthetic --multilang-coding --thinking-eval --steps 4` | Pass (`src/main.zig` `24/24`, `quality-gate` `gate_passed = true`, all `m81`/`m99`/`W31` tests pass in Debug & `ReleaseSafe`; full `zig build test -j1` `633/642` Debug with `1` pre-existing GPU latency canary `gpu.attention.test.G18 <350us` and `632/642` `ReleaseSafe` with `2` pre-existing `gpu.dequant.test.G16 <350us` & `bench.runner.test.runM75WithConfig` OS `swapout=502`) |
+| **Metal 4 GPU & Shader Validation (`Wave 2`)** | `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./zig-out/bin/aminfer bench-m99 --models-dir <models>/amf` (`ReleaseFast`) | Pass (`0` Metal validation errors, `staged.present = true`, `staged.files_checked = 2`, `staged.tensors_checked = 13586`, `staged.status = PASS`, `malloc_blocks_delta = -7`, `swapouts_delta = 0`, `pageouts_delta = 0`, `all_passed = true`) |
+| **`ReleaseFast` `aminfer bench-m99` (Text & `--json`)** | `./zig-out/bin/aminfer bench-m99 --models-dir <models>/amf` and `--json` | Pass (`router_trace_ok = true`, `quant_gate_ok = true`, `staged_ok = true`, `mem_ok = true`, `malloc_blocks_delta = -2` text / `0` JSON, `swapouts_delta = 0`, `pageouts_delta = 0`, `all_passed = true`) |
+| **Coding Suite Compiler Self-Test (`W31`)** | `aminfer-tools eval-coding-suite --self-test` across all `10` local toolchains (`python3`, `bun`, `rustc`, `clang++`, `go`, `zig`, `sqlite3`, `zsh`, `xcrun metal`, `expr_eval`) | Pass (**`10/10`** in `4.7314 s`: `python` `0.0406 s`, `typescript` `0.1987 s`, `rust` `3.0169 s`, `cpp` `3.0423 s`, `go` `2.9924 s`, `zig` `4.1673 s`, `sql` `0.0258 s`, `shell` `0.0216 s`, `metal` `1.6696 s`, `expr_eval` `0.0488 s`) |
+
+### 2. `ReleaseFast` `aminfer bench-m99` measured metrics (`--models-dir <models>/amf`)
+
+| Component | Configuration / Scope | Measured Result | Gate / Notes |
+| --- | --- | --- | --- |
+| `W31` Multi-Language Router Trace | `9` language prompts across synthetic standard MoE (`Qwen3Model`) and `inkling2_loop` (`24` physical / `48` effective steps) | `qwen`: `9/9` prompts, `18` JSONL lines, `8` distinct experts; `loop`: `9/9` prompts, `24` phys / `48` eff steps, `432` JSONL lines, `4` distinct experts, `mid_pass_flushes = 0` | `router_trace_ok = true` |
+| Coding-Priority Zero-`q2` vs `q2`-Degraded Gate | `quality-gate --multilang-coding --thinking-eval` comparing `q3_affine`-floor (`q2_count = 0`) vs `q2_affine` candidate (`q2_count = 14`) | Zero-`q2`: `mean_kl = 0.375795`, `max_kl = 0.792587`, `top1 = 29.6%` (`29.63%` JSON), `fail_rep_loop = false`, `thinking_ok = true`; `q2`: `mean_kl = 1.577079`, `max_kl = 2.527141`, `top1 = 3.7%` (`3.70%` JSON), `fail_rep_loop = true`, `q2_rejected_strict = true` | `quant_gate_ok = true` (`--require-zero-q2` rejects `q2_affine`) |
+| Staged `Inkling-2-Mini` Audit & Memory Guard | `<models>/amf/inkling-2-mini-gsq-rco-v2.amf` + `<models>/amf/inkling-2-mini-ud-iq3-xxs.amf` | `files_checked = 2`, `q2_tensors = 3372`, `q3_tensors = 4526`, `q4_plus_tensors = 5566`, `wired_mib = 21943`, `tensors_checked = 13586`, `staged.status = PASS`, `malloc_blocks_delta = -2` (`0` JSON), `swapouts_delta = 0` | `mem_ok = true`, `all_passed = true` |
+
+#### Verbatim `ReleaseFast` `aminfer bench-m99` output (`--models-dir <models>/amf`)
+
+```text
+bench.m99.w31.qwen_prompts_covered        9
+bench.m99.w31.qwen_jsonl_lines            18
+bench.m99.w31.qwen_jsonl_valid            true
+bench.m99.w31.qwen_distinct_experts       8
+bench.m99.w31.loop_phys_layers            24
+bench.m99.w31.loop_eff_steps              48
+bench.m99.w31.loop_mid_pass_flushes       0
+bench.m99.w31.loop_prompts_covered        9
+bench.m99.w31.loop_jsonl_lines            432
+bench.m99.w31.loop_jsonl_valid            true
+bench.m99.w31.loop_distinct_experts       4
+bench.m99.w31.router_trace_ok             true
+bench.m99.quant.zero_q2_count             0
+bench.m99.quant.zero_q2_gate_passed       true
+bench.m99.quant.zero_q2_mean_kl           0.375795
+bench.m99.quant.zero_q2_max_kl            0.792587
+bench.m99.quant.zero_q2_top1_pct          29.6%
+bench.m99.quant.zero_q2_fail_rep_loop     false
+bench.m99.quant.zero_q2_thinking_ok       true
+bench.m99.quant.q2_degraded_count         14
+bench.m99.quant.q2_rejected_strict        true
+bench.m99.quant.q2_degraded_mean_kl       1.577079
+bench.m99.quant.q2_degraded_max_kl        2.527141
+bench.m99.quant.q2_degraded_top1_pct      3.7%
+bench.m99.quant.q2_degraded_fail_rep_loop true
+bench.m99.quant.ok                        true
+bench.m99.staged.present                  true
+bench.m99.staged.files_checked            2
+bench.m99.staged.q2_tensors               3372
+bench.m99.staged.q3_tensors               4526
+bench.m99.staged.q4_plus_tensors          5566
+bench.m99.staged.wired_mib                21943
+bench.m99.staged.tensors_checked          13586
+bench.m99.staged.status                   PASS
+bench.m99.mem.malloc_blocks_delta         -2
+bench.m99.mem.swapouts_delta              0
+bench.m99.mem.pageouts_delta              0
+bench.m99.mem.ok                          true
+bench.m99.all_passed                      true
+```
+
+JSON mode (`./zig-out/bin/aminfer bench-m99 --json --models-dir <models>/amf`):
+
+```json
+{"trace_qwen_prompts_covered":9,"trace_qwen_jsonl_lines":18,"trace_qwen_jsonl_valid":true,"trace_qwen_distinct_experts":8,"trace_loop_phys_layers":24,"trace_loop_eff_steps":48,"trace_loop_mid_pass_flushes":0,"trace_loop_prompts_covered":9,"trace_loop_jsonl_lines":432,"trace_loop_jsonl_valid":true,"trace_loop_distinct_experts":4,"router_trace_ok":true,"zero_q2_count":0,"zero_q2_gate_passed":true,"zero_q2_mean_kl":0.375795,"zero_q2_max_kl":0.792587,"zero_q2_top1_pct":29.63,"zero_q2_fail_repetition_loop":false,"zero_q2_thinking_ok":true,"q2_degraded_count":14,"q2_rejected_strict":true,"q2_degraded_mean_kl":1.577079,"q2_degraded_max_kl":2.527141,"q2_degraded_top1_pct":3.70,"q2_degraded_fail_repetition_loop":true,"quant_gate_ok":true,"staged_present":true,"staged_files_checked":2,"staged_q2_tensors":3372,"staged_q3_tensors":4526,"staged_q4_plus_tensors":5566,"staged_wired_mib":21943,"staged_tensors_checked":13586,"staged_ok":true,"malloc_blocks_delta":0,"swapouts_delta":0,"pageouts_delta":0,"mem_ok":true,"all_passed":true}
+```
+
+### 3. `90`-prompt corpus & `54`-prompt `9`-language live `Inkling-2-Mini` router-trace heat coverage (`W8` / `W31`)
+
+Exported the deterministic `90`-prompt (`10` x `9` languages: `5` `direct` + `5` `think`) `w31-multilang-v1` corpus via `aminfer-tools export-calib-corpus`, then collected `54` live prompts (`6` per language: `3` `direct` + `3` `think`, `decode -n 4 -t 0 -V --dump-router-trace`) on `<models>/amf/inkling-2-mini-gsq-rco-v2.amf` (`183,840` JSONL trace records, `7,660` sample tokens, `4,541.45 s`) and aggregated schema-v1 `heat.json` via `compute_expert_heat`. Because the busy `24 GB` desktop carried `~10.28 GiB` host swap alongside `11.03 GiB` wired `mlock` cycles, `11` transient OS `SwapOccurred` retries occurred across the `54` cold-reload invocations (max single-run `vm_stat` swapouts delta `48,636`).
+
+Compared against the legacy `16`-prompt `<models>/amf/inkling-2-mini-heat.json` (`3,250` sample tokens, `3,053/3,072` active `(layer, expert)` slots, `19` zero-count slots, and `0` per-language or specialist metadata):
+- `W31` `heat.json` activates **`3,041/3,072`** slots across `24` physical layers x `128` experts (`31` `dead_experts` across `4`-token traces), identifies **`818`** niche-language `specialist_experts` (`>= 2.5x` share threshold), and touches **`128/128`** unique expert IDs in every single language:
+
+| Language (`6` prompts each) | Total Activations | Unique `(layer, expert)` Slots | Slot Coverage Ratio | Unique Expert IDs | Specialist Experts (`>= 2.5x`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `cpp` | `158,592` | `2,867 / 3,072` | `0.933268` | `128 / 128` | `76` |
+| `go` | `155,904` | `2,835 / 3,072` | `0.922852` | `128 / 128` | `55` |
+| `metal` | `167,808` | `2,822 / 3,072` | `0.918620` | `128 / 128` | `164` |
+| `python` | `159,360` | `2,845 / 3,072` | `0.926107` | `128 / 128` | `64` |
+| `rust` | `175,488` | `2,857 / 3,072` | `0.930013` | `128 / 128` | `71` |
+| `shell` | `162,816` | `2,836 / 3,072` | `0.923177` | `128 / 128` | `124` |
+| `sql` | `173,568` | `2,873 / 3,072` | `0.935221` | `128 / 128` | `200` |
+| `typescript` | `146,688` | `2,837 / 3,072` | `0.923503` | `128 / 128` | `116` |
+| `zig` | `170,496` | `2,873 / 3,072` | `0.935221` | `128 / 128` | `82` |
+
+### 4. Coding-priority `--coding-priority` (`--max-q2-share 0.0`, `--fine-rungs`) `GSQ-RCO v2` A/B & streaming `qwen4_exp` packing
+
+1. **Dense `Qwen3-0.6B` `--coding-priority` vs legacy `GSQ-RCO` head-to-head (`quality-gate --no-synthetic --multilang-coding --thinking-eval`)**:
+   - Exported `<models>/amf/qwen3-0.6b-bf16.amf` (`1,193,885,696 B`) via `aminfer-tools pack-amf --quant-profile gsq-rco --coding-priority --max-q2-share 0.0 --fine-rungs` in `7.1 s` (`348,307,456 B` / `332.17 MiB`, `4.6508` eff bpw, `mean_quant_mse = 4.74e-6`, `150` `q4_affine` + `46` `q5_affine` + `1` `q6_affine` + `113` `bf16`, `0` `q2`/`q3`, `verify-amf` OK) vs legacy `<models>/amf/qwen3-0.6b-gsq-rco.amf` (`325,763,072 B` / `310.67 MiB`, `29` `q3_affine` + `168` `q4_affine` + `113` `bf16`, `0` `q2_affine`).
+   - Because dense `Qwen3-0.6B` `GSQ-RCO v1` already held `q2_count = 0`, both artifacts passed `--require-zero-q2` (strict `q2_affine` rejection is verified on `q2_count = 14` in `bench-m99` above), while `--coding-priority --fine-rungs` eliminated all `29` `q3_affine` layers and reduced multi-language `mean_kl` by **`46.4%`** (`0.283451 -> 0.151946`) and `max_kl` by **`62.2%`** (`2.854423 -> 1.079131`) at `swapouts_delta = 0`:
+
+| Language / Metric | Legacy `qwen3-0.6b-gsq-rco.amf` (`q3=29, q4+=168`) | `--coding-priority --fine-rungs` (`q3=0, q4+=197`) | Delta |
+| --- | --- | --- | --- |
+| `python` | `mean_kl = 0.112458`, `max = 0.766498`, `top1 = 87.5%` (`7/8`) | `mean_kl = 0.048882`, `max = 0.347656`, `top1 = 87.5%` (`7/8`) | `-56.5%` `mean_kl` |
+| `typescript` | `mean_kl = 0.325973`, `max = 1.455691`, `top1 = 87.5%` (`7/8`) | `mean_kl = 0.138341`, `max = 0.844379`, `top1 = 87.5%` (`7/8`) | `-57.6%` `mean_kl` |
+| `rust` | `mean_kl = 0.644180`, `max = 2.854423`, `top1 = 50.0%` (`4/8`) | `mean_kl = 0.220367`, `max = 0.731437`, `top1 = 75.0%` (`6/8`) | `-65.8%` `mean_kl`, `+25.0 pp` `top1` |
+| `cpp` | `mean_kl = 0.037033`, `max = 0.163388`, `top1 = 100.0%` (`8/8`) | `mean_kl = 0.004524`, `max = 0.028570`, `top1 = 100.0%` (`8/8`) | `-87.8%` `mean_kl` |
+| `go` | `mean_kl = 0.061272`, `max = 0.307205`, `top1 = 100.0%` (`8/8`) | `mean_kl = 0.040166`, `max = 0.250674`, `top1 = 100.0%` (`8/8`) | `-34.4%` `mean_kl` |
+| `zig` | `mean_kl = 0.363549`, `max = 0.994547`, `top1 = 75.0%` (`6/8`) | `mean_kl = 0.152143`, `max = 0.481650`, `top1 = 87.5%` (`7/8`) | `-58.1%` `mean_kl`, `+12.5 pp` `top1` |
+| `sql` | `mean_kl = 0.243149`, `max = 1.001099`, `top1 = 75.0%` (`6/8`) | `mean_kl = 0.274372`, `max = 1.079131`, `top1 = 75.0%` (`6/8`) | `+12.8%` `mean_kl` |
+| `shell` | `mean_kl = 0.346771`, `max = 0.812849`, `top1 = 75.0%` (`6/8`) | `mean_kl = 0.171585`, `max = 0.412934`, `top1 = 75.0%` (`6/8`) | `-50.5%` `mean_kl` |
+| `metal` | `mean_kl = 0.416677`, `max = 0.828852`, `top1 = 37.5%` (`3/8`) | `mean_kl = 0.317132`, `max = 0.808568`, `top1 = 37.5%` (`3/8`) | `-23.9%` `mean_kl` |
+| **Aggregate & `thinking.expr_eval`** | `mean_kl = 0.283451`, `max_kl = 2.854423`, `top1 = 76.4%` (`55/72`), `greedy = 30/72`, `expr_eval = ok` (`20` steps, `9 B` post-think), `swapouts_delta = 0` | **`mean_kl = 0.151946`**, **`max_kl = 1.079131`**, **`top1 = 80.6%` (`58/72`)**, **`greedy = 32/72`**, `expr_eval = ok` (`20` steps, `9 B` post-think), **`swapouts_delta = 0`** | **`-46.4%` `mean_kl`**, **`-62.2%` `max_kl`**, **`+4.2 pp` `top1`** |
+
+2. **Single-pass streaming `pack-amf --quant-profile gsq-rco --coding-priority --fine-rungs` on `<models>/qwen4-exp-tiny-random-bf16`**:
+   - Packed in `0.6 s` (`1.019 s` total CLI wall) with `--ple-output`, `--vision-sidecar`, `--config-output`, and `--manifest`: emitted `2,621,440 B` backbone (`157` tensors, `0` `q2_affine`: `bf16 = 65`, `f32 = 9`, `q3_affine = 32`, `q4_affine = 24`, `q5_affine = 20`, `q6_affine = 3`, `q8_affine = 1`, `u32 = 3`; `effective_bits = 8.2344`, `mean_quant_mse = 5.51e-6`), `65,536 B` `1`-shard PLE `.amf`, and `393,216 B` `21`-tensor vision sidecar `.amf`; all three passed `aminfer verify-amf`.
+
+### 5. `10`-task live executable coding suite on `<models>/amf/inkling-2-mini-gsq-rco-v2.amf` (`--max-tokens 256`)
+
+All `10` compilers/interpreters passed `--self-test` (`10/10` in `4.7314 s`). Live evaluation on `<models>/amf/inkling-2-mini-gsq-rco-v2.amf` (`--max-tokens 256`, `1,014.47 s` full `10`-task sweep + `2`-task retry on the busy `24 GB` desktop) recorded **`1/10` strict gate pass** (`zig_comptime_stack` `PASS` at `swapouts_delta = 0`; `metal_tiled_kernel` compiled and emitted `METAL_OK` but failed the strict zero-swap gate on host background swap):
+
+| Task ID | Language / Mode | Elapsed | `swapouts_delta` | Outcome / Diagnostic |
+| --- | --- | ---: | ---: | --- |
+| `py_merge_intervals` | `python` (`T = 0.0`) | `101.77 s` | `0` | `FAIL` (`AssertionError` on `merge_intervals([]) == []`) |
+| `ts_topo_sort` | `typescript` (`T = 0.0`) | `94.87 s` | `0` | `FAIL` (`case1` assertion failure in `bun` driver) |
+| `rs_byte_cursor` | `rust` (`T = 0.0`) | `95.37 s` | `0` | `FAIL` (`rustc` syntax error: un-fenced prose emitted) |
+| `cpp_ring_span` | `cpp` (`T = 0.0`) | `101.22 s` (`102.23 s` retry) | `6,132` (`0` retry) | `FAIL` (`SwapOccurred` on 1st pass; `0` swap retry failed `clang++` compile on un-fenced prose `"The clamp_range contract:"`) |
+| `go_worker_pool` | `go` (`T = 0.0`) | `93.68 s` | `0` | `FAIL` (`go` compile error: `"sync" imported and not used`) |
+| **`zig_comptime_stack`** | `zig` (`T = 0.0`) | `99.91 s` | **`0`** | **`PASS`** (`stdout = ZIG_OK`) |
+| `sql_window_rollup` | `sql` (`T = 0.0`) | `102.82 s` (`92.93 s` retry) | `36,108` (`0` retry) | `FAIL` (`SwapOccurred` on 1st pass; `0` swap retry failed `sqlite3` parse error near `"x"`) |
+| `shell_csv_agg` | `shell` (`T = 0.0`) | `120.69 s` | `0` | `FAIL` (shell execution timeout after `20.0 s`) |
+| `metal_tiled_kernel` | `metal` (`T = 0.0`) | `110.35 s` | `17,812` | `FAIL` on strict swap guard (`xcrun metal` compiled & emitted **`METAL_OK`**, rejected by `swapouts_delta = 17812` > `0`) |
+| `py_think_expr_eval` | `python` (`T = 0.6`) | `93.78 s` | `0` | `FAIL` (`SyntaxError` from `<think>` truncation within `--max-tokens 256`) |

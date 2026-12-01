@@ -46,9 +46,11 @@ Schedule two dedicated milestones — **`M9.9`** (`W31`) and **`M9.10`** (`F10`)
 
 ## Evidence
 
-- [process.md](../process.md#deferred-improvements--temporary-todo-backlog) multi-language `router_trace` & executable coding backlog items (`M8.15` / `M8.25`).
+- [process.md](../process.md#deferred-improvements--temporary-todo-backlog) multi-language `router_trace` & executable coding backlog items (`M8.15` / `M8.25`), resolved for `M9.9` (`13d9995`, `6e543c8`).
+- [benchmarks/results.md](../benchmarks/results.md#m99-multi-language-coding-calibration-zero-q2-gsq-rco-v2-and-executable-coding-suite) live Apple M4 `M9.9` benchmark, `54`-prompt `9`-language router trace (`818` specialist experts), `--coding-priority` `GSQ-RCO v2` A/B (`-46.4%` `mean_kl`), and `10`-task executable coding suite results.
 - [2026-11-28-deep-code-review.md](../reviews/2026-11-28-deep-code-review.md#a1--maintainability) finding `A1` (`graph.zig` `~31k` lines, `http_sse.zig` `~17.6k` lines, `qwen3.zig` `~16.6k` lines).
 
 ## Open items
 
-- Execute `M9.9` (`W31`) and `M9.10` (`F10`) per [../process.md](../process.md#milestones) and [../status.md](../status.md), archiving `M9.9` calibration/coding metrics in [../benchmarks/results.md](../benchmarks/results.md).
+- `M9.9` (`W31`) is **Completed** on M4 (`13d9995`, `6e543c8`, [../benchmarks/results.md](../benchmarks/results.md#m99-multi-language-coding-calibration-zero-q2-gsq-rco-v2-and-executable-coding-suite)).
+- Execute `M9.10` (`F10`) per [../process.md](../process.md#milestones) and [../status.md](../status.md).
