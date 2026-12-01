@@ -17,6 +17,7 @@ const prefix_cache_mod = @import("../../mem/prefix_cache.zig");
 const batch_sched = @import("../../runtime/batch_scheduler.zig");
 const vmstat = @import("../../platform/vmstat.zig");
 const loop_cd_mod = @import("../../spec/loop_cd.zig");
+const batch_slot_common = @import("../batch_slot_common.zig");
 
 const model_types_mod = @import("model_types.zig");
 
@@ -71,7 +72,7 @@ pub const GraphBatchError = error{
     arena_mod.WiredArena.AllocError || metal.WrapError || metal.Error ||
     hybrid.ArenaError || hybrid.GdnSnapshotPoolError || prefix_cache_mod.Error;
 
-const GRAPH_NONE_GROUP: u32 = std.math.maxInt(u32);
+const GRAPH_NONE_GROUP: u32 = batch_slot_common.NONE_GROUP;
 
 const GraphBatchSlotState = struct {
     in_use: bool = false,
@@ -656,9 +657,7 @@ pub const GraphBatchRuntime = struct {
 
         const pool_free_stack = try allocator.alloc(u32, pool_chunk_groups);
         errdefer allocator.free(pool_free_stack);
-        for (0..pool_chunk_groups) |i| {
-            pool_free_stack[i] = pool_chunk_groups - 1 - @as(u32, @intCast(i));
-        }
+        batch_slot_common.ChunkGroupFreePool.initStack(pool_free_stack);
 
         const slots = try allocator.alloc(GraphBatchSlotState, cfg.max_slots);
         var slots_built: usize = 0;
@@ -838,59 +837,54 @@ pub const GraphBatchRuntime = struct {
         };
     }
 
+    inline fn teardownCounters(self: *GraphBatchRuntime) batch_slot_common.TeardownCounters {
+        return batch_slot_common.TeardownCounters.init(
+            &self.teardown_recovery_errors,
+            &self.last_teardown_error,
+        );
+    }
+
+    inline fn chunkPool(self: *GraphBatchRuntime) batch_slot_common.ChunkGroupFreePool {
+        return .{
+            .stack = self.pool_free_stack,
+            .top = &self.pool_free_top,
+            .capacity = self.pool_chunk_groups,
+        };
+    }
+
     fn unpinSlotLora(self: *GraphBatchRuntime, slot: *GraphBatchSlotState) void {
-        if (slot.lora_pinned) {
-            if (self.model.lora_registry) |reg| {
-                reg.unpinSlot(.{
-                    .slot_id = slot.lora_slot,
-                    .generation = slot.lora_generation,
-                }) catch |err| {
-                    self.teardown_recovery_errors += 1;
-                    self.last_teardown_error = err;
-                };
-            }
-            slot.lora_pinned = false;
-        }
-        slot.lora_slot = lora.NO_ADAPTER;
-        slot.lora_generation = 0;
+        batch_slot_common.unpinSlotLora(
+            self.model.lora_registry,
+            &slot.lora_slot,
+            &slot.lora_generation,
+            &slot.lora_pinned,
+            self.teardownCounters(),
+        );
     }
 
     fn resolveValidatedSlotLora(
         self: *const GraphBatchRuntime,
         slot: *const GraphBatchSlotState,
     ) error{InvalidState}!u32 {
-        if (slot.lora_slot == lora.NO_ADAPTER) return lora.NO_ADAPTER;
-        if (slot.lora_pinned or slot.lora_generation != 0) {
-            const reg = self.model.lora_registry orelse return error.InvalidState;
-            if (!reg.isHandleValid(.{
-                .slot_id = slot.lora_slot,
-                .generation = slot.lora_generation,
-            })) {
-                return error.InvalidState;
-            }
-        }
-        return slot.lora_slot;
+        return batch_slot_common.resolveValidatedSlotLora(
+            self.model.lora_registry,
+            slot.lora_slot,
+            slot.lora_generation,
+            slot.lora_pinned,
+        );
     }
 
     pub fn setSlotLora(self: *GraphBatchRuntime, slot_id: u32, lora_slot: u32) void {
         if (slot_id >= self.max_slots) return;
         const slot = &self.slots[slot_id];
-        self.unpinSlotLora(slot);
-        if (lora_slot == lora.NO_ADAPTER) return;
-        if (self.model.lora_registry) |reg| {
-            const handle = reg.pinSlot(lora_slot) catch |err| {
-                self.teardown_recovery_errors += 1;
-                self.last_teardown_error = err;
-                return;
-            };
-            slot.lora_slot = handle.slot_id;
-            slot.lora_generation = handle.generation;
-            slot.lora_pinned = true;
-        } else {
-            slot.lora_slot = lora_slot;
-            slot.lora_generation = 0;
-            slot.lora_pinned = false;
-        }
+        batch_slot_common.setSlotLoraBinding(
+            self.model.lora_registry,
+            lora_slot,
+            &slot.lora_slot,
+            &slot.lora_generation,
+            &slot.lora_pinned,
+            self.teardownCounters(),
+        );
     }
 
     pub fn setSlotLoraAdapter(self: *GraphBatchRuntime, slot_id: u32, name: ?[]const u8) lora.LoraError!void {
@@ -1028,55 +1022,49 @@ pub const GraphBatchRuntime = struct {
     }
 
     fn releaseChunkGroup(self: *GraphBatchRuntime, group_id: u32) void {
-        if (group_id == GRAPH_NONE_GROUP or self.num_kv_layers == 0) return;
-        std.debug.assert(group_id < self.pool_chunk_groups);
-        self.pool_free_stack[self.pool_free_top] = group_id;
-        self.pool_free_top += 1;
+        self.chunkPool().release(group_id);
     }
 
     fn releaseGdnSnapshotSafe(self: *GraphBatchRuntime, snap_id: u32) void {
-        if (snap_id == prefix_cache_mod.NO_SNAPSHOT) return;
-        if (self.gdn_snapshot_pool) |*sp| {
-            sp.releaseSlot(snap_id) catch |err| {
-                self.teardown_recovery_errors += 1;
-                self.last_teardown_error = err;
-            };
-        }
+        batch_slot_common.releaseRecurrentSnapshotSlot(
+            &self.gdn_snapshot_pool,
+            snap_id,
+            self.teardownCounters(),
+        );
     }
 
     fn reclaimEvicted(self: *GraphBatchRuntime, ev: prefix_cache_mod.EvictedEntry, handles: []const prefix_cache_mod.KvBlockHandle) void {
-        if (self.num_kv_layers > 0 and handles.len > 0 and handles[0].storage == .active_tile and handles[0].pool_slot_id < self.pool_chunk_groups) {
-            self.releaseChunkGroup(handles[0].pool_slot_id);
-        }
-        self.releaseGdnSnapshotSafe(ev.gdn_snapshot_id);
+        batch_slot_common.reclaimEvictedEntry(
+            self.chunkPool(),
+            null,
+            &self.gdn_snapshot_pool,
+            ev,
+            handles,
+            self.teardownCounters(),
+        );
     }
 
     fn acquireChunkGroup(self: *GraphBatchRuntime) ?u32 {
         if (self.num_kv_layers == 0) return GRAPH_NONE_GROUP;
-        if (self.pool_free_top == 0) {
-            if (self.prefix_cache) |*pc| {
-                while (self.pool_free_top == 0) {
-                    const ev = pc.evictLru(self.scratch_evicted_handles) catch break;
-                    self.reclaimEvicted(ev, self.scratch_evicted_handles);
-                }
-            }
-        }
-        if (self.pool_free_top == 0) return null;
-        self.pool_free_top -= 1;
-        return self.pool_free_stack[self.pool_free_top];
+        return batch_slot_common.acquireChunkGroup(
+            self.chunkPool(),
+            &self.prefix_cache,
+            self.scratch_evicted_handles,
+            null,
+            &self.gdn_snapshot_pool,
+            self.teardownCounters(),
+        );
     }
 
     fn acquireGdnSnapshotSlot(self: *GraphBatchRuntime) ?u32 {
-        var sp = &(self.gdn_snapshot_pool orelse return null);
-        if (sp.freeCount() == 0) {
-            if (self.prefix_cache) |*pc| {
-                while (sp.freeCount() == 0) {
-                    const ev = pc.evictLru(self.scratch_evicted_handles) catch break;
-                    self.reclaimEvicted(ev, self.scratch_evicted_handles);
-                }
-            }
-        }
-        return sp.acquireSlot() catch null;
+        return batch_slot_common.acquireRecurrentSnapshotSlot(
+            &self.gdn_snapshot_pool,
+            self.chunkPool(),
+            &self.prefix_cache,
+            self.scratch_evicted_handles,
+            null,
+            self.teardownCounters(),
+        );
     }
 
     fn clearSlotGdnState(self: *GraphBatchRuntime, slot_id: u32) void {
@@ -1221,23 +1209,19 @@ pub const GraphBatchRuntime = struct {
     fn resetSlotState(self: *GraphBatchRuntime, slot_id: u32) void {
         if (slot_id >= self.max_slots) return;
         const slot = &self.slots[slot_id];
-        if (self.prefix_cache) |*pc| {
-            for (slot.pinned_full_ids[0..slot.pinned_full_count]) |eid| {
-                pc.unpin(eid) catch |err| {
-                    self.teardown_recovery_errors += 1;
-                    self.last_teardown_error = err;
-                };
-            }
-        }
-        slot.pinned_full_count = 0;
-        for (0..self.max_chunks) |c| {
-            const g = slot.chunk_group_ids[c];
-            if (g != GRAPH_NONE_GROUP and !slot.chunk_is_shared[c]) {
-                self.releaseChunkGroup(g);
-            }
-            slot.chunk_group_ids[c] = GRAPH_NONE_GROUP;
-            slot.chunk_is_shared[c] = false;
-        }
+        const tc = self.teardownCounters();
+        batch_slot_common.unpinSlotPrefixEntries(
+            &self.prefix_cache,
+            slot.pinned_full_ids,
+            &slot.pinned_full_count,
+            tc,
+        );
+        batch_slot_common.releaseSlotPrivateChunks(
+            slot.chunk_group_ids,
+            slot.chunk_is_shared,
+            self.max_chunks,
+            self.chunkPool(),
+        );
         slot.seq_len = 0;
         slot.swa_logical_cursor = 0;
         slot.sconv_pos = 0;
@@ -1277,13 +1261,12 @@ pub const GraphBatchRuntime = struct {
         }
 
         var pc = &(self.prefix_cache orelse return .{ .matched_tokens = 0, .prefix_handle = handle });
-        if (prompt_tokens.len <= 1 or prompt_tokens.len > self.model.max_seq_len) {
+        if (!batch_slot_common.validatePrefixLookupPrompt(
+            prompt_tokens,
+            self.model.max_seq_len,
+            self.model.config.vocab_size,
+        )) {
             return .{ .matched_tokens = 0, .prefix_handle = handle };
-        }
-        for (prompt_tokens) |tid| {
-            if (tid >= self.model.config.vocab_size) {
-                return .{ .matched_tokens = 0, .prefix_handle = handle };
-            }
         }
 
         const require_gdn = (self.num_gdn_layers > 0);
@@ -1302,12 +1285,13 @@ pub const GraphBatchRuntime = struct {
             for (0..match.full_block_count) |ci| {
                 const eid = slot.pinned_full_ids[ci];
                 const h0 = pc.entryHandle(eid, 0) catch |err| {
-                    self.teardown_recovery_errors += 1;
-                    self.last_teardown_error = err;
-                    pc.releaseMatch(&match, slot.pinned_full_ids[0..match.full_block_count]) catch |rerr| {
-                        self.teardown_recovery_errors += 1;
-                        self.last_teardown_error = rerr;
-                    };
+                    self.teardownCounters().record(err);
+                    batch_slot_common.releasePrefixMatchSafe(
+                        pc,
+                        &match,
+                        slot.pinned_full_ids[0..match.full_block_count],
+                        self.teardownCounters(),
+                    );
                     self.resetSlotState(slot_id);
                     slot.in_use = true;
                     return .{ .matched_tokens = 0, .prefix_handle = handle };
@@ -1316,12 +1300,13 @@ pub const GraphBatchRuntime = struct {
                 slot.chunk_is_shared[ci] = true;
                 for (0..self.num_kv_layers) |ki| {
                     const hl = pc.entryHandle(eid, @intCast(ki)) catch |err| {
-                        self.teardown_recovery_errors += 1;
-                        self.last_teardown_error = err;
-                        pc.releaseMatch(&match, slot.pinned_full_ids[0..match.full_block_count]) catch |rerr| {
-                            self.teardown_recovery_errors += 1;
-                            self.last_teardown_error = rerr;
-                        };
+                        self.teardownCounters().record(err);
+                        batch_slot_common.releasePrefixMatchSafe(
+                            pc,
+                            &match,
+                            slot.pinned_full_ids[0..match.full_block_count],
+                            self.teardownCounters(),
+                        );
                         self.resetSlotState(slot_id);
                         slot.in_use = true;
                         return .{ .matched_tokens = 0, .prefix_handle = handle };
@@ -1340,12 +1325,8 @@ pub const GraphBatchRuntime = struct {
         var final_matched = match.full_block_count * self.kv_chunk_tokens;
         var effective_snap = if (match.full_block_count > 0) blk_snap: {
             const info = pc.entryInfo(slot.pinned_full_ids[match.full_block_count - 1]) catch |err| {
-                self.teardown_recovery_errors += 1;
-                self.last_teardown_error = err;
-                pc.releaseTailPin(&match) catch |terr| {
-                    self.teardown_recovery_errors += 1;
-                    self.last_teardown_error = terr;
-                };
+                self.teardownCounters().record(err);
+                batch_slot_common.releaseTailPinSafe(pc, &match, self.teardownCounters());
                 self.resetSlotState(slot_id);
                 slot.in_use = true;
                 return .{ .matched_tokens = 0, .prefix_handle = handle };
@@ -1377,10 +1358,7 @@ pub const GraphBatchRuntime = struct {
                     }
                 }
             }
-            pc.releaseTailPin(&match) catch |err| {
-                self.teardown_recovery_errors += 1;
-                self.last_teardown_error = err;
-            };
+            batch_slot_common.releaseTailPinSafe(pc, &match, self.teardownCounters());
         }
 
         // Restore GDN recurrent state + conv1d history snapshot on GPU (`ami_gdn_clone_state`).
