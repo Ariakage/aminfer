@@ -1356,7 +1356,7 @@ Standalone `zig test` against `src/model/chat_template.zig` and
 
 ## 8. Remediation status
 
-All functional findings (`F1`–`F25`), hardening items (`L1`–`L9`), testing gaps (`T1`), SDK maintainability (`A1` typed error mapping), and nits (`N1`–`N7`) from the 2026-11-28 review have been addressed across Wave 1 commits (`c7c5acc`..`57dbe85`) and Wave 2 integration (`d52873b`). Oversized-file splitting under `A1` is intentionally deferred to preserve git blame continuity and review stability.
+All functional findings (`F1`–`F25`), hardening items (`L1`–`L9`), testing gaps (`T1`), SDK maintainability (`A1` typed error mapping), and nits (`N1`–`N7`) from the 2026-11-28 review were addressed across Wave 1 commits (`c7c5acc`..`57dbe85`) and Wave 2 integration (`d52873b`). Oversized-file decomposition (`src/model/graph.zig`, `src/server/http_sse.zig`, `src/model/qwen3.zig`) and `Qwen3BatchRuntime`/`GraphBatchRuntime` slot-lifecycle deduplication under `A1` were subsequently resolved in Milestone `M9.10` (`7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`).
 
 | ID | Status | Commits | Summary & regression verification |
 | --- | --- | --- | --- |
@@ -1395,7 +1395,7 @@ All functional findings (`F1`–`F25`), hardening items (`L1`–`L9`), testing g
 | **L8** | Fixed | `519c29f`, `e48dec9` | Updated `/responses/{id}/cancel` body/SSE state, escaped lone JSON surrogates as `U+FFFD`, guarded `Engine.embed([])`, and ordered `NaN` last in rerank sorting. |
 | **L9** | Fixed | `5ec531a`, `0fe3d1e`, `57dbe85` | Checked `u32` position additions, verified retired layers in hybrid `PrefixCache` CoW, and made re-entrant `BatchScheduler.cancelSlot` idempotent. |
 | **T1** | Fixed | `d52873b`, `e48dec9` | Direct `bench_m81`, `bench_m82`, `bench_m825`, and deterministic `Xoshiro256` parser fuzz suite (`src/test_fuzz_parsers.zig`, `1024+` mutated inputs across HTTP/JSON/AMF/ANG/Tokenizer/ChatTemplate) wired into `src/root.zig`; `justfile` updated so `just test` runs Zig Debug + ReleaseSafe `-j1`, `python/tests`, and `tools/tests`. |
-| **A1** | Partial (accepted) | `e48dec9` | Replaced `@errorName` string matching in `src/sdk/c_api.zig` with exhaustive typed error-set `switch` mappers (`mapIoError`, `mapVmstatError`, `mapBudgetPlanError`, etc.); file-size refactoring deferred deliberately to preserve git blame continuity and review stability. |
+| **A1** | Fixed (`c_api` + `M9.10` modularization) | `e48dec9`, `7e7a109`, `6ec64bf`, `15c1b35`, `02feb21` | Replaced `@errorName` string matching in `src/sdk/c_api.zig` with exhaustive typed error-set `switch` mappers (`e48dec9`), and completed `M9.10` behavior-preserving decomposition of `src/model/qwen3.zig` (`81` + `5` sub-modules + `504`-line `src/model/batch_slot_common.zig`, `7e7a109`), `src/server/http_sse.zig` (`161` + `7` sub-modules, `6ec64bf`), and `src/model/graph.zig` (`83` + `11` sub-modules, `15c1b35`), plus shared `batch_slot_common.zig` continuous-batching slot-lifecycle / `PrefixCache` CoW / recurrent-snapshot / LoRA handle-pinning deduplication in `GraphBatchRuntime` (`02feb21`). |
 | **N1** | Fixed | `0fe3d1e` | Handled `munlock` failure diagnostics in `WiredRegion.deinit` and replaced debug-only alignment assertions in `WiredArena` with ReleaseFast-active checks. |
 | **N2** | Fixed | `d52873b` | Added `python/*.egg-info/`, `python/build/`, `python/dist/`, `python/uv.lock`, and `python/.venv/` to `.gitignore`. |
 | **N3** | Fixed | `5ec531a` | Recorded `dropped_stacks` in `GrammarState` when ambiguous branches exceed `MAX_ACTIVE_STACKS`. |

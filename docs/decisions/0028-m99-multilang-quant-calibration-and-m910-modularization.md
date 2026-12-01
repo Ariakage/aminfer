@@ -48,9 +48,13 @@ Schedule two dedicated milestones — **`M9.9`** (`W31`) and **`M9.10`** (`F10`)
 
 - [process.md](../process.md#deferred-improvements--temporary-todo-backlog) multi-language `router_trace` & executable coding backlog items (`M8.15` / `M8.25`), resolved for `M9.9` (`13d9995`, `6e543c8`).
 - [benchmarks/results.md](../benchmarks/results.md#m99-multi-language-coding-calibration-zero-q2-gsq-rco-v2-and-executable-coding-suite) live Apple M4 `M9.9` benchmark, `54`-prompt `9`-language router trace (`818` specialist experts), `--coding-priority` `GSQ-RCO v2` A/B (`-46.4%` `mean_kl`), and `10`-task executable coding suite results.
-- [2026-11-28-deep-code-review.md](../reviews/2026-11-28-deep-code-review.md#a1--maintainability) finding `A1` (`graph.zig` `~31k` lines, `http_sse.zig` `~17.6k` lines, `qwen3.zig` `~16.6k` lines).
+- [2026-11-28-deep-code-review.md](../reviews/2026-11-28-deep-code-review.md#a1--maintainability) finding `A1` (pre-split `graph.zig` `~31k` lines, `http_sse.zig` `~17.6k` lines, `qwen3.zig` `~16.6k` lines).
+- Post-`M9.10` modular decomposition (`7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`; `71,037` total lines across `3` thin facades + `23` sub-modules + `1` shared batch-slot helper module, `0` files exceeding `5,500` lines):
+  - **`graph` (`33,418` lines; `15c1b35`, `02feb21`)**: `src/model/graph.zig` (`83` facade lines, `45/45` original `pub` decls), `config.zig` (`1,949`), `model_types.zig` (`1,952`), `loader.zig` (`5,281`), `multimodal_lora.zig` (`2,028`), `exec_wide.zig` (`2,557`), `exec_core.zig` (`4,690`), `hybrid_families.zig` (`2,985`), `batch_runtime.zig` (`4,320`, wired onto `batch_slot_common.zig`), `synth_fixtures.zig` (`2,213`), `tests_core.zig` (`2,031`), `tests_families.zig` (`3,329`).
+  - **`http_sse` (`19,984` lines; `6ec64bf`)**: `src/server/http_sse.zig` (`161` facade lines, `116/116` original `pub` decls + `StatefulResponseSlot`), `types.zig` (`1,519`), `framing_json.zig` (`2,169`), `request_parser.zig` (`3,174`), `codecs_sse.zig` (`4,212`), `kqueue_server.zig` (`2,280`), `tests_core.zig` (`2,943`), `tests_routes.zig` (`3,526`).
+  - **`qwen3` + shared batch helpers (`17,635` lines; `7e7a109`)**: `src/model/qwen3.zig` (`81` facade lines, `31/31` top-level `pub` + `85/85` `Qwen3Model` `pub`), `src/model/batch_slot_common.zig` (`504`, shared by `Qwen3BatchRuntime` and `GraphBatchRuntime`), `config_loader.zig` (`3,491`), `gpu_ane_exec.zig` (`3,942`), `sme2_lora.zig` (`3,429`), `batch_runtime.zig` (`2,760`), `synth_tests.zig` (`3,428`).
 
 ## Open items
 
 - `M9.9` (`W31`) is **Completed** on M4 (`13d9995`, `6e543c8`, [../benchmarks/results.md](../benchmarks/results.md#m99-multi-language-coding-calibration-zero-q2-gsq-rco-v2-and-executable-coding-suite)).
-- Execute `M9.10` (`F10`) per [../process.md](../process.md#milestones) and [../status.md](../status.md).
+- `M9.10` (`F10`) is **Completed** (`7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`; see [../process.md](../process.md#milestones) and [../status.md](../status.md)) — no open implementation items remain.

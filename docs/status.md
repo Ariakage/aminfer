@@ -5,7 +5,7 @@ not built, and what is planned. Other documents link here instead of restating
 status ([ADR-0007](decisions/0007-docs-single-source-of-truth.md)). Progress
 and milestones live in [process.md](process.md).
 
-Last updated: 2026-11-28.
+Last updated: 2026-12-02.
 
 ## Status vocabulary
 
@@ -32,7 +32,7 @@ Milestones (M0–M9.10, including M2.5, M4.5, M6.5, M6.8, M6.9, M7.5, M7.8, M8.1
 | F7 | uv-managed offline tools scaffold | Implemented | M0 | [ADR-0001](decisions/0001-language-and-toolchain-boundaries.md) |
 | F8 | `justfile` shortcuts (`sysctl`, `uv`, `powermetrics`) | Implemented | M0 | [system-tuning.md](guides/system-tuning.md) |
 | F9 | Platform probe: sysctl facts (page size, memory, core counts, wire limits) | Implemented | M0 | [hardware.md](architecture/hardware.md) |
-| F10 | Responsibility-aligned sub-module decomposition of oversized core Zig files (`src/model/graph.zig`, `src/server/http_sse.zig`, `src/model/qwen3.zig`) behind behavior-preserving re-export facades (`0` ABI, CLI, wire-protocol, numerical, or hot-path allocation changes; review `A1`) | Confirmed | M9.10 | [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md), [ADR-0001](decisions/0001-language-and-toolchain-boundaries.md), [2026-11-28-deep-code-review.md](reviews/2026-11-28-deep-code-review.md#a1--maintainability), [process.md](process.md#milestones) |
+| F10 | Responsibility-aligned sub-module decomposition of oversized core Zig files (`src/model/graph.zig` `83` lines + `11` sub-modules `1,949–5,281` lines = `33,418` lines total; `src/server/http_sse.zig` `161` lines + `7` sub-modules `1,519–4,212` lines = `19,984` lines total; `src/model/qwen3.zig` `81` lines + `5` sub-modules `2,760–3,942` lines + `504`-line `src/model/batch_slot_common.zig` = `17,635` lines total; `0` files `> 5,500` lines) behind behavior-preserving re-export facades, plus shared `batch_slot_common.zig` slot-lifecycle / `PrefixCache` CoW / recurrent-snapshot / LoRA handle-pinning helpers across `Qwen3BatchRuntime` and `GraphBatchRuntime` (`0` ABI, CLI, wire-protocol, numerical, or hot-path allocation changes; review `A1`; `7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`) | Implemented | M9.10 | [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md), [ADR-0001](decisions/0001-language-and-toolchain-boundaries.md), [2026-11-28-deep-code-review.md](reviews/2026-11-28-deep-code-review.md#a1--maintainability), [process.md](process.md#milestones) |
 
 ## Memory and residency
 
