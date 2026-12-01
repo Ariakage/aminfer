@@ -1,0 +1,2028 @@
+//! Native ViT vision sidecar binding/conditioning (`prefillMultimodal`) and `W30` zero-flush GPU LoRA/DoRA routing & calibration.
+
+const std = @import("std");
+const metal = @import("../../bridge/metal.zig");
+const page = @import("../../mem/page.zig");
+const budget_mod = @import("../../mem/budget.zig");
+const arena_mod = @import("../../mem/arena.zig");
+const quant = @import("../../quant/spec.zig");
+const quant_ref = @import("../../quant/formats.zig");
+const amf = @import("../../format/amf.zig");
+const hybrid = @import("../../gpu/hybrid.zig");
+const lora_gpu = @import("../../gpu/lora_gpu.zig");
+const sysinfo = @import("../../platform/sysinfo.zig");
+const chip_profile_mod = @import("../../platform/chip_profile.zig");
+const qwen3 = @import("../qwen3.zig");
+const lora = @import("../lora.zig");
+const vision_mod = @import("../../gpu/vision.zig");
+const vmstat = @import("../../platform/vmstat.zig");
+
+const model_types_mod = @import("model_types.zig");
+
+const GraphLoadError = model_types_mod.GraphLoadError;
+const WeightShard = model_types_mod.WeightShard;
+const VisionPatchEmbedWeights = model_types_mod.VisionPatchEmbedWeights;
+const GraphVisionState = model_types_mod.GraphVisionState;
+const GraphModel = model_types_mod.GraphModel;
+const MultimodalPrefillOptions = GraphModel.MultimodalPrefillOptions;
+const MultimodalPrefillResult = GraphModel.MultimodalPrefillResult;
+const MultimodalPrefillError = GraphModel.MultimodalPrefillError;
+const MultimodalScratchCache = GraphModel.MultimodalScratchCache;
+const VisualEmbedOverride = GraphModel.VisualEmbedOverride;
+pub fn baseModelShape(self: *const GraphModel) lora.BaseModelShape {
+    return .{
+        .num_layers = self.config.num_hidden_layers,
+        .hidden_size = self.config.hidden_size,
+        .q_dim = self.config.qDim(),
+        .kv_dim = self.config.kvDim(),
+        .intermediate_size = self.config.intermediate_size,
+        .flexible_dims = true,
+    };
+}
+
+pub fn baseLoraShape(self: *const GraphModel) lora.BaseModelShape {
+    return self.baseModelShape();
+}
+
+/// Attaches a non-owning preallocated `LoraRegistry` (`W30`), lazily initializing
+/// zero-copy `GpuLoraPipelines` and `GpuLoraWorkspace` bound to `reg.poolSlice()`.
+/// Passing `null` detaches the registry and frees the GPU LoRA workspace immediately.
+pub fn attachLoraRegistry(
+    self: *GraphModel,
+    reg: ?*lora.LoraRegistry,
+) (lora_gpu.WorkspaceInitError || metal.Error || error{DimensionMismatch})!void {
+    if (reg == null) {
+        if (self.lora_ws) |*ws| {
+            ws.deinit(self.compute);
+            self.lora_ws = null;
+        }
+        self.lora_registry = null;
+        self.active_lora_slot = lora.NO_ADAPTER;
+        return;
+    }
+    const r = reg.?;
+    try self.validateLoraAdapters(r);
+    if (self.lora_registry == r) {
+        if (self.lora_ws) |*ws| {
+            const ps = r.poolSlice();
+            if (ws.pool_base_ptr == ps.ptr and ws.pool_len == ps.len) {
+                return;
+            }
+        }
+    }
+    if (self.lora_ws) |*ws| {
+        ws.deinit(self.compute);
+        self.lora_ws = null;
+    }
+    if (self.lora_pipes == null) {
+        self.lora_pipes = try lora_gpu.GpuLoraPipelines.init(self.device, self.library);
+    }
+    const lora_max_rows: u32 = @max(@as(u32, 64), @max(self.max_tree_nodes, self.wide_prefill_max_tokens));
+    self.lora_ws = try lora_gpu.GpuLoraWorkspace.init(self.device, self.compute, r, .{
+        .max_rows = lora_max_rows,
+        .desc_staging_bytes_per_frame = 512 * 1024,
+        .row_slots_per_frame = 16384,
+        .frames_in_flight = metal.MAX_FRAMES_IN_FLIGHT,
+        .wired_budget = null,
+    });
+    self.lora_registry = r;
+    self.active_lora_slot = lora.NO_ADAPTER;
+}
+
+pub fn setActiveLoraSlot(self: *GraphModel, slot: u32) void {
+    self.active_lora_slot = slot;
+}
+
+/// Activates a loaded LoRA adapter by name (or `"<base>:<adapter>"` selector),
+/// or disables LoRA (`NO_ADAPTER`, bit-exact base model) when `name` is `null` or empty.
+pub fn setActiveLoraAdapter(self: *GraphModel, name: ?[]const u8) lora.LoraError!void {
+    const raw = name orelse {
+        self.active_lora_slot = lora.NO_ADAPTER;
+        return;
+    };
+    if (raw.len == 0) {
+        self.active_lora_slot = lora.NO_ADAPTER;
+        return;
+    }
+    const reg = self.lora_registry orelse return error.AdapterNotFound;
+    if (reg.findSlotByName(raw)) |slot_id| {
+        self.active_lora_slot = slot_id;
+        return;
+    }
+    if (std.mem.indexOfScalar(u8, raw, ':') != null) {
+        self.active_lora_slot = (try reg.resolveModelSelector(raw)) orelse lora.NO_ADAPTER;
+        return;
+    }
+    return error.AdapterNotFound;
+}
+
+/// Parses `"<base>:<adapter>"` and sets the active LoRA slot (`NO_ADAPTER` for plain `"<base>"`).
+pub fn selectModelAdapter(self: *GraphModel, model_selector: []const u8) lora.LoraError!void {
+    const sel = lora.parseModelSelector(model_selector);
+    if (sel.adapter == null) {
+        self.active_lora_slot = lora.NO_ADAPTER;
+        return;
+    }
+    const reg = self.lora_registry orelse return error.AdapterNotFound;
+    self.active_lora_slot = (try reg.resolveModelSelector(model_selector)) orelse lora.NO_ADAPTER;
+}
+
+pub inline fn hasActiveLora(self: *const GraphModel) bool {
+    const reg = self.lora_registry orelse return false;
+    return self.lora_pipes != null and self.lora_ws != null and
+        reg.activeAdapterCount() > 0 and self.active_lora_slot != lora.NO_ADAPTER;
+}
+
+pub inline fn hasActiveLoraFor(self: *const GraphModel, layer_idx: usize, target: lora.TargetProjection) bool {
+    if (!self.hasActiveLora()) return false;
+    return self.lora_registry.?.pairAt(self.active_lora_slot, layer_idx, target) != null;
+}
+
+pub inline fn hasActiveLoraMask(self: *const GraphModel, layer_idx: usize, mask: u32) bool {
+    if (!self.hasActiveLora()) return false;
+    return self.lora_registry.?.slotTargetsLayerMask(self.active_lora_slot, layer_idx, mask);
+}
+
+pub inline fn hasActiveDoraFor(self: *const GraphModel, layer_idx: usize, target: lora.TargetProjection) bool {
+    if (!self.hasActiveLora()) return false;
+    const pair = self.lora_registry.?.pairAt(self.active_lora_slot, layer_idx, target) orelse return false;
+    return pair.use_dora and pair.dora_row_scale_f32 != null;
+}
+
+pub inline fn beginLoraFrame(self: *GraphModel, frame_slot: u32) void {
+    if (self.lora_ws) |*ws| ws.beginFrame(frame_slot);
+}
+
+pub fn encodeLoraSingle(
+    self: *GraphModel,
+    frame: *metal.Compute.Frame,
+    layer_idx: usize,
+    target: lora.TargetProjection,
+    x: metal.BufferBinding,
+    y: metal.BufferBinding,
+    m: u32,
+    k: u32,
+    n: u32,
+    insert_barrier_before: bool,
+) lora_gpu.EncodeError!bool {
+    if (!self.hasActiveLora()) return false;
+    const reg = self.lora_registry.?;
+    const pipes = self.lora_pipes.?;
+    const ws = &(self.lora_ws.?);
+    return pipes.encodeSingleAdapterProjection(frame, ws, reg, self.active_lora_slot, layer_idx, target, .{
+        .x = x,
+        .y = y,
+        .m = m,
+        .k = k,
+        .n = n,
+        .x_dtype = .f16,
+        .y_dtype = .f16,
+        .insert_barrier_before = insert_barrier_before,
+    });
+}
+
+pub fn encodeLoraBatch(
+    self: *GraphModel,
+    frame: *metal.Compute.Frame,
+    batch_lora_slots: []const u32,
+    layer_idx: usize,
+    target: lora.TargetProjection,
+    x: metal.BufferBinding,
+    y: metal.BufferBinding,
+    m: u32,
+    k: u32,
+    n: u32,
+    insert_barrier_before: bool,
+) lora_gpu.EncodeError!bool {
+    const reg = self.lora_registry orelse return false;
+    if (self.lora_pipes == null or self.lora_ws == null or reg.activeAdapterCount() == 0) return false;
+    const pipes = self.lora_pipes.?;
+    const ws = &(self.lora_ws.?);
+    return pipes.encodeBatchProjection(frame, ws, reg, batch_lora_slots, layer_idx, target, .{
+        .x = x,
+        .y = y,
+        .m = m,
+        .k = k,
+        .n = n,
+        .x_dtype = .f16,
+        .y_dtype = .f16,
+        .insert_barrier_before = insert_barrier_before,
+    });
+}
+
+pub fn findBaseLinearBinding(
+    self: *const GraphModel,
+    layer_idx: usize,
+    target: lora.TargetProjection,
+) ?qwen3.LinearBinding {
+    if (self.m82) |rt| {
+        return rt.baseLinearBindingForLora(layer_idx, target);
+    }
+    if (layer_idx >= self.layers.len) return null;
+    const layer = &self.layers[layer_idx];
+    return switch (target) {
+        .q_proj => switch (layer.attn) {
+            .gqa => |gqa| gqa.q_proj,
+            .qsa => |qsa| qsa.q_proj,
+            .swa => |swa| swa.q_proj,
+            .gdn => |g| g.q_proj,
+            .kda => |kda| kda.q_proj,
+            .mla_csa2, .mla_dsa, .ds_v41_mla => null,
+        },
+        .k_proj => switch (layer.attn) {
+            .gqa => |gqa| gqa.k_proj,
+            .qsa => |qsa| qsa.k_proj,
+            .swa => |swa| swa.k_proj,
+            .gdn => |g| g.k_proj,
+            .kda => |kda| kda.k_proj,
+            .mla_csa2, .mla_dsa, .ds_v41_mla => null,
+        },
+        .v_proj => switch (layer.attn) {
+            .gqa => |gqa| gqa.v_proj,
+            .qsa => |qsa| qsa.v_proj,
+            .swa => |swa| swa.v_proj,
+            .gdn => |g| g.v_proj,
+            .kda => |kda| kda.v_proj,
+            .mla_csa2, .mla_dsa, .ds_v41_mla => null,
+        },
+        .o_proj => switch (layer.attn) {
+            .gqa => |gqa| gqa.o_proj,
+            .qsa => |qsa| qsa.o_proj,
+            .swa => |swa| swa.o_proj,
+            .gdn => |g| g.o_proj,
+            .kda => |kda| kda.o_proj,
+            .mla_csa2 => |mla| mla.o_proj,
+            .mla_dsa => |mla| mla.o_proj,
+            .ds_v41_mla => |ds| ds.wo_b,
+        },
+        .gate_attn => switch (layer.attn) {
+            .gdn => |g| g.g_proj,
+            .gqa => |gqa| gqa.q_gate_proj,
+            .qsa => |qsa| qsa.q_gate_proj,
+            .kda => |kda| kda.g_proj,
+            .mla_dsa => |mla| mla.g_proj,
+            else => null,
+        },
+        .q_a_proj => switch (layer.attn) {
+            .mla_csa2 => |mla| mla.q_a_proj,
+            .mla_dsa => |mla| mla.q_a_proj,
+            .ds_v41_mla => |ds| ds.wq_a,
+            else => null,
+        },
+        .q_b_proj => switch (layer.attn) {
+            .mla_csa2 => |mla| mla.q_b_proj,
+            .mla_dsa => |mla| mla.q_b_proj,
+            .ds_v41_mla => |ds| ds.wq_b,
+            else => null,
+        },
+        .kv_a_proj => switch (layer.attn) {
+            .mla_csa2 => |mla| mla.kv_a_proj,
+            .mla_dsa => |mla| mla.kv_a_proj,
+            .ds_v41_mla => |ds| ds.wkv,
+            else => null,
+        },
+        .kv_b_proj => switch (layer.attn) {
+            .mla_dsa => |mla| mla.kv_b_proj,
+            else => null,
+        },
+        .b_proj => switch (layer.attn) {
+            .kda => |kda| kda.b_proj,
+            else => null,
+        },
+        .f_a_proj => switch (layer.attn) {
+            .kda => |kda| kda.f_a_proj,
+            else => null,
+        },
+        .f_b_proj => switch (layer.attn) {
+            .kda => |kda| kda.f_b_proj,
+            else => null,
+        },
+        .g_a_proj => switch (layer.attn) {
+            .kda => |kda| kda.g_a_proj,
+            else => null,
+        },
+        .g_b_proj => switch (layer.attn) {
+            .kda => |kda| kda.g_b_proj,
+            else => null,
+        },
+        .f_proj => switch (layer.attn) {
+            .kda => |kda| kda.f_proj,
+            else => null,
+        },
+        .gate_proj => if (self.config.layerFfnKind(layer_idx) == .dense_swiglu) layer.dense_gate else null,
+        .up_proj => if (self.config.layerFfnKind(layer_idx) == .dense_swiglu) layer.dense_up else null,
+        .down_proj => if (self.config.layerFfnKind(layer_idx) == .dense_swiglu) layer.dense_down else null,
+        else => null,
+    };
+}
+
+/// Validates every loaded adapter projection in `reg` against this model's
+/// base `LinearBinding` `(n, k)` geometry (`F22.2`).
+pub fn validateLoraAdapters(
+    self: *const GraphModel,
+    reg: *const lora.LoraRegistry,
+) error{DimensionMismatch}!void {
+    if (reg.activeAdapterCount() == 0) return;
+    for (0..lora.MAX_ADAPTERS) |slot_usize| {
+        const slot_id: u32 = @intCast(slot_usize);
+        const adp = reg.adapterAt(slot_id) orelse continue;
+        for (0..adp.layers.len) |l| {
+            const mask = adp.layers[l].target_mask;
+            if (mask == 0) continue;
+            for (0..lora.TargetProjection.COUNT) |ti| {
+                const target: lora.TargetProjection = @fromBackingInt(@intCast(ti));
+                if ((mask & target.bit()) == 0) continue;
+                const pair = reg.pairAt(slot_id, l, target) orelse continue;
+                if (self.findBaseLinearBinding(l, target)) |lin| {
+                    if (lin.n != pair.n or lin.k != pair.k) return error.DimensionMismatch;
+                } else if (pair.use_dora) {
+                    return error.DimensionMismatch;
+                }
+            }
+        }
+    }
+}
+
+/// One-time load/bind-time calibration of exact PEFT DoRA row scales
+/// `gamma_i = m_i / sqrt(||W_0[i] + s * (B @ A)[i]||_2^2 + 1e-12)` across all
+/// DoRA-enabled adapter pairs loaded in `self.lora_registry` (`0` hot-path cost).
+pub fn calibrateLoraDora(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+) (lora.LoraError || quant_ref.Error || error{OutOfMemory})!void {
+    const reg = self.lora_registry orelse return;
+    if (reg.activeAdapterCount() == 0) return;
+    try self.validateLoraAdapters(reg);
+
+    var row_buf: []f32 = &.{};
+    defer if (row_buf.len > 0) allocator.free(row_buf);
+
+    for (0..lora.MAX_ADAPTERS) |slot_usize| {
+        const slot_id: u32 = @intCast(slot_usize);
+        const adp = reg.adapterAt(slot_id) orelse continue;
+        if (!adp.use_dora) continue;
+
+        for (0..adp.layers.len) |l| {
+            const mask = adp.layers[l].target_mask;
+            if (mask == 0) continue;
+            for (0..lora.TargetProjection.COUNT) |ti| {
+                const target: lora.TargetProjection = @fromBackingInt(@intCast(ti));
+                if ((mask & target.bit()) == 0) continue;
+                const pair = reg.pairAtMut(slot_id, l, target) orelse continue;
+                if (!pair.use_dora or pair.dora_mag_f32 == null or pair.dora_row_scale_f32 == null) continue;
+
+                const lin = self.findBaseLinearBinding(l, target) orelse return error.DimensionMismatch;
+                if (lin.n != pair.n or lin.k != pair.k or lin.weight_host.len == 0) return error.DimensionMismatch;
+
+                const eff_dt = lin.effectiveAmfDType();
+                var params_slice: []const u8 = lin.scale_bias_host orelse &.{};
+                if (eff_dt == .fp8_e4m3_tensor) {
+                    const expected_pb: usize = if (lin.tensor_scale_per_row) @as(usize, lin.n) * 4 else 4;
+                    if (params_slice.len > expected_pb) {
+                        params_slice = params_slice[0..expected_pb];
+                    }
+                }
+
+                const n_usize: usize = lin.n;
+                const k_usize: usize = lin.k;
+                if (row_buf.len < k_usize) {
+                    if (row_buf.len > 0) allocator.free(row_buf);
+                    row_buf = try allocator.alloc(f32, k_usize);
+                }
+                for (0..n_usize) |row_idx| {
+                    try quant_ref.dequantRowCpuRef(
+                        eff_dt,
+                        lin.weight_host,
+                        params_slice,
+                        n_usize,
+                        k_usize,
+                        row_idx,
+                        lin.group_size,
+                        row_buf[0..k_usize],
+                    );
+                    try pair.calibrateDoraRowFromBaseRow(row_idx, row_buf[0..k_usize]);
+                }
+            }
+        }
+    }
+}
+
+pub fn hasVisionTower(self: *const GraphModel) bool {
+    return self.vision_state.runtime.isActive();
+}
+
+pub fn visionTowerConfig(self: *const GraphModel) vision_mod.VisionTowerConfig {
+    return self.vision_state.runtime.config;
+}
+
+pub fn visionOwnedWiredBytes(self: *const GraphModel) usize {
+    return self.vision_state.runtime.ownedWiredBytes();
+}
+
+pub fn visionAliasedSavedBytes(self: *const GraphModel) usize {
+    return self.vision_state.aliased_saved_bytes;
+}
+
+pub fn visionPlacement(self: *const GraphModel) vision_mod.VisionPlacement {
+    return self.vision_state.runtime.placement;
+}
+
+pub fn visionAneCalibration(self: *const GraphModel) ?vision_mod.VisionAneCalibration {
+    return self.vision_state.ane_calibration;
+}
+
+/// (`ImageIO` PNG or hardware `VideoToolbox` H.264/HEVC) directly as `MTLTexture`
+/// planes (`0` host copies). When `G22` ViT tower + PatchMerger weights are loaded
+/// (`vision_state`), runs `AnyResPatchifyEmbed` -> full `L_vis`-layer 2D-RoPE
+/// bidirectional FlashAttention-2 ViT tower -> `PatchMerger` over aliased scratch
+/// before building true 3D `[t, h, w]` interleaved MRoPE positions and chunked prefill.
+pub fn prefillMultimodal(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    frames: []const metal.VisionFrame,
+    opts: MultimodalPrefillOptions,
+) MultimodalPrefillError!MultimodalPrefillResult {
+    if (frames.len == 0) return error.EmptyFrames;
+    const info0 = try frames[0].info();
+    const fmt0 = info0.format();
+    if (fmt0 != .bgra8 and fmt0 != .nv12) return error.UnsupportedVisionFormat;
+    const width = info0.width();
+    const height = info0.height();
+    const is_full_range = info0.isFullRange();
+
+    var all_zc = info0.zeroCopyVerified();
+    var all_aligned = (info0.baseAddress() % page.APPLE_PAGE_SIZE) == 0;
+    for (frames[1..]) |fr| {
+        const inf = try fr.info();
+        if (inf.width() != width or inf.height() != height or inf.format() != fmt0) {
+            return error.FrameGeometryMismatch;
+        }
+        all_zc = all_zc and inf.zeroCopyVerified();
+        all_aligned = all_aligned and ((inf.baseAddress() % page.APPLE_PAGE_SIZE) == 0);
+    }
+
+    if (self.vision_state.hasLoadedWeights()) {
+        return self.prefillMultimodalVisionTower(
+            allocator,
+            prefix_tokens,
+            suffix_tokens,
+            frames,
+            fmt0,
+            width,
+            height,
+            is_full_range,
+            all_zc,
+            all_aligned,
+            opts,
+        );
+    }
+
+    const eff_t_patch: u32 = if (opts.t_patch == 2 and frames.len >= 2) 2 else 1;
+    const tube_count: u32 = @intCast((frames.len + eff_t_patch - 1) / eff_t_patch);
+    const geom: vision_mod.PatchGeometry = .{
+        .width = width,
+        .height = height,
+        .patch_size = opts.patch_size,
+        .t_patch = eff_t_patch,
+        .spatial_merge = opts.spatial_merge,
+    };
+    try geom.validate();
+    const tokens_per_tube = try geom.numTokens();
+    const total_vis_tokens = std.math.mul(u32, tube_count, tokens_per_tube) catch return error.Overflow;
+    const token_in_dim = try geom.tokenInDim();
+
+    const prefix_u32: u32 = std.math.cast(u32, prefix_tokens.len) orelse return error.SequenceFull;
+    const suffix_u32: u32 = std.math.cast(u32, suffix_tokens.len) orelse return error.SequenceFull;
+    const pre_vis = std.math.add(u32, prefix_u32, total_vis_tokens) catch return error.SequenceFull;
+    const total_tokens = std.math.add(u32, pre_vis, suffix_u32) catch return error.SequenceFull;
+    if (total_tokens == 0) return error.InvalidBatchSize;
+    if (total_tokens > self.max_seq_len) return error.SequenceFull;
+    for (prefix_tokens) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
+    for (suffix_tokens) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
+
+    const grid: vision_mod.VisionGridSpec = .{
+        .grid_t = tube_count,
+        .grid_h = geom.mergedH(),
+        .grid_w = geom.mergedW(),
+    };
+
+    // Lazily initialize reusable `VisionIngress` + wired projection matrix once on `GraphModel`
+    // so steady-state multimodal requests perform 0 `mmap`/`mlock`/residency churn (`F21.2`, `F15.4`).
+    const need_fallback_init = self.mm_scratch.fallback_ingress == null or
+        self.mm_scratch.fallback_max_tokens < total_vis_tokens or
+        self.mm_scratch.fallback_max_patch_dim < token_in_dim or
+        self.mm_scratch.fallback_max_mrope_tokens < total_tokens or
+        self.mm_scratch.proj_buf == null or
+        self.mm_scratch.proj_token_in_dim != token_in_dim;
+    const fallback_res: MultimodalScratchCache.FallbackHandles = if (need_fallback_init) blk: {
+        const facts = try sysinfo.Facts.read();
+        const dev_info = try self.device.info();
+        const wired_budget = opts.budget_override orelse budget_mod.Budget.fromHost(facts, dev_info, .{});
+        break :blk try self.mm_scratch.ensureFallbackIngressAndProj(
+            self.device,
+            self.library,
+            self.compute,
+            self.config.hidden_size,
+            total_vis_tokens,
+            token_in_dim,
+            total_tokens,
+            wired_budget,
+        );
+    } else .{
+        .ingress = &(self.mm_scratch.fallback_ingress.?),
+        .proj_buf = self.mm_scratch.proj_buf.?,
+    };
+    const ingress = fallback_res.ingress;
+    const proj_buf = fallback_res.proj_buf;
+
+    try self.compute.makeVisionFramesResident(frames);
+    defer self.compute.removeVisionFramesResident(frames) catch |err| {
+        self.mm_scratch.teardown_errors += 1;
+        self.mm_scratch.last_teardown_error = err;
+    };
+
+    // 1. Run zero-copy Metal 4 patchify + 2x2 merge + linear embed directly from IOSurface textures.
+    const vis_t0 = try vmstat.nowNs();
+    {
+        var vframe = try self.compute.beginFrame(self.timeout_ms);
+        var vframe_active = true;
+        errdefer if (vframe_active) vframe.abort();
+        var tube: u32 = 0;
+        while (tube < tube_count) : (tube += 1) {
+            const f0_idx: usize = @as(usize, tube) * eff_t_patch;
+            const f1_opt: ?metal.VisionFrame = if (eff_t_patch == 2)
+                frames[@min(f0_idx + 1, frames.len - 1)]
+            else
+                null;
+            const tok_off: u32 = tube * tokens_per_tube;
+            const proj_bind: metal.BufferBinding = .{ .buffer = proj_buf, .offset = 0 };
+            const fallback_norm = opts.norm orelse
+                (if (self.config.is_qwen3_5) vision_mod.NormParams.SIGLIP_DEFAULT else vision_mod.NormParams.QWEN_VL_DEFAULT);
+            switch (fmt0) {
+                .bgra8 => try ingress.encodePatchifyEmbedBgra8(
+                    &vframe,
+                    frames[f0_idx],
+                    f1_opt,
+                    proj_bind,
+                    null,
+                    .f16,
+                    .f16,
+                    self.config.hidden_size,
+                    geom,
+                    fallback_norm,
+                    tok_off,
+                    tube > 0,
+                ),
+                .nv12 => try ingress.encodePatchifyEmbedNv12(
+                    &vframe,
+                    frames[f0_idx],
+                    f1_opt,
+                    proj_bind,
+                    null,
+                    .f16,
+                    .f16,
+                    self.config.hidden_size,
+                    geom,
+                    is_full_range,
+                    fallback_norm,
+                    tok_off,
+                    tube > 0,
+                ),
+                else => unreachable,
+            }
+        }
+        const vsig = try vframe.commit();
+        vframe_active = false;
+        try self.waitWithTimeoutDrain(vsig);
+    }
+    const vis_t1 = try vmstat.nowNs();
+    const vision_encode_us: f64 = @as(f64, @floatFromInt(vis_t1 - vis_t0)) / 1000.0;
+
+    // 2. Build deterministic 3D interleaved MRoPE positions `[prefix | grid(t,h,w) | suffix]`.
+    const mrope_res = try ingress.buildMropePositions(prefix_u32, grid, suffix_u32);
+    const all_pos3d = ingress.mropePos3d()[0..total_tokens];
+
+    // Build contiguous token ID sequence (placeholder ID 0 for visual positions; replaced on GPU by embedOutBinding).
+    return self.runMultimodalPrefillChunks(
+        allocator,
+        prefix_tokens,
+        suffix_tokens,
+        total_vis_tokens,
+        grid,
+        mrope_res.next_text_pos,
+        all_pos3d,
+        ingress.embedOutBinding(),
+        width,
+        height,
+        @intCast(frames.len),
+        all_zc,
+        all_aligned,
+        vision_encode_us,
+        opts.compute_logits,
+        false,
+        .gpu,
+    );
+}
+
+pub fn runMultimodalPrefillChunks(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    total_vis_tokens: u32,
+    grid: vision_mod.VisionGridSpec,
+    next_mrope_pos: u32,
+    all_pos3d: []const hybrid.Pos3D,
+    vis_embeds_bind: metal.BufferBinding,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    all_zc: bool,
+    all_aligned: bool,
+    vision_encode_us: f64,
+    compute_logits: bool,
+    vision_tower_active: bool,
+    vision_placement: vision_mod.VisionPlacement,
+) MultimodalPrefillError!MultimodalPrefillResult {
+    _ = allocator;
+    const prefix_u32: u32 = std.math.cast(u32, prefix_tokens.len) orelse return error.SequenceFull;
+    const suffix_u32: u32 = std.math.cast(u32, suffix_tokens.len) orelse return error.SequenceFull;
+    const pre_vis = std.math.add(u32, prefix_u32, total_vis_tokens) catch return error.SequenceFull;
+    const total_tokens = std.math.add(u32, pre_vis, suffix_u32) catch return error.SequenceFull;
+    if (total_tokens > self.max_seq_len) return error.SequenceFull;
+
+    try self.mm_scratch.ensureHostBuffers(@max(total_tokens, self.max_seq_len));
+    const full_toks = self.mm_scratch.full_toks[0..total_tokens];
+    @memcpy(full_toks[0..prefix_u32], prefix_tokens);
+    @memset(full_toks[prefix_u32 .. prefix_u32 + total_vis_tokens], 0);
+    @memcpy(full_toks[prefix_u32 + total_vis_tokens .. total_tokens], suffix_tokens);
+
+    // Prefill `[prefix | vision | suffix]` in causal chunks with true 3D MRoPE + GPU visual embed injection.
+    self.resetKvCache();
+    const chunk_cap: usize = @max(@as(usize, 1), @as(usize, self.max_tree_nodes));
+    const vis_start: usize = prefix_u32;
+    const vis_end: usize = prefix_u32 + total_vis_tokens;
+    var offset: usize = 0;
+    var first_tok: u32 = 0;
+
+    while (offset < total_tokens) {
+        const take: usize = @min(chunk_cap, total_tokens - offset);
+        const cur_base: u32 = @intCast(offset);
+        const is_last_chunk = (offset + take == total_tokens);
+
+        var pos_buf: [hybrid.MAX_TREE_NODES]u32 = undefined;
+        var mask_buf: [hybrid.MAX_TREE_NODES]u64 = undefined;
+        var accept_nodes: [hybrid.MAX_TREE_NODES]u16 = undefined;
+        for (0..take) |i| {
+            pos_buf[i] = cur_base + @as(u32, @intCast(i));
+            mask_buf[i] = if (i == 63) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(i + 1)) - 1);
+            accept_nodes[i] = @intCast(i);
+        }
+
+        // Determine overlap of `[offset, offset + take)` with visual token range `[vis_start, vis_end)`.
+        const ov_lo = @max(offset, vis_start);
+        const ov_hi = @min(offset + take, vis_end);
+        const vis_ov: ?VisualEmbedOverride = if (ov_lo < ov_hi) .{
+            .local_start = @intCast(ov_lo - offset),
+            .count = @intCast(ov_hi - ov_lo),
+            .src_bind = vis_embeds_bind,
+            .src_row_offset = @intCast(ov_lo - vis_start),
+        } else null;
+
+        try self.retireBeforeCommitRange(cur_base, @intCast(take));
+        const vr = try self.runForwardInternal(
+            full_toks[offset .. offset + take],
+            pos_buf[0..take],
+            mask_buf[0..take],
+            cur_base,
+            self.effective_max_loops,
+            is_last_chunk and compute_logits,
+            0,
+            null,
+            true,
+            all_pos3d[offset .. offset + take],
+            vis_ov,
+        );
+        for (0..take) |i| {
+            self.token_history[cur_base + @as(u32, @intCast(i))] = full_toks[offset + i];
+        }
+        if (self.enable_feature_taps) {
+            try self.commitFeatureTaps(accept_nodes[0..take]);
+        }
+        self.seq_len = cur_base + @as(u32, @intCast(take));
+        try self.retireExcessCompletedChunks();
+        if (is_last_chunk and compute_logits) {
+            first_tok = vr.argmax_tokens[take - 1];
+        }
+        offset += take;
+    }
+    self.mrope_next_pos = next_mrope_pos;
+
+    return .{
+        .first_token = first_tok,
+        .prefix_tokens = prefix_u32,
+        .vision_tokens = total_vis_tokens,
+        .suffix_tokens = suffix_u32,
+        .total_prompt_tokens = total_tokens,
+        .next_mrope_pos = next_mrope_pos,
+        .grid = grid,
+        .frame_width = width,
+        .frame_height = height,
+        .frame_count = frame_count,
+        .all_frames_zero_copy = all_zc,
+        .all_frames_page_aligned = all_aligned,
+        .vision_encode_us = vision_encode_us,
+        .vision_tower_active = vision_tower_active,
+        .vision_placement = vision_placement,
+    };
+}
+
+pub fn prefillMultimodalVisionTower(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    frames: []const metal.VisionFrame,
+    fmt0: metal.VisionFormat,
+    width: u32,
+    height: u32,
+    is_full_range: bool,
+    all_zc: bool,
+    all_aligned: bool,
+    opts: MultimodalPrefillOptions,
+) MultimodalPrefillError!MultimodalPrefillResult {
+    const rt = &self.vision_state.runtime;
+    const vcfg = rt.config;
+    const pipes = rt.pipelines orelse return error.InvalidBlockWeights;
+    const sc = rt.scratch orelse return error.InvalidBlockWeights;
+    const pe = self.vision_state.patch_embed orelse return error.InvalidBlockWeights;
+    const merger = self.vision_state.merger orelse return error.InvalidBlockWeights;
+
+    const eff_t_patch: u32 = vcfg.t_patch;
+    const tube_count: u32 = @intCast((frames.len + eff_t_patch - 1) / eff_t_patch);
+    if (tube_count == 0) return error.EmptyFrames;
+    const max_patches_per_tube = vcfg.max_patches / tube_count;
+    if (max_patches_per_tube == 0) return error.InvalidGeometry;
+
+    const eff_norm: vision_mod.NormParams = opts.norm orelse
+        (if (vcfg.is_inkling2_vision or self.config.is_qwen3_5) vision_mod.NormParams.SIGLIP_DEFAULT else vision_mod.NormParams.QWEN_VL_DEFAULT);
+
+    var ink_plan_opt: ?vision_mod.Inkling2GridPlan = null;
+    var anyres_plan_opt: ?vision_mod.AnyResPlan = null;
+    var total_patches: u32 = 0;
+    var total_vis_tokens: u32 = 0;
+    if (vcfg.is_inkling2_vision) {
+        const ink_plan = try vision_mod.planInkling2Grid(
+            width,
+            height,
+            vcfg.patch_size,
+            vcfg.spatial_merge,
+            vcfg.has_cls_token,
+            max_patches_per_tube,
+        );
+        total_patches = std.math.mul(u32, tube_count, ink_plan.num_patches) catch return error.Overflow;
+        total_vis_tokens = std.math.mul(u32, tube_count, ink_plan.num_merged_tokens) catch return error.Overflow;
+        const total_seq = std.math.mul(u32, tube_count, ink_plan.seq_tokens) catch return error.Overflow;
+        const max_seq = try vcfg.maxSeqTokens();
+        if (total_patches == 0 or total_patches > vcfg.max_patches or total_seq > max_seq) return error.InvalidGeometry;
+        ink_plan_opt = ink_plan;
+    } else {
+        const factor = std.math.mul(u32, vcfg.patch_size, vcfg.spatial_merge) catch return error.Overflow;
+        const min_pixels = if (opts.anyres_min_pixels > 0) opts.anyres_min_pixels else factor * factor;
+        const max_pixels = std.math.mul(u32, max_patches_per_tube, vcfg.patch_size * vcfg.patch_size) catch return error.Overflow;
+        const def_tile_size = if (opts.anyres_tile_size > 0)
+            opts.anyres_tile_size
+        else
+            @max(factor, (@min(width, height) / factor) * factor);
+        const plan = try vision_mod.planAnyResGrid(width, height, .{
+            .mode = opts.anyres_mode,
+            .patch_size = vcfg.patch_size,
+            .t_patch = eff_t_patch,
+            .spatial_merge = vcfg.spatial_merge,
+            .min_pixels = min_pixels,
+            .max_pixels = max_pixels,
+            .tile_size = def_tile_size,
+            .max_tiles = opts.anyres_max_tiles,
+            .include_thumbnail = opts.anyres_include_thumbnail,
+        });
+        total_patches = std.math.mul(u32, tube_count, plan.total_patches) catch return error.Overflow;
+        if (total_patches == 0 or total_patches > vcfg.max_patches) return error.InvalidGeometry;
+        total_vis_tokens = std.math.mul(u32, tube_count, plan.total_merged_tokens) catch return error.Overflow;
+        anyres_plan_opt = plan;
+    }
+
+    const prefix_u32: u32 = std.math.cast(u32, prefix_tokens.len) orelse return error.SequenceFull;
+    const suffix_u32: u32 = std.math.cast(u32, suffix_tokens.len) orelse return error.SequenceFull;
+    const pre_vis = std.math.add(u32, prefix_u32, total_vis_tokens) catch return error.SequenceFull;
+    const total_tokens = std.math.add(u32, pre_vis, suffix_u32) catch return error.SequenceFull;
+    if (total_tokens == 0) return error.InvalidBatchSize;
+    if (total_tokens > self.max_seq_len) return error.SequenceFull;
+    for (prefix_tokens) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
+    for (suffix_tokens) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
+
+    // Populate 2D-RoPE coordinates & tile/image-isolated bidirectional window bounds in aliased scratch.
+    const coords_sl = sc.coordsSlice();
+    const bounds_sl = sc.windowBoundsSlice();
+    if (ink_plan_opt) |ink_plan| {
+        for (0..tube_count) |t_idx| {
+            const seq_off = @as(u32, @intCast(t_idx)) * ink_plan.seq_tokens;
+            _ = try vision_mod.fillInkling2Rope2DCoords(
+                ink_plan.grid_h,
+                ink_plan.grid_w,
+                vcfg.spatial_merge,
+                vcfg.has_cls_token,
+                coords_sl[seq_off .. seq_off + ink_plan.seq_tokens],
+            );
+            for (bounds_sl[seq_off .. seq_off + ink_plan.seq_tokens]) |*wb| {
+                wb.* = .{ .kv_start = seq_off, .kv_end = seq_off + ink_plan.seq_tokens };
+            }
+        }
+    } else {
+        const plan = anyres_plan_opt.?;
+        for (0..tube_count) |t_idx| {
+            const tube_off = @as(u32, @intCast(t_idx)) * plan.total_patches;
+            _ = try plan.fillRope2DCoords(coords_sl[tube_off .. tube_off + plan.total_patches]);
+            _ = try plan.fillWindowBounds(0, bounds_sl[tube_off .. tube_off + plan.total_patches]);
+            for (bounds_sl[tube_off .. tube_off + plan.total_patches]) |*wb| {
+                wb.kv_start += tube_off;
+                wb.kv_end += tube_off;
+            }
+        }
+    }
+
+    // If `sc.lm_embeds_off` aliases `tr_arena` `[0 .. tr_scratch_bytes)`, stage emitted embeddings
+    // into the reusable `mm_scratch.stage_buf` so steady-state calls perform 0 `mmap`/`mlock` (`F21.2`, `F15.4`).
+    const need_stage = (sc.lm_embeds_off < self.vision_state.tr_scratch_bytes);
+    var vis_embeds_bind = sc.lmEmbedsBinding();
+    if (need_stage) {
+        const stage_bytes_raw = std.math.mul(usize, total_vis_tokens, @as(usize, self.config.hidden_size) * @sizeOf(f16)) catch return error.Overflow;
+        if (self.mm_scratch.stage_buf != null and self.mm_scratch.stage_bytes >= stage_bytes_raw) {
+            vis_embeds_bind = .{ .buffer = self.mm_scratch.stage_buf.?, .offset = 0 };
+        } else {
+            const facts = try sysinfo.Facts.read();
+            const dev_info = try self.device.info();
+            const wired_budget = opts.budget_override orelse budget_mod.Budget.fromHost(facts, dev_info, .{});
+            vis_embeds_bind = try self.mm_scratch.ensureStageBuffer(
+                self.device,
+                self.compute,
+                stage_bytes_raw,
+                wired_budget,
+            );
+        }
+    }
+
+    try self.compute.makeVisionFramesResident(frames);
+    defer self.compute.removeVisionFramesResident(frames) catch |err| {
+        self.mm_scratch.teardown_errors += 1;
+        self.mm_scratch.last_teardown_error = err;
+    };
+
+    const vis_t0 = try vmstat.nowNs();
+    const use_ane_offload = (!vcfg.is_inkling2_vision and
+        rt.placement == .ane and
+        self.vision_state.ane_offload != null and
+        vcfg.spatial_merge == 1 and
+        total_patches <= self.vision_state.ane_offload.?.token_bucket and
+        total_vis_tokens == total_patches);
+    {
+        var vframe = try self.compute.beginFrame(self.timeout_ms);
+        var vframe_active = true;
+        errdefer if (vframe_active) vframe.abort();
+
+        var first_dispatch = true;
+        if (ink_plan_opt) |ink_plan| {
+            var tube: u32 = 0;
+            while (tube < tube_count) : (tube += 1) {
+                const f0_idx: usize = @as(usize, tube) * eff_t_patch;
+                const tok_off = tube * ink_plan.seq_tokens;
+                const barrier = !first_dispatch;
+                first_dispatch = false;
+                switch (fmt0) {
+                    .bgra8 => try pipes.encodeInkling2PatchifyEmbedBgra8(
+                        &vframe,
+                        frames[f0_idx],
+                        ink_plan,
+                        vcfg.patch_size,
+                        vcfg.spatial_merge,
+                        vcfg.vis_hidden,
+                        vcfg.posemb_grid_size,
+                        tok_off,
+                        vcfg.has_cls_token,
+                        eff_norm,
+                        pe.weight,
+                        pe.bias,
+                        pe.pos_embed,
+                        pe.class_embed,
+                        pe.cls_pos_embed,
+                        sc.hiddenABinding(),
+                        pe.dtype,
+                        .f16,
+                        barrier,
+                    ),
+                    .nv12 => try pipes.encodeInkling2PatchifyEmbedNv12(
+                        &vframe,
+                        frames[f0_idx],
+                        ink_plan,
+                        vcfg.patch_size,
+                        vcfg.spatial_merge,
+                        vcfg.vis_hidden,
+                        vcfg.posemb_grid_size,
+                        tok_off,
+                        vcfg.has_cls_token,
+                        is_full_range,
+                        eff_norm,
+                        pe.weight,
+                        pe.bias,
+                        pe.pos_embed,
+                        pe.class_embed,
+                        pe.cls_pos_embed,
+                        sc.hiddenABinding(),
+                        pe.dtype,
+                        .f16,
+                        barrier,
+                    ),
+                    else => unreachable,
+                }
+            }
+        } else {
+            const plan = anyres_plan_opt.?;
+            var tube: u32 = 0;
+            while (tube < tube_count) : (tube += 1) {
+                const f0_idx: usize = @as(usize, tube) * eff_t_patch;
+                const f1_opt: ?metal.VisionFrame = if (eff_t_patch == 2)
+                    frames[@min(f0_idx + 1, frames.len - 1)]
+                else
+                    null;
+                const tube_off = tube * plan.total_patches;
+                for (plan.activeTiles()) |tile| {
+                    var t_spec = tile;
+                    t_spec.token_offset = tube_off + tile.token_offset;
+                    const barrier = !first_dispatch;
+                    first_dispatch = false;
+                    switch (fmt0) {
+                        .bgra8 => try pipes.encodeAnyResPatchifyEmbedBgra8(
+                            &vframe,
+                            frames[f0_idx],
+                            f1_opt,
+                            width,
+                            height,
+                            t_spec,
+                            vcfg.patch_size,
+                            eff_t_patch,
+                            vcfg.vis_hidden,
+                            eff_norm,
+                            pe.weight,
+                            pe.bias,
+                            pe.pos_embed,
+                            sc.hiddenABinding(),
+                            pe.dtype,
+                            .f16,
+                            barrier,
+                        ),
+                        .nv12 => try pipes.encodeAnyResPatchifyEmbedNv12(
+                            &vframe,
+                            frames[f0_idx],
+                            f1_opt,
+                            width,
+                            height,
+                            t_spec,
+                            vcfg.patch_size,
+                            eff_t_patch,
+                            vcfg.vis_hidden,
+                            is_full_range,
+                            eff_norm,
+                            pe.weight,
+                            pe.bias,
+                            pe.pos_embed,
+                            sc.hiddenABinding(),
+                            pe.dtype,
+                            .f16,
+                            barrier,
+                        ),
+                        else => unreachable,
+                    }
+                }
+            }
+        }
+
+        if (use_ane_offload) {
+            const vsig = try vframe.commit();
+            vframe_active = false;
+            try self.waitWithTimeoutDrain(vsig);
+        } else {
+            const emitted = if (ink_plan_opt) |ink_plan|
+                try rt.encodeTowerForwardWithPreNorm(
+                    &vframe,
+                    pe.pre_norm,
+                    self.vision_state.blocks,
+                    merger,
+                    ink_plan.grid_h,
+                    ink_plan.grid_w,
+                    tube_count,
+                    true,
+                )
+            else blk: {
+                const plan = anyres_plan_opt.?;
+                const tile0 = plan.tiles[0];
+                break :blk try rt.encodeTowerForwardWithPreNorm(
+                    &vframe,
+                    pe.pre_norm,
+                    self.vision_state.blocks,
+                    merger,
+                    tile0.grid_h,
+                    tile0.grid_w,
+                    tube_count * plan.num_tiles,
+                    true,
+                );
+            };
+            std.debug.assert(emitted == total_vis_tokens);
+
+            if (need_stage) {
+                try self.moe_pipes.encodeCopyStrided(&vframe, .{
+                    .src = sc.lmEmbedsBinding(),
+                    .dst = vis_embeds_bind,
+                    .num_rows = total_vis_tokens,
+                    .copy_cols = self.config.hidden_size,
+                    .src_stride = self.config.hidden_size,
+                    .dst_stride = self.config.hidden_size,
+                }, true);
+            }
+            const vsig = try vframe.commit();
+            vframe_active = false;
+            try self.waitWithTimeoutDrain(vsig);
+        }
+    }
+    if (use_ane_offload) {
+        const offload = &(self.vision_state.ane_offload.?);
+        const patch_src = sc.hiddenAF16();
+        {
+            var in_lock = try offload.in_frame.lockPlane(0, false);
+            errdefer in_lock.release();
+            const vis_row_bytes: usize = @as(usize, vcfg.vis_hidden) * @sizeOf(f16);
+            for (0..offload.token_bucket) |row_idx| {
+                const row_bytes = in_lock.rowBytes(@intCast(row_idx));
+                @memset(row_bytes, 0);
+                if (row_idx < total_patches) {
+                    const src_slice = std.mem.sliceAsBytes(patch_src[row_idx * vcfg.vis_hidden .. (row_idx + 1) * vcfg.vis_hidden]);
+                    @memcpy(row_bytes[0..vis_row_bytes], src_slice);
+                }
+            }
+            try in_lock.unlock();
+        }
+        _ = try offload.predictZeroCopy();
+        {
+            var out_lock = try offload.out_frame.lockPlane(0, true);
+            errdefer out_lock.release();
+            const dst_embeds: []f16 = if (need_stage and self.mm_scratch.stage_arena != null)
+                @alignCast(std.mem.bytesAsSlice(f16, self.mm_scratch.stage_arena.?.bytes()))
+            else
+                sc.lmEmbedsF16();
+            const lm_h: usize = self.config.hidden_size;
+            const lm_row_bytes: usize = lm_h * @sizeOf(f16);
+            for (0..total_vis_tokens) |row_idx| {
+                const src_row = out_lock.rowBytes(@intCast(row_idx));
+                const dst_slice = std.mem.sliceAsBytes(dst_embeds[row_idx * lm_h .. (row_idx + 1) * lm_h]);
+                @memcpy(dst_slice, src_row[0..lm_row_bytes]);
+            }
+            try out_lock.unlock();
+        }
+    }
+    const vis_t1 = try vmstat.nowNs();
+    const vision_encode_us: f64 = @as(f64, @floatFromInt(vis_t1 - vis_t0)) / 1000.0;
+
+    const grid: vision_mod.VisionGridSpec = if (ink_plan_opt) |ink_plan| .{
+        .grid_t = tube_count,
+        .grid_h = ink_plan.merged_h,
+        .grid_w = ink_plan.merged_w,
+        .temporal_stride = 1,
+    } else anyres_plan_opt.?.toVisionGridSpec(tube_count, 1);
+    try self.mm_scratch.ensureHostBuffers(@max(total_tokens, self.max_seq_len));
+    const mrope_planar = self.mm_scratch.mrope_planar[0 .. @as(usize, total_tokens) * 3];
+    const all_pos3d = self.mm_scratch.all_pos3d[0..total_tokens];
+    const mrope_res = try vision_mod.buildMultimodalMropePositions(prefix_u32, grid, suffix_u32, mrope_planar);
+    try vision_mod.packMropePlanarToPos3D(mrope_planar, mrope_res.total_tokens, all_pos3d);
+
+    return self.runMultimodalPrefillChunks(
+        allocator,
+        prefix_tokens,
+        suffix_tokens,
+        total_vis_tokens,
+        grid,
+        mrope_res.next_text_pos,
+        all_pos3d,
+        vis_embeds_bind,
+        width,
+        height,
+        @intCast(frames.len),
+        all_zc,
+        all_aligned,
+        vision_encode_us,
+        opts.compute_logits,
+        true,
+        rt.placement,
+    );
+}
+
+pub const VisionAmfSource = union(enum) {
+    main: GraphModel.AmfSource,
+    sidecar: *const amf.Parsed,
+
+    fn find(self: VisionAmfSource, name: []const u8) ?*const amf.TensorEntry {
+        return switch (self) {
+            .main => |m| m.find(name),
+            .sidecar => |p| p.find(name),
+        };
+    }
+
+    fn entries(self: VisionAmfSource) []const amf.TensorEntry {
+        return switch (self) {
+            .main => |m| m.entries(),
+            .sidecar => |p| p.entries,
+        };
+    }
+};
+
+pub fn isVisionAmfName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "visual.") or
+        std.mem.startsWith(u8, name, "vision.") or
+        std.mem.startsWith(u8, name, "aligner.") or
+        std.mem.startsWith(u8, name, "multi_modal_projector.") or
+        std.mem.eql(u8, name, "image_start") or
+        std.mem.eql(u8, name, "image_end") or
+        std.mem.eql(u8, name, "image_newline");
+}
+
+pub fn amfToFloatDType(dt: amf.DType) ?quant.FloatDType {
+    return switch (dt) {
+        .f16 => .f16,
+        .bf16 => .bf16,
+        else => null,
+    };
+}
+
+pub fn floatToScalarDType(dt: quant.FloatDType) hybrid.ScalarDType {
+    return switch (dt) {
+        .f16 => .f16,
+        .bf16 => .bf16,
+    };
+}
+
+pub fn amfToScalarDType(dt: amf.DType) ?hybrid.ScalarDType {
+    return switch (dt) {
+        .f16 => .f16,
+        .bf16 => .bf16,
+        .f32 => .f32,
+        else => null,
+    };
+}
+
+pub fn integerExactSqrt(val: u64) ?u32 {
+    if (val == 0) return 0;
+    const root: u64 = std.math.sqrt(val);
+    if (root * root != val or root > std.math.maxInt(u32)) return null;
+    return @intCast(root);
+}
+
+pub fn findVisionStemEntry(vsrc: VisionAmfSource, stem: []const u8) ?*const amf.TensorEntry {
+    var alt_buf: [128]u8 = undefined;
+    const w_name = std.fmt.bufPrint(&alt_buf, "{s}.weight", .{stem}) catch return null;
+    return vsrc.find(w_name) orelse vsrc.find(stem);
+}
+
+pub fn findVisionStemFirst(vsrc: VisionAmfSource, stems: []const []const u8) ?struct { entry: *const amf.TensorEntry, stem: []const u8 } {
+    for (stems) |s| {
+        if (findVisionStemEntry(vsrc, s)) |e| return .{ .entry = e, .stem = s };
+    }
+    return null;
+}
+
+pub fn findVisionPrefix(vsrc: VisionAmfSource) ?[]const u8 {
+    const prefixes = [_][]const u8{ "visual.", "vision." };
+    var buf: [64]u8 = undefined;
+    for (prefixes) |pfx| {
+        const stem = std.fmt.bufPrint(&buf, "{s}blocks.0.norm1", .{pfx}) catch continue;
+        if (findVisionStemEntry(vsrc, stem) != null) return pfx;
+    }
+    return null;
+}
+
+pub fn entryFlattenedCols(e: *const amf.TensorEntry) ?u32 {
+    if (e.rank < 2 or e.rank > 5) return null;
+    var cols: u64 = 1;
+    for (1..e.rank) |i| {
+        cols = std.math.mul(u64, cols, e.shape[i]) catch return null;
+    }
+    if (cols > std.math.maxInt(u32)) return null;
+    return @intCast(cols);
+}
+
+pub fn inferVisionConfigFromEntries(
+    vsrc: VisionAmfSource,
+    lm_hidden: u32,
+    max_patches: u32,
+) GraphLoadError!vision_mod.VisionTowerConfig {
+    const pfx = findVisionPrefix(vsrc) orelse return .{ .has_vision = false };
+    var buf: [128]u8 = undefined;
+
+    const norm0 = findVisionStemEntry(vsrc, std.fmt.bufPrint(&buf, "{s}blocks.0.norm1", .{pfx}) catch unreachable) orelse
+        return .{ .has_vision = false };
+    const vis_hidden = norm0.shape[0];
+    if (vis_hidden == 0) return error.InvalidConfig;
+
+    var num_layers: u32 = 0;
+    while (num_layers < 256) : (num_layers += 1) {
+        const stem = std.fmt.bufPrint(&buf, "{s}blocks.{d}.norm1", .{ pfx, num_layers }) catch return error.InvalidConfig;
+        if (findVisionStemEntry(vsrc, stem) == null) break;
+    }
+    if (num_layers == 0) return .{ .has_vision = false };
+
+    var head_dim: u32 = 0;
+    {
+        const qn_s = std.fmt.bufPrint(&buf, "{s}blocks.0.attn.q_norm", .{pfx}) catch return error.InvalidConfig;
+        const qn_entry = findVisionStemEntry(vsrc, qn_s) orelse blk_kn: {
+            const kn_s = std.fmt.bufPrint(&buf, "{s}blocks.0.attn.k_norm", .{pfx}) catch return error.InvalidConfig;
+            break :blk_kn findVisionStemEntry(vsrc, kn_s);
+        };
+        if (qn_entry) |qe| {
+            const d = qe.shape[0];
+            if (d == 0 or d > vision_mod.MAX_VIT_HEAD_DIM or (d % 4) != 0 or (vis_hidden % d) != 0) {
+                return error.TensorShapeMismatch;
+            }
+            head_dim = d;
+        }
+    }
+    if (head_dim == 0) {
+        const head_candidates = [_]u32{ 72, 64, 48, 32, 16, 12, 8, 4 };
+        for (head_candidates) |cand| {
+            if (cand <= vision_mod.MAX_VIT_HEAD_DIM and (vis_hidden % cand) == 0) {
+                head_dim = cand;
+                break;
+            }
+        }
+    }
+    if (head_dim == 0) return error.InvalidConfig;
+    const num_heads = vis_hidden / head_dim;
+
+    var mlp_kind: vision_mod.VisionMlpKind = .gelu_tanh;
+    var vis_inter: u32 = 0;
+    const gate_s = std.fmt.bufPrint(&buf, "{s}blocks.0.mlp.gate_proj", .{pfx}) catch return error.InvalidConfig;
+    if (findVisionStemEntry(vsrc, gate_s)) |ge| {
+        mlp_kind = .swiglu;
+        vis_inter = ge.shape[0];
+    } else {
+        var up_buf: [128]u8 = undefined;
+        const w1_s = std.fmt.bufPrint(&buf, "{s}blocks.0.mlp.w1", .{pfx}) catch return error.InvalidConfig;
+        const w3_s = std.fmt.bufPrint(&up_buf, "{s}blocks.0.mlp.w3", .{pfx}) catch return error.InvalidConfig;
+        if (findVisionStemEntry(vsrc, w3_s) != null) {
+            if (findVisionStemEntry(vsrc, w1_s)) |w1e| {
+                mlp_kind = .swiglu;
+                vis_inter = w1e.shape[0];
+            }
+        }
+        if (vis_inter == 0) {
+            var s0_buf: [128]u8 = undefined;
+            var s1_buf: [128]u8 = undefined;
+            var s2_buf: [128]u8 = undefined;
+            const fc1_stems = [_][]const u8{
+                std.fmt.bufPrint(&s0_buf, "{s}blocks.0.mlp.linear_fc1", .{pfx}) catch unreachable,
+                std.fmt.bufPrint(&s1_buf, "{s}blocks.0.mlp.fc1", .{pfx}) catch unreachable,
+                std.fmt.bufPrint(&s2_buf, "{s}blocks.0.mlp.w1", .{pfx}) catch unreachable,
+            };
+            const fc1 = findVisionStemFirst(vsrc, &fc1_stems) orelse return error.MissingTensor;
+            vis_inter = fc1.entry.shape[0];
+        }
+    }
+
+    var pe0_buf: [128]u8 = undefined;
+    var pe1_buf: [128]u8 = undefined;
+    var pe2_buf: [128]u8 = undefined;
+    const pe_stems = [_][]const u8{
+        std.fmt.bufPrint(&pe0_buf, "{s}patch_embed.proj", .{pfx}) catch unreachable,
+        std.fmt.bufPrint(&pe1_buf, "{s}patch_embed", .{pfx}) catch unreachable,
+        std.fmt.bufPrint(&pe2_buf, "{s}embed.patch_embedding", .{pfx}) catch unreachable,
+    };
+    const pe = (findVisionStemFirst(vsrc, &pe_stems) orelse return error.MissingTensor).entry;
+    var t_patch: u32 = 1;
+    var patch_size: u32 = 16;
+    if (pe.rank == 5) {
+        t_patch = pe.shape[2];
+        patch_size = pe.shape[3];
+    } else if (pe.rank == 4) {
+        t_patch = 1;
+        patch_size = pe.shape[2];
+    } else {
+        const cols = entryFlattenedCols(pe) orelse return error.TensorShapeMismatch;
+        if ((cols % 6) == 0) {
+            if (integerExactSqrt(cols / 6)) |p| {
+                t_patch = 2;
+                patch_size = p;
+            } else if ((cols % 3) == 0) {
+                t_patch = 1;
+                patch_size = integerExactSqrt(cols / 3) orelse return error.TensorShapeMismatch;
+            } else return error.TensorShapeMismatch;
+        } else if ((cols % 3) == 0) {
+            t_patch = 1;
+            patch_size = integerExactSqrt(cols / 3) orelse return error.TensorShapeMismatch;
+        } else return error.TensorShapeMismatch;
+    }
+
+    var ds_buf: [128]u8 = undefined;
+    var mg_buf: [128]u8 = undefined;
+    const ds_stem = std.fmt.bufPrint(&ds_buf, "{s}downsample", .{pfx}) catch unreachable;
+    const mg_stem = std.fmt.bufPrint(&mg_buf, "{s}merger.gate_proj", .{pfx}) catch unreachable;
+    const ds_entry = findVisionStemEntry(vsrc, ds_stem);
+    const m_gate_entry = findVisionStemEntry(vsrc, mg_stem);
+    const is_glm5_vision = (ds_entry != null and m_gate_entry != null);
+
+    var merger_hidden: u32 = 0;
+    var spatial_merge: u32 = 0;
+    if (is_glm5_vision) {
+        const ds = ds_entry.?;
+        const mg = m_gate_entry.?;
+        merger_hidden = mg.shape[0];
+        if (ds.rank == 4) {
+            if (ds.shape[1] != vis_hidden or ds.shape[2] != ds.shape[3] or ds.shape[2] == 0 or ds.shape[2] > 4) {
+                return error.TensorShapeMismatch;
+            }
+            spatial_merge = ds.shape[2];
+        } else {
+            const ds_cols = entryFlattenedCols(ds) orelse return error.TensorShapeMismatch;
+            for ([_]u32{ 1, 2, 3, 4 }) |sm| {
+                if (sm * sm * vis_hidden == ds_cols) {
+                    spatial_merge = sm;
+                    break;
+                }
+            }
+        }
+        if (spatial_merge == 0) return error.TensorShapeMismatch;
+    } else {
+        const merger_stems = [_][]const u8{
+            "visual.merger.linear_fc1",
+            "visual.merger.fc1",
+            "visual.merger.w1",
+            "visual.merger.proj",
+            "visual.downsample",
+            "visual.proj_in",
+            "vision.merger.linear_fc1",
+            "vision.merger.fc1",
+            "vision.merger.w1",
+            "vision.merger.proj.0",
+            "aligner.linear_fc1",
+            "aligner.fc1",
+            "aligner.w1",
+            "multi_modal_projector.linear_1",
+        };
+        const m1 = (findVisionStemFirst(vsrc, &merger_stems) orelse return error.MissingTensor).entry;
+        merger_hidden = m1.shape[0];
+        const merged_in_dim = entryFlattenedCols(m1) orelse return error.TensorShapeMismatch;
+        for ([_]u32{ 1, 2, 3, 4 }) |sm| {
+            if (sm * sm * vis_hidden == merged_in_dim) {
+                spatial_merge = sm;
+                break;
+            }
+        }
+        if (spatial_merge == 0) return error.TensorShapeMismatch;
+    }
+
+    var cls_buf: [128]u8 = undefined;
+    var cls_pos_buf: [128]u8 = undefined;
+    var posemb_buf: [128]u8 = undefined;
+    var ln_pre_buf: [128]u8 = undefined;
+    var ls1_buf: [128]u8 = undefined;
+    const cls_stem = std.fmt.bufPrint(&cls_buf, "{s}embed.class_embedding", .{pfx}) catch unreachable;
+    const cls_pos_stem = std.fmt.bufPrint(&cls_pos_buf, "{s}embed.cls_position_embedding", .{pfx}) catch unreachable;
+    const posemb_stem = std.fmt.bufPrint(&posemb_buf, "{s}embed.position_embedding", .{pfx}) catch unreachable;
+    const ln_pre_stem = std.fmt.bufPrint(&ln_pre_buf, "{s}ln_pre", .{pfx}) catch unreachable;
+    const ls1_stem = std.fmt.bufPrint(&ls1_buf, "{s}blocks.0.ls_1.gamma", .{pfx}) catch unreachable;
+
+    const has_cls_emb = (findVisionStemEntry(vsrc, cls_stem) != null and findVisionStemEntry(vsrc, cls_pos_stem) != null);
+    const posemb_entry = findVisionStemEntry(vsrc, posemb_stem);
+    const has_ln_pre = (findVisionStemEntry(vsrc, ln_pre_stem) != null);
+    const has_ls1 = (vsrc.find(ls1_stem) != null);
+    const is_inkling2_vision = (has_cls_emb or has_ls1 or (has_ln_pre and posemb_entry != null));
+
+    const posemb_grid_size: u32 = if (posemb_entry) |pe_pos|
+        integerExactSqrt(pe_pos.shape[0]) orelse return error.TensorShapeMismatch
+    else
+        0;
+    if (is_inkling2_vision and mlp_kind == .gelu_tanh) {
+        mlp_kind = .gelu_exact;
+    }
+
+    const cfg: vision_mod.VisionTowerConfig = .{
+        .has_vision = true,
+        .num_layers = num_layers,
+        .vis_hidden = vis_hidden,
+        .vis_intermediate = vis_inter,
+        .num_heads = num_heads,
+        .head_dim = head_dim,
+        .lm_hidden = lm_hidden,
+        .merger_hidden = merger_hidden,
+        .patch_size = patch_size,
+        .t_patch = t_patch,
+        .spatial_merge = spatial_merge,
+        .max_patches = max_patches,
+        .mlp_kind = mlp_kind,
+        .qkv_layout = .split_3hd,
+        .rope_interleaved = is_inkling2_vision,
+        .rope_theta = 10000.0,
+        .is_inkling2_vision = is_inkling2_vision,
+        .has_cls_token = has_cls_emb,
+        .posemb_grid_size = posemb_grid_size,
+        .layer_norm_eps = if (is_inkling2_vision or is_glm5_vision) 1e-5 else 1e-6,
+        .rope_swap_hw_axes = is_inkling2_vision,
+        .apply_rope_on_split_qkv = is_inkling2_vision,
+        .rope_global_half_split = is_glm5_vision,
+        .swiglu_limit = if (is_glm5_vision) 10.0 else 0.0,
+        .channel_first_spatial_merge = is_glm5_vision,
+        .merger_is_swiglu = is_glm5_vision,
+    };
+    try cfg.validate();
+    return cfg;
+}
+
+pub const VisionTensorResolver = struct {
+    vsrc: VisionAmfSource,
+    entries: []const amf.TensorEntry,
+    base_ptr: usize,
+    shards: []const WeightShard,
+    entry_shard: []const u16,
+    entry_offsets: []const u64,
+    single_buf: ?metal.Buffer = null,
+
+    fn bindingForEntry(self: *const VisionTensorResolver, e: *const amf.TensorEntry) GraphLoadError!metal.BufferBinding {
+        const idx = (@intFromPtr(e) - self.base_ptr) / @sizeOf(amf.TensorEntry);
+        const off = self.entry_offsets[idx];
+        if (self.single_buf) |sb| {
+            return .{ .buffer = sb, .offset = off };
+        }
+        const si = self.entry_shard[idx];
+        if (si == std.math.maxInt(u16)) return error.MissingTensor;
+        return .{ .buffer = self.shards[si].buffer, .offset = off };
+    }
+
+    fn bindOptionalBias(self: *const VisionTensorResolver, stem: []const u8, expected_len: u32) GraphLoadError!?struct {
+        bind: metal.BufferBinding,
+        dtype: quant.FloatDType,
+    } {
+        var b_buf: [144]u8 = undefined;
+        const b_name = std.fmt.bufPrint(&b_buf, "{s}.bias", .{stem}) catch return error.MissingTensor;
+        const be = self.vsrc.find(b_name) orelse return null;
+        if (be.shape[0] != expected_len) return error.TensorShapeMismatch;
+        const fdt = amfToFloatDType(try be.dataType()) orelse return error.UnsupportedDType;
+        return .{ .bind = try self.bindingForEntry(be), .dtype = fdt };
+    }
+
+    fn bindOptionalScale(self: *const VisionTensorResolver, name: []const u8, expected_len: u32) GraphLoadError!?vision_mod.VisionScaleWeight {
+        const se = self.vsrc.find(name) orelse return null;
+        if (se.shape[0] != expected_len) return error.TensorShapeMismatch;
+        const fdt = amfToFloatDType(try se.dataType()) orelse return error.UnsupportedDType;
+        return .{
+            .gamma = try self.bindingForEntry(se),
+            .dtype = fdt,
+        };
+    }
+
+    fn bindNorm(self: *const VisionTensorResolver, stem: []const u8, expected_len: u32, eps: f32) GraphLoadError!vision_mod.VisionNormWeight {
+        const we = findVisionStemEntry(self.vsrc, stem) orelse return error.MissingTensor;
+        if (we.shape[0] != expected_len) return error.TensorShapeMismatch;
+        const fdt = amfToFloatDType(try we.dataType()) orelse return error.UnsupportedDType;
+        const gamma = try self.bindingForEntry(we);
+        const bias = try self.bindOptionalBias(stem, expected_len);
+        return .{
+            .gamma = gamma,
+            .beta = if (bias) |b| b.bind else null,
+            .dtype = fdt,
+            .kind = if (bias != null) .layer_norm else .rms_norm,
+            .eps = eps,
+        };
+    }
+
+    fn bindLinear(
+        self: *const VisionTensorResolver,
+        stems: []const []const u8,
+        expected_n: u32,
+        expected_k: u32,
+    ) GraphLoadError!vision_mod.VisionLinearWeight {
+        const found = findVisionStemFirst(self.vsrc, stems) orelse return error.MissingTensor;
+        const e = found.entry;
+        const actual_k = entryFlattenedCols(e) orelse return error.TensorShapeMismatch;
+        if (e.shape[0] != expected_n or actual_k != expected_k) return error.TensorShapeMismatch;
+        const base_bind = try self.bindingForEntry(e);
+        const bias = try self.bindOptionalBias(found.stem, expected_n);
+        const dt = try e.dataType();
+        if (dt == .q4_affine) {
+            return .{ .q4_affine = .{
+                .qweight = base_bind,
+                .scale_bias = .{ .buffer = base_bind.buffer, .offset = base_bind.offset + e.params_offset },
+                .group_size = if (e.group_size > 0) e.group_size else 64,
+                .bias = if (bias) |b| b.bind else null,
+                .bias_dtype = if (bias) |b| b.dtype else .f16,
+            } };
+        }
+        const fdt = amfToFloatDType(dt) orelse return error.UnsupportedDType;
+        return .{ .dense = .{
+            .weight = base_bind,
+            .dtype = fdt,
+            .bias = if (bias) |b| b.bind else null,
+        } };
+    }
+};
+
+pub fn bindVisionWeights(
+    allocator: std.mem.Allocator,
+    res: *const VisionTensorResolver,
+    cfg: vision_mod.VisionTowerConfig,
+) GraphLoadError!struct {
+    blocks: []vision_mod.VisionBlockWeights,
+    merger: vision_mod.VisionMergerWeights,
+    patch_embed: VisionPatchEmbedWeights,
+} {
+    const pfx = findVisionPrefix(res.vsrc) orelse return error.MissingTensor;
+    const vis_h = cfg.vis_hidden;
+    const vis_inter = cfg.vis_intermediate;
+    const merged_in_dim = try cfg.mergedInDim();
+
+    var pe0_b: [128]u8 = undefined;
+    var pe1_b: [128]u8 = undefined;
+    var pe2_b: [128]u8 = undefined;
+    const pe_stems = [_][]const u8{
+        std.fmt.bufPrint(&pe0_b, "{s}patch_embed.proj", .{pfx}) catch unreachable,
+        std.fmt.bufPrint(&pe1_b, "{s}patch_embed", .{pfx}) catch unreachable,
+        std.fmt.bufPrint(&pe2_b, "{s}embed.patch_embedding", .{pfx}) catch unreachable,
+    };
+    const pe_found = findVisionStemFirst(res.vsrc, &pe_stems) orelse return error.MissingTensor;
+    const expected_in_dim = 3 * cfg.t_patch * cfg.patch_size * cfg.patch_size;
+    const actual_cols = entryFlattenedCols(pe_found.entry) orelse return error.TensorShapeMismatch;
+    if (pe_found.entry.shape[0] != vis_h or actual_cols != expected_in_dim) {
+        return error.TensorShapeMismatch;
+    }
+    const pe_dtype = amfToFloatDType(try pe_found.entry.dataType()) orelse return error.UnsupportedDType;
+    const pe_bias = try res.bindOptionalBias(pe_found.stem, vis_h);
+
+    var pos0_b: [128]u8 = undefined;
+    var pos1_b: [128]u8 = undefined;
+    const pos_stems = [_][]const u8{
+        std.fmt.bufPrint(&pos0_b, "{s}embed.position_embedding", .{pfx}) catch unreachable,
+        std.fmt.bufPrint(&pos1_b, "{s}pos_embed", .{pfx}) catch unreachable,
+    };
+    const pos_bind: ?metal.BufferBinding = if (findVisionStemFirst(res.vsrc, &pos_stems)) |pf|
+        try res.bindingForEntry(pf.entry)
+    else
+        null;
+
+    var cls_b: [128]u8 = undefined;
+    const cls_stem = std.fmt.bufPrint(&cls_b, "{s}embed.class_embedding", .{pfx}) catch unreachable;
+    const class_embed_bind: ?metal.BufferBinding = if (findVisionStemEntry(res.vsrc, cls_stem)) |ce| blk: {
+        if (ce.shape[0] != vis_h) return error.TensorShapeMismatch;
+        break :blk try res.bindingForEntry(ce);
+    } else null;
+
+    var cls_pos_b: [128]u8 = undefined;
+    const cls_pos_stem = std.fmt.bufPrint(&cls_pos_b, "{s}embed.cls_position_embedding", .{pfx}) catch unreachable;
+    const cls_pos_embed_bind: ?metal.BufferBinding = if (findVisionStemEntry(res.vsrc, cls_pos_stem)) |cpe| blk: {
+        if (cpe.shape[0] != vis_h) return error.TensorShapeMismatch;
+        break :blk try res.bindingForEntry(cpe);
+    } else null;
+
+    var ln_pre_b: [128]u8 = undefined;
+    const ln_pre_stem = std.fmt.bufPrint(&ln_pre_b, "{s}ln_pre", .{pfx}) catch unreachable;
+    const pre_norm: ?vision_mod.VisionNormWeight = if (findVisionStemEntry(res.vsrc, ln_pre_stem) != null)
+        try res.bindNorm(ln_pre_stem, vis_h, cfg.layer_norm_eps)
+    else
+        null;
+
+    const patch_embed: VisionPatchEmbedWeights = .{
+        .weight = try res.bindingForEntry(pe_found.entry),
+        .dtype = pe_dtype,
+        .bias = if (pe_bias) |b| b.bind else null,
+        .pos_embed = pos_bind,
+        .class_embed = class_embed_bind,
+        .cls_pos_embed = cls_pos_embed_bind,
+        .pre_norm = pre_norm,
+        .in_dim = expected_in_dim,
+    };
+
+    const blocks = try allocator.alloc(vision_mod.VisionBlockWeights, cfg.num_layers);
+    errdefer allocator.free(blocks);
+
+    var b0: [128]u8 = undefined;
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    var b3: [128]u8 = undefined;
+    for (0..cfg.num_layers) |l| {
+        const n1_stem = std.fmt.bufPrint(&b0, "{s}blocks.{d}.norm1", .{ pfx, l }) catch unreachable;
+        const norm1 = try res.bindNorm(n1_stem, vis_h, cfg.layer_norm_eps);
+        const n2_stem = std.fmt.bufPrint(&b1, "{s}blocks.{d}.norm2", .{ pfx, l }) catch unreachable;
+        const norm2 = try res.bindNorm(n2_stem, vis_h, cfg.layer_norm_eps);
+
+        const ls1_name = std.fmt.bufPrint(&b2, "{s}blocks.{d}.ls_1.gamma", .{ pfx, l }) catch unreachable;
+        const ls1 = try res.bindOptionalScale(ls1_name, vis_h);
+        const ls2_name = std.fmt.bufPrint(&b3, "{s}blocks.{d}.ls_2.gamma", .{ pfx, l }) catch unreachable;
+        const ls2 = try res.bindOptionalScale(ls2_name, vis_h);
+
+        const qkv_stems = [_][]const u8{
+            std.fmt.bufPrint(&b0, "{s}blocks.{d}.attn.qkv", .{ pfx, l }) catch unreachable,
+            std.fmt.bufPrint(&b1, "{s}blocks.{d}.attn.wqkv", .{ pfx, l }) catch unreachable,
+        };
+        var qkv: vision_mod.VisionLinearWeight = undefined;
+        var q_proj_opt: ?vision_mod.VisionLinearWeight = null;
+        var k_proj_opt: ?vision_mod.VisionLinearWeight = null;
+        var v_proj_opt: ?vision_mod.VisionLinearWeight = null;
+        if (findVisionStemFirst(res.vsrc, &qkv_stems) != null) {
+            qkv = try res.bindLinear(&qkv_stems, 3 * vis_h, vis_h);
+        } else {
+            const q_s = [_][]const u8{std.fmt.bufPrint(&b0, "{s}blocks.{d}.attn.q_proj", .{ pfx, l }) catch unreachable};
+            const k_s = [_][]const u8{std.fmt.bufPrint(&b1, "{s}blocks.{d}.attn.k_proj", .{ pfx, l }) catch unreachable};
+            const v_s = [_][]const u8{std.fmt.bufPrint(&b2, "{s}blocks.{d}.attn.v_proj", .{ pfx, l }) catch unreachable};
+            q_proj_opt = try res.bindLinear(&q_s, vis_h, vis_h);
+            k_proj_opt = try res.bindLinear(&k_s, vis_h, vis_h);
+            v_proj_opt = try res.bindLinear(&v_s, vis_h, vis_h);
+            qkv = q_proj_opt.?;
+        }
+
+        const proj_stems = [_][]const u8{
+            std.fmt.bufPrint(&b0, "{s}blocks.{d}.attn.proj", .{ pfx, l }) catch unreachable,
+            std.fmt.bufPrint(&b1, "{s}blocks.{d}.attn.wo", .{ pfx, l }) catch unreachable,
+        };
+        const proj = try res.bindLinear(&proj_stems, vis_h, vis_h);
+
+        const qn_stem = std.fmt.bufPrint(&b2, "{s}blocks.{d}.attn.q_norm", .{ pfx, l }) catch unreachable;
+        const kn_stem = std.fmt.bufPrint(&b3, "{s}blocks.{d}.attn.k_norm", .{ pfx, l }) catch unreachable;
+        const q_norm_opt: ?vision_mod.VisionNormWeight = if (findVisionStemEntry(res.vsrc, qn_stem) != null)
+            try res.bindNorm(qn_stem, cfg.head_dim, cfg.layer_norm_eps)
+        else
+            null;
+        const k_norm_opt: ?vision_mod.VisionNormWeight = if (findVisionStemEntry(res.vsrc, kn_stem) != null)
+            try res.bindNorm(kn_stem, cfg.head_dim, cfg.layer_norm_eps)
+        else
+            null;
+        if ((q_norm_opt != null) != (k_norm_opt != null)) return error.MissingTensor;
+
+        var mlp_fc1: vision_mod.VisionLinearWeight = undefined;
+        var mlp_up: ?vision_mod.VisionLinearWeight = null;
+        var mlp_fc2: vision_mod.VisionLinearWeight = undefined;
+        if (cfg.mlp_kind == .swiglu) {
+            const g_stems = [_][]const u8{
+                std.fmt.bufPrint(&b0, "{s}blocks.{d}.mlp.gate_proj", .{ pfx, l }) catch unreachable,
+                std.fmt.bufPrint(&b1, "{s}blocks.{d}.mlp.w1", .{ pfx, l }) catch unreachable,
+            };
+            mlp_fc1 = try res.bindLinear(&g_stems, vis_inter, vis_h);
+            const u_stems = [_][]const u8{
+                std.fmt.bufPrint(&b0, "{s}blocks.{d}.mlp.up_proj", .{ pfx, l }) catch unreachable,
+                std.fmt.bufPrint(&b1, "{s}blocks.{d}.mlp.w3", .{ pfx, l }) catch unreachable,
+            };
+            mlp_up = try res.bindLinear(&u_stems, vis_inter, vis_h);
+            const d_stems = [_][]const u8{
+                std.fmt.bufPrint(&b0, "{s}blocks.{d}.mlp.down_proj", .{ pfx, l }) catch unreachable,
+                std.fmt.bufPrint(&b1, "{s}blocks.{d}.mlp.w2", .{ pfx, l }) catch unreachable,
+            };
+            mlp_fc2 = try res.bindLinear(&d_stems, vis_h, vis_inter);
+        } else {
+            const c1_stems = [_][]const u8{
+                std.fmt.bufPrint(&b0, "{s}blocks.{d}.mlp.linear_fc1", .{ pfx, l }) catch unreachable,
+                std.fmt.bufPrint(&b1, "{s}blocks.{d}.mlp.fc1", .{ pfx, l }) catch unreachable,
+                std.fmt.bufPrint(&b2, "{s}blocks.{d}.mlp.w1", .{ pfx, l }) catch unreachable,
+            };
+            mlp_fc1 = try res.bindLinear(&c1_stems, vis_inter, vis_h);
+            const c2_stems = [_][]const u8{
+                std.fmt.bufPrint(&b0, "{s}blocks.{d}.mlp.linear_fc2", .{ pfx, l }) catch unreachable,
+                std.fmt.bufPrint(&b1, "{s}blocks.{d}.mlp.fc2", .{ pfx, l }) catch unreachable,
+                std.fmt.bufPrint(&b2, "{s}blocks.{d}.mlp.w2", .{ pfx, l }) catch unreachable,
+            };
+            mlp_fc2 = try res.bindLinear(&c2_stems, vis_h, vis_inter);
+        }
+
+        blocks[l] = .{
+            .norm1 = norm1,
+            .qkv = qkv,
+            .q_proj = q_proj_opt,
+            .k_proj = k_proj_opt,
+            .v_proj = v_proj_opt,
+            .q_norm = q_norm_opt,
+            .k_norm = k_norm_opt,
+            .proj = proj,
+            .ls_1 = ls1,
+            .norm2 = norm2,
+            .mlp_fc1 = mlp_fc1,
+            .mlp_up = mlp_up,
+            .mlp_fc2 = mlp_fc2,
+            .ls_2 = ls2,
+            .use_window_attn = false,
+        };
+    }
+
+    if (cfg.merger_is_swiglu) {
+        const ds_s = [_][]const u8{std.fmt.bufPrint(&b0, "{s}downsample", .{pfx}) catch unreachable};
+        const m_ds = try res.bindLinear(&ds_s, cfg.lm_hidden, merged_in_dim);
+
+        const proj_s = [_][]const u8{std.fmt.bufPrint(&b0, "{s}merger.proj", .{pfx}) catch unreachable};
+        const m_proj = try res.bindLinear(&proj_s, cfg.lm_hidden, cfg.lm_hidden);
+
+        const post_ln_stem = std.fmt.bufPrint(&b0, "{s}post_layernorm", .{pfx}) catch unreachable;
+        const m_pre_norm: ?vision_mod.VisionNormWeight = if (findVisionStemEntry(res.vsrc, post_ln_stem) != null)
+            try res.bindNorm(post_ln_stem, vis_h, cfg.layer_norm_eps)
+        else
+            null;
+
+        const ppn_stem = std.fmt.bufPrint(&b1, "{s}merger.post_projection_norm", .{pfx}) catch unreachable;
+        const m_ppn: ?vision_mod.VisionNormWeight = if (findVisionStemEntry(res.vsrc, ppn_stem) != null)
+            try res.bindNorm(ppn_stem, cfg.lm_hidden, cfg.layer_norm_eps)
+        else
+            null;
+
+        const mg_s = [_][]const u8{std.fmt.bufPrint(&b0, "{s}merger.gate_proj", .{pfx}) catch unreachable};
+        const mu_s = [_][]const u8{std.fmt.bufPrint(&b1, "{s}merger.up_proj", .{pfx}) catch unreachable};
+        const md_s = [_][]const u8{std.fmt.bufPrint(&b2, "{s}merger.down_proj", .{pfx}) catch unreachable};
+        const m_gate = try res.bindLinear(&mg_s, cfg.merger_hidden, cfg.lm_hidden);
+        const m_up = try res.bindLinear(&mu_s, cfg.merger_hidden, cfg.lm_hidden);
+        const m_down = try res.bindLinear(&md_s, cfg.lm_hidden, cfg.merger_hidden);
+
+        return .{
+            .blocks = blocks,
+            .merger = .{
+                .norm = m_pre_norm,
+                .norm_placement = if (m_pre_norm != null) .pre_merge else .none,
+                .fc1 = m_proj,
+                .fc2 = m_down,
+                .merger_hidden_size = cfg.merger_hidden,
+                .act_kind = .gelu_exact,
+                .downsample = m_ds,
+                .post_proj_norm = m_ppn,
+                .gate_proj = m_gate,
+                .up_proj = m_up,
+            },
+            .patch_embed = patch_embed,
+        };
+    }
+
+    const m1_stems = [_][]const u8{
+        "visual.merger.linear_fc1",
+        "visual.merger.fc1",
+        "visual.merger.w1",
+        "visual.merger.proj",
+        "visual.downsample",
+        "visual.proj_in",
+        "vision.merger.linear_fc1",
+        "vision.merger.fc1",
+        "vision.merger.w1",
+        "vision.merger.proj.0",
+        "aligner.linear_fc1",
+        "aligner.fc1",
+        "aligner.w1",
+        "multi_modal_projector.linear_1",
+    };
+    const m_fc1 = try res.bindLinear(&m1_stems, cfg.merger_hidden, merged_in_dim);
+
+    const m2_stems = [_][]const u8{
+        "visual.merger.linear_fc2",
+        "visual.merger.fc2",
+        "visual.merger.w2",
+        "visual.merger.down_proj",
+        "visual.proj_out",
+        "vision.merger.linear_fc2",
+        "vision.merger.fc2",
+        "vision.merger.w2",
+        "aligner.linear_fc2",
+        "aligner.fc2",
+        "aligner.w2",
+        "multi_modal_projector.linear_2",
+    };
+    const m_fc2: ?vision_mod.VisionLinearWeight = if (findVisionStemFirst(res.vsrc, &m2_stems) != null)
+        try res.bindLinear(&m2_stems, cfg.lm_hidden, cfg.merger_hidden)
+    else if (cfg.merger_hidden == cfg.lm_hidden)
+        null
+    else
+        return error.MissingTensor;
+
+    const mnorm_stems = [_][]const u8{
+        "visual.merger.norm",
+        "vision.merger.norm",
+        "aligner.norm",
+        "vision.norm",
+        "visual.norm",
+    };
+    var m_norm: ?vision_mod.VisionNormWeight = null;
+    var norm_placement: vision_mod.MergerNormPlacement = .none;
+    if (findVisionStemFirst(res.vsrc, &mnorm_stems)) |mn| {
+        const nlen = mn.entry.shape[0];
+        if (nlen == vis_h) {
+            norm_placement = .pre_merge;
+            m_norm = try res.bindNorm(mn.stem, vis_h, cfg.layer_norm_eps);
+        } else if (nlen == merged_in_dim) {
+            norm_placement = .post_merge;
+            m_norm = try res.bindNorm(mn.stem, merged_in_dim, cfg.layer_norm_eps);
+        } else {
+            return error.TensorShapeMismatch;
+        }
+    }
+
+    return .{
+        .blocks = blocks,
+        .merger = .{
+            .norm = m_norm,
+            .norm_placement = norm_placement,
+            .fc1 = m_fc1,
+            .fc2 = m_fc2,
+            .merger_hidden_size = cfg.merger_hidden,
+            .act_kind = if (cfg.mlp_kind == .gelu_exact) .gelu_exact else .gelu_tanh,
+        },
+        .patch_embed = patch_embed,
+    };
+}
+
+pub fn initGraphVisionState(
+    allocator: std.mem.Allocator,
+    device: metal.Device,
+    library: metal.Library,
+    compute: *metal.Compute,
+    chip: chip_profile_mod.ChipProfile,
+    wired_budget: budget_mod.Budget,
+    total_wired_bytes: *u64,
+    vcfg: vision_mod.VisionTowerConfig,
+    vis_sub_arena: ?*arena_mod.WiredArena,
+    scratch_buf: metal.Buffer,
+    vis_base_off: usize,
+    vis_aliased_saved_bytes: usize,
+    vis_scratch_bytes: usize,
+    tr_scratch_bytes: usize,
+    main_source: GraphModel.AmfSource,
+    main_entries: []const amf.TensorEntry,
+    weight_shards: []const WeightShard,
+    entry_shard: []const u16,
+    entry_offsets: []const u64,
+    sidecar_file_opt: ?*amf.AmfFile,
+    sidecar_bytes: usize,
+    coreml_path_opt: ?[:0]const u8,
+    placement_policy: vision_mod.VisionPlacement,
+) GraphLoadError!GraphVisionState {
+    if (!vcfg.has_vision) {
+        return .{ .runtime = vision_mod.VisionTowerRuntime.initTextOnly() };
+    }
+
+    var rt = try vision_mod.VisionTowerRuntime.initAliased(
+        device,
+        library,
+        vis_sub_arena.?,
+        scratch_buf,
+        vis_base_off,
+        vcfg,
+    );
+    errdefer rt.deinit();
+
+    var sidecar_arena_opt: ?arena_mod.WiredArena = null;
+    var sidecar_buf_opt: ?metal.Buffer = null;
+    errdefer {
+        if (sidecar_buf_opt) |sb| {
+            compute.removeResident(&.{sb}) catch |err| {
+                std.debug.panic("removeResident(vision_sidecar) failed in errdefer: {}", .{err});
+            };
+            sb.close();
+        }
+        if (sidecar_arena_opt) |*sa| sa.deinit();
+    }
+
+    var blocks: []vision_mod.VisionBlockWeights = &.{};
+    errdefer if (blocks.len > 0) allocator.free(blocks);
+    var merger: ?vision_mod.VisionMergerWeights = null;
+    var patch_embed: ?VisionPatchEmbedWeights = null;
+    var is_sidecar = false;
+
+    if (sidecar_file_opt) |sf| {
+        is_sidecar = true;
+        const sc_entries = sf.parsed.entries;
+        const alloc_bytes = try page.alignUp(@max(sidecar_bytes, page.APPLE_PAGE_SIZE));
+        const vis_plan_bytes: u64 = if (wired_budget.enforce_process_ledger)
+            alloc_bytes
+        else
+            total_wired_bytes.* + alloc_bytes;
+        try wired_budget.checkPlan(vis_plan_bytes);
+        var sa = try arena_mod.WiredArena.init(alloc_bytes, wired_budget);
+        errdefer if (sidecar_arena_opt == null) sa.deinit();
+        const sb = try metal.Buffer.wrap(device, sa.bytes());
+        errdefer if (sidecar_buf_opt == null) sb.close();
+        try compute.makeResident(&.{sb});
+        sidecar_arena_opt = sa;
+        sidecar_buf_opt = sb;
+        total_wired_bytes.* += alloc_bytes;
+
+        const sc_offs = try allocator.alloc(u64, sc_entries.len);
+        defer allocator.free(sc_offs);
+        @memset(sc_offs, 0);
+        for (sc_entries, 0..) |*se, i| {
+            const sk = try se.tensorKind();
+            if (sk == .metadata or sk == .sparse_table or sk == .cold_expert) continue;
+            const raw = try sf.loadBlob(se, &(sidecar_arena_opt.?));
+            sc_offs[i] = sidecar_arena_opt.?.offsetOf(raw.ptr);
+        }
+
+        const resolver: VisionTensorResolver = .{
+            .vsrc = .{ .sidecar = &sf.parsed },
+            .entries = sc_entries,
+            .base_ptr = @intFromPtr(sc_entries.ptr),
+            .shards = &.{},
+            .entry_shard = &.{},
+            .entry_offsets = sc_offs,
+            .single_buf = sb,
+        };
+        const bound = try bindVisionWeights(allocator, &resolver, vcfg);
+        blocks = bound.blocks;
+        merger = bound.merger;
+        patch_embed = bound.patch_embed;
+    } else {
+        const resolver: VisionTensorResolver = .{
+            .vsrc = .{ .main = main_source },
+            .entries = main_entries,
+            .base_ptr = @intFromPtr(main_entries.ptr),
+            .shards = weight_shards,
+            .entry_shard = entry_shard,
+            .entry_offsets = entry_offsets,
+            .single_buf = null,
+        };
+        if (findVisionPrefix(resolver.vsrc) != null) {
+            const bound = try bindVisionWeights(allocator, &resolver, vcfg);
+            blocks = bound.blocks;
+            merger = bound.merger;
+            patch_embed = bound.patch_embed;
+        }
+    }
+
+    var ane_offload_opt: ?vision_mod.VisionAneOffload = null;
+    errdefer if (ane_offload_opt) |*o| o.deinit();
+    var ane_cal_opt: ?vision_mod.VisionAneCalibration = null;
+    if (coreml_path_opt) |coreml_path| {
+        var offload = try vision_mod.VisionAneOffload.initFromPath(
+            device,
+            coreml_path,
+            vcfg.max_patches,
+            vcfg.vis_hidden,
+            vcfg.lm_hidden,
+            false,
+        );
+        errdefer offload.deinit();
+        var est_gpu_us: f64 = 250.0;
+        const sm = vcfg.spatial_merge;
+        const tile_patches = sm * sm;
+        const cal_tiles: u32 = if (tile_patches > 0 and offload.token_bucket >= tile_patches and (offload.token_bucket % tile_patches) == 0 and offload.token_bucket <= vcfg.max_patches)
+            offload.token_bucket / tile_patches
+        else
+            1;
+        if (blocks.len == vcfg.num_layers and merger != null and tile_patches > 0 and cal_tiles * tile_patches <= vcfg.max_patches) {
+            if (rt.scratch) |sc| {
+                const coords_sl = sc.coordsSlice();
+                const bounds_sl = sc.windowBoundsSlice();
+                for (0..cal_tiles) |ti| {
+                    const tile_base: u32 = @intCast(ti * tile_patches);
+                    for (0..sm) |gh| {
+                        for (0..sm) |gw| {
+                            const p_i = tile_base + @as(u32, @intCast(gh * sm + gw));
+                            coords_sl[p_i] = .{ .h = @intCast(gh), .w = @intCast(gw) };
+                            bounds_sl[p_i] = .{ .kv_start = tile_base, .kv_end = tile_base + tile_patches };
+                        }
+                    }
+                }
+                const t0 = try vmstat.nowNs();
+                var f = try compute.beginFrame(5000);
+                errdefer f.abort();
+                _ = rt.encodeTowerForward(&f, blocks, merger.?, sm, sm, cal_tiles, false) catch return error.InvalidConfig;
+                const sig = try f.commit();
+                try compute.wait(sig, 5000);
+                const t1 = try vmstat.nowNs();
+                est_gpu_us = @max(1.0, @as(f64, @floatFromInt(t1 - t0)) / 1000.0);
+            }
+        }
+        var cal = try offload.calibrateAgainstGpuUs(chip, est_gpu_us, 1, 3, placement_policy);
+        if (vcfg.spatial_merge > 1) {
+            cal.selected = .gpu;
+        }
+        rt.placement = cal.selected;
+        rt.ane_calibration = cal;
+        ane_offload_opt = offload;
+        ane_cal_opt = cal;
+    }
+
+    return .{
+        .runtime = rt,
+        .blocks = blocks,
+        .merger = merger,
+        .patch_embed = patch_embed,
+        .sidecar_arena = sidecar_arena_opt,
+        .sidecar_buf = sidecar_buf_opt,
+        .ane_offload = ane_offload_opt,
+        .ane_calibration = ane_cal_opt,
+        .aliased_saved_bytes = vis_aliased_saved_bytes,
+        .scratch_bytes = vis_scratch_bytes,
+        .tr_scratch_bytes = tr_scratch_bytes,
+        .is_sidecar = is_sidecar,
+    };
+}
