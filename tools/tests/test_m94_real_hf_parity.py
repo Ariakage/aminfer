@@ -12,7 +12,14 @@ import tempfile
 import unittest
 
 from aminfer_tools import APPLE_PAGE_SIZE
-from aminfer_tools.amf import AmfReader, DType, TensorKind, e4m3_byte_to_f32
+from aminfer_tools.amf import (
+    FLAG_EMBEDDED_METADATA,
+    AmfReader,
+    DType,
+    TensorKind,
+    e4m3_byte_to_f32,
+    retag_amf_cold_experts,
+)
 from aminfer_tools.cli import main as cli_main
 from aminfer_tools.deepseek41 import (
     DEEPSEEK41_PRESETS,
@@ -23,7 +30,7 @@ from aminfer_tools.deepseek41 import (
     is_engram_tensor,
 )
 from aminfer_tools.deepseek41 import validate_hf_metadata_dir as validate_ds_dir
-from aminfer_tools.gsq_rco import resolve_gsq_arch_tier_profile
+from aminfer_tools.gsq_rco import _role_of_tensor, resolve_gsq_arch_tier_profile
 from aminfer_tools.mimo_v2 import dequantize_hf_mxfp4_row_f32
 from aminfer_tools.qwen4_exp import (
     generate_real_hf_qwen4_synth_bundle,
@@ -672,6 +679,25 @@ class TestQwen4RealHfParity(unittest.TestCase):
             _verify_amf_cli(self, out_dir / "model.amf")
             with AmfReader(out_dir / "model.amf", verify_header_crc=True, verify_dir_crc=True) as br:
                 self.assertIn("__meta.config_json", br.by_name)
+                self.assertNotEqual(br.header.flags & FLAG_EMBEDDED_METADATA, 0)
+            hot_n, cold_n = retag_amf_cold_experts(out_dir / "model.amf", {(0, 2), (0, 3)})
+            self.assertEqual((hot_n, cold_n), (18, 6))
+            _verify_amf_cli(self, out_dir / "model.amf")
+            with AmfReader(out_dir / "model.amf", verify_header_crc=True, verify_dir_crc=True) as br2:
+                self.assertNotEqual(br2.header.flags & FLAG_EMBEDDED_METADATA, 0)
+                self.assertIn("__meta.config_json", br2.by_name)
+            self.assertEqual(
+                _role_of_tensor("layers.0.mlp.shared_expert_gate.weight", TensorKind.SHARED_EXPERT),
+                "router",
+            )
+            self.assertEqual(
+                _role_of_tensor("layers.0.mlp.shared_expert_gate", TensorKind.SHARED_EXPERT),
+                "router",
+            )
+            self.assertEqual(
+                _role_of_tensor("layers.0.mlp.shared_expert.gate_proj", TensorKind.SHARED_EXPERT),
+                "shared_expert",
+            )
 
 
 class TestDeepSeek41RealHfParity(unittest.TestCase):

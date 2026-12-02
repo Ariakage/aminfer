@@ -354,6 +354,7 @@ pub const GraphConfig = struct {
     tie_word_embeddings: bool = false,
     bos_token_id: u32 = 151643,
     eos_token_id: u32 = 151645,
+    image_token_id: u32 = 0,
     quant_bits: u8 = 3,
     group_size: u16 = 64,
 
@@ -1770,6 +1771,7 @@ pub const GraphConfig = struct {
             .tie_word_embeddings = jsonBool(obj, "tie_word_embeddings") orelse false,
             .bos_token_id = jsonU32OrFirst(obj, "bos_token_id") orelse jsonU32OrFirst(root, "bos_token_id") orelse 151643,
             .eos_token_id = jsonU32OrFirst(obj, "eos_token_id") orelse jsonU32OrFirst(root, "eos_token_id") orelse 151645,
+            .image_token_id = jsonU32OrFirst(obj, "image_token_id") orelse jsonU32OrFirst(root, "image_token_id") orelse 0,
             .quant_bits = qbits,
             .group_size = gsize,
             .num_encoder_layers = num_encoder_layers,

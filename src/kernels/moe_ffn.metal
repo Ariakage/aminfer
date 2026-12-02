@@ -1114,6 +1114,28 @@ kernel void ami_silu_mul_f16(const device half *gate [[buffer(0)]],
     out[gid] = half(apply_swiglu(g, u, p.swiglu_limit));
 }
 
+struct GatedElemParams {
+    uint count;
+    uint row_stride;
+    float swiglu_limit;
+    uint _pad0;
+};
+
+kernel void ami_silu_mul_row_gated_f16(const device half *gate [[buffer(0)]],
+                                       const device half *up [[buffer(1)]],
+                                       const device float *row_gates [[buffer(2)]],
+                                       device half *out [[buffer(3)]],
+                                       constant GatedElemParams &p [[buffer(4)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count || p.row_stride == 0u) {
+        return;
+    }
+    const uint tok = gid / p.row_stride;
+    const float g = float(gate[gid]);
+    const float u = float(up[gid]);
+    out[gid] = half(apply_swiglu(g, u, p.swiglu_limit) * row_gates[tok]);
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 7: In-Place Residual Add (`x[i] = half(float(x[i]) + float(delta[i]))`)
 // ---------------------------------------------------------------------------

@@ -182,6 +182,13 @@ pub const ElemParams = extern struct {
     swiglu_limit: f32 = 0.0,
 };
 
+pub const GatedElemParams = extern struct {
+    count: u32,
+    row_stride: u32,
+    swiglu_limit: f32 = 0.0,
+    _pad0: u32 = 0,
+};
+
 pub const ArgmaxParams = extern struct {
     vocab_size: u32,
     aligned_half4: u32,
@@ -1110,6 +1117,12 @@ pub const MoELayerMultiFormatArgs = struct {
     shared_expert_amf_dtype: ?amf.DType = null,
     shared_expert_group_size: u16 = 64,
     shared_expert_tensor_scale_per_row: bool = false,
+    shared_expert_up_amf_dtype: ?amf.DType = null,
+    shared_expert_up_group_size: u16 = 0,
+    shared_expert_up_tensor_scale_per_row: bool = false,
+    shared_expert_down_amf_dtype: ?amf.DType = null,
+    shared_expert_down_group_size: u16 = 0,
+    shared_expert_down_tensor_scale_per_row: bool = false,
 };
 
 pub const MoELayerArgs = struct {
@@ -1301,6 +1314,7 @@ pub const MoePipelines = struct {
     reduce_f16_k8: metal.Pipeline,
     reduce_f16_dyn: metal.Pipeline,
     silu_mul_f16: metal.Pipeline,
+    silu_mul_row_gated_f16: metal.Pipeline,
     residual_add_f16: metal.Pipeline,
     argmax_f16: metal.Pipeline,
     router_proj_bf16: metal.Pipeline,
@@ -1463,6 +1477,9 @@ pub const MoePipelines = struct {
 
         const silu_mul_f16 = try metal.Pipeline.init(device, library, "ami_silu_mul_f16");
         errdefer silu_mul_f16.close();
+
+        const silu_mul_row_gated_f16 = try metal.Pipeline.init(device, library, "ami_silu_mul_row_gated_f16");
+        errdefer silu_mul_row_gated_f16.close();
 
         const residual_add_f16 = try metal.Pipeline.init(device, library, "ami_residual_add_f16");
         errdefer residual_add_f16.close();
@@ -1746,6 +1763,7 @@ pub const MoePipelines = struct {
             .reduce_f16_k8 = reduce_f16_k8,
             .reduce_f16_dyn = reduce_f16_dyn,
             .silu_mul_f16 = silu_mul_f16,
+            .silu_mul_row_gated_f16 = silu_mul_row_gated_f16,
             .residual_add_f16 = residual_add_f16,
             .argmax_f16 = argmax_f16,
             .router_proj_bf16 = router_proj_bf16,
@@ -1850,6 +1868,7 @@ pub const MoePipelines = struct {
         self.router_proj_bf16.close();
         self.argmax_f16.close();
         self.residual_add_f16.close();
+        self.silu_mul_row_gated_f16.close();
         self.silu_mul_f16.close();
         self.reduce_f16_dyn.close();
         self.reduce_f16_k8.close();
@@ -3413,8 +3432,19 @@ pub const MoePipelines = struct {
         }
 
         // Shared expert + routed reduction.
-        const se_amf = args.shared_expert_amf_dtype orelse args.scheme_descs[0].gate_up_dtype;
-        if (base.shared_expert != null and dequant.usesQuantFormats(se_amf, args.shared_expert_group_size)) {
+        const se_gate_amf = args.shared_expert_amf_dtype orelse args.scheme_descs[0].gate_up_dtype;
+        const se_up_amf = args.shared_expert_up_amf_dtype orelse se_gate_amf;
+        const se_dn_amf = args.shared_expert_down_amf_dtype orelse se_gate_amf;
+        const se_gate_gs = args.shared_expert_group_size;
+        const se_up_gs = if (args.shared_expert_up_group_size != 0) args.shared_expert_up_group_size else se_gate_gs;
+        const se_dn_gs = if (args.shared_expert_down_group_size != 0) args.shared_expert_down_group_size else se_gate_gs;
+        const se_hetero = (se_gate_amf != se_up_amf) or (se_gate_amf != se_dn_amf) or
+            (se_gate_gs != se_up_gs) or (se_gate_gs != se_dn_gs);
+        const se_needs_qf = se_hetero or
+            dequant.usesQuantFormats(se_gate_amf, se_gate_gs) or
+            dequant.usesQuantFormats(se_up_amf, se_up_gs) or
+            dequant.usesQuantFormats(se_dn_amf, se_dn_gs);
+        if (base.shared_expert != null and se_needs_qf) {
             try self.encodeReduce(frame, .{
                 .workspace = base.workspace,
                 .workspace_buf = base.workspace_buf,
@@ -3426,7 +3456,9 @@ pub const MoePipelines = struct {
             }, true);
             const se = base.shared_expert.?;
             const qf = args.qf_pipes orelse return error.PipelineNotInitialized;
-            const qf_dt = quant_formats.DType.fromAmf(se_amf) orelse return error.InvalidArgument;
+            const qf_gate_dt = quant_formats.DType.fromAmf(se_gate_amf) orelse return error.InvalidArgument;
+            const qf_up_dt = quant_formats.DType.fromAmf(se_up_amf) orelse return error.InvalidArgument;
+            const qf_dn_dt = quant_formats.DType.fromAmf(se_dn_amf) orelse return error.InvalidArgument;
             const se_inter = if (base.shared_intermediate_size > 0) base.shared_intermediate_size else base.intermediate_size;
             const se_weights = base.shared_weights_base orelse base.weights_base;
             const gate_off = try resolveSharedInterOffset(base.workspace, base.m, se_inter);
@@ -3445,8 +3477,35 @@ pub const MoePipelines = struct {
             const w_dn = metal.BufferBinding{ .buffer = se_weights.buffer, .offset = se_weights.offset + se.down_qweight_offset };
             const p_dn: ?metal.BufferBinding = if (se.down_sb_offset != 0) .{ .buffer = se_weights.buffer, .offset = se_weights.offset + se.down_sb_offset } else null;
 
+            var gu_barrier = true;
+            if (base.shared_gate_weight) |gw| {
+                const g_pipe = switch (base.shared_gate_dtype) {
+                    .f16 => self.shared_gate_f16,
+                    .f32 => self.shared_gate_f32,
+                    .bf16 => self.shared_gate_bf16,
+                };
+                const g_params: MoeSharedGateParams = .{
+                    .m = base.m,
+                    .hidden_size = base.hidden_size,
+                };
+                const g_groups_x: u64 = (@as(u64, base.m) + 3) / 4;
+                try frame.encodeThreadgroups(
+                    g_pipe,
+                    &.{
+                        base.x,
+                        gw,
+                        .{ .buffer = base.workspace_buf, .offset = base.workspace.shared_gate_scores_off },
+                    },
+                    std.mem.asBytes(&g_params),
+                    .{ g_groups_x, 1, 1 },
+                    .{ 128, 1, 1 },
+                    true,
+                );
+                gu_barrier = false;
+            }
+
             if (base.m == 1) {
-                try qf.encodeGemv(frame, qf_dt, args.shared_expert_group_size, .{
+                try qf.encodeGemv(frame, qf_gate_dt, se_gate_gs, .{
                     .x = base.x,
                     .qweight = w_gate,
                     .params = p_gate,
@@ -3454,18 +3513,18 @@ pub const MoePipelines = struct {
                     .n = se_inter,
                     .k = base.hidden_size,
                     .tensor_scale_per_row = args.shared_expert_tensor_scale_per_row,
-                }, true);
-                try qf.encodeGemv(frame, qf_dt, args.shared_expert_group_size, .{
+                }, gu_barrier);
+                try qf.encodeGemv(frame, qf_up_dt, se_up_gs, .{
                     .x = base.x,
                     .qweight = w_up,
                     .params = p_up,
                     .y = up_bind,
                     .n = se_inter,
                     .k = base.hidden_size,
-                    .tensor_scale_per_row = args.shared_expert_tensor_scale_per_row,
+                    .tensor_scale_per_row = args.shared_expert_up_tensor_scale_per_row,
                 }, false);
             } else {
-                try qf.encodeGemvBatch(frame, qf_dt, args.shared_expert_group_size, .{
+                try qf.encodeGemvBatch(frame, qf_gate_dt, se_gate_gs, .{
                     .x = base.x,
                     .qweight = w_gate,
                     .params = p_gate,
@@ -3474,8 +3533,8 @@ pub const MoePipelines = struct {
                     .n = se_inter,
                     .k = base.hidden_size,
                     .tensor_scale_per_row = args.shared_expert_tensor_scale_per_row,
-                }, true);
-                try qf.encodeGemvBatch(frame, qf_dt, args.shared_expert_group_size, .{
+                }, gu_barrier);
+                try qf.encodeGemvBatch(frame, qf_up_dt, se_up_gs, .{
                     .x = base.x,
                     .qweight = w_up,
                     .params = p_up,
@@ -3483,18 +3542,41 @@ pub const MoePipelines = struct {
                     .m = base.m,
                     .n = se_inter,
                     .k = base.hidden_size,
-                    .tensor_scale_per_row = args.shared_expert_tensor_scale_per_row,
+                    .tensor_scale_per_row = args.shared_expert_up_tensor_scale_per_row,
                 }, false);
             }
-            try self.encodeSiluMul(frame, .{
-                .gate = gate_bind,
-                .up = up_bind,
-                .out = gate_bind,
-                .count = @intCast(gate_elems),
-                .swiglu_limit = base.shared_swiglu_limit orelse base.swiglu_limit,
-            }, true);
+            const swiglu_lim = base.shared_swiglu_limit orelse base.swiglu_limit;
+            if (base.shared_gate_weight != null) {
+                const ge_params: GatedElemParams = .{
+                    .count = @intCast(gate_elems),
+                    .row_stride = se_inter,
+                    .swiglu_limit = swiglu_lim,
+                };
+                const ge_groups_x: u64 = (@as(u64, gate_elems) + 255) / 256;
+                try frame.encodeThreadgroups(
+                    self.silu_mul_row_gated_f16,
+                    &.{
+                        gate_bind,
+                        up_bind,
+                        .{ .buffer = base.workspace_buf, .offset = base.workspace.shared_gate_scores_off },
+                        gate_bind,
+                    },
+                    std.mem.asBytes(&ge_params),
+                    .{ ge_groups_x, 1, 1 },
+                    .{ 256, 1, 1 },
+                    true,
+                );
+            } else {
+                try self.encodeSiluMul(frame, .{
+                    .gate = gate_bind,
+                    .up = up_bind,
+                    .out = gate_bind,
+                    .count = @intCast(gate_elems),
+                    .swiglu_limit = swiglu_lim,
+                }, true);
+            }
             if (base.m == 1) {
-                try qf.encodeGemv(frame, qf_dt, args.shared_expert_group_size, .{
+                try qf.encodeGemv(frame, qf_dn_dt, se_dn_gs, .{
                     .x = gate_bind,
                     .qweight = w_dn,
                     .params = p_dn,
@@ -3502,10 +3584,10 @@ pub const MoePipelines = struct {
                     .residual = base.out,
                     .n = base.hidden_size,
                     .k = se_inter,
-                    .tensor_scale_per_row = args.shared_expert_tensor_scale_per_row,
+                    .tensor_scale_per_row = args.shared_expert_down_tensor_scale_per_row,
                 }, true);
             } else {
-                try qf.encodeGemvBatch(frame, qf_dt, args.shared_expert_group_size, .{
+                try qf.encodeGemvBatch(frame, qf_dn_dt, se_dn_gs, .{
                     .x = gate_bind,
                     .qweight = w_dn,
                     .params = p_dn,
@@ -3514,7 +3596,7 @@ pub const MoePipelines = struct {
                     .m = base.m,
                     .n = base.hidden_size,
                     .k = se_inter,
-                    .tensor_scale_per_row = args.shared_expert_tensor_scale_per_row,
+                    .tensor_scale_per_row = args.shared_expert_down_tensor_scale_per_row,
                 }, true);
             }
         } else {

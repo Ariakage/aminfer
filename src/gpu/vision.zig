@@ -1523,7 +1523,7 @@ pub const VisionAnyResParams = extern struct {
     inv_std_r: f32,
     inv_std_g: f32,
     inv_std_b: f32,
-    _pad0: u32 = 0,
+    posemb_side: u32 = 0,
     _pad1: u32 = 0,
 
     comptime {
@@ -2228,6 +2228,7 @@ pub const VisionTowerPipelines = struct {
         patch_size: u32,
         t_patch: u32,
         hidden_size: u32,
+        posemb_side: u32,
         norm: NormParams,
         weight: metal.BufferBinding,
         bias: ?metal.BufferBinding,
@@ -2267,6 +2268,7 @@ pub const VisionTowerPipelines = struct {
             .inv_std_r = norm.inv_std[0],
             .inv_std_g = norm.inv_std[1],
             .inv_std_b = norm.inv_std[2],
+            .posemb_side = posemb_side,
         };
         const groups_x = (hidden_size + EMBED_TG_CHANNELS - 1) / EMBED_TG_CHANNELS;
         try frame.encodeThreadgroupsWithVisionTextures(
@@ -2294,6 +2296,7 @@ pub const VisionTowerPipelines = struct {
         patch_size: u32,
         t_patch: u32,
         hidden_size: u32,
+        posemb_side: u32,
         is_full_range: bool,
         norm: NormParams,
         weight: metal.BufferBinding,
@@ -2335,6 +2338,7 @@ pub const VisionTowerPipelines = struct {
             .inv_std_r = norm.inv_std[0],
             .inv_std_g = norm.inv_std[1],
             .inv_std_b = norm.inv_std[2],
+            .posemb_side = posemb_side,
         };
         const groups_x = (hidden_size + EMBED_TG_CHANNELS - 1) / EMBED_TG_CHANNELS;
         try frame.encodeThreadgroupsWithVisionTextures(
@@ -6204,6 +6208,7 @@ test "G22 AnyRes smart_resize and dynamic_grid tiling + Metal BGRA8/NV12 bilinea
             p_sz,
             1,
             hidden,
+            0,
             NormParams.QWEN_VL_DEFAULT,
             w_bind,
             b_bind,
@@ -6223,6 +6228,7 @@ test "G22 AnyRes smart_resize and dynamic_grid tiling + Metal BGRA8/NV12 bilinea
             p_sz,
             1,
             hidden,
+            0,
             true,
             NormParams.SIGLIP_DEFAULT,
             w_bind,

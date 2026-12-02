@@ -2057,7 +2057,15 @@ def _role_of_tensor(name: str, kind: TensorKind, *, dense_kda_rco_q3: bool = Fal
         return "norm"
     if (
         kind == TensorKind.ROUTER
-        or lower.endswith((".gate", ".gate.weight", ".gate.bias", ".gate.bias_vl", ".gate.e_score_correction_bias"))
+        or lower.endswith((
+            ".gate",
+            ".gate.weight",
+            ".gate.bias",
+            ".gate.bias_vl",
+            ".gate.e_score_correction_bias",
+            ".shared_expert_gate",
+            ".shared_expert_gate.weight",
+        ))
         or "router" in lower
     ):
         return "router"

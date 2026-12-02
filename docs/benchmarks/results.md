@@ -6907,3 +6907,30 @@ All `10` compilers/interpreters passed `--self-test` (`10/10` in `4.7314 s`). Li
 | `shell_csv_agg` | `shell` (`T = 0.0`) | `120.69 s` | `0` | `FAIL` (shell execution timeout after `20.0 s`) |
 | `metal_tiled_kernel` | `metal` (`T = 0.0`) | `110.35 s` | `17,812` | `FAIL` on strict swap guard (`xcrun metal` compiled & emitted **`METAL_OK`**, rejected by `swapouts_delta = 17812` > `0`) |
 | `py_think_expr_eval` | `python` (`T = 0.6`) | `93.78 s` | `0` | `FAIL` (`SyntaxError` from `<think>` truncation within `--max-tokens 256`) |
+
+---
+
+## Full-Scale Qwen3.8-Flash-Next-FP8 Hybrid Multimodal GSQ-RCO v2 Conversion and 24 GB M4 Live Verification
+
+Recorded on Apple M4 (`Mac16,12`, `Apple9` GPU, `24 GiB` unified memory, `120.0 GB/s` bus, macOS `26.0+`) against the full `173.36 GiB` **`Qwen/Qwen3.8-Flash-Next-FP8`** checkpoint (`131` `.safetensors` shards + `13` metadata files, `125B` total / `A6B` `48L x 512E` `top-10 + shared` `GDN`+`QSA` `hc_count = 4` backbone + `51B` `48L` 2-gram `PLE` + `4B` `1L` `MTP` + `27L` `Qwen3-VL` ViT) calibrated with Unsloth's `845,728`-token `imatrix_unsloth.gguf_file` (`W10`, `W14`, `W20`, `G13`, `G20`, `G22`, `C10`, `D3`; commits `cc9086d`, `cba3ada`, plus runtime/vision parity).
+
+### 1. Offline hybrid multimodal `GSQ-RCO v2` bundle (`<models>/amf/qwen3.8-flash-next/`)
+
+| Artifact | Size / Geometry | Quantization / Layout Summary | `aminfer verify-amf` |
+| --- | --- | --- | --- |
+| `heat.json` | `1.5 MiB` (`48` layers x `512` experts) | Extracted in `5.33 s` from `imatrix_unsloth.gguf_file` (`845,728` tokens, `blk.*.ffn_down_exps.weight.counts`, `mode = router_trace`) | Schema v1 valid |
+| `model.amf` | `61,029,580,800 B` (`58,202.34 MiB` / `56.84 GiB`), `74,884` entries, `125,743,653,830` weights | `--coding-priority --fine-rungs`: `bf16 = 317`, `f32 = 108`, `q3_affine = 51,429` (`67.01%`), `q4_affine = 22,546` (`32.23%`), `q5_affine = 184` (`0.32%`), `q6_affine = 294` (`0.37%`), `q8_affine = 1`, `u32 = 5`, **`0% q2_affine`**, `effective_bits = 3.85`, `mean_quant_mse = 3.517e-6`, embedded `__meta.config_json` + `__meta.tokenizer_json` (`10,345.6 s` pack at `~60–225 MiB` RSS); retagged in-place (`0.26 s`) to `--cold-experts-per-layer 488` (`24` hot / `488` cold per layer = `6,032.02 MiB` wired weights) for live `24 GB` desktop coexistence (`--cold-experts-per-layer 432` = `80` hot / `13.21 GiB` wired for headless `24 GB` M4) | `amf.status = ok` (`74,884` CRC-32 blobs) |
+| `vision.amf` | `503,267,328 B` (`479.95 MiB`), `333` entries | `27L` `BF16` `Qwen3-VL` ViT (`vis_hidden = 1152`, `16` heads x `72`, `patch = 16`, `t_patch = 2`, `48x48` `[2304, 1152]` `pos_embed`, `2x2` `PatchMerger -> 2560`) | `amf.status = ok` |
+| `ple-shard-000..127-of-128.amf` | `128` shards x `400,048,128 B` (`381.52 MiB` each; `47.69 GiB` total) | Lossless `FP8_E4M3_TENSOR` `SPARSE_TABLE` (`760,320` rows/layer sharded into `16 KiB`-aligned `F_NOCACHE` pages) | `amf.status = ok` |
+| `mtp.amf` + `mtp_config.json` | `1,264,943,104 B` (`1,206.34 MiB`), `1,566` entries | `1L` `qwen4_exp_mtp` (`512` routed experts + `shared_expert`), `GSQ-RCO` `effective_bits = 3.85` (`q3_affine` / `q4_affine` + `sme2_panel64` projections) | `amf.status = ok` |
+
+### 2. Live `ReleaseFast` end-to-end execution on `24 GB` M4 (external USB SSD cold streaming)
+
+| Mode / Workload | Command / Configuration | Measured Telemetry & Output | `swapouts_delta` |
+| --- | --- | --- | ---: |
+| **Text generation (`decode`, Rust)** | `./zig-out/bin/aminfer decode -V -m <q38>/model.amf -n 48 -t 0` (non-thinking ChatML prompt) | `wired_mib = 6,961`, `0.75 tok/s` (`bytes_per_tok = 4.07 GB` cold USB SSD `ecore_pread`), idiomatic `pub fn binary_search(arr: &[i32], target: i32) -> Option<usize>` | **`0`** |
+| **Text generation (`decode`, Chinese)** | `./zig-out/bin/aminfer decode -V -m <q38>/model.amf -n 32 -t 0` | `wired_mib = 6,961`, output `"我是通义千问，一个由阿里巴巴通义实验室开发的智能助手。"` | **`0`** |
+| **Speculative decode (`spec-decode -M mtp`, direct code)** | `./zig-out/bin/aminfer spec-decode -V -M mtp -m <q38>/model.amf -d <q38>/mtp.amf --draft-config <q38>/mtp_config.json -n 24 -t 0` | `wired_mib = 8,845`, `placement = sme2` (`196.4 us` `SME2` vs `361.5 us` GPU, `sme2_proj_bytes = 4,096,000`), `rounds = 13`, **`mean_accept_len = 1.769`**, **`24/24` (`100%`) bit-exact `token_ids` match** vs `decode` | **`0`** |
+| **Speculative decode (`spec-decode -M mtp`, `<think>` trace)** | Same flags on `<think>` reasoning trace (`28` prompt tok, `24` gen tok) | `wired_mib = 8,845`, `placement = sme2` (`156.6 us` `SME2` vs `366.2 us` GPU), `rounds = 15`, **`mean_accept_len = 1.533`**, **`24/24` (`100%`) bit-exact `token_ids` match** (`[248046, 198, 248045, 74455, ...]`) vs `decode` | **`0`** |
+| **Multimodal `27L` ViT (`chat --vision-sidecar`, 2-half PNG)** | `./zig-out/bin/aminfer chat -V -C -N -m <q38>/model.amf --vision-sidecar <q38>/vision.amf --image <224x224_left_red_right_blue.png> --cold-slots 32 -n 24 -t 0` | Zero-copy `IOSurface -> MTLTexture -> 27L ViT` (`posemb_grid_size = 48`, `rope_global_half_split = true`, `[0.5, 0.5, 0.5]` norm, `image_token_id = 248056` PLE): **`"The left half is red and the right half is blue."`** | **`0`** |
+| **Multimodal `27L` ViT (`chat --vision-sidecar`, 4-quadrant PNG)** | Same command with `--cold-slots 256 -n 36 -t 0` on `224x224` `(TL=red, TR=green, BL=blue, BR=yellow)` PNG | **`"Top-left: Red, Top-right: Green, Bottom-left: Blue, Bottom-right: Yellow"`** | **`0`** |

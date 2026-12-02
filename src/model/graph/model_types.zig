@@ -812,6 +812,12 @@ pub const GraphLayerWeights = struct {
     shared_expert_amf_dtype: ?amf.DType = null,
     shared_expert_group_size: u16 = 64,
     shared_expert_tensor_scale_per_row: bool = false,
+    shared_expert_up_amf_dtype: ?amf.DType = null,
+    shared_expert_up_group_size: u16 = 0,
+    shared_expert_up_tensor_scale_per_row: bool = false,
+    shared_expert_down_amf_dtype: ?amf.DType = null,
+    shared_expert_down_group_size: u16 = 0,
+    shared_expert_down_tensor_scale_per_row: bool = false,
     shared_gate_weight: ?metal.BufferBinding = null,
     shared_gate_dtype: moe.RouterWeightDType = .bf16,
 };

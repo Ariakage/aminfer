@@ -6350,6 +6350,7 @@ def retag_amf_cold_experts(
         header.directory_offset,
         header.directory_bytes,
         _crc32(dir_raw),
+        flags=header.flags,
     )
 
     in_place = dst_path.exists() and dst_path.resolve() == src_path.resolve()

@@ -563,7 +563,7 @@ pub fn prefillMultimodal(
             const tok_off: u32 = tube * tokens_per_tube;
             const proj_bind: metal.BufferBinding = .{ .buffer = proj_buf, .offset = 0 };
             const fallback_norm = opts.norm orelse
-                (if (self.config.is_qwen3_5) vision_mod.NormParams.SIGLIP_DEFAULT else vision_mod.NormParams.QWEN_VL_DEFAULT);
+                (if (self.config.is_qwen3_5 or self.config.is_qwen4_exp) vision_mod.NormParams.SIGLIP_DEFAULT else vision_mod.NormParams.QWEN_VL_DEFAULT);
             switch (fmt0) {
                 .bgra8 => try ingress.encodePatchifyEmbedBgra8(
                     &vframe,
@@ -659,8 +659,12 @@ pub fn runMultimodalPrefillChunks(
 
     try self.mm_scratch.ensureHostBuffers(@max(total_tokens, self.max_seq_len));
     const full_toks = self.mm_scratch.full_toks[0..total_tokens];
+    const vis_tok_id: u32 = if (self.config.image_token_id > 0 and self.config.image_token_id < self.config.vocab_size)
+        self.config.image_token_id
+    else
+        0;
     @memcpy(full_toks[0..prefix_u32], prefix_tokens);
-    @memset(full_toks[prefix_u32 .. prefix_u32 + total_vis_tokens], 0);
+    @memset(full_toks[prefix_u32 .. prefix_u32 + total_vis_tokens], vis_tok_id);
     @memcpy(full_toks[prefix_u32 + total_vis_tokens .. total_tokens], suffix_tokens);
 
     // Prefill `[prefix | vision | suffix]` in causal chunks with true 3D MRoPE + GPU visual embed injection.
@@ -771,7 +775,7 @@ pub fn prefillMultimodalVisionTower(
     if (max_patches_per_tube == 0) return error.InvalidGeometry;
 
     const eff_norm: vision_mod.NormParams = opts.norm orelse
-        (if (vcfg.is_inkling2_vision or self.config.is_qwen3_5) vision_mod.NormParams.SIGLIP_DEFAULT else vision_mod.NormParams.QWEN_VL_DEFAULT);
+        (if (vcfg.is_inkling2_vision or vcfg.posemb_grid_size > 0 or self.config.is_qwen3_5 or self.config.is_qwen4_exp) vision_mod.NormParams.SIGLIP_DEFAULT else vision_mod.NormParams.QWEN_VL_DEFAULT);
 
     var ink_plan_opt: ?vision_mod.Inkling2GridPlan = null;
     var anyres_plan_opt: ?vision_mod.AnyResPlan = null;
@@ -980,6 +984,7 @@ pub fn prefillMultimodalVisionTower(
                             vcfg.patch_size,
                             eff_t_patch,
                             vcfg.vis_hidden,
+                            vcfg.posemb_grid_size,
                             eff_norm,
                             pe.weight,
                             pe.bias,
@@ -999,6 +1004,7 @@ pub fn prefillMultimodalVisionTower(
                             vcfg.patch_size,
                             eff_t_patch,
                             vcfg.vis_hidden,
+                            vcfg.posemb_grid_size,
                             is_full_range,
                             eff_norm,
                             pe.weight,
@@ -1397,19 +1403,24 @@ pub fn inferVisionConfigFromEntries(
     var cls_buf: [128]u8 = undefined;
     var cls_pos_buf: [128]u8 = undefined;
     var posemb_buf: [128]u8 = undefined;
+    var qwen_posemb_buf: [128]u8 = undefined;
     var ln_pre_buf: [128]u8 = undefined;
     var ls1_buf: [128]u8 = undefined;
     const cls_stem = std.fmt.bufPrint(&cls_buf, "{s}embed.class_embedding", .{pfx}) catch unreachable;
     const cls_pos_stem = std.fmt.bufPrint(&cls_pos_buf, "{s}embed.cls_position_embedding", .{pfx}) catch unreachable;
     const posemb_stem = std.fmt.bufPrint(&posemb_buf, "{s}embed.position_embedding", .{pfx}) catch unreachable;
+    const qwen_posemb_stem = std.fmt.bufPrint(&qwen_posemb_buf, "{s}pos_embed", .{pfx}) catch unreachable;
     const ln_pre_stem = std.fmt.bufPrint(&ln_pre_buf, "{s}ln_pre", .{pfx}) catch unreachable;
     const ls1_stem = std.fmt.bufPrint(&ls1_buf, "{s}blocks.0.ls_1.gamma", .{pfx}) catch unreachable;
 
     const has_cls_emb = (findVisionStemEntry(vsrc, cls_stem) != null and findVisionStemEntry(vsrc, cls_pos_stem) != null);
-    const posemb_entry = findVisionStemEntry(vsrc, posemb_stem);
+    const ink_posemb_entry = findVisionStemEntry(vsrc, posemb_stem);
+    const qwen_posemb_entry = findVisionStemEntry(vsrc, qwen_posemb_stem);
+    const posemb_entry = ink_posemb_entry orelse qwen_posemb_entry;
     const has_ln_pre = (findVisionStemEntry(vsrc, ln_pre_stem) != null);
     const has_ls1 = (vsrc.find(ls1_stem) != null);
-    const is_inkling2_vision = (has_cls_emb or has_ls1 or (has_ln_pre and posemb_entry != null));
+    const is_inkling2_vision = (has_cls_emb or has_ls1 or (has_ln_pre and ink_posemb_entry != null));
+    const is_qwen3_vl_vision = (!is_inkling2_vision and !is_glm5_vision and qwen_posemb_entry != null);
 
     const posemb_grid_size: u32 = if (posemb_entry) |pe_pos|
         integerExactSqrt(pe_pos.shape[0]) orelse return error.TensorShapeMismatch
@@ -1442,7 +1453,7 @@ pub fn inferVisionConfigFromEntries(
         .layer_norm_eps = if (is_inkling2_vision or is_glm5_vision) 1e-5 else 1e-6,
         .rope_swap_hw_axes = is_inkling2_vision,
         .apply_rope_on_split_qkv = is_inkling2_vision,
-        .rope_global_half_split = is_glm5_vision,
+        .rope_global_half_split = is_glm5_vision or is_qwen3_vl_vision,
         .swiglu_limit = if (is_glm5_vision) 10.0 else 0.0,
         .channel_first_spatial_merge = is_glm5_vision,
         .merger_is_swiglu = is_glm5_vision,
@@ -1835,7 +1846,7 @@ pub fn bindVisionWeights(
             .fc1 = m_fc1,
             .fc2 = m_fc2,
             .merger_hidden_size = cfg.merger_hidden,
-            .act_kind = if (cfg.mlp_kind == .gelu_exact) .gelu_exact else .gelu_tanh,
+            .act_kind = if (cfg.mlp_kind == .gelu_exact or (cfg.rope_global_half_split and !cfg.merger_is_swiglu)) .gelu_exact else .gelu_tanh,
         },
         .patch_embed = patch_embed,
     };

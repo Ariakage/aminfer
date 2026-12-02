@@ -3327,3 +3327,80 @@ test "G30 M82Runtime Inkling2 single-frame GPU LoopCD contrast parity vs CPU and
         }
     }
 }
+
+test "Qwen3.8 / Qwen3-VL vision sidecar posemb_grid_size, axial half-split RoPE, and image_token_id config" {
+    const allocator = std.testing.allocator;
+
+    const cfg_json =
+        \\{
+        \\  "model_type": "qwen4_exp",
+        \\  "vocab_size": 248320,
+        \\  "hidden_size": 32,
+        \\  "num_hidden_layers": 2,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 8,
+        \\  "intermediate_size": 64,
+        \\  "linear_num_key_heads": 2,
+        \\  "linear_num_value_heads": 2,
+        \\  "linear_key_head_dim": 8,
+        \\  "linear_value_head_dim": 8,
+        \\  "image_token_id": 248056
+        \\}
+    ;
+    var gcfg = try GraphConfig.fromJson(allocator, cfg_json);
+    defer gcfg.deinit(allocator);
+    try std.testing.expectEqual(@as(u32, 248056), gcfg.image_token_id);
+
+    const pe_w = try allocator.alloc(u8, 16 * 3 * 2 * 14 * 14 * 2);
+    defer allocator.free(pe_w);
+    @memset(pe_w, 0);
+    const pos_w = try allocator.alloc(u8, 64 * 16 * 2);
+    defer allocator.free(pos_w);
+    @memset(pos_w, 0);
+    const n1_w = try allocator.alloc(u8, 16 * 2);
+    defer allocator.free(n1_w);
+    @memset(n1_w, 0);
+    const qkv_w = try allocator.alloc(u8, 48 * 16 * 2);
+    defer allocator.free(qkv_w);
+    @memset(qkv_w, 0);
+    const proj_w = try allocator.alloc(u8, 16 * 16 * 2);
+    defer allocator.free(proj_w);
+    @memset(proj_w, 0);
+    const fc1_w = try allocator.alloc(u8, 32 * 16 * 2);
+    defer allocator.free(fc1_w);
+    @memset(fc1_w, 0);
+    const fc2_w = try allocator.alloc(u8, 16 * 32 * 2);
+    defer allocator.free(fc2_w);
+    @memset(fc2_w, 0);
+    const m1_w = try allocator.alloc(u8, 64 * 64 * 2);
+    defer allocator.free(m1_w);
+    @memset(m1_w, 0);
+    const m2_w = try allocator.alloc(u8, 32 * 64 * 2);
+    defer allocator.free(m2_w);
+    @memset(m2_w, 0);
+
+    const blobs = [_]TestTensorBlob{
+        .{ .name = "visual.patch_embed.proj.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 16, 3 * 2 * 14 * 14, 0, 0 }, .ndim = 2, .bytes = pe_w },
+        .{ .name = "visual.pos_embed.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 64, 16, 0, 0 }, .ndim = 2, .bytes = pos_w },
+        .{ .name = "visual.blocks.0.norm1.weight", .kind = .norm, .dtype = .bf16, .shape = .{ 16, 0, 0, 0 }, .ndim = 1, .bytes = n1_w },
+        .{ .name = "visual.blocks.0.attn.qkv.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 48, 16, 0, 0 }, .ndim = 2, .bytes = qkv_w },
+        .{ .name = "visual.blocks.0.attn.proj.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 16, 16, 0, 0 }, .ndim = 2, .bytes = proj_w },
+        .{ .name = "visual.blocks.0.norm2.weight", .kind = .norm, .dtype = .bf16, .shape = .{ 16, 0, 0, 0 }, .ndim = 1, .bytes = n1_w },
+        .{ .name = "visual.blocks.0.mlp.linear_fc1.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 32, 16, 0, 0 }, .ndim = 2, .bytes = fc1_w },
+        .{ .name = "visual.blocks.0.mlp.linear_fc2.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 16, 32, 0, 0 }, .ndim = 2, .bytes = fc2_w },
+        .{ .name = "visual.merger.norm.weight", .kind = .norm, .dtype = .bf16, .shape = .{ 16, 0, 0, 0 }, .ndim = 1, .bytes = n1_w },
+        .{ .name = "visual.merger.linear_fc1.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 64, 64, 0, 0 }, .ndim = 2, .bytes = m1_w },
+        .{ .name = "visual.merger.linear_fc2.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 32, 64, 0, 0 }, .ndim = 2, .bytes = m2_w },
+    };
+    const vis_amf = try buildTestAmf(allocator, "qwen38-vis-test", &blobs);
+    defer allocator.free(vis_amf);
+    var parsed = try amf.Parsed.parseBytes(allocator, vis_amf);
+    defer parsed.deinit(allocator);
+    const vcfg = try inferVisionConfigFromEntries(.{ .sidecar = &parsed }, 32, 256);
+    try std.testing.expectEqual(@as(u32, 8), vcfg.posemb_grid_size);
+    try std.testing.expect(vcfg.rope_global_half_split);
+    try std.testing.expect(!vcfg.is_inkling2_vision);
+    try std.testing.expect(!vcfg.merger_is_swiglu);
+    try std.testing.expectApproxEqAbs(@as(f32, 1e-6), vcfg.layer_norm_eps, 1e-9);
+}

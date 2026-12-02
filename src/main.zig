@@ -6752,7 +6752,7 @@ const ServeRunner = struct {
             self.penalty_tracker.recordSlice(suffix_ids);
         }
 
-        const vis_norm: aminfer.vision.NormParams = if (g.config.m82_family.isInkling2() or self.chat_template.dialect == .inkling2)
+        const vis_norm: aminfer.vision.NormParams = if (g.config.m82_family.isInkling2() or g.config.is_qwen3_5 or g.config.is_qwen4_exp or g.visionTowerConfig().posemb_grid_size > 0 or self.chat_template.dialect == .inkling2)
             aminfer.vision.NormParams.SIGLIP_DEFAULT
         else
             aminfer.vision.NormParams.QWEN_VL_DEFAULT;
@@ -10377,7 +10377,7 @@ const GraphChatEngineRunner = struct {
                 self.penalty_tracker.recordSlice(suffix_ids);
             }
 
-            const vis_norm: aminfer.vision.NormParams = if (self.model.config.m82_family.isInkling2() or self.model.config.is_qwen3_5 or self.chat_template.dialect == .inkling2)
+            const vis_norm: aminfer.vision.NormParams = if (self.model.config.m82_family.isInkling2() or self.model.config.is_qwen3_5 or self.model.config.is_qwen4_exp or self.model.visionTowerConfig().posemb_grid_size > 0 or self.chat_template.dialect == .inkling2)
                 aminfer.vision.NormParams.SIGLIP_DEFAULT
             else
                 aminfer.vision.NormParams.QWEN_VL_DEFAULT;

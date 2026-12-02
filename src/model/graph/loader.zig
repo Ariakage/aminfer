@@ -740,8 +740,8 @@ pub fn loadInternal(
     if (config.m82_family == .none) {
         var scan_buf: [160]u8 = undefined;
         for (0..config.num_hidden_layers) |li| {
-            const ple_nm = std.fmt.bufPrint(&scan_buf, "layers.{d}.ple.key_proj.weight", .{li}) catch unreachable;
-            if (source.find(ple_nm)) |pe| {
+            const ple_nm = std.fmt.bufPrint(&scan_buf, "layers.{d}.ple.key_proj", .{li}) catch unreachable;
+            if (source.findWithWeight(ple_nm)) |pe| {
                 has_qwen4_ple = true;
                 num_qwen4_ple_layers += 1;
                 max_qwen4_ple_in_dim = @max(max_qwen4_ple_in_dim, pe.shape[1]);
@@ -1657,10 +1657,15 @@ pub fn loadInternal(
     addAligned(&persist_bytes, feat_cap * 3 * h * 2); // accepted_aux
     addAligned(&persist_bytes, @as(usize, config.num_hidden_layers) * 64); // per-layer sched headers
     if (has_moe_ffn) {
+        var sg_name_buf: [96]u8 = undefined;
         for (0..config.num_hidden_layers) |l_idx| {
             if (config.layerFfnKind(l_idx) != .moe_swiglu) continue;
             addAligned(&persist_bytes, @as(usize, config.num_experts) * @sizeOf(moe.ExpertWeights));
             addAligned(&persist_bytes, @as(usize, config.num_experts)); // hetero expert_dtypes
+            const sg_q_nm = std.fmt.bufPrint(&sg_name_buf, "layers.{d}.mlp.shared_expert_gate", .{l_idx}) catch unreachable;
+            if (source.find(sg_q_nm) != null) {
+                addAligned(&persist_bytes, @as(usize, h) * @sizeOf(f16));
+            }
         }
     }
 
@@ -1721,7 +1726,8 @@ pub fn loadInternal(
         const e_layout = try e.tensorLayout();
         if (e_layout != .row_major) continue;
         const e_dt = try e.dataType();
-        if (!dequant.usesQuantFormats(e_dt, e.group_size)) continue;
+        const is_sh_exp = std.mem.indexOf(u8, e.nameSlice(), "shared_expert") != null;
+        if (!dequant.usesQuantFormats(e_dt, e.group_size) and !is_sh_exp) continue;
         const qf_dt = quant_formats.DType.fromAmf(e_dt) orelse continue;
         const spec = quant_formats.FormatSpec.normalized(qf_dt, e.group_size);
         var exists = false;
@@ -2760,11 +2766,10 @@ pub fn loadInternal(
 
         var qwen4_ple_w: ?Qwen4PleLayerWeights = null;
         {
-            const pkp_nm = std.fmt.bufPrint(&name_buf, "layers.{d}.ple.key_proj.weight", .{l}) catch unreachable;
-            if (source.find(pkp_nm)) |pkp_e| {
+            const pkp_nm = std.fmt.bufPrint(&name_buf, "layers.{d}.ple.key_proj", .{l}) catch unreachable;
+            if (source.findWithWeight(pkp_nm)) |pkp_e| {
                 const ple_in_d = pkp_e.shape[1];
-                const kp_nm = std.fmt.bufPrint(&name_buf, "layers.{d}.ple.key_proj", .{l}) catch unreachable;
-                const kp_p = try bindLinear(source, weight_shards, entry_shard, entry_offsets, entry_slices, entry_base_ptr, kp_nm, 4 * h, ple_in_d);
+                const kp_p = try bindLinear(source, weight_shards, entry_shard, entry_offsets, entry_slices, entry_base_ptr, pkp_nm, 4 * h, ple_in_d);
                 const vp_nm = std.fmt.bufPrint(&name_buf, "layers.{d}.ple.value_proj", .{l}) catch unreachable;
                 const vp_p = try bindLinear(source, weight_shards, entry_shard, entry_offsets, entry_slices, entry_base_ptr, vp_nm, h, ple_in_d);
                 const nk_nm = std.fmt.bufPrint(&name_buf, "layers.{d}.ple.norm_key.weight", .{l}) catch unreachable;
@@ -4432,6 +4437,12 @@ pub fn loadInternal(
                     lw.shared_expert_amf_dtype = sg.effectiveAmfDType();
                     lw.shared_expert_group_size = sg.group_size;
                     lw.shared_expert_tensor_scale_per_row = sg.tensor_scale_per_row;
+                    lw.shared_expert_up_amf_dtype = su.effectiveAmfDType();
+                    lw.shared_expert_up_group_size = su.group_size;
+                    lw.shared_expert_up_tensor_scale_per_row = su.tensor_scale_per_row;
+                    lw.shared_expert_down_amf_dtype = sd.effectiveAmfDType();
+                    lw.shared_expert_down_group_size = sd.group_size;
+                    lw.shared_expert_down_tensor_scale_per_row = sd.tensor_scale_per_row;
                     layer_attn_bytes += sg.alg_bytes + su.alg_bytes + sd.alg_bytes;
 
                     const sgate_nm = std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.shared_expert_gate.weight", .{l}) catch unreachable;
@@ -4444,6 +4455,32 @@ pub fn loadInternal(
                             .f32 => .f32,
                             else => return error.UnsupportedDType,
                         };
+                    } else {
+                        const sgate_q_nm = std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.shared_expert_gate", .{l}) catch unreachable;
+                        if (source.find(sgate_q_nm) != null) {
+                            const sg_lin = try bindLinear(source, weight_shards, entry_shard, entry_offsets, entry_slices, entry_base_ptr, sgate_q_nm, 1, h);
+                            const qf_sg_dt = quant_formats.DType.fromAmf(sg_lin.effectiveAmfDType()) orelse return error.UnsupportedDType;
+                            const sg_f32_tmp = try allocator.alloc(f32, h);
+                            defer allocator.free(sg_f32_tmp);
+                            quant_formats.dequantRowCpuRef(
+                                qf_sg_dt,
+                                sg_lin.group_size,
+                                sg_lin.weight_host,
+                                sg_lin.scale_bias_host orelse &.{},
+                                0,
+                                1,
+                                h,
+                                sg_f32_tmp,
+                            ) catch return error.UnsupportedDType;
+                            const sg_f16_raw = try scratch_arena.allocAligned(@as(usize, h) * @sizeOf(f16), 64);
+                            const sg_f16_slice = std.mem.bytesAsSlice(f16, @as([]align(2) u8, @alignCast(sg_f16_raw[0 .. @as(usize, h) * @sizeOf(f16)])));
+                            for (0..h) |di| {
+                                sg_f16_slice[di] = @floatCast(sg_f32_tmp[di]);
+                            }
+                            lw.shared_gate_weight = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(sg_f16_raw.ptr) };
+                            lw.shared_gate_dtype = .f16;
+                            layer_attn_bytes += sg_lin.alg_bytes;
+                        }
                     }
                 }
 

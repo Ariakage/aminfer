@@ -409,7 +409,7 @@ struct VisionAnyResParams {
     float inv_std_r;
     float inv_std_g;
     float inv_std_b;
-    uint _pad0;
+    uint posemb_side;
     uint _pad1;
 };
 
@@ -428,6 +428,35 @@ static inline float3 vision_normalize_rgb_anyres(float3 rgb, constant VisionAnyR
         (rgb.y - p.mean_g) * p.inv_std_g,
         (rgb.z - p.mean_b) * p.inv_std_b
     );
+}
+
+static inline float vision_anyres_interp_posemb(const device uchar *pos_embed,
+                                                uint patch_row,
+                                                uint patch_col,
+                                                uint grid_h,
+                                                uint grid_w,
+                                                uint h,
+                                                constant VisionAnyResParams &p) {
+    const float side_m1_f = float(max(p.posemb_side, 1u) - 1u);
+    const float src_h = (grid_h > 1u) ? (float(patch_row) * side_m1_f / float(grid_h - 1u)) : 0.0f;
+    const float src_w = (grid_w > 1u) ? (float(patch_col) * side_m1_f / float(grid_w - 1u)) : 0.0f;
+    const float fh = floor(src_h);
+    const float fw = floor(src_w);
+    const int side_m1 = int(p.posemb_side) - 1;
+    const uint h0 = uint(clamp(int(fh), 0, side_m1));
+    const uint h1 = uint(clamp(int(ceil(src_h)), 0, side_m1));
+    const uint w0 = uint(clamp(int(fw), 0, side_m1));
+    const uint w1 = uint(clamp(int(ceil(src_w)), 0, side_m1));
+    const float wh1 = src_h - fh;
+    const float wh0 = 1.0f - wh1;
+    const float ww1 = src_w - fw;
+    const float ww0 = 1.0f - ww1;
+    const ulong hs = (ulong)p.hidden_size;
+    const float pe00 = vision_load_f16_or_bf16(pos_embed, (ulong)(h0 * p.posemb_side + w0) * hs + (ulong)h, VISION_EFF_W_BF16);
+    const float pe01 = vision_load_f16_or_bf16(pos_embed, (ulong)(h0 * p.posemb_side + w1) * hs + (ulong)h, VISION_EFF_W_BF16);
+    const float pe10 = vision_load_f16_or_bf16(pos_embed, (ulong)(h1 * p.posemb_side + w0) * hs + (ulong)h, VISION_EFF_W_BF16);
+    const float pe11 = vision_load_f16_or_bf16(pos_embed, (ulong)(h1 * p.posemb_side + w1) * hs + (ulong)h, VISION_EFF_W_BF16);
+    return (wh0 * ww0) * pe00 + (wh0 * ww1) * pe01 + (wh1 * ww0) * pe10 + (wh1 * ww1) * pe11;
 }
 
 static inline float3 vision_bilinear_bgra8(texture2d<float, access::read> tex,
@@ -554,7 +583,11 @@ kernel void ami_vision_anyres_patchify_embed_bgra8(const device uchar *weight [[
             }
             const ulong out_idx = (ulong)(p.token_offset + tok) * (ulong)p.hidden_size + (ulong)h;
             if (p.has_pos_embed != 0u) {
-                acc += vision_load_f16_or_bf16(pos_embed, out_idx, VISION_EFF_W_BF16);
+                if (p.posemb_side > 0u) {
+                    acc += vision_anyres_interp_posemb(pos_embed, ph, pw, grid_h, grid_w, h, p);
+                } else {
+                    acc += vision_load_f16_or_bf16(pos_embed, out_idx, VISION_EFF_W_BF16);
+                }
             }
             vision_store_f16_or_bf16(out, out_idx, acc, VISION_EFF_O_BF16);
         }
@@ -636,7 +669,11 @@ kernel void ami_vision_anyres_patchify_embed_nv12(const device uchar *weight [[b
             }
             const ulong out_idx = (ulong)(p.token_offset + tok) * (ulong)p.hidden_size + (ulong)h;
             if (p.has_pos_embed != 0u) {
-                acc += vision_load_f16_or_bf16(pos_embed, out_idx, VISION_EFF_W_BF16);
+                if (p.posemb_side > 0u) {
+                    acc += vision_anyres_interp_posemb(pos_embed, ph, pw, grid_h, grid_w, h, p);
+                } else {
+                    acc += vision_load_f16_or_bf16(pos_embed, out_idx, VISION_EFF_W_BF16);
+                }
             }
             vision_store_f16_or_bf16(out, out_idx, acc, VISION_EFF_O_BF16);
         }

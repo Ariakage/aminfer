@@ -3625,6 +3625,19 @@ pub fn execMoeFfn(
                     .down_groups_x = moe.downGroupsX(h),
                     .down_groups_x_q8 = moe.downGroupsXQ8(h),
                 }, false);
+            } else if (layer.is_hetero_moe and layer.expert_dtypes_binding != null) {
+                try self.moe_pipes.encodeRouteTopKBucketed(f, .f32, .{
+                    .logits = logits_bind,
+                    .expert_schemes = layer.expert_dtypes_binding.?,
+                    .workspace = &layer_ws,
+                    .workspace_buf = self.scratch_buf,
+                    .m = m,
+                    .num_experts = self.config.num_experts,
+                    .top_k = layer_top_k,
+                    .norm_topk_prob = self.config.norm_topk_prob,
+                    .hidden_size = h,
+                    .intermediate_size = self.config.moe_intermediate_size,
+                }, false);
             } else {
                 try self.moe_pipes.encodeRouteTopK(f, .f32, .{
                     .logits = logits_bind,
@@ -3774,10 +3787,17 @@ pub fn encodeMoELayerDispatch(
             .qf_pipes = qfp,
         } };
     }
-    const se_uses_qf = if (layer.shared_expert_amf_dtype) |se_dt|
-        dequant.usesQuantFormats(se_dt, layer.shared_expert_group_size)
-    else
-        false;
+    const se_uses_qf = if (layer.shared_expert_amf_dtype) |se_dt| blk_se: {
+        const u_dt = layer.shared_expert_up_amf_dtype orelse se_dt;
+        const d_dt = layer.shared_expert_down_amf_dtype orelse se_dt;
+        const g_gs = layer.shared_expert_group_size;
+        const u_gs = if (layer.shared_expert_up_group_size != 0) layer.shared_expert_up_group_size else g_gs;
+        const d_gs = if (layer.shared_expert_down_group_size != 0) layer.shared_expert_down_group_size else g_gs;
+        break :blk_se (se_dt != u_dt) or (se_dt != d_dt) or (g_gs != u_gs) or (g_gs != d_gs) or
+            dequant.usesQuantFormats(se_dt, g_gs) or
+            dequant.usesQuantFormats(u_dt, u_gs) or
+            dequant.usesQuantFormats(d_dt, d_gs);
+    } else false;
     if (self.config.moe_scoring_sigmoid or self.config.moe_scoring_sqrtsoftplus or layer.router_bias != null) {
         return self.encodeMoESigmoidDispatch(frame, layer, resolved_args, barrier_before);
     }
@@ -3797,6 +3817,12 @@ pub fn encodeMoELayerDispatch(
             .shared_expert_amf_dtype = layer.shared_expert_amf_dtype,
             .shared_expert_group_size = layer.shared_expert_group_size,
             .shared_expert_tensor_scale_per_row = layer.shared_expert_tensor_scale_per_row,
+            .shared_expert_up_amf_dtype = layer.shared_expert_up_amf_dtype,
+            .shared_expert_up_group_size = layer.shared_expert_up_group_size,
+            .shared_expert_up_tensor_scale_per_row = layer.shared_expert_up_tensor_scale_per_row,
+            .shared_expert_down_amf_dtype = layer.shared_expert_down_amf_dtype,
+            .shared_expert_down_group_size = layer.shared_expert_down_group_size,
+            .shared_expert_down_tensor_scale_per_row = layer.shared_expert_down_tensor_scale_per_row,
         }, barrier_before);
     }
     if (layer.is_hetero_moe) {
@@ -3997,6 +4023,12 @@ pub fn encodeMoESigmoidDispatch(
         .shared_expert_amf_dtype = layer.shared_expert_amf_dtype,
         .shared_expert_group_size = layer.shared_expert_group_size,
         .shared_expert_tensor_scale_per_row = layer.shared_expert_tensor_scale_per_row,
+        .shared_expert_up_amf_dtype = layer.shared_expert_up_amf_dtype,
+        .shared_expert_up_group_size = layer.shared_expert_up_group_size,
+        .shared_expert_up_tensor_scale_per_row = layer.shared_expert_up_tensor_scale_per_row,
+        .shared_expert_down_amf_dtype = layer.shared_expert_down_amf_dtype,
+        .shared_expert_down_group_size = layer.shared_expert_down_group_size,
+        .shared_expert_down_tensor_scale_per_row = layer.shared_expert_down_tensor_scale_per_row,
     };
 
     const gu_first_barrier = if (args.skip_routing) barrier_before else true;
