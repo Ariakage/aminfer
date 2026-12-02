@@ -342,26 +342,45 @@ pub const KqueueAioEngine = struct {
     /// the engine, then frees startup storage and closes the `kqueue` fd.
     pub fn deinit(self: *KqueueAioEngine, allocator: std.mem.Allocator) void {
         if (self.kq_fd >= 0) {
-            for (self.slots, 0..) |*slot, i| {
-                if (slot.in_use) {
-                    const rc = aio_cancel(slot.cb.aio_fildes, &slot.cb);
-                    if (rc == AIO_CANCELED) {
-                        slot.in_use = false;
-                        self.inflight -= 1;
-                        self.free_stack[self.free_top] = @intCast(i);
-                        self.free_top += 1;
-                    }
-                }
-            }
             var scratch: [MAX_INFLIGHT]Completion = undefined;
+            // Drain normal in-flight completions first (`kevent64(EVFILT_AIO)` auto-reaps
+            // XNU's `aio_workq_entry` and decrements `p_aio_total_count`, whereas calling
+            // `aio_cancel` on `SIGEV_KEVENT` entries that return `AIO_CANCELED` leaves them
+            // permanently counted against `kern.aioprocmax` until process exit).
+            const drain_deadline_ns = monotonicNowNs() +| (2_000 * std.time.ns_per_ms);
             while (self.inflight > 0) {
-                const count = self.wait(&scratch, null) catch |err| {
+                const now = monotonicNowNs();
+                if (now >= drain_deadline_ns) break;
+                const rem_ms = @max(@as(u64, 1), (drain_deadline_ns - now) / std.time.ns_per_ms);
+                const count = self.wait(&scratch, rem_ms) catch |err| {
                     std.debug.panic(
                         "KqueueAioEngine.deinit: wait failed while draining {d} inflight AIO ops: {}",
                         .{ self.inflight, err },
                     );
                 };
                 if (count == 0) break;
+            }
+            if (self.inflight > 0) {
+                for (self.slots, 0..) |*slot, i| {
+                    if (slot.in_use) {
+                        const rc = aio_cancel(slot.cb.aio_fildes, &slot.cb);
+                        if (rc == AIO_CANCELED) {
+                            slot.in_use = false;
+                            self.inflight -= 1;
+                            self.free_stack[self.free_top] = @intCast(i);
+                            self.free_top += 1;
+                        }
+                    }
+                }
+                while (self.inflight > 0) {
+                    const count = self.wait(&scratch, null) catch |err| {
+                        std.debug.panic(
+                            "KqueueAioEngine.deinit: wait failed while draining {d} inflight AIO ops: {}",
+                            .{ self.inflight, err },
+                        );
+                    };
+                    if (count == 0) break;
+                }
             }
             _ = std.c.close(self.kq_fd);
             self.kq_fd = -1;

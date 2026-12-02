@@ -664,12 +664,12 @@ pub const M82ColdExpertCache = struct {
     }
 
     pub fn deinit(self: *M82ColdExpertCache, allocator: std.mem.Allocator, compute: metal.Compute) void {
+        self.reader.deinit(allocator);
         compute.removeResident(&.{self.pool_buf}) catch |err| {
             std.debug.panic("M82ColdExpertCache removeResident failed: {}", .{err});
         };
         self.pool_buf.close();
         self.pool_arena.deinit();
-        self.reader.deinit(allocator);
         self.amf_file.close(allocator);
         allocator.free(self.miss_metas);
         allocator.free(self.miss_slots);
