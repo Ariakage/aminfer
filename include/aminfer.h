@@ -689,6 +689,19 @@ ami_sdk_status ami_sdk_dequant_nvfp4_rows_f32(
     uint32_t k,
     float *dst_f32);
 
+/* Batch-dequantize row-major FP8_E4M3_BLOCK (128x128 blocks) rows into float32
+ * `[n_rows, k]`. When `row_indices != NULL`, `row_indices[i]` gives the global
+ * row in `[0, total_rows)` for input row `i`; otherwise `row_start + i` is used. */
+ami_sdk_status ami_sdk_dequant_fp8_block_rows_f32(
+    const uint8_t *data_bytes,
+    const float *scales_f32,
+    const uint32_t *row_indices,
+    uint32_t row_start,
+    uint32_t n_rows,
+    uint32_t total_rows,
+    uint32_t k,
+    float *dst_f32);
+
 #ifdef __cplusplus
 }
 #endif

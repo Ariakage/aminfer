@@ -558,6 +558,8 @@ comptime {
     std.debug.assert(@typeInfo(@TypeOf(sdk_c.ami_sdk_quantize_rows_affine_raw)).@"fn".param_types.len == 13);
     std.debug.assert(@hasDecl(sdk_c, "ami_sdk_dequant_nvfp4_rows_f32"));
     std.debug.assert(@typeInfo(@TypeOf(sdk_c.ami_sdk_dequant_nvfp4_rows_f32)).@"fn".param_types.len == 6);
+    std.debug.assert(@hasDecl(sdk_c, "ami_sdk_dequant_fp8_block_rows_f32"));
+    std.debug.assert(@typeInfo(@TypeOf(sdk_c.ami_sdk_dequant_fp8_block_rows_f32)).@"fn".param_types.len == 8);
 }
 
 // ---------------------------------------------------------------------------
@@ -5836,6 +5838,50 @@ pub export fn ami_sdk_dequant_nvfp4_rows_f32(
     return AMI_SDK_OK;
 }
 
+pub export fn ami_sdk_dequant_fp8_block_rows_f32(
+    data_bytes: ?[*]const u8,
+    scales_f32: ?[*]const f32,
+    row_indices: ?[*]const u32,
+    row_start: u32,
+    n_rows: u32,
+    total_rows: u32,
+    k: u32,
+    dst_f32: ?[*]f32,
+) callconv(.c) Status {
+    clearLastError();
+    if (k == 0 or total_rows == 0) {
+        return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "k and total_rows must be positive");
+    }
+    if (n_rows == 0) return AMI_SDK_OK;
+    const d_ptr = data_bytes orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "data_bytes is NULL");
+    const s_ptr = scales_f32 orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "scales_f32 is NULL");
+    const out_ptr = dst_f32 orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "dst_f32 is NULL");
+    if (row_indices == null and @as(u64, row_start) + @as(u64, n_rows) > @as(u64, total_rows)) {
+        return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "row_start + n_rows exceeds total_rows");
+    }
+
+    const k_us: usize = k;
+    const kb: usize = (k_us + 127) / 128;
+    for (0..n_rows) |i| {
+        const r_global: u32 = if (row_indices) |ri| ri[i] else row_start + @as(u32, @intCast(i));
+        if (r_global >= total_rows) {
+            return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "row_indices[i] out of bounds");
+        }
+        const rb_base: usize = (@as(usize, r_global) / 128) * kb;
+        const rd = d_ptr + i * k_us;
+        const ro = out_ptr + i * k_us;
+        for (0..kb) |cb| {
+            const sc: f32 = s_ptr[rb_base + cb];
+            const c0: usize = cb * 128;
+            const c1: usize = @min(k_us, c0 + 128);
+            for (c0..c1) |c| {
+                ro[c] = NVFP4_E4M3_LUT[rd[c]] * sc;
+            }
+        }
+    }
+    return AMI_SDK_OK;
+}
+
 // ---------------------------------------------------------------------------
 // Zig Unit Tests (`zig build test`)
 // ---------------------------------------------------------------------------
@@ -6917,6 +6963,39 @@ test "sdk.c_api: ami_sdk_dequant_nvfp4_rows_f32 exact E2M1xE4M3 decoding and arg
     try std.testing.expectApproxEqAbs(@as(f32, -3.0), dst[5], 1e-6); // -6.0 * 0.5
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), dst[6], 1e-6);
     try std.testing.expectApproxEqAbs(@as(f32, 0.0), dst[7], 1e-6);
+}
+
+test "sdk.c_api: ami_sdk_dequant_fp8_block_rows_f32 contiguous and indexed 128x128 block decoding" {
+    // total_rows = 200 (2 row blocks: 0..127, 128..199), k = 160 (2 col blocks: 0..127, 128..159)
+    const scales = [_]f32{ 0.5, 2.0, 0.25, 4.0 };
+    var data: [2 * 160]u8 = @splat(0x38); // E4M3 0x38 == 1.0
+    data[160 + 130] = 0xB8; // row 1 col 130 -> -1.0
+    var dst_contig: [2 * 160]f32 = @splat(0.0);
+    try std.testing.expectEqual(
+        AMI_SDK_OK,
+        ami_sdk_dequant_fp8_block_rows_f32(&data, &scales, null, 127, 2, 200, 160, &dst_contig),
+    );
+    // Row 0 -> global 127 (rb=0): col 0 -> 1.0 * 0.5 = 0.5, col 130 -> 1.0 * 2.0 = 2.0
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), dst_contig[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), dst_contig[130], 1e-6);
+    // Row 1 -> global 128 (rb=1): col 0 -> 1.0 * 0.25 = 0.25, col 130 -> -1.0 * 4.0 = -4.0
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), dst_contig[160 + 0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -4.0), dst_contig[160 + 130], 1e-6);
+
+    const idx = [_]u32{ 10, 199 };
+    var dst_idx: [2 * 160]f32 = @splat(0.0);
+    try std.testing.expectEqual(
+        AMI_SDK_OK,
+        ami_sdk_dequant_fp8_block_rows_f32(&data, &scales, &idx, 0, 2, 200, 160, &dst_idx),
+    );
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), dst_idx[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -4.0), dst_idx[160 + 130], 1e-6);
+
+    const bad_idx = [_]u32{ 10, 200 };
+    try std.testing.expectEqual(
+        AMI_SDK_ERR_INVALID_ARGUMENT,
+        ami_sdk_dequant_fp8_block_rows_f32(&data, &scales, &bad_idx, 0, 2, 200, 160, &dst_idx),
+    );
 }
 
 test "sdk.c_api: LoraInfo ABI layout and null-argument guards" {

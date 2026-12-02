@@ -24,25 +24,28 @@ Provides:
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
 import random
 import re
 import struct
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.amf import (
     DTYPE_MODES,
     ENTRY_STRUCT,
+    META_CONFIG_JSON,
+    META_TOKENIZER_JSON,
     NO_EXPERT,
-    NO_LAYER,
     QUANT_PROFILES,
     SME2_GROUP_K,
     SME2_PACK_MODES,
     SME2_PANEL_COLS,
+    VISION_BLOCK_DTYPES,
     DType,
     PackedTensorMeta,
     QuantParamKind,
@@ -53,7 +56,6 @@ from aminfer_tools.amf import (
     _ByteRange,
     _collect_tensors,
     _crc32,
-    _is_loop_r0_alpha,
     _load_tie_flag,
     _pack_directory,
     _pack_header,
@@ -67,16 +69,14 @@ from aminfer_tools.amf import (
     _unquantized_target,
     bf16_bytes_to_f16_bytes,
     bf16_bytes_to_f32_list,
+    embed_metadata_into_amf,
+    extract_vision_config_summary,
     f16_bytes_to_bf16_bytes,
     f16_bytes_to_f32_list,
     f32_bytes_to_f32_list,
-    normalize_vision_name,
-    VISION_BLOCK_DTYPES,
-    extract_vision_config_summary,
-    gsq_convert_with_vision,
     is_vision_tensor,
     load_cold_experts_from_heat_profile,
-    pack_amf_from_safetensors,
+    normalize_vision_name,
     pack_sme2_panel64_f16_panel,
     pack_vision_tower_amf,
     plan_amf_entries,
@@ -324,7 +324,8 @@ def ple_shard_paths(base_path: pathlib.Path, num_shards: int) -> list[pathlib.Pa
         return [base]
     stem = base.stem
     suffix = base.suffix or ".amf"
-    return [base.with_name(f"{stem}-shard-{s:02d}-of-{num_shards:02d}{suffix}") for s in range(num_shards)]
+    width = max(2, len(str(num_shards - 1)))
+    return [base.with_name(f"{stem}-shard-{s:0{width}d}-of-{num_shards:0{width}d}{suffix}") for s in range(num_shards)]
 
 
 def _split_row_ranges(num_rows: int, num_shards: int) -> list[tuple[int, int]]:
@@ -372,15 +373,26 @@ def pack_ple_shards_from_safetensors(
         return [], []
 
     quant_prefixes: set[str] = set()
-    for name in ple_tensors:
+    layer_fp8_scales: dict[int, _ByteRange] = {}
+    per_tensor_fp8_scales: dict[str, _ByteRange] = {}
+    consumed: set[str] = set()
+    for name, st_obj in ple_tensors.items():
         if name.endswith(".scales"):
             prefix = name[: -len(".scales")]
             if f"{prefix}.weight" in ple_tensors and f"{prefix}.biases" in ple_tensors:
                 quant_prefixes.add(prefix)
+        elif name.endswith((".weight_scale", ".weight_scale_inv")) and math.prod(st_obj.shape or (1,)) == 1:
+            consumed.add(name)
+            rng_sc = _ByteRange(st_obj.path, st_obj.offset, st_obj.length, st_obj.dtype)
+            suf = ".weight_scale_inv" if name.endswith(".weight_scale_inv") else ".weight_scale"
+            base_w = name[: -len(suf)] + ".weight"
+            if base_w in ple_tensors:
+                per_tensor_fp8_scales[base_w] = rng_sc
+            m_l = _PLE_LAYER_RE.search(_strip_model_prefix(name))
+            layer_fp8_scales[int(m_l.group(1)) if m_l else 0] = rng_sc
 
     # Plan per-shard entries.
     per_shard_entries: list[list[_PlannedEntry]] = [[] for _ in range(num_shards)]
-    consumed: set[str] = set()
 
     for prefix in sorted(quant_prefixes):
         w = ple_tensors[f"{prefix}.weight"]
@@ -444,39 +456,70 @@ def pack_ple_shards_from_safetensors(
         t = ple_tensors[name]
         if len(t.shape) != 2:
             raise ValueError(f"PLE tensor {name!r} must be 2D [num_rows, embed_dim], got {t.shape}")
-        amf_dtype, convert = _unquantized_target(t.dtype, dtype_mode, name)
         n_rows, embed_dim = t.shape
         m = _PLE_LAYER_RE.search(_strip_model_prefix(name))
         layer = int(m.group(1)) if m else 0
+        is_fp8_ple = t.dtype in ("F8_E4M3", "FLOAT8_E4M3FN")
+        fp8_sc_rng = per_tensor_fp8_scales.get(name) or layer_fp8_scales.get(layer)
+        if not is_fp8_ple:
+            amf_dtype, convert = _unquantized_target(t.dtype, dtype_mode, name)
         if use_presharded:
             orig_s, _ = presharded_pairs[idx_in_list]
             s_idx = orig_s % num_shards if num_shards > 1 else 0
             entry_name = normalize_ple_name(name, shard_idx=orig_s, quantized=False)
             d_rng = _slice_row_byte_range(t, 0, n_rows)
             data_bytes = d_rng.length
-            blob_bytes = _align_up(max(data_bytes, 1), APPLE_PAGE_SIZE)
-            per_shard_entries[s_idx].append(
-                _PlannedEntry(
-                    name=entry_name,
-                    kind=TensorKind.SPARSE_TABLE,
-                    dtype=amf_dtype,
-                    quant_bits=0,
-                    group_size=0,
-                    layer=layer,
-                    expert=NO_EXPERT,
-                    shape=(n_rows, embed_dim),
-                    data=d_rng,
-                    data_convert=convert,
-                    scales=None,
-                    biases=None,
-                    data_bytes=data_bytes,
-                    params_offset=0,
-                    params_bytes=0,
-                    blob_bytes=blob_bytes,
-                    layout=TensorLayout.ROW_MAJOR,
-                    quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+            if is_fp8_ple:
+                p_off = _align_up(data_bytes, 64)
+                b_bytes = _align_up(p_off + 4, APPLE_PAGE_SIZE)
+                per_shard_entries[s_idx].append(
+                    _PlannedEntry(
+                        name=entry_name,
+                        kind=TensorKind.SPARSE_TABLE,
+                        dtype=DType.FP8_E4M3_TENSOR,
+                        quant_bits=8,
+                        group_size=0,
+                        layer=layer,
+                        expert=NO_EXPERT,
+                        shape=(n_rows, embed_dim),
+                        data=d_rng,
+                        data_convert=None,
+                        scales=fp8_sc_rng,
+                        biases=None,
+                        data_bytes=data_bytes,
+                        params_offset=p_off,
+                        params_bytes=4,
+                        blob_bytes=b_bytes,
+                        layout=TensorLayout.ROW_MAJOR,
+                        quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                        params_mode="fp8_tensor",
+                        outer_scale_const=1.0,
+                    )
                 )
-            )
+            else:
+                blob_bytes = _align_up(max(data_bytes, 1), APPLE_PAGE_SIZE)
+                per_shard_entries[s_idx].append(
+                    _PlannedEntry(
+                        name=entry_name,
+                        kind=TensorKind.SPARSE_TABLE,
+                        dtype=amf_dtype,
+                        quant_bits=0,
+                        group_size=0,
+                        layer=layer,
+                        expert=NO_EXPERT,
+                        shape=(n_rows, embed_dim),
+                        data=d_rng,
+                        data_convert=convert,
+                        scales=None,
+                        biases=None,
+                        data_bytes=data_bytes,
+                        params_offset=0,
+                        params_bytes=0,
+                        blob_bytes=blob_bytes,
+                        layout=TensorLayout.ROW_MAJOR,
+                        quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                    )
+                )
             continue
         ranges = _split_row_ranges(n_rows, num_shards)
         for s_idx, (r0, r1) in enumerate(ranges):
@@ -484,29 +527,57 @@ def pack_ple_shards_from_safetensors(
             entry_name = normalize_ple_name(name, shard_idx=(s_idx if num_shards > 1 else None), quantized=False)
             d_rng = _slice_row_byte_range(t, r0, r1)
             data_bytes = d_rng.length
-            blob_bytes = _align_up(max(data_bytes, 1), APPLE_PAGE_SIZE)
-            per_shard_entries[s_idx].append(
-                _PlannedEntry(
-                    name=entry_name,
-                    kind=TensorKind.SPARSE_TABLE,
-                    dtype=amf_dtype,
-                    quant_bits=0,
-                    group_size=0,
-                    layer=layer,
-                    expert=NO_EXPERT,
-                    shape=(cnt, embed_dim),
-                    data=d_rng,
-                    data_convert=convert,
-                    scales=None,
-                    biases=None,
-                    data_bytes=data_bytes,
-                    params_offset=0,
-                    params_bytes=0,
-                    blob_bytes=blob_bytes,
-                    layout=TensorLayout.ROW_MAJOR,
-                    quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+            if is_fp8_ple:
+                p_off = _align_up(data_bytes, 64)
+                b_bytes = _align_up(p_off + 4, APPLE_PAGE_SIZE)
+                per_shard_entries[s_idx].append(
+                    _PlannedEntry(
+                        name=entry_name,
+                        kind=TensorKind.SPARSE_TABLE,
+                        dtype=DType.FP8_E4M3_TENSOR,
+                        quant_bits=8,
+                        group_size=0,
+                        layer=layer,
+                        expert=NO_EXPERT,
+                        shape=(cnt, embed_dim),
+                        data=d_rng,
+                        data_convert=None,
+                        scales=fp8_sc_rng,
+                        biases=None,
+                        data_bytes=data_bytes,
+                        params_offset=p_off,
+                        params_bytes=4,
+                        blob_bytes=b_bytes,
+                        layout=TensorLayout.ROW_MAJOR,
+                        quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                        params_mode="fp8_tensor",
+                        outer_scale_const=1.0,
+                    )
                 )
-            )
+            else:
+                blob_bytes = _align_up(max(data_bytes, 1), APPLE_PAGE_SIZE)
+                per_shard_entries[s_idx].append(
+                    _PlannedEntry(
+                        name=entry_name,
+                        kind=TensorKind.SPARSE_TABLE,
+                        dtype=amf_dtype,
+                        quant_bits=0,
+                        group_size=0,
+                        layer=layer,
+                        expert=NO_EXPERT,
+                        shape=(cnt, embed_dim),
+                        data=d_rng,
+                        data_convert=convert,
+                        scales=None,
+                        biases=None,
+                        data_bytes=data_bytes,
+                        params_offset=0,
+                        params_bytes=0,
+                        blob_bytes=blob_bytes,
+                        layout=TensorLayout.ROW_MAJOR,
+                        quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                    )
+                )
 
     readers = _ShardReaders()
     all_metas: list[list[PackedTensorMeta]] = []
@@ -1022,7 +1093,9 @@ def _write_backbone_with_adapters(
                     and e.layout == TensorLayout.SME2_PANEL64
                     and e.dtype in (DType.Q2_AFFINE, DType.Q3_AFFINE, DType.Q4_AFFINE)
                 ):
-                    from aminfer_tools.gsq_rco import stream_safetensors_entry_lut16_sme2
+                    from aminfer_tools.gsq_rco import (
+                        stream_safetensors_entry_lut16_sme2,
+                    )
 
                     stream_safetensors_entry_lut16_sme2(e, readers, w, workers=workers)
                     eff_pk = QuantParamKind.LUT16_CODEBOOK
@@ -1140,6 +1213,9 @@ def pack_qwen4_checkpoint(
     allow_lowbit_q2_retranscode: bool = True,
     fine_rungs: bool = False,
     coding_priority: bool = False,
+    embed_metadata: bool = False,
+    config_override: pathlib.Path | None = None,
+    tokenizer_override: pathlib.Path | None = None,
 ) -> Qwen4PackReport:
     """Import a `qwen4_exp` / `Qwen3.8` / `Qwen3-VL` or native/adapter-extended `LoopLM` safetensors checkpoint.
 
@@ -1168,8 +1244,8 @@ def pack_qwen4_checkpoint(
                 cold_experts_per_layer=cold_experts_per_layer,
             )
         )
-    elif cold_experts_per_layer is not None:
-        raise ValueError("cold_experts_per_layer requires heat_profile in pack_qwen4_checkpoint")
+    elif cold_experts_per_layer is not None and not (quant_profile == "gsq-rco" and imatrix_path is not None):
+        raise ValueError("cold_experts_per_layer requires heat_profile (or --imatrix with gsq-rco) in pack_qwen4_checkpoint")
 
     resolved = resolve_checkpoint(pathlib.Path(input_path))
     tie = _load_tie_flag(resolved.config_path) if tie_word_embeddings is None else tie_word_embeddings
@@ -1197,15 +1273,35 @@ def pack_qwen4_checkpoint(
     )
     eff_split_gate_up = True if split_stacked_gate_up is None else bool(split_stacked_gate_up)
     eff_target_bits = target_bits
-    if quant_profile == "gsq-rco" and eff_target_bits is None and target_tier != "auto":
-        tier_bits_map = {
-            "24gb-m4": 3.25,
-            "128gb-max": 3.50,
-            "512gb-ultra": 4.25,
-        }
-        if target_tier in tier_bits_map:
-            eff_target_bits = tier_bits_map[target_tier]
-    _ = host_ram_gib  # Reserved for tier-guided GSQ admission policies.
+    eff_cold_per_layer = cold_experts_per_layer
+    if quant_profile == "gsq-rco":
+        if eff_target_bits is None and not coding_priority and target_tier != "auto":
+            tier_bits_map = {
+                "24gb-m4": 3.25,
+                "128gb-max": 3.50,
+                "512gb-ultra": 4.25,
+            }
+            if target_tier in tier_bits_map:
+                eff_target_bits = tier_bits_map[target_tier]
+        if (
+            eff_cold_per_layer is None
+            and not effective_cold
+            and not all_experts_cold
+            and (target_tier == "24gb-m4" or (host_ram_gib is not None and host_ram_gib <= 32.0))
+            and (heat_profile is not None or imatrix_path is not None)
+        ):
+            n_exp_cfg = int((eff_qwen4_cfg or {}).get("num_experts", 0) or 0)
+            if n_exp_cfg >= 256:
+                # Size hot experts (`80/512` per layer -> ~8.9 GiB) so `model.amf` + `vision.amf`
+                # + `mtp.amf` + KV/GDN/PLE/cold-slot arenas fit within 24 GB M4's 17.76 GiB wired cap.
+                eff_cold_per_layer = n_exp_cfg - 80
+                if heat_profile is not None:
+                    effective_cold.update(
+                        load_cold_experts_from_heat_profile(
+                            pathlib.Path(heat_profile),
+                            cold_experts_per_layer=eff_cold_per_layer,
+                        )
+                    )
     vision_mode = resolve_vision_mode(
         all_tensors.keys(),
         include_vision=include_vision,
@@ -1299,30 +1395,59 @@ def pack_qwen4_checkpoint(
                 length=st.length,
                 path=st.path,
             )
-        mtp_plan = plan_amf_entries(
-            remapped_mtp,
-            group_size=group_size,
-            dtype_mode=dtype_mode,
-            tie_word_embeddings=False,
-            sme2_pack=sme2_pack,
-            strip_vision=False,
-            qwen4_config=eff_qwen4_cfg,
-            qwen4_mtp_standalone=True,
-            split_stacked_gate_up=eff_split_gate_up,
-        )
-        readers_mtp = _ShardReaders()
-        try:
-            mtp_metas = _write_backbone_with_adapters(
-                mtp_plan,
-                [],
+        mtp_has_fp8 = any(st.dtype in ("F8_E4M3", "FLOAT8_E4M3FN") for st in remapped_mtp.values())
+        if quant_profile == "gsq-rco" and (mtp_has_fp8 or len(remapped_mtp) > 200):
+            from aminfer_tools.gsq_rco import gsq_convert
+
+            rep_mtp = gsq_convert(
+                input_path,
                 eff_mtp_out,
+                target_bits=(None if coding_priority else eff_target_bits),
                 model_id=f"{model_id[:55]}-mtp",
-                readers=readers_mtp,
-                lut16_sme2=lut16_sme2,
+                group_size=group_size,
+                dtype_mode=dtype_mode,
+                tie_word_embeddings=False,
+                sme2_pack="none",
+                lut16_sme2=False,
+                use_rco=use_rco,
                 workers=workers,
+                strip_vision=False,
+                enforce_backbone_floor=enforce_backbone_floor,
+                max_q2_share=max_q2_share,
+                allow_lowbit_q2_retranscode=allow_lowbit_q2_retranscode,
+                fine_rungs=False,
+                coding_priority=coding_priority,
+                raw_tensors_override=remapped_mtp,
+                qwen4_config=eff_qwen4_cfg,
+                qwen4_mtp_standalone=True,
+                split_stacked_gate_up=eff_split_gate_up,
             )
-        finally:
-            readers_mtp.close()
+            mtp_metas = rep_mtp.metas
+        else:
+            mtp_plan = plan_amf_entries(
+                remapped_mtp,
+                group_size=group_size,
+                dtype_mode=dtype_mode,
+                tie_word_embeddings=False,
+                sme2_pack=sme2_pack,
+                strip_vision=False,
+                qwen4_config=eff_qwen4_cfg,
+                qwen4_mtp_standalone=True,
+                split_stacked_gate_up=eff_split_gate_up,
+            )
+            readers_mtp = _ShardReaders()
+            try:
+                mtp_metas = _write_backbone_with_adapters(
+                    mtp_plan,
+                    [],
+                    eff_mtp_out,
+                    model_id=f"{model_id[:55]}-mtp",
+                    readers=readers_mtp,
+                    lut16_sme2=lut16_sme2,
+                    workers=workers,
+                )
+            finally:
+                readers_mtp.close()
         mtp_path = eff_mtp_out
         if mtp_config_output is not None or config_output is not None or mtp_output is not None:
             mtp_cfg_out_path = (
@@ -1371,6 +1496,94 @@ def pack_qwen4_checkpoint(
                 force_zero_r0_alpha=force_zero_r0_alpha,
             )
 
+        # Precompute enriched `out_cfg` before backbone streaming so `gsq_convert` can embed
+        # `__meta.config.json` + `__meta.tokenizer.json` in a single write pass (`0` extra rewrite).
+        preview_names = [
+            normalize_qwen4_tensor_name(k, mtp_standalone=False) for k in backbone_tensors
+        ] + [r[0] for r in adapter_records]
+        axes, ls = infer_operator_axes_and_loop_schedule(
+            src_config,
+            preview_names,
+            ple_shard_count=len(ple_paths),
+            loop_adapter_summary=adapter_summary,
+        )
+        out_cfg = dict(src_config)
+        out_cfg["model_id"] = model_id
+        out_cfg["operator_axes"] = axes.to_dict()
+        out_cfg["loop_schedule"] = ls.to_dict()
+        out_cfg["stripped_vision_tensors"] = stripped_vision
+        if vision_amf_path is not None:
+            vis_summary = extract_vision_config_summary(vision_metas, src_config=src_config)
+            vis_summary["mode"] = "sidecar"
+            vis_summary["amf_file"] = vision_amf_path.name
+            out_cfg["vision"] = vis_summary
+        if ple_paths or any(is_dense_ple_tensor(k) for k in backbone_tensors):
+            ple_meta0 = ple_metas[0][0] if ple_metas and ple_metas[0] else None
+            total_ple_rows = sum(
+                m.shape[0]
+                for sm in ple_metas
+                for m in sm
+                if ple_meta0 is not None and m.layer == ple_meta0.layer
+            )
+            eff_tc = eff_qwen4_cfg if eff_qwen4_cfg is not None else _effective_text_config(src_config)
+            ple_obj: dict[str, object] = {
+                "num_shards": len(ple_paths),
+                "shard_files": [p.name for p in ple_paths],
+                "num_rows": total_ple_rows,
+                "embed_dim": ple_meta0.shape[1] if ple_meta0 else int(eff_tc.get("ple_embed_dim", 0) or 0),
+                "dtype": ple_meta0.dtype.name.lower() if ple_meta0 else "f16",
+                "ngram_order": int(eff_tc.get("ple_ngram_order", eff_tc.get("ngram_size", src_config.get("ple_ngram_order", 2))) or 2),
+                "ple_layer_ids": list(eff_tc.get("ple_layer_ids", []))
+                if isinstance(eff_tc.get("ple_layer_ids"), list)
+                else [],
+                "dense_conditioning": any(is_dense_ple_tensor(k) for k in backbone_tensors),
+            }
+            for raw_name, st in backbone_tensors.items():
+                if st.dtype == "I64" and len(st.shape) == 1 and is_dense_ple_tensor(raw_name):
+                    raw_i64 = _read_exact(readers.get(st.path), st.offset, st.length)
+                    vals_i64 = list(struct.unpack(f"<{st.shape[0]}q", raw_i64))
+                    if raw_name.endswith("layer_multipliers"):
+                        ple_obj["layer_multipliers"] = vals_i64
+                    elif raw_name.endswith("ngram_heads_offsets"):
+                        ple_obj["ngram_heads_offsets"] = vals_i64
+                    elif raw_name.endswith("ngram_heads_vocab_sizes"):
+                        ple_obj["ngram_heads_vocab_sizes"] = vals_i64
+            out_cfg["ple"] = ple_obj
+        if eff_qwen4_cfg is not None:
+            og_t = str(eff_qwen4_cfg.get("output_gate_type") or "").lower()
+            out_cfg.setdefault("attn_output_gate", bool(eff_qwen4_cfg.get("attn_output_gate", False)) or og_t == "sigmoid")
+            if eff_qwen4_cfg.get("hc_count") is not None:
+                out_cfg.setdefault("hc_count", eff_qwen4_cfg["hc_count"])
+            if eff_qwen4_cfg.get("hc_lowrank") is not None:
+                out_cfg.setdefault("hc_lowrank", eff_qwen4_cfg["hc_lowrank"])
+            if eff_qwen4_cfg.get("mamba_ssm_dtype") is not None:
+                out_cfg.setdefault("mamba_ssm_dtype", eff_qwen4_cfg["mamba_ssm_dtype"])
+        if mtp_path is not None:
+            mtp_entry_cfg: dict[str, object] = {
+                "amf_file": mtp_path.name,
+                "tensor_count": len(mtp_metas),
+            }
+            if mtp_cfg_out_path is not None:
+                mtp_entry_cfg["config_file"] = mtp_cfg_out_path.name
+            out_cfg["mtp"] = mtp_entry_cfg
+
+        cfg_out_path: pathlib.Path | None = None
+        if config_output is not None:
+            cfg_out_path = pathlib.Path(config_output)
+            cfg_out_path.parent.mkdir(parents=True, exist_ok=True)
+            cfg_out_path.write_text(json.dumps(out_cfg, indent=2) + "\n", encoding="utf-8")
+
+        inline_meta_blobs: list[tuple[str, bytes]] = []
+        if embed_metadata or config_override is not None or tokenizer_override is not None:
+            base_dir = pathlib.Path(input_path) if pathlib.Path(input_path).is_dir() else pathlib.Path(input_path).parent
+            if config_override is not None and pathlib.Path(config_override).is_file():
+                inline_meta_blobs.append((META_CONFIG_JSON, pathlib.Path(config_override).read_bytes()))
+            else:
+                inline_meta_blobs.append((META_CONFIG_JSON, (json.dumps(out_cfg, indent=2) + "\n").encode("utf-8")))
+            tok_cand = pathlib.Path(tokenizer_override) if tokenizer_override is not None else (base_dir / "tokenizer.json")
+            if tok_cand.is_file():
+                inline_meta_blobs.append((META_TOKENIZER_JSON, tok_cand.read_bytes()))
+
         if quant_profile == "gsq-rco":
             from aminfer_tools.gsq_rco import gsq_convert
 
@@ -1384,7 +1597,7 @@ def pack_qwen4_checkpoint(
                 dtype_mode=dtype_mode,
                 heat_profile=heat_profile,
                 cold_experts=effective_cold,
-                cold_experts_per_layer=cold_experts_per_layer,
+                cold_experts_per_layer=eff_cold_per_layer,
                 all_experts_cold=all_experts_cold,
                 tie_word_embeddings=tie,
                 exclude_tensors=exclude_tensors,
@@ -1401,6 +1614,7 @@ def pack_qwen4_checkpoint(
                 allow_lowbit_q2_retranscode=allow_lowbit_q2_retranscode,
                 fine_rungs=fine_rungs,
                 coding_priority=coding_priority,
+                meta_blobs=inline_meta_blobs,
                 stats_out=stats_map,
                 raw_tensors_override=backbone_tensors,
                 qwen4_config=eff_qwen4_cfg,
@@ -1434,88 +1648,29 @@ def pack_qwen4_checkpoint(
                 lut16_sme2=lut16_sme2,
                 workers=workers,
             )
+            if inline_meta_blobs:
+                metas = embed_metadata_into_amf(
+                    out_path,
+                    extra_metadata=dict(inline_meta_blobs),
+                    output_path=out_path,
+                )
     finally:
         readers.close()
 
     axes, ls = infer_operator_axes_and_loop_schedule(
         src_config,
-        (m.name for m in metas),
+        (m.name for m in metas if m.kind != TensorKind.METADATA),
         ple_shard_count=len(ple_paths),
         loop_adapter_summary=adapter_summary,
     )
-
-    cfg_out_path: pathlib.Path | None = None
-    if config_output is not None:
-        cfg_out_path = pathlib.Path(config_output)
-        out_cfg = dict(src_config)
-        out_cfg["model_id"] = model_id
+    if cfg_out_path is not None:
         out_cfg["operator_axes"] = axes.to_dict()
         out_cfg["loop_schedule"] = ls.to_dict()
         out_cfg["stripped_vision_tensors"] = stripped_vision
-        if vision_amf_path is not None:
-            vis_summary = extract_vision_config_summary(vision_metas, src_config=src_config)
-            vis_summary["mode"] = "sidecar"
-            vis_summary["amf_file"] = vision_amf_path.name
-            out_cfg["vision"] = vis_summary
-        elif included_vision > 0:
+        if vision_amf_path is None and included_vision > 0:
             vis_summary = extract_vision_config_summary(metas, src_config=src_config)
             vis_summary["mode"] = "embedded"
             out_cfg["vision"] = vis_summary
-        if ple_paths or any(is_dense_ple_tensor(k) for k in backbone_tensors):
-            ple_meta0 = ple_metas[0][0] if ple_metas and ple_metas[0] else None
-            total_ple_rows = sum(
-                m.shape[0]
-                for sm in ple_metas
-                for m in sm
-                if ple_meta0 is not None and m.layer == ple_meta0.layer
-            )
-            eff_tc = eff_qwen4_cfg if eff_qwen4_cfg is not None else _effective_text_config(src_config)
-            ple_obj: dict[str, object] = {
-                "num_shards": len(ple_paths),
-                "shard_files": [p.name for p in ple_paths],
-                "num_rows": total_ple_rows,
-                "embed_dim": ple_meta0.shape[1] if ple_meta0 else int(eff_tc.get("ple_embed_dim", 0) or 0),
-                "dtype": ple_meta0.dtype.name.lower() if ple_meta0 else "f16",
-                "ngram_order": int(eff_tc.get("ple_ngram_order", src_config.get("ple_ngram_order", 2)) or 2),
-                "ple_layer_ids": list(eff_tc.get("ple_layer_ids", []))
-                if isinstance(eff_tc.get("ple_layer_ids"), list)
-                else [],
-                "dense_conditioning": any(is_dense_ple_tensor(k) for k in backbone_tensors),
-            }
-            # Preserve exact 64-bit PLE primes / offsets / vocab sizes in config.json alongside U32x2 AMF entries.
-            i64_readers = _ShardReaders()
-            try:
-                for raw_name, st in backbone_tensors.items():
-                    if st.dtype == "I64" and len(st.shape) == 1 and is_dense_ple_tensor(raw_name):
-                        raw_i64 = _read_exact(i64_readers.get(st.path), st.offset, st.length)
-                        vals_i64 = list(struct.unpack(f"<{st.shape[0]}q", raw_i64))
-                        if raw_name.endswith("layer_multipliers"):
-                            ple_obj["layer_multipliers"] = vals_i64
-                        elif raw_name.endswith("ngram_heads_offsets"):
-                            ple_obj["ngram_heads_offsets"] = vals_i64
-                        elif raw_name.endswith("ngram_heads_vocab_sizes"):
-                            ple_obj["ngram_heads_vocab_sizes"] = vals_i64
-            finally:
-                i64_readers.close()
-            out_cfg["ple"] = ple_obj
-        if eff_qwen4_cfg is not None:
-            og_t = str(eff_qwen4_cfg.get("output_gate_type") or "").lower()
-            out_cfg.setdefault("attn_output_gate", bool(eff_qwen4_cfg.get("attn_output_gate", False)) or og_t == "sigmoid")
-            if eff_qwen4_cfg.get("hc_count") is not None:
-                out_cfg.setdefault("hc_count", eff_qwen4_cfg["hc_count"])
-            if eff_qwen4_cfg.get("hc_lowrank") is not None:
-                out_cfg.setdefault("hc_lowrank", eff_qwen4_cfg["hc_lowrank"])
-            if eff_qwen4_cfg.get("mamba_ssm_dtype") is not None:
-                out_cfg.setdefault("mamba_ssm_dtype", eff_qwen4_cfg["mamba_ssm_dtype"])
-        if mtp_path is not None:
-            mtp_entry_cfg: dict[str, object] = {
-                "amf_file": mtp_path.name,
-                "tensor_count": len(mtp_metas),
-            }
-            if mtp_cfg_out_path is not None:
-                mtp_entry_cfg["config_file"] = mtp_cfg_out_path.name
-            out_cfg["mtp"] = mtp_entry_cfg
-        cfg_out_path.parent.mkdir(parents=True, exist_ok=True)
         cfg_out_path.write_text(json.dumps(out_cfg, indent=2) + "\n", encoding="utf-8")
 
     return Qwen4PackReport(

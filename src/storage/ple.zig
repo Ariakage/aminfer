@@ -1224,6 +1224,7 @@ const ShardDesc = struct {
     num_rows: u64,
     row_code_bytes: usize,
     row_param_bytes: usize,
+    tensor_scale: f32 = 1.0,
 
     fn lessThan(_: void, a: ShardDesc, b: ShardDesc) bool {
         if (a.shard_id != b.shard_id) return a.shard_id < b.shard_id;
@@ -1301,6 +1302,10 @@ pub const PleStore = struct {
                 if ((try entry.tensorKind()) != .sparse_table) continue;
                 const dtype = try entry.dataType();
                 const geom = try rowGeometry(dtype, entry.shape[1], entry.group_size);
+                const eff_param_bytes: usize = if (dtype == .fp8_e4m3_tensor and entry.params_bytes == @as(u64, entry.shape[0]) * 4)
+                    4
+                else
+                    geom.param_bytes;
                 const layer_idx = try resolveLayerIndex(entry);
                 if (layer_idx >= MAX_LAYERS) return error.LayerOutOfRange;
 
@@ -1316,7 +1321,7 @@ pub const PleStore = struct {
                 }
                 max_layer = @max(max_layer, layer_idx);
                 max_row_code_bytes = @max(max_row_code_bytes, geom.code_bytes);
-                max_row_param_bytes = @max(max_row_param_bytes, geom.param_bytes);
+                max_row_param_bytes = @max(max_row_param_bytes, eff_param_bytes);
                 total_shards += 1;
             }
         }
@@ -1364,6 +1369,16 @@ pub const PleStore = struct {
                 if ((try entry.tensorKind()) != .sparse_table) continue;
                 const dtype = try entry.dataType();
                 const geom = try rowGeometry(dtype, entry.shape[1], entry.group_size);
+                const eff_param_bytes: usize = if (dtype == .fp8_e4m3_tensor and entry.params_bytes == @as(u64, entry.shape[0]) * 4)
+                    4
+                else
+                    geom.param_bytes;
+                var t_scale: f32 = 1.0;
+                if (dtype == .fp8_e4m3_tensor and entry.params_bytes == 4) {
+                    var sc_raw: [4]u8 = undefined;
+                    try preadExact(f.fd, &sc_raw, entry.blob_offset + entry.params_offset);
+                    t_scale = @bitCast(std.mem.readInt(u32, &sc_raw, .little));
+                }
                 const layer_idx = try resolveLayerIndex(entry);
                 const shard_id = resolveShardIndex(entry);
 
@@ -1381,7 +1396,8 @@ pub const PleStore = struct {
                     .row_start = 0,
                     .num_rows = entry.shape[0],
                     .row_code_bytes = geom.code_bytes,
-                    .row_param_bytes = geom.param_bytes,
+                    .row_param_bytes = eff_param_bytes,
+                    .tensor_scale = t_scale,
                 };
                 lt.shard_count += 1;
             }
@@ -1734,6 +1750,31 @@ pub const PleStore = struct {
 
                 for (0..self.embed_dim) |d| {
                     out_row[d] = quant.formats.e4m3ToF32(code_bytes[d]) * row_scale;
+                }
+            },
+            .fp8_e4m3_tensor => {
+                const eff_scale: f32 = if (sh.row_param_bytes == 4) blk_ps: {
+                    const param_off = sh.blob_offset + sh.params_offset + res.local_row * 4;
+                    const param_bytes = self.row_param_scratch[0..4];
+                    try self.readSpanInto(sh.file_idx, param_off, param_bytes);
+                    break :blk_ps @bitCast(std.mem.readInt(u32, param_bytes[0..4], .little));
+                } else sh.tensor_scale;
+
+                const in_page: usize = @intCast(code_off % page.APPLE_PAGE_SIZE);
+                const code_bytes: []const u8 = if (in_page + sh.row_code_bytes <= page.APPLE_PAGE_SIZE) blk: {
+                    const fetched = try self.cache.fetchPage(fd, .{
+                        .file_idx = sh.file_idx,
+                        .page_idx = code_off / page.APPLE_PAGE_SIZE,
+                    });
+                    break :blk self.cache.pageSliceConst(fetched.slot_idx)[in_page .. in_page + sh.row_code_bytes];
+                } else blk: {
+                    const dst = self.row_code_scratch[0..sh.row_code_bytes];
+                    try self.readSpanInto(sh.file_idx, code_off, dst);
+                    break :blk dst;
+                };
+
+                for (0..self.embed_dim) |d| {
+                    out_row[d] = quant.formats.e4m3ToF32(code_bytes[d]) * eff_scale;
                 }
             },
             .mxfp8_g32 => {
@@ -2287,6 +2328,7 @@ fn rowGeometry(dtype: amf.DType, embed_dim: u32, group_size: u16) Error!RowGeome
     return switch (dtype) {
         .f16, .bf16 => .{ .code_bytes = dim * 2, .param_bytes = 0 },
         .fp8_e4m3_row => .{ .code_bytes = dim, .param_bytes = 4 },
+        .fp8_e4m3_tensor => .{ .code_bytes = dim, .param_bytes = 0 },
         .mxfp8_g32 => if ((dim % 32) == 0)
             .{ .code_bytes = dim, .param_bytes = dim / 32 }
         else
@@ -2398,9 +2440,10 @@ fn buildSyntheticPleAmf(
     for (specs, 0..) |sp, i| {
         const geom = try rowGeometry(sp.dtype, sp.embed_dim, sp.group_size);
         const data_bytes: usize = @as(usize, sp.num_rows) * geom.code_bytes;
-        const params_offset: usize = if (geom.param_bytes > 0) amf.align64(data_bytes) else 0;
-        const params_bytes: usize = @as(usize, sp.num_rows) * geom.param_bytes;
-        const raw_blob_len = if (geom.param_bytes > 0) params_offset + params_bytes else data_bytes;
+        const has_tensor_param = (sp.dtype == .fp8_e4m3_tensor);
+        const params_offset: usize = if (geom.param_bytes > 0 or has_tensor_param) amf.align64(data_bytes) else 0;
+        const params_bytes: usize = if (has_tensor_param) 4 else @as(usize, sp.num_rows) * geom.param_bytes;
+        const raw_blob_len = if (params_bytes > 0) params_offset + params_bytes else data_bytes;
         const blob_bytes = try page.alignUp(raw_blob_len);
 
         const blob = try allocator.alloc(u8, blob_bytes);
@@ -2487,6 +2530,19 @@ fn buildSyntheticPleAmf(
                     }
                 }
             },
+            .fp8_e4m3_tensor => {
+                const t_scale: f32 = 0.00025 * @as(f32, @floatFromInt((sp.seed % 11) + 1));
+                std.mem.writeInt(u32, blob[params_offset..][0..4], @bitCast(t_scale), .little);
+                for (0..sp.num_rows) |r| {
+                    for (0..sp.embed_dim) |d| {
+                        const raw_v = @as(f32, @floatFromInt(@as(i32, @intCast((sp.seed +% r * 29 +% d * 17) % 65)) - 32)) * 2.0;
+                        const code = quant.formats.f32ToE4m3(raw_v);
+                        const idx = r * sp.embed_dim + d;
+                        blob[idx] = code;
+                        ref[idx] = quant.formats.e4m3ToF32(code) * t_scale;
+                    }
+                }
+            },
             else => return error.UnsupportedDType,
         }
 
@@ -2495,8 +2551,8 @@ fn buildSyntheticPleAmf(
         e.layer = sp.layer;
         e.shape = .{ sp.num_rows, sp.embed_dim, 0, 0 };
         e.data_bytes = data_bytes;
-        if (geom.param_bytes > 0) {
-            if (sp.dtype == .fp8_e4m3_row) {
+        if (params_bytes > 0) {
+            if (sp.dtype == .fp8_e4m3_row or sp.dtype == .fp8_e4m3_tensor) {
                 e.quant_bits = 8;
                 e.group_size = 0;
             } else {
@@ -3513,4 +3569,59 @@ test "F19.3 PlePageCache applyCompletionBatch processes all completions before r
     // Slot 0 rolled back to empty; Slot 1 MUST be ready (NOT wedged in .inflight)!
     try std.testing.expectEqual(PlePageCache.SlotState.empty, pcache.slots[0].state);
     try std.testing.expectEqual(PlePageCache.SlotState.ready, pcache.slots[1].state);
+}
+
+test "PleStore decodes fp8_e4m3_tensor multi-shard PLE tables with single-page cache hits" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const embed_dim: u32 = 160;
+    const rows_per_shard: u32 = 6;
+    const ref_s0 = try gpa.alloc(f32, rows_per_shard * embed_dim);
+    defer gpa.free(ref_s0);
+    const ref_s1 = try gpa.alloc(f32, rows_per_shard * embed_dim);
+    defer gpa.free(ref_s1);
+
+    const s0_specs = [_]SyntheticTableSpec{
+        .{ .name = "ple.layers.1.shard.0.weight", .layer = 1, .dtype = .fp8_e4m3_tensor, .num_rows = rows_per_shard, .embed_dim = embed_dim, .seed = 31 },
+    };
+    const s1_specs = [_]SyntheticTableSpec{
+        .{ .name = "ple.layers.1.shard.1.weight", .layer = 1, .dtype = .fp8_e4m3_tensor, .num_rows = rows_per_shard, .embed_dim = embed_dim, .seed = 73 },
+    };
+    var refs0 = [_][]f32{ref_s0};
+    var refs1 = [_][]f32{ref_s1};
+    const img0 = try buildSyntheticPleAmf(gpa, &s0_specs, &refs0);
+    defer gpa.free(img0);
+    const img1 = try buildSyntheticPleAmf(gpa, &s1_specs, &refs1);
+    defer gpa.free(img1);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ple-s0.amf", .data = img0 });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ple-s1.amf", .data = img1 });
+
+    var p0_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var p1_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const p0_raw = try std.fmt.bufPrint(p0_buf[0 .. p0_buf.len - 1], ".zig-cache/tmp/{s}/ple-s0.amf", .{tmp.sub_path});
+    p0_buf[p0_raw.len] = 0;
+    const p1_raw = try std.fmt.bufPrint(p1_buf[0 .. p1_buf.len - 1], ".zig-cache/tmp/{s}/ple-s1.amf", .{tmp.sub_path});
+    p1_buf[p1_raw.len] = 0;
+    const paths = [_][:0]const u8{ p0_buf[0..p0_raw.len :0], p1_buf[0..p1_raw.len :0] };
+
+    var store = try PleStore.open(gpa, &paths, .{
+        .cache = .{ .cache_pages = 4, .budget_override = testBudget(8 * page.APPLE_PAGE_SIZE) },
+    });
+    defer store.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u64, rows_per_shard * 2), try store.layerTotalRows(1));
+    var decoded: [embed_dim]f32 = undefined;
+    for (0..rows_per_shard) |r| {
+        try store.decodeRowF32(1, @intCast(r), &decoded);
+        try std.testing.expectEqualSlices(f32, ref_s0[r * embed_dim ..][0..embed_dim], &decoded);
+    }
+    for (0..rows_per_shard) |r| {
+        try store.decodeRowF32(1, @intCast(rows_per_shard + r), &decoded);
+        try std.testing.expectEqualSlices(f32, ref_s1[r * embed_dim ..][0..embed_dim], &decoded);
+    }
+    // Only 2 code pages fetched across all 12 row lookups (scalar tensor_scale was pre-read at open)!
+    try std.testing.expectEqual(@as(u64, 2), store.stats().nvme_reads);
 }

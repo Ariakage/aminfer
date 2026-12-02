@@ -2018,18 +2018,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_lowbit_q2_retranscode=allow_lowbit,
                 fine_rungs=fine_rungs,
                 coding_priority=bool(args.coding_priority),
+                embed_metadata=bool(args.embed_metadata),
+                config_override=args.config,
+                tokenizer_override=args.tokenizer,
             )
             metas = rep_q4.metas
-            if args.embed_metadata or args.config is not None or args.tokenizer is not None:
-                base_dir = args.input if args.input.is_dir() else args.input.parent
-                cfg_p = args.config if args.config is not None else (args.config_output or (base_dir / "config.json"))
-                tok_p = args.tokenizer if args.tokenizer is not None else (base_dir / "tokenizer.json")
-                metas = embed_metadata_into_amf(
-                    args.output,
-                    config_bytes=cfg_p.read_bytes() if cfg_p is not None and cfg_p.is_file() else None,
-                    tokenizer_bytes=tok_p.read_bytes() if tok_p is not None and tok_p.is_file() else None,
-                    output_path=args.output,
-                )
             stripped_vision = rep_q4.stripped_vision_tensors
             if rep_q4.vision_amf_path is not None:
                 extra_notes.append(f"vision_sidecar={len(rep_q4.vision_metas)}")

@@ -42,11 +42,13 @@ from typing import Any
 
 from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.amf import (
+    _AFFINE_BITS_DTYPE,
     _AFFINE_DEQUANT_SPEC,
     AFFINE_GROUP_SIZES,
     DTYPE_MODES,
     ENTRY_STRUCT,
     FLAG_EMBEDDED_METADATA,
+    META_CONFIG_JSON,
     NO_EXPERT,
     NO_LAYER,
     SME2_GROUP_K,
@@ -77,11 +79,6 @@ from aminfer_tools.amf import (
     _ShardTensor,
     _should_sme2_pack,
     _stream_entry,
-    _AFFINE_BITS_DTYPE,
-    META_CONFIG_JSON,
-    is_inkling2_controller_tensor,
-    is_vision_pinned_float,
-    bf16_bytes_to_f16_bytes,
     bf16_bytes_to_f32_list,
     dequantize_fp8_block_row_f32,
     dequantize_fp8_row_f32,
@@ -91,18 +88,16 @@ from aminfer_tools.amf import (
     dequantize_q2_row_f32,
     dequantize_q3_row_f32,
     dequantize_q4_row_f32,
-    dequantize_q5_row_f32,
-    dequantize_q6_row_f32,
-    dequantize_q8_row_f32,
     dequantize_sme2_panel64_q2_panel_f32,
     dequantize_sme2_panel64_q3_panel_f32,
     dequantize_sme2_panel64_q4_panel_f32,
     f16_bytes_to_bf16_bytes,
     f16_bytes_to_f32_list,
     f32_bytes_to_f32_list,
+    is_inkling2_controller_tensor,
+    is_vision_pinned_float,
     is_vision_tensor,
     load_cold_experts_from_heat_profile,
-    pack_mlx_affine_2bit,
     pack_mlx_affine_3bit,
     pack_mlx_affine_4bit,
     pack_mlx_affine_5bit,
@@ -235,8 +230,7 @@ def _eval_group_with_sb(
             q = 0
         else:
             q = int(v + 0.5)
-            if q > qmax:
-                q = qmax
+            q = min(q, qmax)
         codes[i] = q
         sum_q += q
         sum_q2 += q * q
@@ -280,8 +274,7 @@ def _eval_group_with_sb_weighted(
             q = 0
         else:
             q = int(v + 0.5)
-            if q > qmax:
-                q = qmax
+            q = min(q, qmax)
         codes[i] = q
         wq = wi * q
         sum_wq += wq
@@ -856,6 +849,19 @@ def _load_native_rco_lib() -> ctypes.CDLL | None:
                 ctypes.c_void_p,
             ]
             deq_nvfp4.restype = ctypes.c_int32
+        deq_fp8b = getattr(lib, "ami_sdk_dequant_fp8_block_rows_f32", None)
+        if deq_fp8b is not None:
+            deq_fp8b.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+            ]
+            deq_fp8b.restype = ctypes.c_int32
         _NATIVE_RCO_LIB_CACHE[cache_key] = lib
         return lib
 
@@ -1113,6 +1119,42 @@ def dequant_nvfp4_rows_f32_native(
     if rc != 0:
         raise RuntimeError(f"ami_sdk_dequant_nvfp4_rows_f32 failed with status {rc}")
     return out_buf
+
+
+def dequant_fp8_block_rows_f32_native(
+    data_raw: bytes | bytearray | memoryview,
+    scales_c: ctypes.Array[ctypes.c_float],
+    *,
+    row_start: int = 0,
+    row_indices: Sequence[int] | None = None,
+    n_rows: int,
+    total_rows: int,
+    k: int,
+) -> bytes:
+    """Batch-dequantize row-major FP8_E4M3_BLOCK (128x128) bytes into contiguous float32 bytes via `libaminfer.dylib`."""
+    if n_rows == 0:
+        return b""
+    lib = _load_native_rco_lib()
+    fn = getattr(lib, "ami_sdk_dequant_fp8_block_rows_f32", None) if lib is not None else None
+    if fn is None:
+        raise RuntimeError("libaminfer native FP8_E4M3_BLOCK dequant helper is not available")
+    out_c = ctypes.create_string_buffer(n_rows * k * 4)
+    d_keep = data_raw if isinstance(data_raw, bytes) else bytes(data_raw)
+    idx_c = (ctypes.c_uint32 * n_rows)(*row_indices) if row_indices is not None else None
+    rc = fn(
+        ctypes.c_char_p(d_keep),
+        scales_c,
+        idx_c,
+        ctypes.c_uint32(row_start),
+        ctypes.c_uint32(n_rows),
+        ctypes.c_uint32(total_rows),
+        ctypes.c_uint32(k),
+        out_c,
+    )
+    _ = d_keep
+    if rc != 0:
+        raise RuntimeError(f"ami_sdk_dequant_fp8_block_rows_f32 failed with status {rc}")
+    return out_c.raw
 
 
 # ---------------------------------------------------------------------------
@@ -2277,7 +2319,7 @@ def parse_gguf_imatrix(
         g = read_gguf_header(p)
         by_name = {t.name: t for t in g.tensors}
         base_names = [
-            t.name[: -len(".in_sum2")] if t.name.endswith(".in_sum2") else t.name
+            t.name.removesuffix(".in_sum2")
             for t in g.tensors
             if t.ggml_type == 0 and not t.name.endswith(".counts")
         ]
@@ -2287,7 +2329,7 @@ def parse_gguf_imatrix(
             for t in g.tensors:
                 if t.ggml_type != 0 or t.name.endswith(".counts"):  # F32 only
                     continue
-                base_raw = t.name[: -len(".in_sum2")] if t.name.endswith(".in_sum2") else t.name
+                base_raw = t.name.removesuffix(".in_sum2")
                 fh.seek(g.data_offset + t.offset)
                 vals = list(struct.unpack(f"<{t.numel}f", fh.read(t.numel * 4)))
                 cnts: list[float] | None = None
@@ -2485,6 +2527,26 @@ _INKLING2_BACKBONE_IMATRIX_ALIASES: dict[str, tuple[str, ...]] = {
     "attn.k_sconv.weight_proj": ("attn.k_sconv.weight_proj", "attn_k_conv_proj"),
     "attn.v_sconv.weight_proj": ("attn.v_sconv.weight_proj", "attn_v_conv_proj"),
     "mlp.gate": ("mlp.gate", "ffn_gate_inp"),
+    # Qwen3.8-Flash-Next (`qwen4_exp`) compacted .amf <-> Unsloth GGUF imatrix aliases
+    "self_attn.q_gate_proj": ("self_attn.q_proj", "attn_q"),
+    "attn.idx.qk_proj": ("indexer.q_proj", "indexer.k_proj", "self_attn.indexer.index_qk_proj"),
+    "linear_attn.q_proj": ("self_attn.qkv_proj", "attn_qkv"),
+    "linear_attn.k_proj": ("self_attn.qkv_proj", "attn_qkv"),
+    "linear_attn.v_proj": ("self_attn.qkv_proj", "attn_qkv"),
+    "linear_attn.in_proj_qkv": ("self_attn.qkv_proj", "attn_qkv"),
+    "linear_attn.g_proj": ("self_attn.gate_proj", "attn_gate"),
+    "linear_attn.in_proj_z": ("self_attn.gate_proj", "attn_gate"),
+    "linear_attn.o_proj": ("ssm_out", "linear_attn.out_proj"),
+    "linear_attn.a_proj": ("ssm_alpha", "linear_attn.in_proj_a"),
+    "linear_attn.b_proj": ("ssm_beta", "linear_attn.in_proj_b"),
+    "attn_hc.in_mix_dn": ("hc_attn_down", "attn_hyper_connection.input_mix_weight_down"),
+    "attn_hc.in_mix_up": ("hc_attn_up", "attn_hyper_connection.input_mix_weight_up"),
+    "attn_hc.blk_inj": ("hc_attn_inject", "attn_hyper_connection.block_inject_weight"),
+    "mlp_hc.in_mix_dn": ("hc_ffn_down", "mlp_hyper_connection.input_mix_weight_down"),
+    "mlp_hc.in_mix_up": ("hc_ffn_up", "mlp_hyper_connection.input_mix_weight_up"),
+    "mlp_hc.blk_inj": ("hc_ffn_inject", "mlp_hyper_connection.block_inject_weight"),
+    "ple.key_proj": ("ple_key", "ple.key_proj"),
+    "ple.value_proj": ("ple_value", "ple.value_proj"),
 }
 
 
@@ -3019,6 +3081,7 @@ class _UnifiedSource:
         stats_out: dict[str, int] | None = None,
         raw_tensors_override: Mapping[str, _ShardTensor] | None = None,
         qwen4_config: Mapping[str, Any] | None = None,
+        qwen4_mtp_standalone: bool = False,
         split_stacked_gate_up: bool | None = None,
     ) -> None:
         self.input_path = pathlib.Path(input_path)
@@ -3084,7 +3147,10 @@ class _UnifiedSource:
                     is_mimo_v2_config,
                     is_qwen35_config,
                 )
-                from aminfer_tools.qwen4_exp import _effective_text_config, is_qwen4_config
+                from aminfer_tools.qwen4_exp import (
+                    _effective_text_config,
+                    is_qwen4_config,
+                )
 
                 probe_cfg = json.loads(resolved.config_path.read_text(encoding="utf-8"))
                 if isinstance(probe_cfg, dict):
@@ -3114,6 +3180,7 @@ class _UnifiedSource:
                 mimo_qkv_tp_degree=eff_mimo_tp,
                 qwen35_config=eff_qwen35_cfg,
                 qwen4_config=eff_qwen4_cfg,
+                qwen4_mtp_standalone=qwen4_mtp_standalone,
                 split_stacked_gate_up=split_stacked_gate_up,
                 glm5_config=eff_glm5_cfg,
                 ling3_config=eff_ling3_cfg,
@@ -3191,7 +3258,10 @@ class _UnifiedSource:
             return out
 
         if e.mimo_qkv_slice is not None and e.scales is not None:
-            from aminfer_tools.mimo_v2 import dequantize_mimo_qkv_row_f32, map_mimo_contiguous_qkv_row
+            from aminfer_tools.mimo_v2 import (
+                dequantize_mimo_qkv_row_f32,
+                map_mimo_contiguous_qkv_row,
+            )
 
             spec, out_start, _ = e.mimo_qkv_slice
             s_fh = self._sf_readers.get(e.scales.path)
@@ -3561,6 +3631,97 @@ class _UnifiedSource:
             d_raw = _read_exact(fh, e.data.offset + r0 * row_d, cnt * row_d)
             s_raw = _read_exact(s_fh, e.scales.offset + r0 * groups, cnt * groups)
             yield d_raw, s_raw, outer_val, cnt
+
+    def can_stream_raw_fp8_block_rows(self, t: _SourceTensor) -> bool:
+        """Return True when `t` is a contiguous row-major `FP8_E4M3_BLOCK` safetensors or AMF entry."""
+        if len(t.shape) != 2 or t.dtype != DType.FP8_E4M3_BLOCK or t.shape[0] <= 0 or t.shape[1] <= 0:
+            return False
+        if self._amf_reader is not None:
+            m = t.amf_meta
+            return m is not None and m.layout == TensorLayout.ROW_MAJOR and m.dtype == DType.FP8_E4M3_BLOCK
+        if self._sf_readers is not None and t.sf_entry is not None:
+            e = t.sf_entry
+            return (
+                e.dtype == DType.FP8_E4M3_BLOCK
+                and e.scales is not None
+                and e.mimo_qkv_slice is None
+                and e.row_gather_runs is None
+            )
+        return False
+
+    def _load_fp8_block_scales_c(self, t: _SourceTensor) -> ctypes.Array[ctypes.c_float]:
+        if self._amf_reader is not None:
+            m = t.amf_meta
+            assert m is not None
+            p_raw = _read_exact(self._amf_reader._fh, m.blob_offset + m.params_offset, m.params_bytes)
+            n_sc = m.params_bytes // 4
+            sc_vals = struct.unpack(f"<{n_sc}f", p_raw)
+            return (ctypes.c_float * n_sc)(*sc_vals)
+        assert self._sf_readers is not None and t.sf_entry is not None
+        e = t.sf_entry
+        assert e.scales is not None
+        s_fh = self._sf_readers.get(e.scales.path)
+        sc_raw = _read_exact(s_fh, e.scales.offset, e.scales.length)
+        sc_f32 = _decode_sf_floats(sc_raw, e.scales.dtype)
+        return (ctypes.c_float * len(sc_f32))(*sc_f32)
+
+    def read_raw_fp8_block_rows_f32(self, t: _SourceTensor, row_indices: Sequence[int]) -> bytes:
+        """Read selected 2D FP8_E4M3_BLOCK rows and batch-dequantize via `libaminfer.dylib`."""
+        n_rows, k = t.shape
+        if not row_indices:
+            return b""
+        scales_c = self._load_fp8_block_scales_c(t)
+        if self._amf_reader is not None:
+            m = t.amf_meta
+            assert m is not None
+            fh = self._amf_reader._fh
+            base_off = m.blob_offset
+        else:
+            assert self._sf_readers is not None and t.sf_entry is not None
+            fh = self._sf_readers.get(t.sf_entry.data.path)
+            base_off = t.sf_entry.data.offset
+        first = row_indices[0]
+        if (
+            0 <= first
+            and first + len(row_indices) <= n_rows
+            and all(r == first + idx for idx, r in enumerate(row_indices))
+        ):
+            d_raw = _read_exact(fh, base_off + first * k, len(row_indices) * k)  # type: ignore[arg-type]
+            return dequant_fp8_block_rows_f32_native(
+                d_raw, scales_c, row_start=first, n_rows=len(row_indices), total_rows=n_rows, k=k
+            )
+        d_buf = bytearray(len(row_indices) * k)
+        fd = int(fh.fileno())  # type: ignore[union-attr]
+        for idx, r in enumerate(row_indices):
+            chunk = os.pread(fd, k, base_off + r * k)
+            if len(chunk) != k:
+                raise ValueError(f"truncated pread for {t.name} row {r}")
+            d_buf[idx * k : (idx + 1) * k] = chunk
+        return dequant_fp8_block_rows_f32_native(
+            d_buf, scales_c, row_indices=row_indices, n_rows=len(row_indices), total_rows=n_rows, k=k
+        )
+
+    def iter_raw_fp8_block_row_batches(
+        self,
+        t: _SourceTensor,
+        batch_rows: int,
+    ) -> Iterator[tuple[bytes, ctypes.Array[ctypes.c_float], int, int]]:
+        """Stream contiguous `[cnt, k]` raw FP8_E4M3_BLOCK bytes + pre-decoded `scales_c` with 1 read/batch."""
+        n_rows, k = t.shape
+        scales_c = self._load_fp8_block_scales_c(t)
+        if self._amf_reader is not None:
+            m = t.amf_meta
+            assert m is not None
+            fh = self._amf_reader._fh
+            base_off = m.blob_offset
+        else:
+            assert self._sf_readers is not None and t.sf_entry is not None
+            fh = self._sf_readers.get(t.sf_entry.data.path)
+            base_off = t.sf_entry.data.offset
+        for r0 in range(0, n_rows, batch_rows):
+            cnt = min(batch_rows, n_rows - r0)
+            d_raw = _read_exact(fh, base_off + r0 * k, cnt * k)  # type: ignore[arg-type]
+            yield d_raw, scales_c, r0, cnt
 
     def can_stream_raw_float_rows(self, t: _SourceTensor) -> bool:
         """Return True when `t` is stored on disk as contiguous row-major F32/F16/BF16 rows."""
@@ -3980,8 +4141,7 @@ def _analyze_q3_sample_fast(
                 sum_w += hk * val
                 sum_w2 += hk * val * val
                 av = abs(val)
-                if av > max_abs:
-                    max_abs = av
+                max_abs = max(max_abs, av)
 
     n_vals = n_sel * 64
     mean = sum_w / n_vals
@@ -4021,8 +4181,17 @@ def _analyze_tensor_sample(
     n_rows, k = t.shape
     row_ids = _sample_row_indices(n_rows, sample_rows)
     native_lib = _load_native_rco_lib()
-    if native_lib is not None and src.can_stream_raw_float_rows(t):
-        raw_rows, src_dtype_code = src.read_raw_float_rows(t, row_ids)
+    can_fp8_fast = (
+        native_lib is not None
+        and getattr(native_lib, "ami_sdk_dequant_fp8_block_rows_f32", None) is not None
+        and src.can_stream_raw_fp8_block_rows(t)
+    )
+    if native_lib is not None and (src.can_stream_raw_float_rows(t) or can_fp8_fast):
+        if can_fp8_fast:
+            raw_rows: bytes | bytearray = src.read_raw_fp8_block_rows_f32(t, row_ids)
+            src_dtype_code = _NATIVE_DTYPE_F32
+        else:
+            raw_rows, src_dtype_code = src.read_raw_float_rows(t, row_ids)
         elem_b = 4 if src_dtype_code == _NATIVE_DTYPE_F32 else 2
         n_sampled_rows = len(row_ids)
         n_vals = n_sampled_rows * k
@@ -4102,8 +4271,7 @@ def _analyze_tensor_sample(
         sum_w += math.fsum(row)
         sum_w2 += math.sumprod(row, row)
         r_max = max(abs(min(row)), abs(max(row)))
-        if r_max > max_abs:
-            max_abs = r_max
+        max_abs = max(max_abs, r_max)
 
     mean = sum_w / max(1, n_vals)
     var = max(1e-12, sum_w2 / max(1, n_vals) - mean * mean)
@@ -4313,6 +4481,27 @@ def _stream_quantize_tensor(
                 nv_batch_rows = max(SME2_PANEL_COLS, (raw_cap // SME2_PANEL_COLS) * SME2_PANEL_COLS)
                 for d_raw, s_raw, outer_val, cnt in src.iter_raw_nvfp4_row_batches(t, nv_batch_rows):
                     f32_buf = dequant_nvfp4_rows_f32_native(d_raw, s_raw, outer_val, cnt, k)
+                    yield quantize_raw_rows_affine_native(
+                        f32_buf,
+                        _NATIVE_DTYPE_F32,
+                        cnt,
+                        k,
+                        bits,
+                        group_size,
+                        use_rco,
+                        rco_iters,
+                        cw_c,
+                        native_threads,
+                    )
+                return
+
+            if getattr(native_lib, "ami_sdk_dequant_fp8_block_rows_f32", None) is not None and src.can_stream_raw_fp8_block_rows(t):
+                raw_cap = max(SME2_PANEL_COLS, min(_NATIVE_ROW_BATCH_MAX, _NATIVE_BATCH_MAX_BYTES // max(1, k * 4)))
+                fp8_batch_rows = max(SME2_PANEL_COLS, (raw_cap // SME2_PANEL_COLS) * SME2_PANEL_COLS)
+                for d_raw, scales_c, r0, cnt in src.iter_raw_fp8_block_row_batches(t, fp8_batch_rows):
+                    f32_buf = dequant_fp8_block_rows_f32_native(
+                        d_raw, scales_c, row_start=r0, n_rows=cnt, total_rows=n_rows, k=k
+                    )
                     yield quantize_raw_rows_affine_native(
                         f32_buf,
                         _NATIVE_DTYPE_F32,
@@ -4558,6 +4747,7 @@ def gsq_convert(
     stats_out: dict[str, int] | None = None,
     raw_tensors_override: Mapping[str, _ShardTensor] | None = None,
     qwen4_config: Mapping[str, Any] | None = None,
+    qwen4_mtp_standalone: bool = False,
     split_stacked_gate_up: bool | None = None,
     prepacked_records: Sequence[tuple] = (),
 ) -> GsqConvertReport:
@@ -4608,6 +4798,42 @@ def gsq_convert(
                 cold_experts_per_layer=cold_experts_per_layer,
             )
         )
+    elif imatrix_path is not None:
+        im_file = pathlib.Path(imatrix_path)
+        if im_file.is_file():
+            with im_file.open("rb") as bfh:
+                is_gguf_im = bfh.read(4) == b"GGUF"
+            if is_gguf_im:
+                from aminfer_tools.gguf import read_gguf_header
+
+                g_im = read_gguf_header(im_file)
+                cnt_re = re.compile(r"^blk\.(\d+)\.(ffn_down_exps|ffn_gate_exps|ffn_gate_up_exps)\.weight\.counts$")
+                chosen_cnt: dict[int, object] = {}
+                for gt in g_im.tensors:
+                    mc = cnt_re.match(gt.name)
+                    if mc is not None and gt.ggml_type == 0 and gt.numel > 1:
+                        lid = int(mc.group(1))
+                        if lid not in chosen_cnt or mc.group(2) == "ffn_down_exps":
+                            chosen_cnt[lid] = gt
+                if chosen_cnt:
+                    with im_file.open("rb") as gfh:
+                        for lid, gt in sorted(chosen_cnt.items()):
+                            gfh.seek(g_im.data_offset + gt.offset)  # type: ignore[attr-defined]
+                            n_e = int(gt.numel)  # type: ignore[attr-defined]
+                            vals = [max(0.0, float(v)) if math.isfinite(v) else 0.0 for v in struct.unpack(f"<{n_e}f", gfh.read(n_e * 4))]
+                            mean_v = (sum(vals) / n_e) if n_e > 0 else 0.0
+                            denom = mean_v if mean_v > 0.0 else 1.0
+                            for eid, v in enumerate(vals):
+                                heat_probs[(lid, eid)] = v / denom
+                            if cold_experts_per_layer is not None and cold_experts_per_layer > 0:
+                                take_cold = min(int(cold_experts_per_layer), n_e)
+                                ranked_cold_first = sorted(range(n_e), key=lambda eid: (vals[eid], -eid))
+                                for eid in ranked_cold_first[:take_cold]:
+                                    effective_cold.add((lid, eid))
+                elif cold_experts_per_layer is not None and cold_experts_per_layer > 0:
+                    raise ValueError("cold_experts_per_layer requires heat_profile or per-expert GGUF imatrix counts in gsq_convert")
+        elif cold_experts_per_layer is not None and cold_experts_per_layer > 0:
+            raise ValueError("cold_experts_per_layer requires heat_profile in gsq_convert")
     elif cold_experts_per_layer is not None and cold_experts_per_layer > 0:
         raise ValueError("cold_experts_per_layer requires heat_profile in gsq_convert")
 
@@ -4624,6 +4850,7 @@ def gsq_convert(
         stats_out=stats_out,
         raw_tensors_override=raw_tensors_override,
         qwen4_config=qwen4_config,
+        qwen4_mtp_standalone=qwen4_mtp_standalone,
         split_stacked_gate_up=split_stacked_gate_up,
     )
     try:
@@ -5414,8 +5641,7 @@ def gsq_convert(
                     nonlocal next_scan
                     if pool is None:
                         return
-                    if next_scan < cur_idx:
-                        next_scan = cur_idx
+                    next_scan = max(next_scan, cur_idx)
                     while len(q3_futures) < max_q3_inflight and next_scan < len(out_specs):
                         if _is_fast_q3_to_q2(next_scan):
                             t_s = out_specs[next_scan][0]

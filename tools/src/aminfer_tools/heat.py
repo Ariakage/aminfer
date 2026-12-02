@@ -28,11 +28,11 @@ from dataclasses import dataclass, field
 
 from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.amf import (
+    _SWITCH_MLP_RE,
     META_CONFIG_JSON,
     NO_EXPERT,
     NO_LAYER,
     AmfReader,
-    DType,
     PackedTensorMeta,
     TensorKind,
     _align_up,
@@ -41,7 +41,6 @@ from aminfer_tools.amf import (
     _read_exact,
     _ShardReaders,
     _ShardTensor,
-    _SWITCH_MLP_RE,
     _to_f16_chunk,
     bf16_bytes_to_f32_list,
     dequantize_q3_row_f32,
@@ -56,8 +55,8 @@ HEAT_SCHEMA_VERSION = 1
 DEFAULT_TOP_K = 8
 DEFAULT_SAMPLE_TOKENS = 48
 
-_ROUTER_NAME_RE = re.compile(r"^(?:model\.)?layers\.(\d+)\.mlp\.gate(?:\.weight)?$")
-_EXPERT_TENSOR_RE = re.compile(r"^(?:model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\.")
+_ROUTER_NAME_RE = re.compile(r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.gate(?:\.weight)?$")
+_EXPERT_TENSOR_RE = re.compile(r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\.")
 
 # Representative token ID anchors spanning ASCII/code syntax, high-frequency
 # English/programming BPE merges, multilingual/CJK ranges, and long-tail domain
@@ -317,8 +316,11 @@ class _ModelHeatSource:
             cfg = json.loads(resolved.config_path.read_text(encoding="utf-8"))
             if isinstance(cfg, dict):
                 self.loop_schedule = self._extract_loop_schedule_from_cfg(cfg)
+                tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
                 if "num_experts_per_tok" in cfg:
                     self.default_top_k = int(cfg["num_experts_per_tok"])
+                elif isinstance(tc, dict) and "num_experts_per_tok" in tc:
+                    self.default_top_k = int(tc["num_experts_per_tok"])
                 qcfg = cfg.get("quantization") or cfg.get("quantization_config")
                 if isinstance(qcfg, dict) and "group_size" in qcfg:
                     self.group_size = int(qcfg["group_size"])
@@ -370,13 +372,22 @@ class _ModelHeatSource:
         for name, t in tensors.items():
             if name in consumed:
                 continue
+            if name.startswith(("mtp.", "model.mtp.", "visual.", "model.visual.")) or ".ple_embedding.ngram_embedding." in name:
+                continue
+            if name.endswith((".weight_scale", ".weight_scale_inv", ".scale_inv")):
+                continue
             rm = _ROUTER_NAME_RE.match(name)
             if rm is not None and int(rm.group(1)) not in self._st_routers:
                 self._st_routers[int(rm.group(1))] = (t, None, None)
-            elif name in ("embed_tokens.weight", "model.embed_tokens.weight") and self._st_embed is None:
+            elif name in (
+                "embed_tokens.weight",
+                "model.embed_tokens.weight",
+                "language_model.embed_tokens.weight",
+                "model.language_model.embed_tokens.weight",
+            ) and self._st_embed is None:
                 self._st_embed = (t, None, None)
 
-            base = name[: -len(".weight")] if name.endswith(".weight") else name
+            base = name.removesuffix(".weight")
             sw = _SWITCH_MLP_RE.match(base)
             if sw is not None and len(t.shape) == 3:
                 num_e = t.shape[0]
@@ -549,6 +560,40 @@ def _parse_calibration_jsonl(
     mode: str | None = None
 
     for path in paths:
+        with path.open("rb") as probe_fh:
+            magic4 = probe_fh.read(4)
+        if magic4 == b"GGUF":
+            import struct as _struct
+
+            from aminfer_tools.gguf import read_gguf_header
+
+            if mode is None:
+                mode = "router_trace"
+            elif mode != "router_trace":
+                raise ValueError(f"{path}: cannot mix GGUF imatrix expert counts with token-ID records")
+            g = read_gguf_header(path)
+            cnt_re = re.compile(r"^blk\.(\d+)\.(ffn_down_exps|ffn_gate_exps|ffn_gate_up_exps)\.weight\.counts$")
+            chosen_by_layer: dict[int, object] = {}
+            for gt in g.tensors:
+                m_cnt = cnt_re.match(gt.name)
+                if m_cnt is None or gt.ggml_type != 0 or gt.numel <= 1:
+                    continue
+                l_id = int(m_cnt.group(1))
+                if l_id not in chosen_by_layer or m_cnt.group(2) == "ffn_down_exps":
+                    chosen_by_layer[l_id] = gt
+            if not chosen_by_layer:
+                raise ValueError(f"GGUF imatrix {path} contains no per-expert blk.*.ffn_*_exps.weight.counts tensors")
+            with path.open("rb") as gfh:
+                for l_id, gt in sorted(chosen_by_layer.items()):
+                    gfh.seek(g.data_offset + gt.offset)  # type: ignore[attr-defined]
+                    numel = int(gt.numel)  # type: ignore[attr-defined]
+                    vals = _struct.unpack(f"<{numel}f", gfh.read(numel * 4))
+                    for e_idx, fv in enumerate(vals):
+                        w_cnt = int(round(fv)) if math.isfinite(fv) and fv > 0.0 else 0
+                        if w_cnt > 0:
+                            router_traces[l_id].append(([e_idx], w_cnt))
+            continue
+
         with path.open("r", encoding="utf-8") as fh:
             for line_no, raw_line in enumerate(fh, start=1):
                 line = raw_line.strip()

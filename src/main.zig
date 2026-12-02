@@ -2090,9 +2090,11 @@ fn probeShardedFilesAlloc(
     comptime total_width: usize,
 ) !?[][:0]u8 {
     for (dirs) |d| {
-        for ([_]usize{ 1, 2, 4, 8, 16 }) |total_shards| {
+        for ([_]usize{ 1, 2, 4, 8, 16, 32, 64, 128 }) |total_shards| {
             const probe_p = if (total_width == 5)
                 try std.fmt.allocPrintSentinel(allocator, "{s}/{s}-00000-of-{d:0>5}.amf", .{ d, prefix, total_shards }, 0)
+            else if (total_shards >= 100)
+                try std.fmt.allocPrintSentinel(allocator, "{s}/{s}-000-of-{d:0>3}.amf", .{ d, prefix, total_shards }, 0)
             else
                 try std.fmt.allocPrintSentinel(allocator, "{s}/{s}-00-of-{d:0>2}.amf", .{ d, prefix, total_shards }, 0);
             const exists = fileExistsPosix(probe_p);
@@ -2107,6 +2109,8 @@ fn probeShardedFilesAlloc(
                 for (0..total_shards) |si| {
                     out[si] = if (total_width == 5)
                         try std.fmt.allocPrintSentinel(allocator, "{s}/{s}-{d:0>5}-of-{d:0>5}.amf", .{ d, prefix, si, total_shards }, 0)
+                    else if (total_shards >= 100)
+                        try std.fmt.allocPrintSentinel(allocator, "{s}/{s}-{d:0>3}-of-{d:0>3}.amf", .{ d, prefix, si, total_shards }, 0)
                     else
                         try std.fmt.allocPrintSentinel(allocator, "{s}/{s}-{d:0>2}-of-{d:0>2}.amf", .{ d, prefix, si, total_shards }, 0);
                     built += 1;

@@ -485,6 +485,194 @@ class TestQwen4RealHfParity(unittest.TestCase):
                 for pp in rep_t.ple_shard_paths:
                     _verify_amf_cli(self, pp)
 
+    def test_qwen38_fp8_ple_mtp_gsq_rco_and_imatrix_aliases(self) -> None:
+        from aminfer_tools.gsq_rco import (
+            _imatrix_col_weights,
+            _imatrix_direct_candidates,
+        )
+
+        # 1. Verify all 16 compacted Qwen3.8-Flash-Next names resolve Unsloth GGUF imatrix keys.
+        fake_im = {
+            "layers.0.self_attn.qkv_proj.weight": [1.0] * 128,
+            "layers.0.self_attn.gate_proj.weight": [2.0] * 128,
+            "layers.0.ssm_out.weight": [3.0] * 128,
+            "layers.0.ssm_alpha.weight": [4.0] * 128,
+            "layers.0.ssm_beta.weight": [5.0] * 128,
+            "layers.0.hc_attn_down.weight": [6.0] * 512,
+            "layers.0.hc_attn_up.weight": [7.0] * 64,
+            "layers.0.hc_attn_inject.weight": [8.0] * 512,
+            "layers.0.hc_ffn_down.weight": [9.0] * 512,
+            "layers.0.hc_ffn_up.weight": [10.0] * 64,
+            "layers.0.hc_ffn_inject.weight": [11.0] * 512,
+            "layers.1.ple_key.weight": [12.0] * 128,
+            "layers.1.ple_value.weight": [13.0] * 128,
+            "layers.3.self_attn.q_proj.weight": [14.0] * 128,
+            "layers.3.indexer.q_proj.weight": [15.0] * 128,
+        }
+        for name, cols, expected in (
+            ("layers.0.linear_attn.q_proj.weight", 128, 1.0),
+            ("layers.0.linear_attn.g_proj.weight", 128, 2.0),
+            ("layers.0.linear_attn.o_proj.weight", 128, 3.0),
+            ("layers.0.attn_hc.in_mix_dn.weight", 512, 6.0),
+            ("layers.0.attn_hc.in_mix_up.weight", 64, 7.0),
+            ("layers.0.mlp_hc.in_mix_dn.weight", 512, 9.0),
+            ("layers.1.ple.key_proj.weight", 128, 12.0),
+            ("layers.1.ple.value_proj.weight", 128, 13.0),
+            ("layers.3.self_attn.q_gate_proj.weight", 128, 14.0),
+            ("layers.3.attn.idx.qk_proj.weight", 128, 15.0),
+        ):
+            cw = _imatrix_col_weights(fake_im, name, cols, layer=int(name.split(".")[1]))
+            self.assertIsNotNone(cw, f"missing imatrix mapping for {name}: {_imatrix_direct_candidates(name)}")
+            assert cw is not None
+            self.assertAlmostEqual(cw[0], expected, places=5)
+
+        # 2. Build miniature FP8 PLE + FP8 MTP + BF16 backbone checkpoint and verify GSQ-RCO v2 output.
+        def bf16_fill(count: int, val: float = 0.05) -> bytes:
+            u32 = struct.unpack("<I", struct.pack("<f", val))[0]
+            return struct.pack("<H", u32 >> 16) * count
+
+        def fp8_fill(count: int, byte_val: int = 0x38) -> bytes:
+            return bytes([byte_val]) * count
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_dir = pathlib.Path(tmp) / "fp8_ckpt"
+            sf_dir.mkdir(parents=True)
+            cfg = {
+                "model_type": "qwen4_exp",
+                "tie_word_embeddings": False,
+                "text_config": {
+                    "model_type": "qwen4_exp_text",
+                    "hidden_size": 128,
+                    "vocab_size": 256,
+                    "num_hidden_layers": 2,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "head_dim": 64,
+                    "hc_count": 4,
+                    "hc_lowrank": 64,
+                    "output_gate_type": "sigmoid",
+                    "num_experts": 4,
+                    "num_experts_per_tok": 2,
+                    "moe_intermediate_size": 64,
+                    "shared_expert_intermediate_size": 64,
+                    "ple_embed_dim": 128,
+                    "ple_layer_ids": [2],
+                    "ngram_size": 3,
+                    "mtp_num_hidden_layers": 1,
+                    "layer_types": ["full_attention", "full_attention"],
+                },
+            }
+            (sf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+                "model.language_model.embed_tokens.weight": ("BF16", (256, 128), bf16_fill(256 * 128, 0.02)),
+                "lm_head.weight": ("BF16", (256, 128), bf16_fill(256 * 128, 0.02)),
+                "model.language_model.hyper_connection_mixer.hc_norm.weight": ("BF16", (512,), bf16_fill(512, 0.0)),
+                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight": ("BF16", (64, 512), bf16_fill(64 * 512, 0.01)),
+                "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight": ("BF16", (512, 64), bf16_fill(512 * 64, 0.01)),
+                # FP8 PLE shards + scalar BF16 [1] weight_scale on layer 1
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": ("F8_E4M3", (16, 64), fp8_fill(16 * 64, 0x38)),
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": ("F8_E4M3", (16, 64), fp8_fill(16 * 64, 0x40)),
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale": ("BF16", (1,), bf16_fill(1, 0.25)),
+                "model.language_model.layers.1.ple.conv1d.weight": ("BF16", (512, 1, 4), bf16_fill(512 * 4, 0.01)),
+                "model.language_model.layers.1.ple.key_proj.weight": ("BF16", (512, 128), bf16_fill(512 * 128, 0.01)),
+                "model.language_model.layers.1.ple.value_proj.weight": ("BF16", (128, 128), bf16_fill(128 * 128, 0.01)),
+                "model.language_model.layers.1.ple.norm_conv.weight": ("BF16", (512,), bf16_fill(512, 0.0)),
+                "model.language_model.layers.1.ple.norm_key.weight": ("BF16", (512,), bf16_fill(512, 0.0)),
+                "model.language_model.layers.1.ple.norm_query.weight": ("BF16", (512,), bf16_fill(512, 0.0)),
+                "model.language_model.layers.1.ple.ple_embedding.layer_multipliers": ("I64", (3,), struct.pack("<3q", 3, 5, 7)),
+                "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets": ("I64", (2,), struct.pack("<2q", 0, 16)),
+                "model.language_model.layers.1.ple.ple_embedding.ngram_heads_vocab_sizes": ("I64", (2,), struct.pack("<2q", 16, 16)),
+            }
+            for l_id in range(2):
+                p = f"model.language_model.layers.{l_id}"
+                tensors[f"{p}.attn_hyper_connection.hc_norm.weight"] = ("BF16", (512,), bf16_fill(512, 0.0))
+                tensors[f"{p}.attn_hyper_connection.input_mix_weight_down.weight"] = ("BF16", (64, 512), bf16_fill(64 * 512, 0.01))
+                tensors[f"{p}.attn_hyper_connection.input_mix_weight_up.weight"] = ("BF16", (512, 64), bf16_fill(512 * 64, 0.01))
+                tensors[f"{p}.attn_hyper_connection.block_inject_weight.weight"] = ("BF16", (4, 512), bf16_fill(4 * 512, 0.01))
+                tensors[f"{p}.mlp_hyper_connection.hc_norm.weight"] = ("BF16", (512,), bf16_fill(512, 0.0))
+                tensors[f"{p}.mlp_hyper_connection.input_mix_weight_down.weight"] = ("BF16", (64, 512), bf16_fill(64 * 512, 0.01))
+                tensors[f"{p}.mlp_hyper_connection.input_mix_weight_up.weight"] = ("BF16", (512, 64), bf16_fill(512 * 64, 0.01))
+                tensors[f"{p}.mlp_hyper_connection.block_inject_weight.weight"] = ("BF16", (4, 512), bf16_fill(4 * 512, 0.01))
+                tensors[f"{p}.self_attn.q_proj.weight"] = ("BF16", (256, 128), bf16_fill(256 * 128, 0.02))
+                tensors[f"{p}.self_attn.k_proj.weight"] = ("BF16", (64, 128), bf16_fill(64 * 128, 0.02))
+                tensors[f"{p}.self_attn.v_proj.weight"] = ("BF16", (64, 128), bf16_fill(64 * 128, 0.02))
+                tensors[f"{p}.self_attn.o_proj.weight"] = ("BF16", (128, 128), bf16_fill(128 * 128, 0.02))
+                tensors[f"{p}.self_attn.q_norm.weight"] = ("BF16", (64,), bf16_fill(64, 0.0))
+                tensors[f"{p}.self_attn.k_norm.weight"] = ("BF16", (64,), bf16_fill(64, 0.0))
+                tensors[f"{p}.mlp.gate.weight"] = ("BF16", (4, 128), bf16_fill(4 * 128, 0.02))
+                tensors[f"{p}.mlp.shared_expert.gate_proj.weight"] = ("BF16", (64, 128), bf16_fill(64 * 128, 0.02))
+                tensors[f"{p}.mlp.shared_expert.up_proj.weight"] = ("BF16", (64, 128), bf16_fill(64 * 128, 0.02))
+                tensors[f"{p}.mlp.shared_expert.down_proj.weight"] = ("BF16", (128, 64), bf16_fill(128 * 64, 0.02))
+                tensors[f"{p}.mlp.shared_expert_gate.weight"] = ("BF16", (1, 128), bf16_fill(128, 0.02))
+                for e_id in range(4):
+                    for pj, sh, sc_sh in (("gate_proj", (64, 128), (1, 1)), ("up_proj", (64, 128), (1, 1)), ("down_proj", (128, 64), (1, 1))):
+                        tensors[f"{p}.mlp.experts.{e_id}.{pj}.weight"] = ("F8_E4M3", sh, fp8_fill(sh[0] * sh[1], 0x38))
+                        tensors[f"{p}.mlp.experts.{e_id}.{pj}.weight_scale_inv"] = ("BF16", sc_sh, bf16_fill(1, 0.05))
+
+            # Real-HF MTP without input_layernorm / post_attention_layernorm and with FP8_E4M3_BLOCK experts
+            tensors["mtp.pre_fc_norm_embedding.weight"] = ("BF16", (128,), bf16_fill(128, 0.0))
+            tensors["mtp.pre_fc_norm_hidden.weight"] = ("BF16", (512,), bf16_fill(512, 0.0))
+            tensors["mtp.fc_embedding.weight"] = ("BF16", (128, 128), bf16_fill(128 * 128, 0.02))
+            tensors["mtp.fc_hidden.weight"] = ("BF16", (128, 128), bf16_fill(128 * 128, 0.02))
+            tensors["mtp.hyper_connection_mixer.hc_norm.weight"] = ("BF16", (512,), bf16_fill(512, 0.0))
+            tensors["mtp.hyper_connection_mixer.input_mix_weight_down.weight"] = ("BF16", (64, 512), bf16_fill(64 * 512, 0.01))
+            tensors["mtp.hyper_connection_mixer.input_mix_weight_up.weight"] = ("BF16", (512, 64), bf16_fill(512 * 64, 0.01))
+            mp = "mtp.layers.0"
+            tensors[f"{mp}.attn_hyper_connection.hc_norm.weight"] = ("BF16", (512,), bf16_fill(512, 0.0))
+            tensors[f"{mp}.attn_hyper_connection.input_mix_weight_down.weight"] = ("BF16", (64, 512), bf16_fill(64 * 512, 0.01))
+            tensors[f"{mp}.attn_hyper_connection.input_mix_weight_up.weight"] = ("BF16", (512, 64), bf16_fill(512 * 64, 0.01))
+            tensors[f"{mp}.attn_hyper_connection.block_inject_weight.weight"] = ("BF16", (4, 512), bf16_fill(4 * 512, 0.01))
+            tensors[f"{mp}.mlp_hyper_connection.hc_norm.weight"] = ("BF16", (512,), bf16_fill(512, 0.0))
+            tensors[f"{mp}.mlp_hyper_connection.input_mix_weight_down.weight"] = ("BF16", (64, 512), bf16_fill(64 * 512, 0.01))
+            tensors[f"{mp}.mlp_hyper_connection.input_mix_weight_up.weight"] = ("BF16", (512, 64), bf16_fill(512 * 64, 0.01))
+            tensors[f"{mp}.mlp_hyper_connection.block_inject_weight.weight"] = ("BF16", (4, 512), bf16_fill(4 * 512, 0.01))
+            tensors[f"{mp}.self_attn.q_proj.weight"] = ("BF16", (256, 128), bf16_fill(256 * 128, 0.02))
+            tensors[f"{mp}.self_attn.k_proj.weight"] = ("BF16", (64, 128), bf16_fill(64 * 128, 0.02))
+            tensors[f"{mp}.self_attn.v_proj.weight"] = ("BF16", (64, 128), bf16_fill(64 * 128, 0.02))
+            tensors[f"{mp}.self_attn.o_proj.weight"] = ("BF16", (128, 128), bf16_fill(128 * 128, 0.02))
+            tensors[f"{mp}.self_attn.q_norm.weight"] = ("BF16", (64,), bf16_fill(64, 0.0))
+            tensors[f"{mp}.self_attn.k_norm.weight"] = ("BF16", (64,), bf16_fill(64, 0.0))
+            tensors[f"{mp}.mlp.gate.weight"] = ("BF16", (4, 128), bf16_fill(4 * 128, 0.02))
+            tensors[f"{mp}.mlp.shared_expert.gate_proj.weight"] = ("BF16", (64, 128), bf16_fill(64 * 128, 0.02))
+            tensors[f"{mp}.mlp.shared_expert.up_proj.weight"] = ("BF16", (64, 128), bf16_fill(64 * 128, 0.02))
+            tensors[f"{mp}.mlp.shared_expert.down_proj.weight"] = ("BF16", (128, 64), bf16_fill(128 * 64, 0.02))
+            tensors[f"{mp}.mlp.shared_expert_gate.weight"] = ("BF16", (1, 128), bf16_fill(128, 0.02))
+            for e_id in range(4):
+                for pj, sh in (("gate_proj", (64, 128)), ("up_proj", (64, 128)), ("down_proj", (128, 64))):
+                    tensors[f"{mp}.mlp.experts.{e_id}.{pj}.weight"] = ("F8_E4M3", sh, fp8_fill(sh[0] * sh[1], 0x38))
+                    tensors[f"{mp}.mlp.experts.{e_id}.{pj}.weight_scale_inv"] = ("BF16", (1, 1), bf16_fill(1, 0.05))
+
+            _write_safetensors(sf_dir / "model.safetensors", tensors)
+            out_dir = pathlib.Path(tmp) / "amf_out"
+            rep = pack_qwen4_checkpoint(
+                sf_dir,
+                out_dir / "model.amf",
+                model_id="qwen38-fp8-test",
+                quant_profile="gsq-rco",
+                coding_priority=True,
+                fine_rungs=True,
+                target_tier="24gb-m4",
+                ple_output=out_dir / "ple.amf",
+                ple_shards=2,
+                mtp_output=out_dir / "mtp.amf",
+                config_output=out_dir / "config.json",
+                embed_metadata=True,
+            )
+            self.assertEqual(len(rep.ple_shard_paths), 2)
+            for pp in rep.ple_shard_paths:
+                _verify_amf_cli(self, pp)
+                with AmfReader(pp, verify_header_crc=True, verify_dir_crc=True) as pr:
+                    self.assertEqual(pr.entries[0].dtype, DType.FP8_E4M3_TENSOR)
+                    self.assertEqual(pr.entries[0].params_bytes, 4)
+            assert rep.mtp_amf_path is not None
+            _verify_amf_cli(self, rep.mtp_amf_path)
+            with AmfReader(rep.mtp_amf_path, verify_header_crc=True, verify_dir_crc=True) as mr:
+                exp_dtypes = {m.dtype for m in mr.entries if ".experts." in m.name}
+                self.assertTrue(exp_dtypes.issubset({DType.Q3_AFFINE, DType.Q4_AFFINE}), f"got {exp_dtypes}")
+            _verify_amf_cli(self, out_dir / "model.amf")
+            with AmfReader(out_dir / "model.amf", verify_header_crc=True, verify_dir_crc=True) as br:
+                self.assertIn("__meta.config_json", br.by_name)
+
 
 class TestDeepSeek41RealHfParity(unittest.TestCase):
     def test_mxfp8_32x32_and_mxfp4_i8_numerical_parity_and_engram_split(self) -> None:

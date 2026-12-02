@@ -985,6 +985,8 @@ const DraftLayerWeights = struct {
     sink_bias: ?metal.BufferBinding = null,
     sink_bias_dtype: u32 = 1,
     post_attention_layernorm: qwen3.NormBinding,
+    has_input_layernorm: bool = true,
+    has_post_attention_layernorm: bool = true,
     gate_proj: qwen3.LinearBinding,
     up_proj: qwen3.LinearBinding,
     down_proj: qwen3.LinearBinding,
@@ -3397,21 +3399,26 @@ pub const DraftHead = struct {
                 try self.runQwen4HcMix(target, ahc, m, true);
             }
 
-            // 3b. `input_layernorm` + optional QSA indexer (`layers.0.attn.idx.*`).
+            // 3b. `input_layernorm` (when present; omitted in real-HF Qwen3.8 where `attn_hc.hc_norm` normalizes) + optional QSA indexer.
+            if (!layer.has_input_layernorm) {
+                @memcpy(self.x_norm_host[0 .. m_usize * h_usize], self.x_host[0 .. m_usize * h_usize]);
+            }
             var idx_selected: u32 = 0;
             if (layer.qwen4_idx) |idx_w| {
                 var frame = try target.compute.beginFrame(self.timeout_ms);
                 errdefer frame.abort();
-                try target.attn_pipes.encodeRmsNorm(&frame, .{
-                    .x = self.x_bind,
-                    .w = layer.input_layernorm.binding,
-                    .y = self.x_norm_bind,
-                    .num_rows = m,
-                    .hidden_dim = h,
-                    .eps = self.config.rms_norm_eps,
-                    .w_dtype = layer.input_layernorm.dtype,
-                }, false);
-                try self.encodeDraftLinearBatched(target, &frame, idx_w.qk_proj, self.x_norm_bind, self.qwen4_idx_qk_bind, m, true);
+                if (layer.has_input_layernorm) {
+                    try target.attn_pipes.encodeRmsNorm(&frame, .{
+                        .x = self.x_bind,
+                        .w = layer.input_layernorm.binding,
+                        .y = self.x_norm_bind,
+                        .num_rows = m,
+                        .hidden_dim = h,
+                        .eps = self.config.rms_norm_eps,
+                        .w_dtype = layer.input_layernorm.dtype,
+                    }, false);
+                }
+                try self.encodeDraftLinearBatched(target, &frame, idx_w.qk_proj, self.x_norm_bind, self.qwen4_idx_qk_bind, m, layer.has_input_layernorm);
                 const sig = try frame.commit();
                 try target.compute.wait(sig, self.timeout_ms);
                 idx_selected = self.runQwen4QsaIndexer(idx_w, m, base_pos, commit_kv);
@@ -3422,7 +3429,8 @@ pub const DraftHead = struct {
                 var frame = try target.compute.beginFrame(self.timeout_ms);
                 errdefer frame.abort();
 
-                if (layer.qwen4_idx == null) {
+                const run_in_ln_here = (layer.qwen4_idx == null) and layer.has_input_layernorm;
+                if (run_in_ln_here) {
                     try target.attn_pipes.encodeRmsNorm(&frame, .{
                         .x = self.x_bind,
                         .w = layer.input_layernorm.binding,
@@ -3434,7 +3442,7 @@ pub const DraftHead = struct {
                     }, false);
                 }
 
-                try self.encodeDraftLinearBatched(target, &frame, layer.q_proj, self.x_norm_bind, q_slot_bind, m, layer.qwen4_idx == null);
+                try self.encodeDraftLinearBatched(target, &frame, layer.q_proj, self.x_norm_bind, q_slot_bind, m, run_in_ln_here);
                 if (layer.q_gate_proj) |qg| {
                     try self.encodeDraftLinearBatched(target, &frame, qg, self.x_norm_bind, self.mla_gate_bind, m, seq_b);
                 }
@@ -3581,24 +3589,31 @@ pub const DraftHead = struct {
                 try self.runQwen4HcMix(target, mhc, m, true);
             }
 
-            // 3f. `post_attention_layernorm` + routed MoE (`512E` top-10) + gated `shared_expert`.
+            // 3f. `post_attention_layernorm` (when present) + routed MoE (`512E` top-10) + gated `shared_expert`.
+            if (!layer.has_post_attention_layernorm) {
+                @memcpy(self.x_norm_host[0 .. m_usize * h_usize], self.x_host[0 .. m_usize * h_usize]);
+            }
             {
                 var frame = try target.compute.beginFrame(self.timeout_ms);
                 errdefer frame.abort();
 
-                try target.attn_pipes.encodeRmsNorm(&frame, .{
-                    .x = self.x_bind,
-                    .w = layer.post_attention_layernorm.binding,
-                    .y = self.x_norm_bind,
-                    .num_rows = m,
-                    .hidden_dim = h,
-                    .eps = self.config.rms_norm_eps,
-                    .w_dtype = layer.post_attention_layernorm.dtype,
-                }, false);
+                var has_ffn_prior = false;
+                if (layer.has_post_attention_layernorm) {
+                    try target.attn_pipes.encodeRmsNorm(&frame, .{
+                        .x = self.x_bind,
+                        .w = layer.post_attention_layernorm.binding,
+                        .y = self.x_norm_bind,
+                        .num_rows = m,
+                        .hidden_dim = h,
+                        .eps = self.config.rms_norm_eps,
+                        .w_dtype = layer.post_attention_layernorm.dtype,
+                    }, false);
+                    has_ffn_prior = true;
+                }
 
                 if (layer.moe) |moe_l| {
                     if (moe_l.shared_gate_proj != null and moe_l.shared_up_proj != null and moe_l.shared_down_proj != null) {
-                        try self.encodeDraftLinearBatched(target, &frame, moe_l.shared_gate_proj.?, self.x_norm_bind, self.mlp_gate_bind, m, true);
+                        try self.encodeDraftLinearBatched(target, &frame, moe_l.shared_gate_proj.?, self.x_norm_bind, self.mlp_gate_bind, m, has_ffn_prior);
                         try self.encodeDraftLinearBatched(target, &frame, moe_l.shared_up_proj.?, self.x_norm_bind, self.mlp_up_bind, m, seq_b);
                         try target.moe_pipes.encodeSiluMul(&frame, .{
                             .gate = self.mlp_gate_bind,
@@ -3607,8 +3622,9 @@ pub const DraftHead = struct {
                             .count = m * moe_l.shared_inter,
                         }, true);
                         try self.encodeDraftLinearBatched(target, &frame, moe_l.shared_down_proj.?, self.mlp_act_bind, self.proj_out_bind, m, true);
+                        has_ffn_prior = true;
                     }
-                    try self.encodeDraftLinearBatched(target, &frame, moe_l.router, self.x_norm_bind, self.moe_router_logits_bind, m, true);
+                    try self.encodeDraftLinearBatched(target, &frame, moe_l.router, self.x_norm_bind, self.moe_router_logits_bind, m, has_ffn_prior);
                     const rp: MtpMoeRouteParams = .{
                         .m = m,
                         .num_experts = self.config.num_experts,
@@ -4243,10 +4259,14 @@ fn findLayerSinkOpt(parsed: *const amf.Parsed, l: usize, buf: *[64]u8) ?*const a
     return null;
 }
 
+fn findLayerPostNormOpt(parsed: *const amf.Parsed, l: usize, buf: *[64]u8) ?*const amf.TensorEntry {
+    if (parsed.find(std.fmt.bufPrint(buf, "layers.{d}.post_attention_layernorm.weight", .{l}) catch return null)) |e| return e;
+    if (parsed.find(std.fmt.bufPrint(buf, "layers.{d}.pre_mlp_layernorm.weight", .{l}) catch return null)) |e| return e;
+    return null;
+}
+
 fn findLayerPostNormReq(parsed: *const amf.Parsed, l: usize, buf: *[64]u8) DraftLoadError!*const amf.TensorEntry {
-    if (parsed.find(std.fmt.bufPrint(buf, "layers.{d}.post_attention_layernorm.weight", .{l}) catch unreachable)) |e| return e;
-    if (parsed.find(std.fmt.bufPrint(buf, "layers.{d}.pre_mlp_layernorm.weight", .{l}) catch unreachable)) |e| return e;
-    return error.MissingTensor;
+    return findLayerPostNormOpt(parsed, l, buf) orelse error.MissingTensor;
 }
 
 fn validateLinear2D(entry: *const amf.TensorEntry, n: u32, k: u32) DraftLoadError!quant.WeightDType {
@@ -5286,9 +5306,13 @@ fn loadInternal(
         }
 
         const qkv_in: u32 = if (config.format == .eagle3 and l == 0) 2 * h else h;
-        const in_ln = try findRequired(parsed, std.fmt.bufPrint(&name_buf, "layers.{d}.input_layernorm.weight", .{l}) catch unreachable);
-        _ = try validateNorm1D(in_ln, h);
-        weights_bytes += in_ln.blob_bytes;
+        const in_ln_opt = parsed.find(std.fmt.bufPrint(&name_buf, "layers.{d}.input_layernorm.weight", .{l}) catch unreachable);
+        if (in_ln_opt) |in_ln| {
+            _ = try validateNorm1D(in_ln, h);
+            weights_bytes += in_ln.blob_bytes;
+        } else if (!is_qwen4_mtp) {
+            return error.MissingTensor;
+        }
 
         if (config.format == .eagle3 and l == 0) {
             const hn = try findRequired(parsed, "layers.0.hidden_norm.weight");
@@ -5403,9 +5427,12 @@ fn loadInternal(
             any_layer_has_sink_bias = true;
         }
 
-        const pln = try findLayerPostNormReq(parsed, l, &name_buf);
-        _ = try validateNorm1D(pln, h);
-        weights_bytes += pln.blob_bytes;
+        if (findLayerPostNormOpt(parsed, l, &name_buf)) |pln| {
+            _ = try validateNorm1D(pln, h);
+            weights_bytes += pln.blob_bytes;
+        } else if (!is_qwen4_mtp) {
+            return error.MissingTensor;
+        }
 
         const layer_has_moe_gate = is_moe and (findLinearOpt(parsed, std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.gate", .{l}) catch unreachable) != null or
             findLinearOpt(parsed, std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.gate_proj", .{l}) catch unreachable) == null);
@@ -5886,11 +5913,16 @@ fn loadInternal(
             }
         }
 
-        const in_ln_e = try findRequired(parsed, std.fmt.bufPrint(&name_buf, "layers.{d}.input_layernorm.weight", .{l}) catch unreachable);
-        const in_ln_b = if (is_qwen4_mtp)
-            try loadNormBindingPlusOneIntoArena(source, in_ln_e, h, &weights_arena, weights_buf, options.verify_crcs)
-        else
-            try loadNormBindingIntoArena(source, in_ln_e, h, &weights_arena, weights_buf, options.verify_crcs);
+        var has_in_ln = true;
+        const in_ln_b: qwen3.NormBinding = if (parsed.find(std.fmt.bufPrint(&name_buf, "layers.{d}.input_layernorm.weight", .{l}) catch unreachable)) |in_ln_e|
+            if (is_qwen4_mtp)
+                try loadNormBindingPlusOneIntoArena(source, in_ln_e, h, &weights_arena, weights_buf, options.verify_crcs)
+            else
+                try loadNormBindingIntoArena(source, in_ln_e, h, &weights_arena, weights_buf, options.verify_crcs)
+        else if (is_qwen4_mtp) blk_no_inln: {
+            has_in_ln = false;
+            break :blk_no_inln q4_pre_emb_b.?;
+        } else return error.MissingTensor;
 
         const hid_ln_b: ?qwen3.NormBinding = if (config.format == .eagle3 and l == 0) blk: {
             const hn_e = try findRequired(parsed, "layers.0.hidden_norm.weight");
@@ -6021,11 +6053,16 @@ fn loadInternal(
             sink_bias_bind = (try loadBlobIntoArena(source, se, &weights_arena, weights_buf, options.verify_crcs)).asBinding();
         }
 
-        const pln_e = try findLayerPostNormReq(parsed, l, &name_buf);
-        const pln_b = if (is_qwen4_mtp)
-            try loadNormBindingPlusOneIntoArena(source, pln_e, h, &weights_arena, weights_buf, options.verify_crcs)
-        else
-            try loadNormBindingIntoArena(source, pln_e, h, &weights_arena, weights_buf, options.verify_crcs);
+        var has_post_ln = true;
+        const pln_b: qwen3.NormBinding = if (findLayerPostNormOpt(parsed, l, &name_buf)) |pln_e|
+            if (is_qwen4_mtp)
+                try loadNormBindingPlusOneIntoArena(source, pln_e, h, &weights_arena, weights_buf, options.verify_crcs)
+            else
+                try loadNormBindingIntoArena(source, pln_e, h, &weights_arena, weights_buf, options.verify_crcs)
+        else if (is_qwen4_mtp) blk_no_postln: {
+            has_post_ln = false;
+            break :blk_no_postln q4_pre_emb_b.?;
+        } else return error.MissingTensor;
 
         var gp_b: qwen3.LinearBinding = undefined;
         var up_b: qwen3.LinearBinding = undefined;
@@ -6155,6 +6192,8 @@ fn loadInternal(
             .sink_bias = sink_bias_bind,
             .sink_bias_dtype = sink_bias_dtype,
             .post_attention_layernorm = pln_b,
+            .has_input_layernorm = has_in_ln,
+            .has_post_attention_layernorm = has_post_ln,
             .gate_proj = gp_b,
             .up_proj = up_b,
             .down_proj = dp_b,
