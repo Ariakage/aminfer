@@ -1046,6 +1046,7 @@ kernel void ami_inkling2_moe_route(const device uchar *logits_raw [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float max_v = tg_freduce[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float local_sum = 0.0f;
         for (uint e = tid; e < p.num_experts; e += 256u) {
