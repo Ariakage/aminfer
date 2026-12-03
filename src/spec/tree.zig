@@ -329,6 +329,7 @@ pub fn predictRouterTopKGrouped(
 ///   ```
 ///   t(T) = t_fixed_us
 ///        + |T| * c_tok_us
+///        + unique_cold_total * cold_expert_io_us
 ///        + sum_{l=0..num_layers-1} (unique_hot_l * expert_bytes
 ///            + unique_cold_l * (expert_bytes + cold_penalty_bytes))
 ///          / (beta_gbs_by_m[|T|] * 1000.0)
@@ -337,17 +338,23 @@ pub fn predictRouterTopKGrouped(
 ///   `expert_bw_gbs_table` provided, indexed `[l * num_experts + e]`):
 ///   ```
 ///   t(T) = t_fixed_us + |T| * c_tok_us
+///        + unique_cold_total * cold_expert_io_us
 ///        + sum_l sum_{e in U_l(T)} (b_{l,e} * expert_table_scale) / (beta_{l,e} * 1000.0)
 ///        + (unique_cold_total * cold_penalty_bytes) / (beta_gbs_by_m[|T|] * 1000.0)
 ///   ```
-/// because `1 GB/s = 1000 B/us`. When `num_experts == 0` or neither scalar
-/// `expert_bytes` nor `expert_bytes_table` is set, the expert term vanishes and
-/// the rule reduces cleanly to a dense node/latency budget.
+/// because `1 GB/s = 1000 B/us`. When `num_experts == 0` or none of scalar
+/// `expert_bytes`, `expert_bytes_table`, or `cold_expert_io_us` is set, the
+/// expert term vanishes and the rule reduces cleanly to a dense node/latency budget.
 pub const PruneCostModel = struct {
     t_fixed_us: f32,
     c_tok_us: f32,
     expert_bytes: f32,
     cold_penalty_bytes: f32 = 0.0,
+    /// Fixed per-unique-cold-expert I/O latency penalty in microseconds,
+    /// accumulated directly into `direct_time_us` independently of
+    /// `beta_gbs_by_m[|T|]`. Prevents root-node sunk SSD I/O from inflating
+    /// when `beta_gbs_by_m` drops at larger tree sizes `|T|`.
+    cold_expert_io_us: f32 = 0.0,
     beta_gbs_by_m: [65]f32,
     num_layers: u32,
     num_experts: u32,
@@ -368,6 +375,7 @@ pub const PruneCostModel = struct {
             .c_tok_us = c_tok_us,
             .expert_bytes = 0.0,
             .cold_penalty_bytes = 0.0,
+            .cold_expert_io_us = 0.0,
             .beta_gbs_by_m = @splat(1.0),
             .num_layers = 0,
             .num_experts = 0,
@@ -389,15 +397,27 @@ pub const PruneCostModel = struct {
             .c_tok_us = c_tok_us,
             .expert_bytes = expert_bytes,
             .cold_penalty_bytes = cold_penalty_bytes,
+            .cold_expert_io_us = 0.0,
             .beta_gbs_by_m = @splat(beta_gbs),
             .num_layers = num_layers,
             .num_experts = num_experts,
         };
     }
 
+    /// Validates scalar fields of the cost model (finite and non-negative,
+    /// with strictly positive `expert_table_scale`).
+    pub fn validate(self: PruneCostModel) PruneError!void {
+        if (!std.math.isFinite(self.t_fixed_us) or self.t_fixed_us < 0.0) return error.InvalidCostModel;
+        if (!std.math.isFinite(self.c_tok_us) or self.c_tok_us < 0.0) return error.InvalidCostModel;
+        if (!std.math.isFinite(self.expert_bytes) or self.expert_bytes < 0.0) return error.InvalidCostModel;
+        if (!std.math.isFinite(self.cold_penalty_bytes) or self.cold_penalty_bytes < 0.0) return error.InvalidCostModel;
+        if (!std.math.isFinite(self.cold_expert_io_us) or self.cold_expert_io_us < 0.0) return error.InvalidCostModel;
+        if (!std.math.isFinite(self.expert_table_scale) or !(self.expert_table_scale > 0.0)) return error.InvalidCostModel;
+    }
+
     pub inline fn isMoe(self: PruneCostModel) bool {
         return self.num_experts > 0 and self.num_layers > 0 and
-            (self.expert_bytes > 0.0 or self.expert_bytes_table != null);
+            (self.expert_bytes > 0.0 or self.expert_bytes_table != null or self.cold_expert_io_us > 0.0);
     }
 
     pub inline fn hasPerExpertTable(self: PruneCostModel) bool {
@@ -797,9 +817,12 @@ pub fn DraftTree(comptime max_nodes: u16) type {
             const use_moe = cost.isMoe();
             const use_table = use_moe and cost.hasPerExpertTable();
             const n_layers: usize = if (use_moe) cost.num_layers else 0;
-            const has_cold = use_moe and cold_experts_by_layer != null and cost.cold_penalty_bytes > 0.0;
+            const has_cold_bytes = use_moe and cold_experts_by_layer != null and cost.cold_penalty_bytes > 0.0;
+            const has_cold_io = use_moe and cold_experts_by_layer != null and cost.cold_expert_io_us > 0.0;
+            const has_cold = has_cold_bytes or has_cold_io;
             const eb: f64 = @as(f64, cost.expert_bytes);
             const cpb: f64 = @as(f64, cost.cold_penalty_bytes);
+            const cio_us: f64 = @as(f64, cost.cold_expert_io_us);
 
             var union_by_layer: [MAX_PRUNE_LAYERS]ExpertBitset = undefined;
             var cur_expert_bytes: f64 = 0.0;
@@ -876,8 +899,15 @@ pub fn DraftTree(comptime max_nodes: u16) type {
                                 if (tot > 0) {
                                     delta_unique += tot;
                                     const cold_cnt = added.intersectWith(cold_masks[l]).count();
-                                    delta_bytes += @as(f64, @floatFromInt(tot)) * eb +
-                                        @as(f64, @floatFromInt(cold_cnt)) * cpb;
+                                    if (has_cold_bytes) {
+                                        delta_bytes += @as(f64, @floatFromInt(tot)) * eb +
+                                            @as(f64, @floatFromInt(cold_cnt)) * cpb;
+                                    } else {
+                                        delta_bytes += @as(f64, @floatFromInt(tot)) * eb;
+                                    }
+                                    if (has_cold_io and cold_cnt > 0) {
+                                        delta_direct_us += @as(f64, @floatFromInt(cold_cnt)) * cio_us;
+                                    }
                                 }
                             }
                         } else {
@@ -1021,13 +1051,21 @@ fn accumulateLayerExperts(
         const tot = added.count();
         if (tot == 0) return .{};
         var bytes: f64 = @as(f64, @floatFromInt(tot)) * @as(f64, cost.expert_bytes);
+        var direct_us: f64 = 0.0;
         if (cold_mask) |cm| {
-            if (cost.cold_penalty_bytes > 0.0) {
+            const has_cold_bytes = cost.cold_penalty_bytes > 0.0;
+            const has_cold_io = cost.cold_expert_io_us > 0.0;
+            if (has_cold_bytes or has_cold_io) {
                 const cold_cnt = added.intersectWith(cm).count();
-                bytes += @as(f64, @floatFromInt(cold_cnt)) * @as(f64, cost.cold_penalty_bytes);
+                if (has_cold_bytes) {
+                    bytes += @as(f64, @floatFromInt(cold_cnt)) * @as(f64, cost.cold_penalty_bytes);
+                }
+                if (has_cold_io and cold_cnt > 0) {
+                    direct_us += @as(f64, @floatFromInt(cold_cnt)) * @as(f64, cost.cold_expert_io_us);
+                }
             }
         }
-        return .{ .unique_count = tot, .scaled_bytes = bytes, .direct_time_us = 0.0 };
+        return .{ .unique_count = tot, .scaled_bytes = bytes, .direct_time_us = direct_us };
     }
 
     var delta: ExpertCostDelta = .{};
@@ -1035,7 +1073,10 @@ fn accumulateLayerExperts(
     const layer_off: usize = layer * n_exp;
     const scale: f64 = @as(f64, cost.expert_table_scale);
     const cpb: f64 = @as(f64, cost.cold_penalty_bytes);
-    const has_cold = cold_mask != null and cost.cold_penalty_bytes > 0.0;
+    const cio_us: f64 = @as(f64, cost.cold_expert_io_us);
+    const has_cold_bytes = cold_mask != null and cost.cold_penalty_bytes > 0.0;
+    const has_cold_io = cold_mask != null and cost.cold_expert_io_us > 0.0;
+    const has_cold = has_cold_bytes or has_cold_io;
 
     inline for (0..ExpertBitset.NUM_WORDS) |w_idx| {
         var w = added.words[w_idx];
@@ -1055,7 +1096,12 @@ fn accumulateLayerExperts(
                 delta.scaled_bytes += eb;
             }
             if (has_cold and cold_mask.?.contains(@intCast(e))) {
-                delta.scaled_bytes += cpb;
+                if (has_cold_bytes) {
+                    delta.scaled_bytes += cpb;
+                }
+                if (has_cold_io) {
+                    delta.direct_time_us += cio_us;
+                }
             }
         }
     }
@@ -1069,11 +1115,7 @@ fn validateCostModel(
     node_experts: ?[]const ExpertBitset,
     cold_experts_by_layer: ?[]const ExpertBitset,
 ) PruneError!void {
-    if (!std.math.isFinite(cost.t_fixed_us) or cost.t_fixed_us < 0.0) return error.InvalidCostModel;
-    if (!std.math.isFinite(cost.c_tok_us) or cost.c_tok_us < 0.0) return error.InvalidCostModel;
-    if (!std.math.isFinite(cost.expert_bytes) or cost.expert_bytes < 0.0) return error.InvalidCostModel;
-    if (!std.math.isFinite(cost.cold_penalty_bytes) or cost.cold_penalty_bytes < 0.0) return error.InvalidCostModel;
-    if (!std.math.isFinite(cost.expert_table_scale) or !(cost.expert_table_scale > 0.0)) return error.InvalidCostModel;
+    try cost.validate();
 
     if (cost.isMoe()) {
         if (cost.num_layers > MAX_PRUNE_LAYERS) return error.TooManyLayers;
@@ -1641,4 +1683,283 @@ test "M9.3 D15 512E group_limited_topk (n_group=8, topk_group=4, top-2 sum) pred
     try std.testing.expectEqual(@as(u16, 2), summary.kept_nodes);
     try std.testing.expect(t.findChild(0, 11) != null);
     try std.testing.expectEqual(@as(?u16, null), t.findChild(0, 22));
+}
+
+test "P5.1 cold_expert_io_us == 0.0 is bit-identical to baseline pruning and evalTimeUs" {
+    const num_layers: u32 = 4;
+    const num_experts: u32 = 64;
+
+    var base_tree = SmallTree.init(1);
+    const n_hot = base_tree.insertChild(0, 10, 0.72, .l2) orelse unreachable;
+    const n_hot2 = base_tree.insertChild(n_hot, 11, 0.68, .l2) orelse unreachable;
+    const n_disjoint = base_tree.insertChild(0, 20, 0.40, .l2) orelse unreachable;
+    const n_cold = base_tree.insertChild(0, 30, 0.50, .l2) orelse unreachable;
+
+    var exps: [5 * num_layers]ExpertBitset = @splat(ExpertBitset.empty());
+    var cold_masks: [num_layers]ExpertBitset = @splat(ExpertBitset.empty());
+    for (0..num_layers) |l| {
+        exps[0 * num_layers + l].set(1);
+        exps[0 * num_layers + l].set(2);
+        exps[0 * num_layers + l].set(50); // root has 1 cold expert/layer
+        exps[n_hot * num_layers + l].set(1);
+        exps[n_hot * num_layers + l].set(2);
+        exps[n_hot2 * num_layers + l].set(1);
+        exps[n_hot2 * num_layers + l].set(3); // 1 new hot expert/layer
+        for (10..18) |e| exps[n_disjoint * num_layers + l].set(@intCast(e));
+        exps[n_cold * num_layers + l].set(1);
+        exps[n_cold * num_layers + l].set(60); // 1 new cold expert/layer
+        for (48..64) |e| cold_masks[l].set(@intCast(e));
+    }
+
+    var beta: [65]f32 = undefined;
+    for (0..65) |m| {
+        beta[m] = if (m <= 2) 66.0 else if (m <= 4) 62.0 else 56.0;
+    }
+
+    const default_cost: PruneCostModel = .{
+        .t_fixed_us = 1500.0,
+        .c_tok_us = 120.0,
+        .expert_bytes = 400_000.0,
+        .cold_penalty_bytes = 5_000_000.0,
+        .beta_gbs_by_m = beta,
+        .num_layers = num_layers,
+        .num_experts = num_experts,
+    };
+    var explicit_zero_cost = default_cost;
+    explicit_zero_cost.cold_expert_io_us = 0.0;
+
+    // 1. Direct evalTimeUs matches exact baseline arithmetic bit-for-bit.
+    const total_bytes: f64 = 12.0 * 400_000.0 + 4.0 * 5_000_000.0;
+    const expected_t: f64 = @as(f64, default_cost.t_fixed_us) + 3.0 * @as(f64, default_cost.c_tok_us) +
+        total_bytes / (@as(f64, beta[3]) * 1000.0);
+    const actual_t = evalTimeUs(explicit_zero_cost, 3, true, total_bytes, 0.0);
+    try std.testing.expectEqual(@as(u64, @bitCast(expected_t)), @as(u64, @bitCast(actual_t)));
+
+    // 2. Uniform path: default vs explicit 0.0 are bit-identical for scoreCurrentTree & pruneToOptimalSubtree.
+    const score_def = try base_tree.scoreCurrentTree(default_cost, &exps, &cold_masks);
+    const score_zero = try base_tree.scoreCurrentTree(explicit_zero_cost, &exps, &cold_masks);
+    try std.testing.expectEqual(@as(u32, @bitCast(score_def.predicted_time_us)), @as(u32, @bitCast(score_zero.predicted_time_us)));
+    try std.testing.expectEqual(@as(u32, @bitCast(score_def.tokens_per_us)), @as(u32, @bitCast(score_zero.tokens_per_us)));
+
+    var t_def = base_tree;
+    var t_zero = base_tree;
+    const sum_def = try t_def.pruneToOptimalSubtree(default_cost, &exps, &cold_masks, 16);
+    const sum_zero = try t_zero.pruneToOptimalSubtree(explicit_zero_cost, &exps, &cold_masks, 16);
+    try std.testing.expectEqual(sum_def.kept_nodes, sum_zero.kept_nodes);
+    try std.testing.expectEqualSlices(u16, &sum_def.remapped_old_indices, &sum_zero.remapped_old_indices);
+    try std.testing.expectEqual(@as(u32, @bitCast(sum_def.predicted_time_us)), @as(u32, @bitCast(sum_zero.predicted_time_us)));
+    try std.testing.expectEqual(@as(u32, @bitCast(sum_def.expected_tokens)), @as(u32, @bitCast(sum_zero.expected_tokens)));
+
+    // 3. When cold_experts_by_layer == null, cold_expert_io_us > 0 has zero effect (bit-identical).
+    var io_no_mask_cost = default_cost;
+    io_no_mask_cost.cold_expert_io_us = 2500.0;
+    var t_nomask_base = base_tree;
+    var t_nomask_io = base_tree;
+    const sum_nm_base = try t_nomask_base.pruneToOptimalSubtree(default_cost, &exps, null, 16);
+    const sum_nm_io = try t_nomask_io.pruneToOptimalSubtree(io_no_mask_cost, &exps, null, 16);
+    try std.testing.expectEqual(sum_nm_base.kept_nodes, sum_nm_io.kept_nodes);
+    try std.testing.expectEqualSlices(u16, &sum_nm_base.remapped_old_indices, &sum_nm_io.remapped_old_indices);
+    try std.testing.expectEqual(@as(u32, @bitCast(sum_nm_base.predicted_time_us)), @as(u32, @bitCast(sum_nm_io.predicted_time_us)));
+
+    // 4. Heterogeneous ADR-0017 table path with cold_expert_io_us == 0.0 is also bit-identical.
+    var tbl_bytes: [num_layers * num_experts]u32 = @splat(400_000);
+    var tbl_cost = default_cost;
+    tbl_cost.expert_bytes = 0.0;
+    tbl_cost.expert_bytes_table = &tbl_bytes;
+    var tbl_cost_zero = tbl_cost;
+    tbl_cost_zero.cold_expert_io_us = 0.0;
+    var t_tbl_a = base_tree;
+    var t_tbl_b = base_tree;
+    const sum_tbl_a = try t_tbl_a.pruneToOptimalSubtree(tbl_cost, &exps, &cold_masks, 16);
+    const sum_tbl_b = try t_tbl_b.pruneToOptimalSubtree(tbl_cost_zero, &exps, &cold_masks, 16);
+    try std.testing.expectEqual(sum_tbl_a.kept_nodes, sum_tbl_b.kept_nodes);
+    try std.testing.expectEqual(@as(u32, @bitCast(sum_tbl_a.predicted_time_us)), @as(u32, @bitCast(sum_tbl_b.predicted_time_us)));
+}
+
+test "P5.1 cold_expert_io_us decouples root cold SSD I/O from beta_gbs_by_m drop and prunes uncached drafts" {
+    const num_layers: u32 = 30;
+    const num_experts: u32 = 256;
+    const cold_io_us: f32 = 2500.0; // 2.5 ms per cold expert miss
+    const expert_bytes: f32 = 500_000.0;
+    const t_fixed_us: f32 = 2000.0;
+    const c_tok_us: f32 = 160.0;
+
+    // Exact M4 bandwidth curve: drops 66 (m<=2) -> 62 (m<=4) -> 56 (m<=8) -> 48 (m<=16) -> 42.
+    var beta: [65]f32 = undefined;
+    for (0..65) |m| {
+        beta[m] = if (m <= 2)
+            66.0
+        else if (m <= 4)
+            62.0
+        else if (m <= 8)
+            56.0
+        else if (m <= 16)
+            48.0
+        else
+            42.0;
+    }
+
+    var cold_masks: [num_layers]ExpertBitset = @splat(ExpertBitset.empty());
+    var root_exps: [num_layers]ExpertBitset = @splat(ExpertBitset.empty());
+    for (0..num_layers) |l| {
+        for (100..num_experts) |e| cold_masks[l].set(@intCast(e));
+        // Root activates 10 cold experts/layer * 30 layers = 300 cold experts (750 ms sunk root I/O).
+        for (100..110) |e| root_exps[l].set(@intCast(e));
+    }
+
+    const io_cost: PruneCostModel = .{
+        .t_fixed_us = t_fixed_us,
+        .c_tok_us = c_tok_us,
+        .expert_bytes = expert_bytes,
+        .cold_penalty_bytes = 0.0,
+        .cold_expert_io_us = cold_io_us,
+        .beta_gbs_by_m = beta,
+        .num_layers = num_layers,
+        .num_experts = num_experts,
+    };
+
+    // Naive baseline folding 2.5 ms/miss into cold_penalty_bytes at m<=2 (beta = 66 GB/s).
+    const naive_cost: PruneCostModel = .{
+        .t_fixed_us = t_fixed_us,
+        .c_tok_us = c_tok_us,
+        .expert_bytes = expert_bytes,
+        .cold_penalty_bytes = cold_io_us * 66_000.0,
+        .cold_expert_io_us = 0.0,
+        .beta_gbs_by_m = beta,
+        .num_layers = num_layers,
+        .num_experts = num_experts,
+    };
+
+    // Part 1: Direct m=2 -> m=3 check (beta drops 66 -> 62 GB/s).
+    // Adding a 0-new-cold cached draft node must NOT inflate root's 750 ms sunk cold I/O.
+    var t2 = SmallTree.init(1);
+    const m2_c1 = t2.insertChild(0, 10, 0.90, .l2) orelse unreachable;
+    var t3 = t2;
+    const m3_cached = t3.insertChild(0, 11, 0.65, .l2) orelse unreachable;
+
+    var exps_m3: [3 * num_layers]ExpertBitset = @splat(ExpertBitset.empty());
+    for (0..num_layers) |l| {
+        exps_m3[0 * num_layers + l] = root_exps[l];
+        exps_m3[m2_c1 * num_layers + l] = root_exps[l]; // 0 new cold experts
+        exps_m3[m3_cached * num_layers + l] = root_exps[l]; // 0 new cold experts
+    }
+
+    const s_io_m2 = try t2.scoreCurrentTree(io_cost, exps_m3[0 .. 2 * num_layers], &cold_masks);
+    const s_io_m3 = try t3.scoreCurrentTree(io_cost, &exps_m3, &cold_masks);
+    const s_naive_m2 = try t2.scoreCurrentTree(naive_cost, exps_m3[0 .. 2 * num_layers], &cold_masks);
+    const s_naive_m3 = try t3.scoreCurrentTree(naive_cost, &exps_m3, &cold_masks);
+
+    // At m=2 (beta=66), both models match at 754,592.7 us; at m=2 -> m=3 (beta 66 -> 62),
+    // io_cost increases by only ~306.6 us (no root I/O inflation), while naive_cost jumps +48.7 ms!
+    try std.testing.expectApproxEqAbs(s_naive_m2.predicted_time_us, s_io_m2.predicted_time_us, 1.0);
+    const expected_m2_m3_delta: f32 = @floatCast(@as(f64, c_tok_us) +
+        (300.0 * @as(f64, expert_bytes)) * (1.0 / 62_000.0 - 1.0 / 66_000.0));
+    try std.testing.expectApproxEqAbs(expected_m2_m3_delta, s_io_m3.predicted_time_us - s_io_m2.predicted_time_us, 1.0);
+    try std.testing.expect((s_naive_m3.predicted_time_us - s_naive_m2.predicted_time_us) > 48_000.0);
+
+    var t3_prune = t3;
+    const sum_m3 = try t3_prune.pruneToOptimalSubtree(io_cost, &exps_m3, &cold_masks, 16);
+    try std.testing.expectEqual(@as(u16, 3), sum_m3.kept_nodes);
+    try std.testing.expect(t3_prune.findChild(0, 11) != null);
+
+    // Part 2: Full speculative tree with root (300 cold = 750 ms), 7 cached prefix nodes,
+    // a 0-new-cold cached draft child (v_prob = 0.65), and a 12-new-cold uncached draft child
+    // (+30 ms cold I/O, v_prob = 0.25).
+    var full_tree = SmallTree.init(1);
+    var cur_parent: u16 = 0;
+    var prefix_nodes: [7]u16 = undefined;
+    for (0..7) |i| {
+        cur_parent = full_tree.insertChild(cur_parent, @intCast(100 + i), 0.96, .l1_seed) orelse unreachable;
+        prefix_nodes[i] = cur_parent;
+    }
+    const tok_cached: u32 = 200;
+    const tok_uncached: u32 = 300;
+    const cached_child = full_tree.insertChild(0, tok_cached, 0.65, .l2) orelse unreachable;
+    const uncached_child = full_tree.insertChild(0, tok_uncached, 0.25, .l2) orelse unreachable;
+    try std.testing.expectEqual(@as(u16, 10), full_tree.count);
+
+    var full_exps: [10 * num_layers]ExpertBitset = @splat(ExpertBitset.empty());
+    for (0..num_layers) |l| {
+        full_exps[0 * num_layers + l] = root_exps[l];
+        for (prefix_nodes) |pn| {
+            full_exps[@as(usize, pn) * num_layers + l] = root_exps[l]; // 0 new cold experts
+        }
+        full_exps[@as(usize, cached_child) * num_layers + l] = root_exps[l]; // 0 new cold experts
+        full_exps[@as(usize, uncached_child) * num_layers + l] = root_exps[l];
+        if (l < 12) {
+            // 12 new cold experts across layers 0..11 -> +12 * 2500 us = +30 ms cold I/O.
+            full_exps[@as(usize, uncached_child) * num_layers + l].set(200);
+        }
+    }
+
+    // With m-independent cold_expert_io_us: cached child (v_prob=0.65) is ACCEPTED,
+    // while uncached child (+30 ms, v_prob=0.25) is PRUNED.
+    var t_io = full_tree;
+    const sum_io = try t_io.pruneToOptimalSubtree(io_cost, &full_exps, &cold_masks, 16);
+    try std.testing.expectEqual(@as(u16, 9), sum_io.kept_nodes);
+    try std.testing.expect(t_io.findChild(0, tok_cached) != null);
+    try std.testing.expectEqual(@as(?u16, null), t_io.findChild(0, tok_uncached));
+
+    // Verify compacted tree scoreCurrentTree matches prune summary timing.
+    var compact_exps: [9 * num_layers]ExpertBitset = @splat(ExpertBitset.empty());
+    for (0..sum_io.kept_nodes) |new_i| {
+        const old_i = sum_io.remapped_old_indices[new_i];
+        for (0..num_layers) |l| {
+            compact_exps[new_i * num_layers + l] = full_exps[@as(usize, old_i) * num_layers + l];
+        }
+    }
+    const post_score = try t_io.scoreCurrentTree(io_cost, &compact_exps, &cold_masks);
+    try std.testing.expectApproxEqAbs(sum_io.predicted_time_us, post_score.predicted_time_us, 1e-1);
+
+    // Contrast: naive cold_penalty_bytes suffers phantom beta_gbs_by_m inflation and WRONGLY
+    // prunes the 100%-resident cached child (v_prob=0.65)!
+    var t_naive = full_tree;
+    const sum_naive = try t_naive.pruneToOptimalSubtree(naive_cost, &full_exps, &cold_masks, 16);
+    try std.testing.expectEqual(@as(?u16, null), t_naive.findChild(0, tok_cached));
+    try std.testing.expect(sum_naive.kept_nodes < sum_io.kept_nodes);
+
+    // Part 3: ADR-0017 per-expert byte table path with cold_expert_io_us matches the uniform result.
+    var tbl_bytes: [num_layers * num_experts]u32 = @splat(@as(u32, @intFromFloat(expert_bytes)));
+    var tbl_io_cost = io_cost;
+    tbl_io_cost.expert_bytes = 0.0;
+    tbl_io_cost.expert_bytes_table = &tbl_bytes;
+    var t_tbl = full_tree;
+    const sum_tbl = try t_tbl.pruneToOptimalSubtree(tbl_io_cost, &full_exps, &cold_masks, 16);
+    try std.testing.expectEqual(sum_io.kept_nodes, sum_tbl.kept_nodes);
+    try std.testing.expect(t_tbl.findChild(0, tok_cached) != null);
+    try std.testing.expectEqual(@as(?u16, null), t_tbl.findChild(0, tok_uncached));
+    try std.testing.expectApproxEqAbs(sum_io.predicted_time_us, sum_tbl.predicted_time_us, 1e-1);
+}
+
+test "P5.1 PruneCostModel validates cold_expert_io_us against negative, NaN, and Inf" {
+    var tree = SmallTree.init(1);
+    _ = tree.insertChild(0, 10, 0.7, .l2) orelse unreachable;
+    var exps: [2]ExpertBitset = @splat(ExpertBitset.empty());
+    exps[0].set(0);
+    exps[1].set(0);
+
+    var valid_moe = PruneCostModel.uniformBeta(100.0, 5.0, 500_000.0, 0.0, 66.0, 1, 16);
+    try valid_moe.validate();
+    valid_moe.cold_expert_io_us = 2500.0;
+    try valid_moe.validate();
+
+    const invalid_vals = [_]f32{
+        -1.0,
+        std.math.nan(f32),
+        std.math.inf(f32),
+        -std.math.inf(f32),
+    };
+    for (invalid_vals) |bad_io| {
+        var bad_moe = valid_moe;
+        bad_moe.cold_expert_io_us = bad_io;
+        try std.testing.expectError(error.InvalidCostModel, bad_moe.validate());
+        try std.testing.expectError(error.InvalidCostModel, tree.scoreCurrentTree(bad_moe, &exps, null));
+        try std.testing.expectError(error.InvalidCostModel, tree.pruneToOptimalSubtree(bad_moe, &exps, null, 16));
+
+        var bad_dense = PruneCostModel.dense(100.0, 5.0);
+        bad_dense.cold_expert_io_us = bad_io;
+        try std.testing.expectError(error.InvalidCostModel, bad_dense.validate());
+        try std.testing.expectError(error.InvalidCostModel, tree.scoreCurrentTree(bad_dense, null, null));
+        try std.testing.expectError(error.InvalidCostModel, tree.pruneToOptimalSubtree(bad_dense, null, null, 16));
+    }
 }
