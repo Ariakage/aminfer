@@ -1315,10 +1315,37 @@ print("APPENDIX_A1_SAFE_OK")
                     self.assertEqual(vres_base.total_prompt_tokens, 144)
                     base_vis_logits = bytes(vis_eng.logits_view(DType.F32))
 
-                    # Follow-up `step_decode` succeeds with 3D M-RoPE delta active.
+                    # Follow-up `step_decode` and `generate(..., reset_kv_cache=False)` share identical 3D M-RoPE positions!
                     next_id = vis_eng.step_decode(vres_base.first_token_id)
                     self.assertGreaterEqual(next_id, 0)
                     self.assertLess(next_id, 320)
+                    step_mrope_logits = bytes(vis_eng.logits_view(DType.F32))
+                    next_id_2 = vis_eng.step_decode(next_id)
+
+                    _ = vis_eng.prefill_vision(
+                        vis64,
+                        prefix=long_prefix,
+                        suffix=long_suffix,
+                        patch_size=16,
+                        spatial_merge=2,
+                        t_patch=1,
+                    )
+                    gen_cont = vis_eng.generate(
+                        [vres_base.first_token_id],
+                        GenerationConfig(max_tokens=2, temperature=0.0, reset_kv_cache=False, ignore_eos=True),
+                    )
+                    self.assertEqual(list(gen_cont.token_ids), [next_id, next_id_2])
+
+                    _ = vis_eng.prefill_vision(
+                        vis64,
+                        prefix=long_prefix,
+                        suffix=long_suffix,
+                        patch_size=16,
+                        spatial_merge=2,
+                        t_patch=1,
+                    )
+                    vis_eng.prefill([vres_base.first_token_id], reset_kv_cache=False)
+                    self.assertEqual(bytes(vis_eng.logits_view(DType.F32)), step_mrope_logits)
 
                     # Activating LoRA must deterministically alter `prefill_vision` logits (proving LoRA path is wired).
                     vis_eng.load_lora("vis-lora", lora_path, pool_bytes=4 * 1024 * 1024)

@@ -794,13 +794,18 @@ pub const StreamTagClassifier = struct {
     const HY4_WRAP_OPEN = "<tool_calls:opensource>";
     const HY4_WRAP_CLOSE = "</tool_calls:opensource>";
 
+    const DS_TOOL_OPEN = "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81begin\xef\xbd\x9c>";
+    const DS_TOOL_CLOSE = "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81end\xef\xbd\x9c>";
+    const DS_WRAP_OPEN = "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81begin\xef\xbd\x9c>";
+    const DS_WRAP_CLOSE = "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81end\xef\xbd\x9c>";
+
     const INK_MODEL = "<|message_model|>";
     const INK_TEXT = "<|content_text|>";
     const INK_THINK_OPEN = "<|content_thinking|>";
     const INK_TOOL_OPEN = "<|content_invoke_tool_json|>";
     const INK_END = "<|end_message|>";
     const INK_EOS = "<|content_model_end_sampling|>";
-    const MAX_TAG_LEN: usize = INK_EOS.len; // 30 bytes
+    const MAX_TAG_LEN: usize = 32;
 
     const Mode = enum(u8) {
         text = 0,
@@ -816,6 +821,7 @@ pub const StreamTagClassifier = struct {
     header_buf: [128]u8 = undefined,
     header_len: u8 = 0,
     saw_tool_call: bool = false,
+    active_ds_tool: bool = false,
 
     pub fn reset(self: *StreamTagClassifier, start_in_think: bool) void {
         self.resetForDialect(.chatml, start_in_think);
@@ -827,6 +833,7 @@ pub const StreamTagClassifier = struct {
         self.pending_len = 0;
         self.header_len = 0;
         self.saw_tool_call = false;
+        self.active_ds_tool = false;
     }
 
     fn currentDeltaKind(mode: Mode) DeltaKind {
@@ -846,6 +853,7 @@ pub const StreamTagClassifier = struct {
     }
 
     inline fn toolCloseTag(self: *const StreamTagClassifier) []const u8 {
+        if (self.active_ds_tool) return DS_TOOL_CLOSE;
         return switch (self.dialect) {
             .inkling2 => INK_END,
             .hy4 => HY4_TOOL_CLOSE,
@@ -858,6 +866,7 @@ pub const StreamTagClassifier = struct {
         prefix,
         think_open,
         tool_open,
+        ds_tool_open,
         strip_tag,
         inkling_model,
     };
@@ -901,8 +910,13 @@ pub const StreamTagClassifier = struct {
             .chatml, .deepseek, .custom => {
                 if (std.mem.eql(u8, cand, THINK_OPEN)) return .think_open;
                 if (std.mem.eql(u8, cand, TOOL_OPEN)) return .tool_open;
+                if (std.mem.eql(u8, cand, DS_TOOL_OPEN)) return .ds_tool_open;
+                if (std.mem.eql(u8, cand, DS_WRAP_OPEN) or std.mem.eql(u8, cand, DS_WRAP_CLOSE)) return .strip_tag;
                 if ((cand.len < THINK_OPEN.len and std.mem.startsWith(u8, THINK_OPEN, cand)) or
-                    (cand.len < TOOL_OPEN.len and std.mem.startsWith(u8, TOOL_OPEN, cand)))
+                    (cand.len < TOOL_OPEN.len and std.mem.startsWith(u8, TOOL_OPEN, cand)) or
+                    (cand.len < DS_TOOL_OPEN.len and std.mem.startsWith(u8, DS_TOOL_OPEN, cand)) or
+                    (cand.len < DS_WRAP_OPEN.len and std.mem.startsWith(u8, DS_WRAP_OPEN, cand)) or
+                    (cand.len < DS_WRAP_CLOSE.len and std.mem.startsWith(u8, DS_WRAP_CLOSE, cand)))
                 {
                     return .prefix;
                 }
@@ -996,6 +1010,15 @@ pub const StreamTagClassifier = struct {
                                 self.header_len = 0;
                                 self.mode = .tool_call;
                                 self.saw_tool_call = true;
+                                self.active_ds_tool = false;
+                                i += 1;
+                            },
+                            .ds_tool_open => {
+                                self.pending_len = 0;
+                                self.header_len = 0;
+                                self.mode = .tool_call;
+                                self.saw_tool_call = true;
+                                self.active_ds_tool = true;
                                 i += 1;
                             },
                             .inkling_model => {
@@ -1199,6 +1222,8 @@ pub const SdkVisionInput = struct {
     destroy_claimed: u8 = 0,
     active_ops: u32 = 0,
     read_locks: u32 = 0,
+    read_owner_threads: [32]std.c.pthread_t = undefined,
+    read_owner_counts: [32]u32 = @splat(0),
     write_locked: bool = false,
     write_owner_thread: std.c.pthread_t = undefined,
 
@@ -3410,7 +3435,17 @@ fn prefillTokensInternal(
 
         switch (eng.backend) {
             .qwen3 => |*m| {
-                if (take == 1 and !m.usesWideGpuPrefill()) {
+                if (eng.qwen3_vision != null and eng.qwen3_vision.?.active_after_prefill) {
+                    for (slice, 0..) |tid, ti| {
+                        if (eng.isCallCancelled(cancel_token)) {
+                            return fail(AMI_SDK_ERR_CANCELLED, "request cancelled during prefill");
+                        }
+                        const pos_i: u32 = start_pos + @as(u32, @intCast(ti));
+                        const want_lg = compute_logits and is_last and (ti + 1 == slice.len);
+                        last_argmax = stepDecodeQwen3WithVisionState(eng, m, tid, pos_i, !want_lg) catch |err| return mapRuntimeError(err);
+                    }
+                    last_chunk_len = 1;
+                } else if (take == 1 and !m.usesWideGpuPrefill()) {
                     if (compute_logits and is_last) {
                         last_argmax = m.stepDecode(slice[0], start_pos) catch |err| return mapRuntimeError(err);
                     } else {
@@ -3462,6 +3497,30 @@ pub export fn ami_sdk_prefill_tokens(
     return prefillTokensInternal(eng, ptr[0..prompt_len], compute_logits != 0, reset_kv_cache != 0, cancel_token, null);
 }
 
+fn stepDecodeQwen3WithVisionState(
+    eng: *SdkEngine,
+    m: *qwen3.Qwen3Model,
+    token_id: u32,
+    pos: u32,
+    skip_lm_head: bool,
+) qwen3.StepError!u32 {
+    if (eng.qwen3_vision) |*qv| {
+        if (qv.active_after_prefill) {
+            const adj_i64: i64 = @max(0, @as(i64, pos) + qv.mrope_pos_delta);
+            const adj_u32: u32 = std.math.cast(u32, adj_i64) orelse pos;
+            qv.ingress.mropePos3d()[0] = .{ .t = adj_u32, .h = adj_u32, .w = adj_u32 };
+            m.custom_step_mrope_override = .{
+                .pipes = &qv.hybrid_pipes,
+                .pos3d_bind = qv.ingress.mropePos3dBinding(),
+                .section = m.config.effectiveMropeSection(),
+            };
+            defer m.custom_step_mrope_override = null;
+            return m.stepDecodeVision(token_id, pos, skip_lm_head);
+        }
+    }
+    return m.stepDecodeVision(token_id, pos, skip_lm_head);
+}
+
 pub export fn ami_sdk_step_decode(
     engine: ?*SdkEngine,
     token_id: u32,
@@ -3480,23 +3539,7 @@ pub export fn ami_sdk_step_decode(
 
     eng.invalidateViews();
     const next_tok: u32 = switch (eng.backend) {
-        .qwen3 => |*m| blk: {
-            if (eng.qwen3_vision) |*qv| {
-                if (qv.active_after_prefill) {
-                    const adj_i64: i64 = @max(0, @as(i64, pos) + qv.mrope_pos_delta);
-                    const adj_u32: u32 = std.math.cast(u32, adj_i64) orelse pos;
-                    qv.ingress.mropePos3d()[0] = .{ .t = adj_u32, .h = adj_u32, .w = adj_u32 };
-                    m.custom_step_mrope_override = .{
-                        .pipes = &qv.hybrid_pipes,
-                        .pos3d_bind = qv.ingress.mropePos3dBinding(),
-                        .section = m.config.effectiveMropeSection(),
-                    };
-                    defer m.custom_step_mrope_override = null;
-                    break :blk m.stepDecode(token_id, pos) catch |err| return mapRuntimeError(err);
-                }
-            }
-            break :blk m.stepDecode(token_id, pos) catch |err| return mapRuntimeError(err);
-        },
+        .qwen3 => |*m| stepDecodeQwen3WithVisionState(eng, m, token_id, pos, false) catch |err| return mapRuntimeError(err),
         .graph => |*m| m.stepDecode(token_id, pos) catch |err| return mapRuntimeError(err),
     };
     eng.recordToken(token_id);
@@ -3939,7 +3982,11 @@ fn generateTokensSpeculativeImpl(
         const dst_st = dispatchStreamToken(eng, params, stream_cb, user_data, &utf8_asm, &tag_cls, first_tok, generated, &cb_stop);
         if (dst_st != AMI_SDK_OK) return dst_st;
         generated += 1;
-        if (cb_stop) finish = .callback_stop;
+        if (eng.closing.load(.acquire) != 0) {
+            finish = .cancelled;
+        } else if (cb_stop) {
+            finish = .callback_stop;
+        }
     }
 
     var round_buf: [spec_engine.MAX_TREE_NODES]u32 = undefined;
@@ -3975,6 +4022,10 @@ fn generateTokensSpeculativeImpl(
             const dst_st = dispatchStreamToken(eng, params, stream_cb, user_data, &utf8_asm, &tag_cls, tok, generated, &cb_stop);
             if (dst_st != AMI_SDK_OK) return dst_st;
             generated += 1;
+            if (eng.closing.load(.acquire) != 0) {
+                finish = .cancelled;
+                break;
+            }
             if (cb_stop) {
                 finish = .callback_stop;
                 break;
@@ -4105,7 +4156,7 @@ fn generateTokensImpl(
             }
             eng.invalidateViews();
             prev_greedy = switch (eng.backend) {
-                .qwen3 => |*m| m.stepDecode(prev_tok, pos) catch |err| return mapRuntimeError(err),
+                .qwen3 => |*m| stepDecodeQwen3WithVisionState(eng, m, prev_tok, pos, false) catch |err| return mapRuntimeError(err),
                 .graph => |*m| m.stepDecode(prev_tok, pos) catch |err| return mapRuntimeError(err),
             };
             eng.has_step_state = true;
@@ -4146,7 +4197,7 @@ fn generateTokensImpl(
                     };
                     if (!utf8_asm.feed(piece, &dctx, StreamDispatchCtx.onUtf8)) {
                         if (dctx.stopped_by_cb) {
-                            finish = .callback_stop;
+                            finish = if (eng.closing.load(.acquire) != 0) .cancelled else .callback_stop;
                             break;
                         }
                     }
@@ -4164,7 +4215,7 @@ fn generateTokensImpl(
                     .reserved = 0,
                 };
                 if (cb(&ev, user_data) != 0) {
-                    finish = .callback_stop;
+                    finish = if (eng.closing.load(.acquire) != 0) .cancelled else .callback_stop;
                     break;
                 }
             }
@@ -5329,9 +5380,20 @@ pub export fn ami_sdk_vision_destroy(vision: ?*SdkVisionInput) callconv(.c) void
     }
     vis.closing = 1;
     vis.destroy_claimed = 1;
-    if (vis.write_locked and pthread_equal(vis.write_owner_thread, std.c.pthread_self()) != 0) {
+    const self_thr = std.c.pthread_self();
+    if (vis.write_locked and pthread_equal(vis.write_owner_thread, self_thr) != 0) {
         _ = bridge_c.ami_vision_frame_unlock(vis.frame.handle, 0);
         vis.write_locked = false;
+    }
+    for (0..vis.read_owner_counts.len) |ri| {
+        const cnt = vis.read_owner_counts[ri];
+        if (cnt > 0 and pthread_equal(vis.read_owner_threads[ri], self_thr) != 0) {
+            for (0..cnt) |_| {
+                _ = bridge_c.ami_vision_frame_unlock(vis.frame.handle, 1);
+            }
+            vis.read_locks -|= cnt;
+            vis.read_owner_counts[ri] = 0;
+        }
     }
     while (vis.active_ops > 0 or vis.read_locks > 0 or vis.write_locked) {
         _ = std.c.pthread_mutex_unlock(&vis.mutex);
@@ -5424,6 +5486,24 @@ pub export fn ami_sdk_vision_lock_plane(
     if (rc != bridge_c.AMI_OK) return fail(AMI_SDK_ERR_VISION, "vision lock_plane failed");
     if (read_only != 0) {
         vis.read_locks += 1;
+        const self_thr = std.c.pthread_self();
+        var recorded = false;
+        for (0..vis.read_owner_counts.len) |ri| {
+            if (vis.read_owner_counts[ri] > 0 and pthread_equal(vis.read_owner_threads[ri], self_thr) != 0) {
+                vis.read_owner_counts[ri] += 1;
+                recorded = true;
+                break;
+            }
+        }
+        if (!recorded) {
+            for (0..vis.read_owner_counts.len) |ri| {
+                if (vis.read_owner_counts[ri] == 0) {
+                    vis.read_owner_threads[ri] = self_thr;
+                    vis.read_owner_counts[ri] = 1;
+                    break;
+                }
+            }
+        }
     } else {
         vis.write_locked = true;
         vis.write_owner_thread = std.c.pthread_self();
@@ -5447,6 +5527,23 @@ pub export fn ami_sdk_vision_unlock(
     if (rc != bridge_c.AMI_OK) return fail(AMI_SDK_ERR_VISION, "vision unlock failed");
     if (read_only != 0) {
         vis.read_locks -= 1;
+        const self_thr = std.c.pthread_self();
+        var dec_done = false;
+        for (0..vis.read_owner_counts.len) |ri| {
+            if (vis.read_owner_counts[ri] > 0 and pthread_equal(vis.read_owner_threads[ri], self_thr) != 0) {
+                vis.read_owner_counts[ri] -= 1;
+                dec_done = true;
+                break;
+            }
+        }
+        if (!dec_done) {
+            for (0..vis.read_owner_counts.len) |ri| {
+                if (vis.read_owner_counts[ri] > 0) {
+                    vis.read_owner_counts[ri] -= 1;
+                    break;
+                }
+            }
+        }
     } else {
         vis.write_locked = false;
     }
@@ -8322,34 +8419,43 @@ fn h2ReentrantDestroyStreamCb(_: *const StreamEvent, user_data: ?*anyopaque) cal
 test "sdk.c_api: H2 re-entrant ami_sdk_engine_destroy inside stream_cb, SdkVisionInput write exclusion, and unlinked Qwen3 vision prefill" {
     // 1. Re-entrant `ami_sdk_engine_destroy` inside `stream_cb` (returning either 1 or 0)
     //    must defer teardown until `ami_sdk_generate_tokens` unwinds without deadlocking.
-    for ([_]i32{ 1, 0 }) |cb_rc| {
-        var bnd = try CapiEmbeddedTestBundle.create("h2_reent", false);
-        defer bnd.deinit();
-        const eng = try bnd.createEngine();
+    for ([_]bool{ false, true }) |use_spec| {
+        for ([_]i32{ 1, 0 }) |cb_rc| {
+            var bnd = try CapiEmbeddedTestBundle.create("h2_reent", false);
+            defer bnd.deinit();
+            const eng = try bnd.createEngine();
+            if (use_spec) {
+                var sopts: SpecOptions = undefined;
+                ami_sdk_spec_options_init(&sopts);
+                sopts.draft_mode = @backingInt(DraftMode.l1);
+                sopts.max_tree_nodes = 8;
+                try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_configure_speculative(eng, &sopts));
+            }
 
-        var ctx: H2ReentrantDestroyCtx = .{ .eng = eng, .ret_code = cb_rc };
-        var gp: GenParams = undefined;
-        ami_sdk_gen_params_init(&gp);
-        gp.max_tokens = 8;
-        gp.ignore_eos = 1;
-        gp.temperature = 0.0;
+            var ctx: H2ReentrantDestroyCtx = .{ .eng = eng, .ret_code = cb_rc };
+            var gp: GenParams = undefined;
+            ami_sdk_gen_params_init(&gp);
+            gp.max_tokens = 8;
+            gp.ignore_eos = 1;
+            gp.temperature = 0.0;
 
-        const prompt = [_]u32{ 1, 2, 3 };
-        var out_ids: [8]u32 = undefined;
-        var gres: GenResult = std.mem.zeroes(GenResult);
-        const st = ami_sdk_generate_tokens(
-            eng,
-            &prompt,
-            prompt.len,
-            &gp,
-            h2ReentrantDestroyStreamCb,
-            &ctx,
-            &out_ids,
-            out_ids.len,
-            &gres,
-        );
-        try std.testing.expect(st == AMI_SDK_OK or st == AMI_SDK_ERR_CANCELLED);
-        try std.testing.expectEqual(@as(u32, 1), ctx.calls);
+            const prompt = [_]u32{ 1, 2, 3, 1, 2, 3 };
+            var out_ids: [8]u32 = undefined;
+            var gres: GenResult = std.mem.zeroes(GenResult);
+            const st = ami_sdk_generate_tokens(
+                eng,
+                &prompt,
+                prompt.len,
+                &gp,
+                h2ReentrantDestroyStreamCb,
+                &ctx,
+                &out_ids,
+                out_ids.len,
+                &gres,
+            );
+            try std.testing.expectEqual(AMI_SDK_ERR_CANCELLED, st);
+            try std.testing.expectEqual(@as(u32, 1), ctx.calls);
+        }
     }
 
     // 2. Preallocated `Qwen3SdkVisionState` (unlinked `.amf` hot path, zero `0` token pollution,
@@ -8410,4 +8516,37 @@ test "sdk.c_api: H2 re-entrant ami_sdk_engine_destroy inside stream_cb, SdkVisio
     try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_step_decode(vis_eng, vres.first_token_id, &next_tok));
     try std.testing.expect(next_tok < vis_eng.vocab_size);
     try std.testing.expectEqual(@as(u32, 6), vis_eng.history_len);
+
+    // 3. Same-thread read-locked `ami_sdk_vision_destroy` must unlock and destroy cleanly without self-deadlock.
+    var vis_ro: ?*SdkVisionInput = null;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_vision_create_iosurface(vis_eng, 1, 32, 32, &vis_ro));
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_vision_lock_plane(vis_ro, 0, 1, &base_ptr, &bpr, &hgt));
+    ami_sdk_vision_destroy(vis_ro);
+
+    // 4. DeepSeek `<｜tool▁call▁begin｜>` tags classify as `.tool_call` + `.tool_call_end` in `StreamTagClassifier`.
+    var ds_cls: StreamTagClassifier = .{};
+    ds_cls.resetForDialect(.deepseek, true);
+    const DsCap = struct {
+        saw_reasoning: bool = false,
+        saw_tool: bool = false,
+        saw_tool_end: bool = false,
+        fn emit(c: *@This(), kind: DeltaKind, txt: []const u8) bool {
+            switch (kind) {
+                .reasoning => if (txt.len > 0) {
+                    c.saw_reasoning = true;
+                },
+                .tool_call => if (txt.len > 0) {
+                    c.saw_tool = true;
+                },
+                .tool_call_end => c.saw_tool_end = true,
+                .text => {},
+            }
+            return true;
+        }
+    };
+    var dscap: DsCap = .{};
+    const ds_stream = "step1</think><\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81begin\xef\xbd\x9c><\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81begin\xef\xbd\x9c>function<\xef\xbd\x9ctool\xe2\x96\x81sep\xef\xbd\x9c>fn\n{\"a\":1}<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81end\xef\xbd\x9c><\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81end\xef\xbd\x9c>";
+    try std.testing.expect(ds_cls.feed(ds_stream, &dscap, DsCap.emit));
+    try std.testing.expect(ds_cls.saw_tool_call);
+    try std.testing.expect(dscap.saw_reasoning and dscap.saw_tool and dscap.saw_tool_end);
 }
