@@ -969,10 +969,10 @@ pub const GraphBatchRuntime = struct {
         );
     }
 
-    pub fn setSlotLora(self: *GraphBatchRuntime, slot_id: u32, lora_slot: u32) void {
-        if (slot_id >= self.max_slots) return;
+    pub fn setSlotLora(self: *GraphBatchRuntime, slot_id: u32, lora_slot: u32) lora.LoraError!void {
+        if (slot_id >= self.max_slots) return error.InvalidConfig;
         const slot = &self.slots[slot_id];
-        batch_slot_common.setSlotLoraBinding(
+        try batch_slot_common.setSlotLoraBinding(
             self.model.lora_registry,
             lora_slot,
             &slot.lora_slot,

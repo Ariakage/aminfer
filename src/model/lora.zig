@@ -963,9 +963,9 @@ pub const LoraRegistryConfig = struct {
     /// Preallocated wired pool capacity in bytes (`> 0`, 16 KiB aligned, `<= 256 MiB`).
     /// Defaults to `DEFAULT_LORA_POOL_BYTES` (`4 MiB`).
     pool_bytes: usize = DEFAULT_LORA_POOL_BYTES,
-    /// Optional allocator for the startup `page_owner` bitmap (`total_pages` bytes);
-    /// defaults to `std.heap.page_allocator` and is freed automatically in `deinit`.
-    allocator: ?std.mem.Allocator = null,
+    /// Explicit allocator for the startup `page_owner` bitmap (`total_pages` bytes),
+    /// freed automatically in `deinit`.
+    allocator: std.mem.Allocator,
     /// `R9` wired budget enforcing that this LoRA pool stays inside startup wired headroom
     /// without ever unpinning base model weights.
     wired_budget: ?budget_mod.Budget = null,
@@ -1045,7 +1045,7 @@ pub const LoraRegistry = struct {
         }
 
         const total_pages = cfg.pool_bytes / page.APPLE_PAGE_SIZE;
-        const po_alloc = cfg.allocator orelse std.heap.page_allocator;
+        const po_alloc = cfg.allocator;
         const page_owner = try po_alloc.alloc(u8, total_pages);
         errdefer po_alloc.free(page_owner);
         @memset(page_owner, FREE_PAGE_OWNER);
@@ -2357,6 +2357,7 @@ test "W19 LoraRegistry enforces 4 MiB wired cap, hot-loads/unloads without leaks
     // 1. Reject pool > 4 MiB L2 cap.
     try std.testing.expectError(error.PoolCapExceeded, LoraRegistry.init(.{
         .pool_bytes = MAX_LORA_POOL_BYTES + page.APPLE_PAGE_SIZE,
+        .allocator = gpa,
         .base_shape = base_shape,
     }));
 
@@ -2371,6 +2372,7 @@ test "W19 LoraRegistry enforces 4 MiB wired cap, hot-loads/unloads without leaks
     });
     var reg = try LoraRegistry.init(.{
         .pool_bytes = pool_bytes,
+        .allocator = gpa,
         .wired_budget = wired_budget,
         .base_shape = base_shape,
     });
@@ -2497,6 +2499,7 @@ test "C24 LoraRegistry supports Q2 affine & LUT4 Step-LoRA, hoisted multi-adapte
     };
     var reg = try LoraRegistry.init(.{
         .pool_bytes = pool_bytes,
+        .allocator = gpa,
         .wired_budget = wired_budget,
         .base_shape = base_shape,
         .sme_dispatcher = &disp,
@@ -2615,6 +2618,7 @@ test "C24 LoraRegistry supports Q2 affine & LUT4 Step-LoRA, hoisted multi-adapte
 
     var reg_large = try LoraRegistry.init(.{
         .pool_bytes = 2 * 1024 * 1024,
+        .allocator = gpa,
         .wired_budget = wired_budget,
         .base_shape = .{ .num_layers = 1, .hidden_size = large_k, .q_dim = large_n, .kv_dim = large_n, .intermediate_size = large_n },
         .sme_dispatcher = &disp,

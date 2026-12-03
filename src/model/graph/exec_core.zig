@@ -137,6 +137,16 @@ pub fn seedLoopCdPromptBytes(self: *GraphModel, prompt: []const u8) void {
     if (self.m82) |rt| rt.seedLoopCdPromptBytes(prompt);
 }
 
+pub fn seedLoopCdAssistantPrefixBytes(self: *GraphModel, assistant_prefix: []const u8) void {
+    self.loop_cd_think.seedFromAssistantPrefixBytes(assistant_prefix);
+    if (self.m82) |rt| rt.seedLoopCdAssistantPrefixBytes(assistant_prefix);
+}
+
+pub fn seedLoopCdStartInThink(self: *GraphModel, start_in_think: bool) void {
+    self.loop_cd_think.seedStartInThink(start_in_think);
+    if (self.m82) |rt| rt.seedLoopCdStartInThink(start_in_think);
+}
+
 pub fn observeLoopCdBytes(self: *GraphModel, bytes: []const u8) void {
     self.loop_cd_think.observeBytes(bytes);
     if (self.m82) |rt| rt.observeLoopCdBytes(bytes);
@@ -150,6 +160,16 @@ pub fn setLoopCdRowMaskOverride(
     self.loop_cd_row_mask_override = row_mask;
     self.loop_cd_allowed_mask_cb = allowed_mask_cb;
     if (self.m82) |rt| rt.setLoopCdRowMaskOverride(row_mask, allowed_mask_cb);
+}
+
+/// Optional per-row `LoopCdConfig` override slice (non-owning, zero hot-path alloc)
+/// forwarding to `M82Runtime` and pure-`GraphModel` `LoopSchedule` execution (`H3`).
+pub fn setLoopCdRowConfigsOverride(
+    self: *GraphModel,
+    row_configs: ?[]const loop_cd_mod.LoopCdConfig,
+) void {
+    self.loop_cd_row_configs_override = row_configs;
+    if (self.m82) |rt| rt.setLoopCdRowConfigsOverride(row_configs);
 }
 
 pub fn loopCdActiveSteps(self: *const GraphModel) u64 {
@@ -211,7 +231,12 @@ pub fn contrastLoopCdLogits(
     if (self.logits_host_mut.len < @as(usize, m) * v or self.loop_cd_weak_logits_host.len < @as(usize, m) * v) return;
 
     for (0..m) |row_idx| {
-        if ((row_apply_mask & (@as(u64, 1) << @intCast(row_idx))) == 0) continue;
+        if (row_idx >= 64 or ((row_apply_mask >> @intCast(row_idx)) & 1) == 0) continue;
+        const row_cfg = if (self.loop_cd_row_configs_override) |cfgs|
+            (if (row_idx < cfgs.len) cfgs[row_idx] else self.loop_cd)
+        else
+            self.loop_cd;
+        if (!row_cfg.enabled) continue;
         const strong_row = self.logits_host_mut[row_idx * v ..][0..v];
         const weak_row = self.loop_cd_weak_logits_host[row_idx * v ..][0..v];
         const allowed_mask: ?[]const u32 = if (self.loop_cd_allowed_mask_cb) |cb|
@@ -223,7 +248,7 @@ pub fn contrastLoopCdLogits(
             weak_row,
             self.loop_cd_strong_f32[0..v],
             self.loop_cd_weak_f32[0..v],
-            self.loop_cd,
+            row_cfg,
             allowed_mask,
         );
         self.out_token_ids_host[row_idx] = new_argmax;
@@ -235,6 +260,7 @@ pub fn resetKvCache(self: *GraphModel) void {
     self.loop_cd_think.reset();
     self.loop_cd_row_mask_override = null;
     self.loop_cd_allowed_mask_cb = null;
+    self.loop_cd_row_configs_override = null;
     self.seq_len = 0;
     self.ced_encoder_prefix_len = 0;
     self.mrope_next_pos = 0;
@@ -1741,18 +1767,43 @@ pub fn runForwardInternalEx(
         @min(self.configured_max_loops, self.loop_cd.effectiveMaxLoops(num_loops))
     else
         @max(@as(u32, 1), num_loops);
+    var has_row_cfg_enabled = false;
+    if (self.loop_cd_row_configs_override) |cfgs| {
+        const limit: usize = @min(@as(usize, m), @min(cfgs.len, @as(usize, 64)));
+        for (0..limit) |ri| {
+            if (cfgs[ri].enabled) {
+                has_row_cfg_enabled = true;
+                break;
+            }
+        }
+    }
     const can_loop_cd = ls.isRecurrent() and R >= 2 and compute_logits and
-        self.loop_cd.enabled and self.loop_cd_max_m > 0 and m <= self.loop_cd_max_m and
+        (self.loop_cd.enabled or has_row_cfg_enabled) and self.loop_cd_max_m > 0 and m <= self.loop_cd_max_m and
         self.loop_cd_weak_logits_host.len >= @as(usize, m) * self.config.vocab_size;
     var loop_cd_row_mask: u64 = 0;
     if (can_loop_cd) {
         const mask_m = loop_cd_mod.lowBitsMask(m);
-        loop_cd_row_mask = if (self.loop_cd_row_mask_override) |ov|
-            (ov & mask_m)
-        else if (self.loop_cd_think.shouldApplyLoopCd(self.loop_cd))
-            mask_m
-        else
-            0;
+        if (self.loop_cd_row_configs_override) |cfgs| {
+            var cfg_mask: u64 = 0;
+            const limit: usize = @min(@as(usize, m), @as(usize, 64));
+            for (0..limit) |ri| {
+                const rcfg = if (ri < cfgs.len) cfgs[ri] else self.loop_cd;
+                if (rcfg.enabled) {
+                    cfg_mask |= (@as(u64, 1) << @intCast(ri));
+                }
+            }
+            loop_cd_row_mask = if (self.loop_cd_row_mask_override) |ov|
+                (ov & cfg_mask & mask_m)
+            else
+                (cfg_mask & mask_m);
+        } else {
+            loop_cd_row_mask = if (self.loop_cd_row_mask_override) |ov|
+                (ov & mask_m)
+            else if (self.loop_cd_think.shouldApplyLoopCd(self.loop_cd))
+                mask_m
+            else
+                0;
+        }
         const active_rows: u32 = @popCount(loop_cd_row_mask);
         self.loop_cd_active_steps += active_rows;
         self.loop_cd_skipped_thinking_steps += m - active_rows;

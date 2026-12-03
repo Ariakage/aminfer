@@ -592,10 +592,10 @@ pub const Qwen3BatchRuntime = struct {
         self.lora_registry = registry;
     }
 
-    pub fn setSlotLora(self: *Qwen3BatchRuntime, slot_id: u32, lora_slot: u32) void {
-        if (slot_id >= self.max_slots) return;
+    pub fn setSlotLora(self: *Qwen3BatchRuntime, slot_id: u32, lora_slot: u32) lora.LoraError!void {
+        if (slot_id >= self.max_slots) return error.InvalidConfig;
         const slot = &self.slots[slot_id];
-        batch_slot_common.setSlotLoraBinding(
+        try batch_slot_common.setSlotLoraBinding(
             self.lora_registry,
             lora_slot,
             &slot.lora_slot,

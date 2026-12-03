@@ -330,10 +330,10 @@ fn fillSynthF16(dst: []f16, seed: usize, scale: f32) void {
     }
 }
 
-fn fillSyntheticQuantMatrix(
+fn fillSyntheticQuantMatrixBytes(
     comptime spec: quant.QuantSpec,
     qweight: []u8,
-    scale_bias: []quant.ScaleBias,
+    scale_bias_bytes: []u8,
     n: usize,
     k: usize,
     seed: usize,
@@ -353,9 +353,22 @@ fn fillSyntheticQuantMatrix(
             Ops.packGroup(&codes, qweight[g_off..][0..Ops.groupWeightBytes()]);
             const s: f32 = 0.02 + 0.005 * @as(f32, @floatFromInt((seed + row + g) % 7));
             const b: f32 = -0.08 - 0.02 * @as(f32, @floatFromInt((seed * 3 + row + g) % 5));
-            scale_bias[row * groups + g] = .{ .scale = @floatCast(s), .bias = @floatCast(b) };
+            const sb: quant.ScaleBias = .{ .scale = @floatCast(s), .bias = @floatCast(b) };
+            const sb_off = (row * groups + g) * @sizeOf(quant.ScaleBias);
+            @memcpy(scale_bias_bytes[sb_off..][0..@sizeOf(quant.ScaleBias)], std.mem.asBytes(&sb));
         }
     }
+}
+
+fn fillSyntheticQuantMatrix(
+    comptime spec: quant.QuantSpec,
+    qweight: []u8,
+    scale_bias: []quant.ScaleBias,
+    n: usize,
+    k: usize,
+    seed: usize,
+) !void {
+    return fillSyntheticQuantMatrixBytes(spec, qweight, std.mem.sliceAsBytes(scale_bias), n, k, seed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1286,13 +1299,17 @@ fn buildSynthQ4LoopBundle(allocator: std.mem.Allocator) !graph.SynthInkling2Loop
         }
         fn mkF16(alloc: std.mem.Allocator, elems: usize, seed: usize, scale: f32) ![]u8 {
             const out = try alloc.alloc(u8, elems * @sizeOf(f16));
-            fillSynthF16(@alignCast(std.mem.bytesAsSlice(f16, out)), seed, scale);
+            for (0..elems) |i| {
+                const v: f16 = @floatCast(synthF32(seed +% i *% 7, scale));
+                std.mem.writeInt(u16, out[i * 2 ..][0..2], @bitCast(v), .little);
+            }
             return out;
         }
         fn mkOneBf16(alloc: std.mem.Allocator, elems: usize) ![]u8 {
             const out = try alloc.alloc(u8, elems * 2);
-            const u16s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out));
-            @memset(u16s, 0x3F80);
+            for (0..elems) |i| {
+                std.mem.writeInt(u16, out[i * 2 ..][0..2], 0x3F80, .little);
+            }
             return out;
         }
         fn mkQ4(alloc: std.mem.Allocator, n_rows: usize, k_cols: usize, seed: usize) !struct { bytes: []u8, data_ov: u64, p_off: u64, p_len: u64 } {
@@ -1303,7 +1320,7 @@ fn buildSynthQ4LoopBundle(allocator: std.mem.Allocator) !graph.SynthInkling2Loop
             const sb_bytes = (k_cols / 64) * n_rows * @sizeOf(quant.ScaleBias);
             const out = try alloc.alloc(u8, sb_off + sb_bytes);
             @memset(out, 0);
-            try fillSyntheticQuantMatrix(spec, out[0..w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, out[sb_off..][0..sb_bytes])), n_rows, k_cols, seed);
+            try fillSyntheticQuantMatrixBytes(spec, out[0..w_bytes], out[sb_off..][0..sb_bytes], n_rows, k_cols, seed);
             return .{ .bytes = out, .data_ov = w_bytes, .p_off = sb_off, .p_len = sb_bytes };
         }
     };
@@ -1670,7 +1687,7 @@ fn runLoopCdGate(
     @memset(lm_h, 0.0);
     for (0..v) |t| lm_h[t * h + (t % h)] = 1.0;
 
-    var df_proposer = try dflare_dfly.DFlareProposer.init(df_cfg, .{
+    var df_proposer = try dflare_dfly.DFlareProposer.init(allocator, df_cfg, .{
         .target_fusion_proj = fc,
         .mask_embed = mask_e,
         .tok_embed = tok_e,
@@ -1680,6 +1697,7 @@ fn runLoopCdGate(
         .markov_w2 = mw2,
         .lm_head = .{ .dense_f32 = lm_h },
     }, &df_ws);
+    defer df_proposer.deinit();
 
     var spec_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
         .max_seq_len = 64,
@@ -2009,7 +2027,7 @@ fn runC30BatchAndHttpGate(allocator: std.mem.Allocator, report: *M98Report) !voi
         var lm_h: [v * h]f32 = @splat(0.0);
         for (0..v) |t| lm_h[t * h + (t % h)] = 5.0;
 
-        var proposer = try dflare_dfly.DFlareProposer.init(cfg, .{
+        var proposer = try dflare_dfly.DFlareProposer.init(allocator, cfg, .{
             .target_fusion_proj = fc,
             .mask_embed = &mask_e,
             .tok_embed = &tok_e,
@@ -2019,6 +2037,7 @@ fn runC30BatchAndHttpGate(allocator: std.mem.Allocator, report: *M98Report) !voi
             .markov_w2 = mw2,
             .lm_head = .{ .dense_f32 = &lm_h },
         }, &ws);
+        defer proposer.deinit();
         const tap_vec: [h]f32 = @splat(0.05);
         const taps_sl = [_][]const f32{ &tap_vec, &tap_vec };
         const mask_upper = [_]u32{0b1111_1111_0000_0000};

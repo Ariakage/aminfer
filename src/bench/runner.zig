@@ -14850,6 +14850,7 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
 
     var lora_reg = try lora.LoraRegistry.init(.{
         .pool_bytes = 512 * 1024,
+        .allocator = allocator,
         .base_shape = model.baseLoraShape(),
         .sme_dispatcher = if (model.sme_rt) |srt| &srt.dispatcher else null,
     });

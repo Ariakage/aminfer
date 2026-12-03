@@ -2133,6 +2133,7 @@ fn verifyGraphLoraDoraCycle(
 
     var reg = try lora.LoraRegistry.init(.{
         .pool_bytes = 2 * 1024 * 1024,
+        .allocator = allocator,
         .wired_budget = budget,
         .base_shape = .{
             .num_layers = num_layers,

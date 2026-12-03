@@ -1814,6 +1814,7 @@ pub const SpecEngine = struct {
     node_grammar_states: [MAX_TREE_NODES]grammar_mod.GrammarState,
     node_grammar_valid: [MAX_TREE_NODES]bool,
     loop_cd_think: loop_cd_mod.LoopCdThinkTracker = .{},
+    loop_cd_pending_seed: ?loop_cd_mod.LoopCdThinkTracker.State = null,
     node_think_states: [MAX_TREE_NODES]loop_cd_mod.LoopCdThinkTracker.State = @splat(.{}),
 
     next_pos: u32,
@@ -2242,6 +2243,7 @@ pub const SpecEngine = struct {
         self.eos_token_ids = &.{};
         self.sampling_params = .{};
         self.penalty_tracker.reset();
+        self.loop_cd_pending_seed = null;
     }
 
     pub fn isSamplingConstrained(self: *const SpecEngine) bool {
@@ -2421,7 +2423,33 @@ pub const SpecEngine = struct {
 
     pub fn seedLoopCdPromptBytes(self: *SpecEngine, prompt: []const u8) void {
         self.loop_cd_think.seedFromPromptBytes(prompt);
+        self.loop_cd_pending_seed = self.loop_cd_think.state;
         self.syncLoopCdThinkToTarget();
+    }
+
+    pub fn seedLoopCdAssistantPrefixBytes(self: *SpecEngine, assistant_prefix: []const u8) void {
+        self.loop_cd_think.seedFromAssistantPrefixBytes(assistant_prefix);
+        self.loop_cd_pending_seed = self.loop_cd_think.state;
+        self.syncLoopCdThinkToTarget();
+    }
+
+    pub fn seedLoopCdStartInThink(self: *SpecEngine, start_in_think: bool) void {
+        self.loop_cd_think.seedStartInThink(start_in_think);
+        self.loop_cd_pending_seed = self.loop_cd_think.state;
+        self.syncLoopCdThinkToTarget();
+    }
+
+    pub fn setLoopCdSeededState(self: *SpecEngine, st: loop_cd_mod.LoopCdThinkTracker.State) void {
+        self.loop_cd_think.reset();
+        self.loop_cd_think.state = st;
+        self.loop_cd_pending_seed = st;
+        self.syncLoopCdThinkToTarget();
+    }
+
+    fn loopCdPrefillAllowedMaskCb(ctx: *anyopaque, _: u32) ?[]const u32 {
+        const self: *SpecEngine = @ptrCast(@alignCast(ctx));
+        if (self.grammar_program == null) return null;
+        return self.fillBitmaskForState(&self.grammar_state);
     }
 
     fn syncLoopCdThinkToTarget(self: *SpecEngine) void {
@@ -2739,7 +2767,11 @@ pub const SpecEngine = struct {
         if (self.sampling_params.hasPenalties()) {
             self.penalty_tracker.recordSlice(prompt_tokens);
         }
-        if (self.token_slices != null or self.token_bytes_fn != null) {
+        if (self.loop_cd_pending_seed) |pending_st| {
+            self.loop_cd_think.state = pending_st;
+            self.loop_cd_pending_seed = null;
+            self.syncLoopCdThinkToTarget();
+        } else if (self.token_slices != null or self.token_bytes_fn != null) {
             for (prompt_tokens) |tid| {
                 if (self.tokenBytesForLoopCd(tid)) |tb| {
                     self.loop_cd_think.state.observeBytes(tb);
@@ -2769,14 +2801,27 @@ pub const SpecEngine = struct {
             const is_last = (start + take == prompt_tokens.len);
             last_chunk_len = @intCast(take);
 
-            const greedy_tok = try self.target.prefillChunkWithOptions(
-                prompt_tokens[start .. start + take],
-                @intCast(start),
-                .{
-                    .compute_logits = is_last,
-                    .preserve_all_top_hidden = need_top_hidden,
-                },
-            );
+            const greedy_tok = blk_pre: {
+                const use_prefill_lcd_mask = is_last and self.grammar_program != null and self.config.loop_cd.enabled and self.target == .graph;
+                if (use_prefill_lcd_mask) {
+                    const prefill_mask_cb: loop_cd_mod.AllowedMaskCallback = .{
+                        .ctx = self,
+                        .fill_fn = loopCdPrefillAllowedMaskCb,
+                    };
+                    self.target.graph.setLoopCdRowMaskOverride(null, prefill_mask_cb);
+                }
+                defer if (use_prefill_lcd_mask) {
+                    self.target.graph.setLoopCdRowMaskOverride(null, null);
+                };
+                break :blk_pre try self.target.prefillChunkWithOptions(
+                    prompt_tokens[start .. start + take],
+                    @intCast(start),
+                    .{
+                        .compute_logits = is_last,
+                        .preserve_all_top_hidden = need_top_hidden,
+                    },
+                );
+            };
             if (is_last) {
                 first_tok = try self.sampleFirstToken(self.target.lastLogitsRow(), greedy_tok, rng);
             }
@@ -6697,7 +6742,8 @@ test "M9.1 D15 SpecEngine 8-16 tok DFlash block-diffusion on cold-expert NVMe Mo
 
             var ws = try dflare_dfly.DFlareWorkspace.init(df_cfg, null);
             defer ws.deinit();
-            var proposer = try dflare_dfly.DFlareProposer.init(df_cfg, df_weights, &ws);
+            var proposer = try dflare_dfly.DFlareProposer.init(allocator, df_cfg, df_weights, &ws);
+            defer proposer.deinit();
             try proposer.attachGpu(.{
                 .device = spec_model.device,
                 .library = spec_model.library,
@@ -7160,7 +7206,8 @@ test "M9.2 D15 SpecEngine zero-reindex 1L MLA/NoPE-MLA MTP + DFlash2 (B=8, B=16,
 
                 var ws = try dflare_dfly.DFlareWorkspace.init(df_cfg, null);
                 defer ws.deinit();
-                var proposer = try dflare_dfly.DFlareProposer.init(df_cfg, df_weights, &ws);
+                var proposer = try dflare_dfly.DFlareProposer.init(allocator, df_cfg, df_weights, &ws);
+                defer proposer.deinit();
                 try proposer.attachGpu(.{
                     .device = spec_model.device,
                     .library = spec_model.library,
@@ -8074,7 +8121,7 @@ test "D17 SpecEngine DFlare + LoopCD matches single-token Inkling2 LoopCD decode
     @memset(lm_h, 0.0);
     for (0..v) |t| lm_h[t * h + (t % h)] = 1.0;
 
-    var df_proposer = try dflare_dfly.DFlareProposer.init(df_cfg, .{
+    var df_proposer = try dflare_dfly.DFlareProposer.init(allocator, df_cfg, .{
         .target_fusion_proj = fc,
         .mask_embed = mask_e,
         .tok_embed = tok_e,
@@ -8084,6 +8131,7 @@ test "D17 SpecEngine DFlare + LoopCD matches single-token Inkling2 LoopCD decode
         .markov_w2 = mw2,
         .lm_head = .{ .dense_f32 = lm_h },
     }, &df_ws);
+    defer df_proposer.deinit();
 
     // 1. Greedy (`T = 0`) lossless parity vs sequential single-token `stepDecode` under `LoopCD`!
     var eng = try SpecEngine.initWithDFlare(allocator, &spec_model, &df_proposer, .{

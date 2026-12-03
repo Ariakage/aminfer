@@ -276,19 +276,21 @@ fn validateRouterTraceJsonlLine(
 
 fn fillDeterministicF16(allocator: std.mem.Allocator, seed: u64, len: usize, amp: f32) ![]u8 {
     const raw = try allocator.alloc(u8, len * @sizeOf(f16));
-    const dst: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw));
     var prng = std.Random.DefaultPrng.init(seed);
     const r = prng.random();
-    for (dst) |*v| {
-        v.* = @floatCast((r.float(f32) * 2.0 - 1.0) * amp);
+    for (0..len) |i| {
+        const v: f16 = @floatCast((r.float(f32) * 2.0 - 1.0) * amp);
+        std.mem.writeInt(u16, raw[i * 2 ..][0..2], @bitCast(v), .little);
     }
     return raw;
 }
 
 fn fillConstantBf16(allocator: std.mem.Allocator, len: usize, val: f32) ![]u8 {
     const raw = try allocator.alloc(u8, len * 2);
-    const u16s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
-    @memset(u16s, quant.f32ToBf16(val));
+    const bits = quant.f32ToBf16(val);
+    for (0..len) |i| {
+        std.mem.writeInt(u16, raw[i * 2 ..][0..2], bits, .little);
+    }
     return raw;
 }
 

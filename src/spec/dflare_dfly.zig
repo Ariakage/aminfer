@@ -2047,6 +2047,7 @@ pub const Core3BatchVerifyResult = struct {
 /// Executes on Metal 4 GPU when attached via `attachGpu` and falls back to
 /// the scalar CPU path automatically when no GPU context is attached.
 pub const DFlareProposer = struct {
+    allocator: std.mem.Allocator,
     config: DFlareConfig,
     weights: DFlareWeights,
     workspace: *DFlareWorkspace,
@@ -2103,6 +2104,7 @@ pub const DFlareProposer = struct {
     }
 
     pub fn init(
+        allocator: std.mem.Allocator,
         config: DFlareConfig,
         weights: DFlareWeights,
         workspace: *DFlareWorkspace,
@@ -2123,10 +2125,15 @@ pub const DFlareProposer = struct {
             return error.WorkspaceMismatch;
         }
         return .{
+            .allocator = allocator,
             .config = config,
             .weights = weights,
             .workspace = workspace,
         };
+    }
+
+    pub fn deinit(self: *DFlareProposer) void {
+        self.detachGpu();
     }
 
     /// Attaches a Metal 4 GPU execution context (`D16`, ADR-0026) over the
@@ -2136,8 +2143,8 @@ pub const DFlareProposer = struct {
         self.detachGpu();
         if (self.config.head_dim > 256) return error.InvalidConfig;
 
-        const ctx = try std.heap.c_allocator.create(DFlareGpuContext);
-        errdefer std.heap.c_allocator.destroy(ctx);
+        const ctx = try self.allocator.create(DFlareGpuContext);
+        errdefer self.allocator.destroy(ctx);
 
         const ws_buf = try metal.Buffer.wrap(opts.device, self.workspace.arena.bytes());
         errdefer ws_buf.close();
@@ -2590,7 +2597,7 @@ pub const DFlareProposer = struct {
     pub fn detachGpu(self: *DFlareProposer) void {
         if (self.gpu_ctx) |ctx| {
             ctx.close();
-            std.heap.c_allocator.destroy(ctx);
+            self.allocator.destroy(ctx);
             self.gpu_ctx = null;
         }
     }
@@ -7001,7 +7008,7 @@ pub const LoadedDFlareBundle = struct {
             .proposer = undefined,
         };
         // Ownership of `weight_arena`, `layers`, `ws`, `owned_f32`, `owned_u16` moved into `bundle`.
-        bundle.proposer = DFlareProposer.init(cfg, weights, &bundle.workspace) catch |err| {
+        bundle.proposer = DFlareProposer.init(allocator, cfg, weights, &bundle.workspace) catch |err| {
             bundle.deinit(allocator);
             return err;
         };
@@ -7014,7 +7021,7 @@ pub const LoadedDFlareBundle = struct {
     }
 
     pub fn deinit(self: *LoadedDFlareBundle, allocator: std.mem.Allocator) void {
-        self.proposer.detachGpu();
+        self.proposer.deinit();
         self.workspace.deinit();
         if (self.weight_arena) |*wa| wa.deinit();
         allocator.free(self.layers);
@@ -10170,7 +10177,8 @@ test "D14 DFlareProposer (3L & 5L, block_size=8, markov_rank=256) sequential Mar
             .lm_head = .{ .dense_f32 = &lm_head },
         };
 
-        var proposer = try DFlareProposer.init(cfg, weights, &ws);
+        var proposer = try DFlareProposer.init(gpa, cfg, weights, &ws);
+        defer proposer.deinit();
         const tap_vec: [h]f32 = @splat(0.05);
         const taps_slice = [_][]const f32{ &tap_vec, &tap_vec, &tap_vec, &tap_vec };
 
@@ -11586,10 +11594,11 @@ test "D16 Metal 4 GPU simple non-GRU DFlare (dense fc + markov_w1/rnn_proj/w2 + 
     var ws_gpu = try DFlareWorkspace.init(cfg, null);
     defer ws_gpu.deinit();
 
-    var cpu_proposer = try DFlareProposer.init(cfg, weights, &ws_cpu);
-    var gpu_proposer = try DFlareProposer.init(cfg, weights, &ws_gpu);
+    var cpu_proposer = try DFlareProposer.init(std.testing.allocator, cfg, weights, &ws_cpu);
+    defer cpu_proposer.deinit();
+    var gpu_proposer = try DFlareProposer.init(std.testing.allocator, cfg, weights, &ws_gpu);
     try gpu_proposer.attachGpu(.{ .device = device, .library = library });
-    defer gpu_proposer.detachGpu();
+    defer gpu_proposer.deinit();
 
     var tap0: [h]f32 = undefined;
     var tap1: [h]f32 = undefined;
@@ -11612,10 +11621,11 @@ test "D16 Metal 4 GPU simple non-GRU DFlare (dense fc + markov_w1/rnn_proj/w2 + 
     defer ws_cpu_k2.deinit();
     var ws_gpu_k2 = try DFlareWorkspace.init(cfg_k2, null);
     defer ws_gpu_k2.deinit();
-    var cpu_proposer_k2 = try DFlareProposer.init(cfg_k2, weights, &ws_cpu_k2);
-    var gpu_proposer_k2 = try DFlareProposer.init(cfg_k2, weights, &ws_gpu_k2);
+    var cpu_proposer_k2 = try DFlareProposer.init(std.testing.allocator, cfg_k2, weights, &ws_cpu_k2);
+    defer cpu_proposer_k2.deinit();
+    var gpu_proposer_k2 = try DFlareProposer.init(std.testing.allocator, cfg_k2, weights, &ws_gpu_k2);
     try gpu_proposer_k2.attachGpu(.{ .device = device, .library = library });
-    defer gpu_proposer_k2.detachGpu();
+    defer gpu_proposer_k2.deinit();
 
     _ = try cpu_proposer_k2.propose(5, &.{ &tap0, &tap1 }, null, &cpu_tree);
     _ = try gpu_proposer_k2.propose(5, &.{ &tap0, &tap1 }, null, &gpu_tree);
@@ -11853,10 +11863,11 @@ test "M9.1 D15 DFlash 5L direct block-diffusion (B=8 & B=16, markov_rank=0, 5-ta
         var ws_gpu = try DFlareWorkspace.init(cfg, null);
         defer ws_gpu.deinit();
 
-        var cpu_p = try DFlareProposer.init(cfg, weights_hooked, &ws_cpu);
-        var gpu_p = try DFlareProposer.init(cfg, weights_hooked, &ws_gpu);
+        var cpu_p = try DFlareProposer.init(allocator, cfg, weights_hooked, &ws_cpu);
+        defer cpu_p.deinit();
+        var gpu_p = try DFlareProposer.init(allocator, cfg, weights_hooked, &ws_gpu);
         try gpu_p.attachGpu(.{ .device = device, .library = library });
-        defer gpu_p.detachGpu();
+        defer gpu_p.deinit();
 
         // Advance through 3, 7, 10 context positions (exceeds sliding_window=6 -> circular SWA KV wraparound!).
         for ([_]u32{ 3, 7, 10 }) |ctx_len| {
@@ -11932,10 +11943,11 @@ test "M9.1 D15 DFlash 5L direct block-diffusion (B=8 & B=16, markov_rank=0, 5-ta
     defer ws_rc.deinit();
     var ws_rg = try DFlareWorkspace.init(refine_cfg, null);
     defer ws_rg.deinit();
-    var p_rc = try DFlareProposer.init(refine_cfg, refine_weights, &ws_rc);
-    var p_rg = try DFlareProposer.init(refine_cfg, refine_weights, &ws_rg);
+    var p_rc = try DFlareProposer.init(allocator, refine_cfg, refine_weights, &ws_rc);
+    defer p_rc.deinit();
+    var p_rg = try DFlareProposer.init(allocator, refine_cfg, refine_weights, &ws_rg);
     try p_rg.attachGpu(.{ .device = device, .library = library });
-    defer p_rg.detachGpu();
+    defer p_rg.deinit();
 
     var r_cpu_tree: CandidateTree = undefined;
     var r_gpu_tree: CandidateTree = undefined;
@@ -12289,10 +12301,11 @@ test "DFlareProposer D15 DFlash2 (B=8 & B=16, DFlashGroupedConv + CandidateSelec
         var ws_gpu = try DFlareWorkspace.init(cfg, null);
         defer ws_gpu.deinit();
 
-        var cpu_p = try DFlareProposer.init(cfg, weights, &ws_cpu);
-        var gpu_p = try DFlareProposer.init(cfg, weights, &ws_gpu);
+        var cpu_p = try DFlareProposer.init(allocator, cfg, weights, &ws_cpu);
+        defer cpu_p.deinit();
+        var gpu_p = try DFlareProposer.init(allocator, cfg, weights, &ws_gpu);
         try gpu_p.attachGpu(.{ .device = device, .library = library });
-        defer gpu_p.detachGpu();
+        defer gpu_p.deinit();
 
         for ([_]u32{ 3, 7, 10 }) |ctx_len| {
             hist_state.len = ctx_len;
@@ -12474,7 +12487,8 @@ test "C30+D17 DFlareProposer.stepBatchSlots (Xoshiro256 + C22 mask) and verifyCo
         .markov_w2 = mw2,
         .lm_head = .{ .dense_f32 = &lm_head },
     };
-    var proposer = try DFlareProposer.init(cfg, weights, &ws);
+    var proposer = try DFlareProposer.init(gpa, cfg, weights, &ws);
+    defer proposer.deinit();
     const tap_vec: [h]f32 = @splat(0.05);
     const taps_slice = [_][]const f32{ &tap_vec, &tap_vec };
 

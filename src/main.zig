@@ -1172,18 +1172,12 @@ fn seedSpecLoopCdFromTokenIds(
     tok: *const aminfer.tokenizer.Tokenizer,
     ids: []const u32,
 ) void {
-    eng.seedLoopCdPromptBytes("");
+    var tr = aminfer.loop_cd.LoopCdThinkTracker.init();
+    tr.reset();
     for (ids) |tid| {
-        if (tokenBytesForLoopCd(tok, tid)) |tb| {
-            eng.loop_cd_think.observeBytes(tb);
-        }
+        tr.observeTokenBytes(tokenBytesForLoopCd(tok, tid));
     }
-    if (eng.target == .graph) {
-        eng.target.graph.loop_cd_think = eng.loop_cd_think;
-        if (eng.target.graph.m82) |rt| {
-            rt.loop_cd_think = eng.loop_cd_think;
-        }
-    }
+    eng.setLoopCdSeededState(tr.snapshot());
 }
 
 fn resolveChatTemplateForAmf(
@@ -1260,7 +1254,7 @@ fn renderAndTokenizePromptWithTemplateAndBytesAlloc(
     tok: *const aminfer.tokenizer.Tokenizer,
     user_prompt: []const u8,
     effort: aminfer.chat_template.ReasoningEffort,
-) !struct { ids: []u32, bytes: []u8 } {
+) !struct { ids: []u32, bytes: []u8, starts_in_think: bool } {
     const cap: usize = @max(@as(usize, 4096), user_prompt.len * 2 + 2048);
     const buf = try allocator.alloc(u8, cap);
     errdefer allocator.free(buf);
@@ -1303,7 +1297,7 @@ fn renderAndTokenizePromptWithTemplateAndBytesAlloc(
     errdefer allocator.free(dup_ids);
     const dup_bytes = try allocator.dupe(u8, prompt_bytes);
     allocator.free(buf);
-    return .{ .ids = dup_ids, .bytes = dup_bytes };
+    return .{ .ids = dup_ids, .bytes = dup_bytes, .starts_in_think = renderer.starts_in_think };
 }
 
 /// Renders and role-isolated tokenizes a single user prompt with `PromptSpanRecorder` (`F13`)
@@ -2742,14 +2736,15 @@ fn runDecodeGraph(
 
     var rendered_prompt_bytes: ?[]u8 = null;
     defer if (rendered_prompt_bytes) |rb| allocator.free(rb);
+    var prompt_starts_in_think: ?bool = null;
     var prompt_ids = if (cli.m81.reasoning_effort) |eff| blk: {
         const chat_tpl = try resolveChatTemplateForAmf(allocator, cli.amf_path, &tok);
         const res = try renderAndTokenizePromptWithTemplateAndBytesAlloc(allocator, &chat_tpl, &tok, cli.prompt, eff);
         rendered_prompt_bytes = res.bytes;
+        prompt_starts_in_think = res.starts_in_think;
         break :blk res.ids;
     } else try tok.encodeAlloc(allocator, cli.prompt);
     defer allocator.free(prompt_ids);
-    const prompt_bytes_for_loopcd: []const u8 = rendered_prompt_bytes orelse cli.prompt;
     if (prompt_ids.len == 0) {
         allocator.free(prompt_ids);
         prompt_ids = try allocator.alloc(u32, 1);
@@ -2806,7 +2801,11 @@ fn runDecodeGraph(
 
     const lcd_cfg = loopCdConfigFromCli(cli.loop_cd, cli.m6.max_loops);
     try model.setLoopCdConfig(lcd_cfg);
-    model.seedLoopCdPromptBytes(prompt_bytes_for_loopcd);
+    if (prompt_starts_in_think) |sit| {
+        model.seedLoopCdStartInThink(sit);
+    } else {
+        model.seedLoopCdAssistantPrefixBytes(cli.prompt);
+    }
 
     var trace_fd: std.c.fd_t = -1;
     defer if (trace_fd >= 0) {
@@ -4660,14 +4659,15 @@ fn runSpecDecodeGraph(
 
     var rendered_prompt_bytes: ?[]u8 = null;
     defer if (rendered_prompt_bytes) |rb| allocator.free(rb);
+    var prompt_starts_in_think: ?bool = null;
     var prompt_ids = if (cli.m81.reasoning_effort) |eff| blk: {
         const chat_tpl = try resolveChatTemplateForAmf(allocator, cli.amf_path, &tok);
         const res = try renderAndTokenizePromptWithTemplateAndBytesAlloc(allocator, &chat_tpl, &tok, cli.prompt, eff);
         rendered_prompt_bytes = res.bytes;
+        prompt_starts_in_think = res.starts_in_think;
         break :blk res.ids;
     } else try tok.encodeAlloc(allocator, cli.prompt);
     defer allocator.free(prompt_ids);
-    const prompt_bytes_for_loopcd: []const u8 = rendered_prompt_bytes orelse cli.prompt;
     if (prompt_ids.len == 0) {
         allocator.free(prompt_ids);
         prompt_ids = try allocator.alloc(u32, 1);
@@ -4794,7 +4794,11 @@ fn runSpecDecodeGraph(
 
     const lcd_cfg = loopCdConfigFromCli(cli.loop_cd, cli.m6.max_loops);
     try model.setLoopCdConfig(lcd_cfg);
-    model.seedLoopCdPromptBytes(prompt_bytes_for_loopcd);
+    if (prompt_starts_in_think) |sit| {
+        model.seedLoopCdStartInThink(sit);
+    } else {
+        model.seedLoopCdAssistantPrefixBytes(cli.prompt);
+    }
 
     var draft_head_storage: aminfer.draft.DraftHead = undefined;
     var draft_head_ptr: ?*aminfer.draft.DraftHead = null;
@@ -4919,7 +4923,11 @@ fn runSpecDecodeGraph(
             .sampling = .{ .temperature = cli.temperature },
         });
     }
-    eng.seedLoopCdPromptBytes(prompt_bytes_for_loopcd);
+    if (prompt_starts_in_think) |sit| {
+        eng.seedLoopCdStartInThink(sit);
+    } else {
+        eng.seedLoopCdAssistantPrefixBytes(cli.prompt);
+    }
 
     const generated = try allocator.alloc(u32, cli.max_tokens);
     defer allocator.free(generated);
@@ -6161,6 +6169,24 @@ const ServeRunner = struct {
 
     const EmitResult = enum { ok, stop, cancelled };
 
+    const LoopCdMaskCtx = struct {
+        runner: *ServeRunner,
+        gp: *const aminfer.grammar.GrammarProgram,
+        gstate: *aminfer.grammar.GrammarState,
+
+        fn fillFn(ctx: *anyopaque, _: u32) ?[]const u32 {
+            const self_c: *const LoopCdMaskCtx = @ptrCast(@alignCast(ctx));
+            const vi = &(self_c.runner.vocab_index orelse return null);
+            const mask_len = @min(
+                self_c.runner.grammar_mask.len,
+                (@as(usize, self_c.runner.vocab_size) + 31) / 32,
+            );
+            if (mask_len == 0) return null;
+            vi.fillAllowedTokenBitmask(self_c.gp, self_c.gstate, self_c.runner.grammar_mask[0..mask_len]);
+            return self_c.runner.grammar_mask[0..mask_len];
+        }
+    };
+
     fn init(
         allocator: std.mem.Allocator,
         target: ServeTarget,
@@ -6757,7 +6783,23 @@ const ServeRunner = struct {
         else
             aminfer.vision.NormParams.QWEN_VL_DEFAULT;
 
-        g.seedLoopCdPromptBytes(job.prompt);
+        var lcd_mask_ctx: LoopCdMaskCtx = if (job.grammar_program) |gp| .{
+            .runner = self,
+            .gp = gp,
+            .gstate = &gstate,
+        } else undefined;
+        const lcd_mask_cb: ?aminfer.loop_cd.AllowedMaskCallback = if (use_constrained and job.grammar_program != null and g.loop_cd.enabled)
+            .{ .ctx = &lcd_mask_ctx, .fill_fn = LoopCdMaskCtx.fillFn }
+        else
+            null;
+        g.setLoopCdRowMaskOverride(null, lcd_mask_cb);
+        defer g.setLoopCdRowMaskOverride(null, null);
+
+        if (job.endpoint == .completions) {
+            g.seedLoopCdAssistantPrefixBytes(job.prompt);
+        } else {
+            g.seedLoopCdStartInThink(job.starts_in_think);
+        }
         const mm = g.prefillMultimodal(
             self.allocator,
             prefix_ids,
@@ -6926,10 +6968,14 @@ const ServeRunner = struct {
             eng.reset();
             eng.setActiveNgramDomain(job.ngram_domain);
             eng.config.temperature = job.temperature;
-            if (job.endpoint == .completions and job.prompt_token_ids != null) {
-                seedSpecLoopCdFromTokenIds(eng, self.tok, prompt_ids);
+            if (job.endpoint == .completions) {
+                if (job.prompt_token_ids != null) {
+                    seedSpecLoopCdFromTokenIds(eng, self.tok, prompt_ids);
+                } else {
+                    eng.seedLoopCdAssistantPrefixBytes(job.prompt);
+                }
             } else {
-                eng.seedLoopCdPromptBytes(job.prompt);
+                eng.seedLoopCdStartInThink(job.starts_in_think);
             }
             const rng_opt: ?std.Random = if (job.temperature > 0.0) job.rng.random() else null;
             const first_tok = eng.prefill(prompt_ids, rng_opt) catch {
@@ -7040,6 +7086,18 @@ const ServeRunner = struct {
             job.grammar_program.?.initialState()
         else
             undefined;
+        var lcd_mask_ctx: LoopCdMaskCtx = if (self.target == .graph and job.grammar_program != null) .{
+            .runner = self,
+            .gp = job.grammar_program.?,
+            .gstate = &gstate,
+        } else undefined;
+        const lcd_mask_cb: ?aminfer.loop_cd.AllowedMaskCallback = if (self.target == .graph and use_constrained and job.grammar_program != null and lcd_cfg.enabled)
+            .{ .ctx = &lcd_mask_ctx, .fill_fn = LoopCdMaskCtx.fillFn }
+        else
+            null;
+        defer if (self.target == .graph) {
+            self.target.graph.setLoopCdRowMaskOverride(null, null);
+        };
         self.penalty_tracker.reset();
         if (use_constrained and job.sampling.hasPenalties()) {
             self.penalty_tracker.recordSlice(prompt_ids);
@@ -7055,10 +7113,15 @@ const ServeRunner = struct {
             },
             .graph => |g| blk: {
                 g.resetKvCache();
-                if (job.endpoint == .completions and job.prompt_token_ids != null) {
-                    seedGraphLoopCdFromTokenIds(g, self.tok, prompt_ids);
+                g.setLoopCdRowMaskOverride(null, lcd_mask_cb);
+                if (job.endpoint == .completions) {
+                    if (job.prompt_token_ids != null) {
+                        seedGraphLoopCdFromTokenIds(g, self.tok, prompt_ids);
+                    } else {
+                        g.seedLoopCdAssistantPrefixBytes(job.prompt);
+                    }
                 } else {
-                    g.seedLoopCdPromptBytes(job.prompt);
+                    g.seedLoopCdStartInThink(job.starts_in_think);
                 }
                 break :blk g.prefillChunk(prompt_ids, 0, true) catch {
                     stream.fail("graph prefill failed");
@@ -7107,7 +7170,9 @@ const BatchServeRunner = struct {
         constrained: bool = false,
         loop_cd: aminfer.loop_cd.LoopCdConfig = .{},
         prompt_bytes: []const u8 = "",
+        is_completions: bool = false,
         is_token_id_prompt: bool = false,
+        starts_in_think: bool = false,
     };
 
     const SlotConstraint = struct {
@@ -7158,6 +7223,9 @@ const BatchServeRunner = struct {
     loop_cd_defaults: aminfer.loop_cd.LoopCdConfig = .{},
     slot_loop_cd: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]aminfer.loop_cd.LoopCdConfig = @splat(.{}),
     slot_seed_from_tokens: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]bool = @splat(false),
+    slot_bind_failed: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]bool = @splat(false),
+    active_loop_cd_mask_slots: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]u16 = @splat(0),
+    active_loop_cd_mask_count: usize = 0,
     boundary_fallback_count: u64 = 0,
     steady_steps: u64 = 0,
     steady_heap_start: ?aminfer.vmstat.Snapshot = null,
@@ -7361,32 +7429,82 @@ const BatchServeRunner = struct {
         return meta;
     }
 
+    fn fillSlotAllowedMask(self: *BatchServeRunner, sid: u16) ?[]const u32 {
+        if (sid >= self.slot_constraints.len) return null;
+        var sc = &self.slot_constraints[sid];
+        if (!sc.active) return null;
+        const gp = sc.grammar_program orelse return null;
+        const vi = &(self.vocab_index orelse return null);
+        const v_len: usize = @max(@as(usize, self.vocab_size), 1);
+        const mask_len = @min(self.grammar_mask.len, (v_len + 31) / 32);
+        if (mask_len == 0) return null;
+        vi.fillAllowedTokenBitmask(gp, &sc.gstate, self.grammar_mask[0..mask_len]);
+        return self.grammar_mask[0..mask_len];
+    }
+
+    fn loopCdPrefillAllowedMaskCb(ctx: *anyopaque, _: u32) ?[]const u32 {
+        const self: *BatchServeRunner = @ptrCast(@alignCast(ctx));
+        if (self.active_loop_cd_mask_count == 0) return null;
+        return self.fillSlotAllowedMask(self.active_loop_cd_mask_slots[0]);
+    }
+
+    fn loopCdBatchAllowedMaskCb(ctx: *anyopaque, row_idx: u32) ?[]const u32 {
+        const self: *BatchServeRunner = @ptrCast(@alignCast(ctx));
+        if (row_idx >= self.active_loop_cd_mask_count) return null;
+        return self.fillSlotAllowedMask(self.active_loop_cd_mask_slots[row_idx]);
+    }
+
+    fn slotLoopGroupKey(self: *const BatchServeRunner, bi: usize, sid: u16) u64 {
+        const grt = self.graph_batch_rt orelse return 0;
+        if (grt.slot_mla_kv.len > 0) return @intCast(bi);
+        const slot_cfg = if (sid < self.slot_loop_cd.len) self.slot_loop_cd[sid] else self.loop_cd_defaults;
+        const loops_key: u32 = if (grt.model.configured_max_loops > 1)
+            slot_cfg.effectiveMaxLoops(grt.model.configured_max_loops)
+        else
+            slot_cfg.max_loops_override;
+        return loops_key;
+    }
+
+    fn seedSlotThinkTracker(
+        self: *const BatchServeRunner,
+        slot_id: u16,
+        meta: PendingJobMeta,
+        prompt_tokens: ?[]const u32,
+    ) void {
+        const grt = self.graph_batch_rt orelse return;
+        const tr = grt.slotThinkTrackerMut(slot_id) orelse return;
+        tr.reset();
+        if (!meta.is_completions) {
+            tr.seedStartInThink(meta.starts_in_think);
+        } else if (!meta.is_token_id_prompt) {
+            tr.seedFromAssistantPrefixBytes(meta.prompt_bytes);
+        } else if (prompt_tokens) |ptoks| {
+            for (ptoks) |tid| {
+                tr.observeTokenBytes(tokenBytesForLoopCd(self.tok, tid));
+            }
+        }
+    }
+
     fn bindMetaToSlot(
         self: *BatchServeRunner,
         slot_id: u16,
         meta: PendingJobMeta,
         prompt_tokens: ?[]const u32,
-    ) void {
+    ) aminfer.lora.LoraError!void {
+        if (slot_id < self.slot_bind_failed.len) {
+            self.slot_bind_failed[slot_id] = false;
+        }
         if (self.qwen3_batch_rt) |brt| {
-            brt.setSlotLora(slot_id, meta.lora_slot);
+            try brt.setSlotLora(slot_id, meta.lora_slot);
         } else if (self.graph_batch_rt) |grt| {
-            grt.setSlotLora(slot_id, meta.lora_slot);
-            if (grt.slotThinkTrackerMut(slot_id)) |tr| {
-                tr.reset();
-                if (!meta.is_token_id_prompt) {
-                    tr.seedFromPromptBytes(meta.prompt_bytes);
-                } else if (prompt_tokens) |ptoks| {
-                    for (ptoks) |tid| {
-                        tr.observeTokenBytes(tokenBytesForLoopCd(self.tok, tid));
-                    }
-                }
-            }
+            try grt.setSlotLora(slot_id, meta.lora_slot);
+            self.seedSlotThinkTracker(slot_id, meta, prompt_tokens);
         }
         if (slot_id < self.slot_loop_cd.len) {
             self.slot_loop_cd[slot_id] = meta.loop_cd;
         }
         if (slot_id < self.slot_seed_from_tokens.len) {
-            self.slot_seed_from_tokens[slot_id] = meta.is_token_id_prompt and (self.inner_backend.lookupPrefixFn == null);
+            self.slot_seed_from_tokens[slot_id] = meta.is_completions and meta.is_token_id_prompt and (self.inner_backend.lookupPrefixFn == null);
         }
         if (slot_id < self.slot_constraints.len) {
             self.slot_constraints[slot_id] = .{
@@ -7552,7 +7670,9 @@ const BatchServeRunner = struct {
             .constrained = constrained,
             .loop_cd = loopCdConfigFromHttp(job.loop_cd),
             .prompt_bytes = job.prompt,
+            .is_completions = (job.endpoint == .completions),
             .is_token_id_prompt = (job.endpoint == .completions and job.prompt_token_ids != null),
+            .starts_in_think = job.starts_in_think,
         });
 
         var boundary_tok: ?u32 = null;
@@ -7620,8 +7740,18 @@ const BatchServeRunner = struct {
         defer if (self.model_mutex) |mtx| {
             _ = std.c.pthread_mutex_unlock(mtx);
         };
+        if (slot_id < self.slot_bind_failed.len) {
+            self.slot_bind_failed[slot_id] = false;
+        }
+        var bound_meta: ?PendingJobMeta = null;
         if (self.takePendingJob(null, prompt_tokens.ptr)) |meta| {
-            self.bindMetaToSlot(slot_id, meta, prompt_tokens);
+            self.bindMetaToSlot(slot_id, meta, prompt_tokens) catch {
+                if (slot_id < self.slot_bind_failed.len) {
+                    self.slot_bind_failed[slot_id] = true;
+                }
+                return .{};
+            };
+            bound_meta = meta;
         }
         if (slot_id < self.slot_constraints.len and slot_id < self.slot_penalties.len) {
             if (self.slot_constraints[slot_id].sampling.hasPenalties()) {
@@ -7629,7 +7759,13 @@ const BatchServeRunner = struct {
                 self.slot_constraints[slot_id].prompt_recorded = true;
             }
         }
-        return self.inner_backend.lookupPrefix(slot_id, prompt_tokens);
+        const pfx_res = self.inner_backend.lookupPrefix(slot_id, prompt_tokens);
+        // `GraphBatchRuntime.lookupPrefix` resets KV/GDN slot state (including `loop_cd_think`),
+        // so re-apply the freshly bound LoopCD think tracker once lookup completes.
+        if (bound_meta) |meta| {
+            self.seedSlotThinkTracker(slot_id, meta, prompt_tokens);
+        }
+        return pfx_res;
     }
 
     fn prefillSlotCallback(
@@ -7642,11 +7778,15 @@ const BatchServeRunner = struct {
             _ = std.c.pthread_mutex_unlock(mtx);
         };
         if (chunk.start_pos == 0) {
+            if (chunk.slot_id < self.slot_bind_failed.len and self.slot_bind_failed[chunk.slot_id]) {
+                self.slot_bind_failed[chunk.slot_id] = false;
+                return error.PrefillFailed;
+            }
             const need_bind = (self.inner_backend.lookupPrefixFn == null) or
                 (chunk.slot_id < self.slot_constraints.len and self.slot_constraints[chunk.slot_id].request_id != chunk.request_id);
             if (need_bind) {
                 if (self.takePendingJob(chunk.request_id, chunk.tokens.ptr)) |meta| {
-                    self.bindMetaToSlot(chunk.slot_id, meta, chunk.tokens);
+                    self.bindMetaToSlot(chunk.slot_id, meta, chunk.tokens) catch return error.PrefillFailed;
                 }
             }
         } else if (self.graph_batch_rt) |grt| {
@@ -7671,40 +7811,75 @@ const BatchServeRunner = struct {
                 grt.model.loop_cd_think = tr.*;
                 if (grt.model.m82) |m82| m82.loop_cd_think = tr.*;
             }
+            const has_grammar = chunk.slot_id < self.slot_constraints.len and
+                self.slot_constraints[chunk.slot_id].active and
+                self.slot_constraints[chunk.slot_id].grammar_program != null;
+            const lcd_applies = if (grt.slotThinkTracker(chunk.slot_id)) |tr|
+                tr.shouldApplyLoopCd(slot_cfg)
+            else
+                slot_cfg.enabled;
+            if (chunk.is_final_chunk and has_grammar and lcd_applies) {
+                self.active_loop_cd_mask_slots[0] = chunk.slot_id;
+                self.active_loop_cd_mask_count = 1;
+                grt.model.setLoopCdRowMaskOverride(null, .{
+                    .ctx = self,
+                    .fill_fn = loopCdPrefillAllowedMaskCb,
+                });
+            } else {
+                self.active_loop_cd_mask_count = 0;
+                grt.model.setLoopCdRowMaskOverride(null, null);
+            }
         }
         defer if (self.graph_batch_rt) |grt| {
+            grt.model.setLoopCdRowMaskOverride(null, null);
+            self.active_loop_cd_mask_count = 0;
             grt.model.setLoopCdConfig(self.loop_cd_defaults) catch |err| {
                 std.debug.panic("BatchServeRunner failed to reset loop_cd_defaults in prefill: {}", .{err});
             };
             grt.model.loop_cd_think.reset();
             if (grt.model.m82) |m82| m82.loop_cd_think.reset();
         };
+        var pre_think_tr: ?aminfer.loop_cd.LoopCdThinkTracker = null;
+        var was_in_use = true;
+        if (chunk.start_pos == 0) {
+            if (self.graph_batch_rt) |grt| {
+                was_in_use = (chunk.slot_id < grt.max_slots and grt.slots[chunk.slot_id].in_use);
+                if (!was_in_use) {
+                    if (grt.slotThinkTracker(chunk.slot_id)) |tr| pre_think_tr = tr.*;
+                }
+            }
+        }
         var chunk_eff = chunk.*;
         if (slot_constrained) chunk_eff.temperature = 0.0;
         var res = try self.inner_backend.prefillSlot(&chunk_eff);
+        if (!was_in_use) {
+            if (self.graph_batch_rt) |grt| {
+                if (pre_think_tr) |saved_tr| {
+                    if (grt.slotThinkTrackerMut(chunk.slot_id)) |tr| tr.* = saved_tr;
+                }
+            }
+        }
         if (chunk.is_final_chunk and slot_constrained) {
             if (self.qwen3_batch_rt) |brt| {
-                if (self.sampleSlotConstrainedGpu(
+                const ctok = self.sampleSlotConstrainedGpu(
                     chunk.slot_id,
                     &brt.model.compute,
                     brt.model.lastLogitsBinding(),
                     brt.model.config.vocab_size,
                     brt.model.timeout_ms,
                     brt.model.readLastLogitsF16(),
-                )) |ctok| {
-                    res.first_token = ctok;
-                }
+                ) orelse return error.PrefillFailed;
+                res.first_token = ctok;
             } else if (self.graph_batch_rt) |grt| {
-                if (self.sampleSlotConstrainedGpu(
+                const ctok = self.sampleSlotConstrainedGpu(
                     chunk.slot_id,
                     &grt.model.compute,
                     grt.model.lastLogitsBinding(),
                     grt.model.config.vocab_size,
                     grt.model.timeout_ms,
                     grt.model.readLastLogitsF16(),
-                )) |ctok| {
-                    res.first_token = ctok;
-                }
+                ) orelse return error.PrefillFailed;
+                res.first_token = ctok;
             }
         }
         if (chunk.is_final_chunk) {
@@ -7774,137 +7949,232 @@ const BatchServeRunner = struct {
         defer if (self.model_mutex) |mtx| {
             _ = std.c.pthread_mutex_unlock(mtx);
         };
-        var eff_temps: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]f32 = undefined;
-        var view_eff = view.*;
-        var any_constrained = false;
         const b_sz = view.batchSize();
-        for (0..b_sz) |bi| {
-            const sid = view.slot_ids[bi];
-            if (sid < self.slot_constraints.len and self.slot_constraints[sid].active) {
-                eff_temps[bi] = 0.0;
-                any_constrained = true;
-            } else {
-                eff_temps[bi] = view.temperatures[bi];
-            }
-        }
-        if (any_constrained) {
-            view_eff.temperatures = eff_temps[0..b_sz];
-        }
-        if (self.graph_batch_rt) |grt| {
-            var active_cfg: aminfer.loop_cd.LoopCdConfig = self.loop_cd_defaults;
-            var found_active_cfg = false;
-            var row_mask: u64 = 0;
-            for (0..b_sz) |bi| {
-                const sid = view.slot_ids[bi];
-                const slot_cfg = if (sid < self.slot_loop_cd.len) self.slot_loop_cd[sid] else self.loop_cd_defaults;
-                const apply = if (grt.slotThinkTracker(sid)) |tr|
-                    tr.shouldApplyLoopCd(slot_cfg)
-                else
-                    slot_cfg.enabled;
-                if (apply and bi < 64) {
-                    row_mask |= (@as(u64, 1) << @intCast(bi));
-                }
-                if (!found_active_cfg and (slot_cfg.enabled or slot_cfg.max_loops_override > 0)) {
-                    active_cfg = slot_cfg;
-                    found_active_cfg = true;
-                }
-            }
-            if (b_sz == 1) {
-                const sid0 = view.slot_ids[0];
-                const slot_cfg0 = if (sid0 < self.slot_loop_cd.len) self.slot_loop_cd[sid0] else self.loop_cd_defaults;
-                grt.model.setLoopCdConfig(slot_cfg0) catch return error.DecodeFailed;
-                if (grt.slotThinkTracker(sid0)) |tr| {
-                    grt.model.loop_cd_think = tr.*;
-                    if (grt.model.m82) |m82| m82.loop_cd_think = tr.*;
-                }
-            } else if (found_active_cfg or row_mask != 0) {
-                active_cfg.enabled = (row_mask != 0);
-                grt.model.setLoopCdConfig(active_cfg) catch return error.DecodeFailed;
-                grt.model.setLoopCdRowMaskOverride(if (row_mask != 0) row_mask else null, null);
-            } else {
-                grt.model.setLoopCdConfig(self.loop_cd_defaults) catch return error.DecodeFailed;
-            }
+        if (b_sz == 0) return;
+        if (b_sz > aminfer.batch_scheduler.MAX_BATCH_SLOTS or out_next_tokens.len < b_sz) {
+            return error.DecodeFailed;
         }
         defer if (self.graph_batch_rt) |grt| {
+            grt.model.setLoopCdRowConfigsOverride(null);
             grt.model.setLoopCdRowMaskOverride(null, null);
+            self.active_loop_cd_mask_count = 0;
             grt.model.setLoopCdConfig(self.loop_cd_defaults) catch |err| {
                 std.debug.panic("BatchServeRunner failed to reset loop_cd_defaults in decode: {}", .{err});
             };
             grt.model.loop_cd_think.reset();
             if (grt.model.m82) |m82| m82.loop_cd_think.reset();
         };
-        try self.inner_backend.stepDecodeBatch(&view_eff, out_next_tokens);
-        // Active `thinking_budget_tokens` cutoff (`ADR-0024` L65): when a slot exceeds
-        // its thinking budget, force-inject the pre-tokenized dialect closing delimiter
-        // tokens into `out_next_tokens` so `BatchScheduler` commits them into the slot's
-        // KV cache and transitions `ThinkSplitter` into answer generation.
-        var forced_mask: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]bool = @splat(false);
-        if (self.thinking_close_len > 0) {
-            for (0..view.batchSize()) |bi| {
+
+        var processed: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]bool = @splat(false);
+        var first_uncaught_err: ?aminfer.batch_scheduler.BackendError = null;
+        var start_bi: usize = 0;
+        while (start_bi < b_sz) : (start_bi += 1) {
+            if (processed[start_bi]) continue;
+
+            const group_key = self.slotLoopGroupKey(start_bi, view.slot_ids[start_bi]);
+            var orig_indices: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]usize = undefined;
+            var sub_slot_ids: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]u16 = undefined;
+            var sub_request_ids: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]u64 = undefined;
+            var sub_user_tags: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]u64 = undefined;
+            var sub_input_tokens: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]u32 = undefined;
+            var sub_seq_positions: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]u32 = undefined;
+            var sub_temps: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]f32 = undefined;
+            var sub_rngs: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]*aminfer.rng.RequestRng = undefined;
+            var sub_ngram_domains: [aminfer.batch_scheduler.MAX_BATCH_SLOTS][]const u8 = undefined;
+            var sub_prefix_handles: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]u64 = undefined;
+            var sub_out: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]u32 = @splat(0);
+            var sub_slot_errors: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]?aminfer.batch_scheduler.BackendError = @splat(null);
+            var sub_b: usize = 0;
+
+            var bi: usize = start_bi;
+            while (bi < b_sz) : (bi += 1) {
+                if (processed[bi]) continue;
                 const sid = view.slot_ids[bi];
-                if (sid >= self.slot_thinking_cutoff.len) continue;
-                var sc = &self.slot_thinking_cutoff[sid];
-                if (!sc.injected) {
-                    if (self.server_ptr) |srv| {
-                        if (srv.isBatchSlotThinkingBudgetExceeded(sid)) {
-                            sc.* = .{
-                                .injected = true,
-                                .next_idx = 0,
-                                .len = self.thinking_close_len,
-                            };
+                if (self.slotLoopGroupKey(bi, sid) != group_key) continue;
+                processed[bi] = true;
+                orig_indices[sub_b] = bi;
+                sub_slot_ids[sub_b] = sid;
+                sub_request_ids[sub_b] = view.request_ids[bi];
+                sub_user_tags[sub_b] = view.user_tags[bi];
+                sub_input_tokens[sub_b] = view.input_tokens[bi];
+                sub_seq_positions[sub_b] = view.seq_positions[bi];
+                sub_temps[sub_b] = if (sid < self.slot_constraints.len and self.slot_constraints[sid].active)
+                    0.0
+                else
+                    view.temperatures[bi];
+                sub_rngs[sub_b] = view.rngs[bi];
+                sub_ngram_domains[sub_b] = view.ngram_domains[bi];
+                sub_prefix_handles[sub_b] = view.prefix_handles[bi];
+                sub_b += 1;
+            }
+
+            {
+                var row_cfgs: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]aminfer.loop_cd.LoopCdConfig = undefined;
+                if (self.graph_batch_rt) |grt| {
+                    var row_mask: u64 = 0;
+                    var any_grammar_and_lcd = false;
+                    const sid0 = sub_slot_ids[0];
+                    var base_cfg = if (sid0 < self.slot_loop_cd.len) self.slot_loop_cd[sid0] else self.loop_cd_defaults;
+                    for (0..sub_b) |si| {
+                        const sid = sub_slot_ids[si];
+                        const slot_cfg = if (sid < self.slot_loop_cd.len) self.slot_loop_cd[sid] else self.loop_cd_defaults;
+                        const apply = if (grt.slotThinkTracker(sid)) |tr|
+                            tr.shouldApplyLoopCd(slot_cfg)
+                        else
+                            slot_cfg.enabled;
+                        row_cfgs[si] = slot_cfg;
+                        row_cfgs[si].enabled = apply;
+                        if (apply and si < 64) {
+                            row_mask |= (@as(u64, 1) << @intCast(si));
+                            if (sid < self.slot_constraints.len and self.slot_constraints[sid].active and self.slot_constraints[sid].grammar_program != null) {
+                                any_grammar_and_lcd = true;
+                            }
+                        }
+                        self.active_loop_cd_mask_slots[si] = sid;
+                    }
+                    self.active_loop_cd_mask_count = sub_b;
+                    base_cfg.enabled = (row_mask != 0);
+                    grt.model.setLoopCdConfig(base_cfg) catch return error.DecodeFailed;
+                    if (sub_b == 1) {
+                        if (grt.slotThinkTracker(sid0)) |tr| {
+                            grt.model.loop_cd_think = tr.*;
+                            if (grt.model.m82) |m82| m82.loop_cd_think = tr.*;
+                        }
+                    }
+                    const mask_cb: ?aminfer.loop_cd.AllowedMaskCallback = if (any_grammar_and_lcd)
+                        .{ .ctx = self, .fill_fn = loopCdBatchAllowedMaskCb }
+                    else
+                        null;
+                    grt.model.setLoopCdRowConfigsOverride(row_cfgs[0..sub_b]);
+                    grt.model.setLoopCdRowMaskOverride(@as(?u64, row_mask), mask_cb);
+                }
+                defer if (self.graph_batch_rt) |grt| {
+                    grt.model.setLoopCdRowConfigsOverride(null);
+                    grt.model.setLoopCdRowMaskOverride(null, null);
+                    self.active_loop_cd_mask_count = 0;
+                    grt.model.loop_cd_think.reset();
+                    if (grt.model.m82) |m82| m82.loop_cd_think.reset();
+                };
+
+                const sub_view: aminfer.batch_scheduler.BatchStepView = .{
+                    .slot_ids = sub_slot_ids[0..sub_b],
+                    .request_ids = sub_request_ids[0..sub_b],
+                    .user_tags = sub_user_tags[0..sub_b],
+                    .input_tokens = sub_input_tokens[0..sub_b],
+                    .seq_positions = sub_seq_positions[0..sub_b],
+                    .temperatures = sub_temps[0..sub_b],
+                    .rngs = sub_rngs[0..sub_b],
+                    .ngram_domains = sub_ngram_domains[0..sub_b],
+                    .prefix_handles = sub_prefix_handles[0..sub_b],
+                    .slot_errors = if (view.slot_errors != null) sub_slot_errors[0..sub_b] else null,
+                };
+                var backend_failed = false;
+                self.inner_backend.stepDecodeBatch(&sub_view, sub_out[0..sub_b]) catch |err| {
+                    if (view.slot_errors != null and sub_b < b_sz) {
+                        for (0..sub_b) |si| sub_slot_errors[si] = err;
+                        backend_failed = true;
+                    } else {
+                        return err;
+                    }
+                };
+
+                if (!backend_failed) {
+                    // Active `thinking_budget_tokens` cutoff (`ADR-0024` L65): when a slot exceeds
+                    // its thinking budget, force-inject the pre-tokenized dialect closing delimiter
+                    // tokens into `sub_out` so `BatchScheduler` commits them into the slot's
+                    // KV cache and transitions `ThinkSplitter` into answer generation.
+                    var forced_mask: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]bool = @splat(false);
+                    if (self.thinking_close_len > 0) {
+                        for (0..sub_b) |si| {
+                            if (sub_slot_errors[si] != null) continue;
+                            const sid = sub_slot_ids[si];
+                            if (sid >= self.slot_thinking_cutoff.len) continue;
+                            var sc = &self.slot_thinking_cutoff[sid];
+                            if (!sc.injected) {
+                                if (self.server_ptr) |srv| {
+                                    if (srv.isBatchSlotThinkingBudgetExceeded(sid)) {
+                                        sc.* = .{
+                                            .injected = true,
+                                            .next_idx = 0,
+                                            .len = self.thinking_close_len,
+                                        };
+                                    }
+                                }
+                            }
+                            if (sc.next_idx < sc.len) {
+                                sub_out[si] = self.thinking_close_ids[sc.next_idx];
+                                sc.next_idx += 1;
+                                forced_mask[si] = true;
+                                if (sid < self.slot_constraints.len and sid < self.slot_penalties.len and self.slot_constraints[sid].sampling.hasPenalties()) {
+                                    self.slot_penalties[sid].recordToken(sub_out[si]);
+                                }
+                            }
+                        }
+                    }
+                    if (self.qwen3_batch_rt) |brt| {
+                        const v_size: usize = brt.model.config.vocab_size;
+                        for (0..sub_b) |si| {
+                            if (sub_slot_errors[si] != null or forced_mask[si]) continue;
+                            const sid = sub_slot_ids[si];
+                            if (sid < self.slot_constraints.len and self.slot_constraints[sid].active) {
+                                const row_bind: aminfer.metal.BufferBinding = .{
+                                    .buffer = brt.model.logitsBaseBinding().buffer,
+                                    .offset = brt.model.logitsBaseBinding().offset + @as(u64, si) * @as(u64, v_size) * @sizeOf(f16),
+                                };
+                                const row = brt.model.logits_host[si * v_size .. (si + 1) * v_size];
+                                if (self.sampleSlotConstrainedGpu(sid, &brt.model.compute, row_bind, brt.model.config.vocab_size, brt.model.timeout_ms, row)) |ctok| {
+                                    sub_out[si] = ctok;
+                                } else {
+                                    sub_slot_errors[si] = error.DecodeFailed;
+                                }
+                            }
+                        }
+                    } else if (self.graph_batch_rt) |grt| {
+                        const v_size: usize = grt.model.config.vocab_size;
+                        for (0..sub_b) |si| {
+                            if (sub_slot_errors[si] != null or forced_mask[si]) continue;
+                            const sid = sub_slot_ids[si];
+                            if (sid < self.slot_constraints.len and self.slot_constraints[sid].active) {
+                                const row_bind: aminfer.metal.BufferBinding = .{
+                                    .buffer = grt.model.logitsBaseBinding().buffer,
+                                    .offset = grt.model.logitsBaseBinding().offset + @as(u64, si) * @as(u64, v_size) * @sizeOf(f16),
+                                };
+                                const row = grt.model.logits_host[si * v_size .. (si + 1) * v_size];
+                                if (self.sampleSlotConstrainedGpu(sid, &grt.model.compute, row_bind, grt.model.config.vocab_size, grt.model.timeout_ms, row)) |ctok| {
+                                    sub_out[si] = ctok;
+                                } else {
+                                    sub_slot_errors[si] = error.DecodeFailed;
+                                }
+                            }
+                        }
+                        for (0..sub_b) |si| {
+                            if (sub_slot_errors[si] != null) continue;
+                            const sid = sub_slot_ids[si];
+                            if (grt.slotThinkTrackerMut(sid)) |tr| {
+                                tr.observeTokenBytes(tokenBytesForLoopCd(self.tok, sub_out[si]));
+                            }
                         }
                     }
                 }
-                if (sc.next_idx < sc.len) {
-                    out_next_tokens[bi] = self.thinking_close_ids[sc.next_idx];
-                    sc.next_idx += 1;
-                    forced_mask[bi] = true;
-                    if (sid < self.slot_constraints.len and sid < self.slot_penalties.len and self.slot_constraints[sid].sampling.hasPenalties()) {
-                        self.slot_penalties[sid].recordToken(out_next_tokens[bi]);
+
+                for (0..sub_b) |si| {
+                    const orig_bi = orig_indices[si];
+                    out_next_tokens[orig_bi] = sub_out[si];
+                    if (sub_slot_errors[si]) |serr| {
+                        if (view.slot_errors) |out_errs| {
+                            out_errs[orig_bi] = serr;
+                        } else if (first_uncaught_err == null) {
+                            first_uncaught_err = serr;
+                        }
                     }
                 }
             }
         }
+
+        if (first_uncaught_err) |err| return err;
         if (self.qwen3_batch_rt) |brt| {
-            const v_size: usize = brt.model.config.vocab_size;
-            for (0..view.batchSize()) |bi| {
-                if (forced_mask[bi]) continue;
-                const sid = view.slot_ids[bi];
-                if (sid < self.slot_constraints.len and self.slot_constraints[sid].active) {
-                    const row_bind: aminfer.metal.BufferBinding = .{
-                        .buffer = brt.model.logitsBaseBinding().buffer,
-                        .offset = brt.model.logitsBaseBinding().offset + @as(u64, bi) * @as(u64, v_size) * @sizeOf(f16),
-                    };
-                    const row = brt.model.logits_host[bi * v_size .. (bi + 1) * v_size];
-                    if (self.sampleSlotConstrainedGpu(sid, &brt.model.compute, row_bind, brt.model.config.vocab_size, brt.model.timeout_ms, row)) |ctok| {
-                        out_next_tokens[bi] = ctok;
-                    }
-                }
-            }
             if (self.server_ptr) |s| {
                 s.setRetiredQ8Chunks(brt.stats().kv_retire_events);
-            }
-        } else if (self.graph_batch_rt) |grt| {
-            const v_size: usize = grt.model.config.vocab_size;
-            for (0..view.batchSize()) |bi| {
-                if (forced_mask[bi]) continue;
-                const sid = view.slot_ids[bi];
-                if (sid < self.slot_constraints.len and self.slot_constraints[sid].active) {
-                    const row_bind: aminfer.metal.BufferBinding = .{
-                        .buffer = grt.model.logitsBaseBinding().buffer,
-                        .offset = grt.model.logitsBaseBinding().offset + @as(u64, bi) * @as(u64, v_size) * @sizeOf(f16),
-                    };
-                    const row = grt.model.logits_host[bi * v_size .. (bi + 1) * v_size];
-                    if (self.sampleSlotConstrainedGpu(sid, &grt.model.compute, row_bind, grt.model.config.vocab_size, grt.model.timeout_ms, row)) |ctok| {
-                        out_next_tokens[bi] = ctok;
-                    }
-                }
-            }
-            for (0..view.batchSize()) |bi| {
-                const sid = view.slot_ids[bi];
-                if (grt.slotThinkTrackerMut(sid)) |tr| {
-                    tr.observeTokenBytes(tokenBytesForLoopCd(self.tok, out_next_tokens[bi]));
-                }
             }
         }
         self.steady_steps += 1;
@@ -7934,14 +8204,24 @@ const BatchServeRunner = struct {
             _ = std.c.pthread_mutex_unlock(mtx);
         };
         if (self.qwen3_batch_rt) |brt| {
-            brt.setSlotLora(slot_id, aminfer.lora.NO_ADAPTER);
+            brt.setSlotLora(slot_id, aminfer.lora.NO_ADAPTER) catch |err| {
+                std.debug.panic("BatchServeRunner failed to clear Qwen3 slot LoRA on release: {}", .{err});
+            };
         } else if (self.graph_batch_rt) |grt| {
-            grt.setSlotLora(slot_id, aminfer.lora.NO_ADAPTER);
+            grt.setSlotLora(slot_id, aminfer.lora.NO_ADAPTER) catch |err| {
+                std.debug.panic("BatchServeRunner failed to clear Graph slot LoRA on release: {}", .{err});
+            };
             if (grt.slotThinkTrackerMut(slot_id)) |tr| tr.reset();
+            grt.model.setLoopCdRowConfigsOverride(null);
+            grt.model.setLoopCdRowMaskOverride(null, null);
             grt.model.setLoopCdConfig(self.loop_cd_defaults) catch |err| {
                 std.debug.panic("BatchServeRunner failed to reset loop_cd_defaults on release: {}", .{err});
             };
         }
+        if (slot_id < self.slot_bind_failed.len) {
+            self.slot_bind_failed[slot_id] = false;
+        }
+        self.active_loop_cd_mask_count = 0;
         if (slot_id < self.slot_loop_cd.len) {
             self.slot_loop_cd[slot_id] = self.loop_cd_defaults;
         }
@@ -8442,6 +8722,7 @@ fn runServeGraph(
         try checkAdditionalWiredPlan(budget_override, model.totalWiredBytes(), lora_pool_bytes);
         lora_reg_storage = try aminfer.lora.LoraRegistry.init(.{
             .pool_bytes = lora_pool_bytes,
+            .allocator = allocator,
             .base_shape = model.baseModelShape(),
             .wired_budget = budget_override,
         });
@@ -9068,6 +9349,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         try checkAdditionalWiredPlan(budget_override, model.totalWiredBytes(), lora_pool_bytes);
         lora_reg_storage = try aminfer.lora.LoraRegistry.init(.{
             .pool_bytes = lora_pool_bytes,
+            .allocator = allocator,
             .base_shape = model.baseLoraShape(),
             .sme_dispatcher = if (model.sme_rt) |srt| &srt.dispatcher else null,
             .wired_budget = budget_override,
@@ -9895,7 +10177,7 @@ const ChatEngineRunner = struct {
         const self: *ChatEngineRunner = @ptrCast(@alignCast(ctx));
         if (try handleChatLoraCommand(self.model.lora_registry, &self.active_lora_slot, arg, info_sink)) {
             self.model.setActiveLoraSlot(self.active_lora_slot);
-            self.batch_rt.setSlotLora(0, self.active_lora_slot);
+            self.batch_rt.setSlotLora(0, self.active_lora_slot) catch return error.BackendFailed;
             if (self.batch_rt.prefix_cache) |*pc| {
                 pc.reset();
             }
@@ -9938,7 +10220,7 @@ const ChatEngineRunner = struct {
     ) aminfer.chat_repl.Error!aminfer.chat_repl.TurnStats {
         const self: *ChatEngineRunner = @ptrCast(@alignCast(ctx));
         self.model.setActiveLoraSlot(self.active_lora_slot);
-        self.batch_rt.setSlotLora(0, self.active_lora_slot);
+        self.batch_rt.setSlotLora(0, self.active_lora_slot) catch return error.BackendFailed;
         const t0 = try aminfer.vmstat.nowNs();
 
         var prompt_ids = aminfer.chat_template.encodePromptSpansWithScratch(
@@ -10382,7 +10664,7 @@ const GraphChatEngineRunner = struct {
             else
                 aminfer.vision.NormParams.QWEN_VL_DEFAULT;
 
-            self.model.seedLoopCdPromptBytes(req.chatml_prompt);
+            self.model.seedLoopCdStartInThink(req.starts_in_think);
             const mm = self.model.prefillMultimodal(
                 self.allocator,
                 prefix_ids,
@@ -10473,7 +10755,7 @@ const GraphChatEngineRunner = struct {
                     eng.clearConstraints();
                 }
                 defer eng.clearConstraints();
-                eng.seedLoopCdPromptBytes(req.chatml_prompt);
+                eng.seedLoopCdStartInThink(req.starts_in_think);
                 eng.config.temperature = req.temperature;
                 const rng_opt: ?std.Random = if (req.temperature > 0.0) req_rng.random() else null;
                 const first_tok = eng.prefill(prompt_ids, rng_opt) catch return error.BackendFailed;
@@ -10505,7 +10787,7 @@ const GraphChatEngineRunner = struct {
                 }
             } else {
                 self.model.resetKvCache();
-                self.model.seedLoopCdPromptBytes(req.chatml_prompt);
+                self.model.seedLoopCdStartInThink(req.starts_in_think);
                 const chunk_cap: usize = @max(@as(usize, 1), @as(usize, self.model.prefillChunkCap()));
                 var p_pos: usize = 0;
                 var cur_tok: u32 = 0;
@@ -10679,6 +10961,7 @@ fn runChatGraph(
         try checkAdditionalWiredPlan(budget_override, model.totalWiredBytes(), lora_pool_bytes);
         lora_reg_storage = try aminfer.lora.LoraRegistry.init(.{
             .pool_bytes = lora_pool_bytes,
+            .allocator = allocator,
             .base_shape = model.baseModelShape(),
             .wired_budget = budget_override,
         });
@@ -10825,6 +11108,7 @@ fn runChat(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !void {
         try checkAdditionalWiredPlan(budget_override, model.totalWiredBytes(), lora_pool_bytes);
         lora_reg_storage = try aminfer.lora.LoraRegistry.init(.{
             .pool_bytes = lora_pool_bytes,
+            .allocator = allocator,
             .base_shape = model.baseLoraShape(),
             .sme_dispatcher = if (model.sme_rt) |srt| &srt.dispatcher else null,
             .wired_budget = budget_override,
@@ -10864,7 +11148,7 @@ fn runChat(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !void {
     });
     defer batch_rt.deinit(allocator);
     batch_rt.attachLoraRegistry(lora_reg_ptr);
-    batch_rt.setSlotLora(0, active_lora_slot);
+    try batch_rt.setSlotLora(0, active_lora_slot);
 
     var chat_runner = try ChatEngineRunner.init(allocator, &model, &batch_rt, &tok, max_seq_len);
     defer chat_runner.deinit(allocator);
@@ -13108,4 +13392,703 @@ test "M9.8 C30 CLI parsers (decode, spec-decode, chat, serve) parse LoopCD flags
     });
     try std.testing.expect(http_cfg.enabled);
     try std.testing.expectEqual(@as(u32, 2), http_cfg.max_loops_override);
+}
+
+fn buildH3TestBpeTokenizerJson(alloc: std.mem.Allocator, include_im_end: bool, ascii_only: bool) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("{\"model\":{\"type\":\"BPE\",\"vocab\":{");
+    const limit: usize = if (ascii_only) 128 else 256;
+    for (0..limit) |b| {
+        if (b > 0) try w.writeAll(",");
+        var u_buf: [4]u8 = undefined;
+        const u_len = try std.unicode.utf8Encode(aminfer.tokenizer.BYTE_TO_UNICODE[b], &u_buf);
+        try w.writeAll("\"");
+        for (u_buf[0..u_len]) |ch| {
+            if (ch == '"' or ch == '\\') try w.writeByte('\\');
+            try w.writeByte(ch);
+        }
+        try w.print("\":{d}", .{b});
+    }
+    const base = limit;
+    const end_name = if (include_im_end) "<|im_end|>" else "<|unused_end|>";
+    try w.print(
+        ",\"<|im_start|>\":{d},\"{s}\":{d},\"<think>\":{d},\"</think>\":{d}}},\"merges\":[]}},\"added_tokens\":[{{\"id\":{d},\"content\":\"<|im_start|>\",\"special\":true}},{{\"id\":{d},\"content\":\"{s}\",\"special\":true}},{{\"id\":{d},\"content\":\"<think>\",\"special\":true}},{{\"id\":{d},\"content\":\"</think>\",\"special\":true}}]}}",
+        .{ base, end_name, base + 1, base + 2, base + 3, base, base + 1, end_name, base + 2, base + 3 },
+    );
+    return try alloc.dupe(u8, aw.written());
+}
+
+test "H3 & M5 ServeRunner wires AllowedMaskCallback with LoopCD and seeds think state without scanning user <think>" {
+    const alloc = std.testing.allocator;
+    const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
+    defer alloc.free(tok_json);
+    var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(alloc, tok_json);
+    defer tok.deinit(alloc);
+
+    var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+        .vocab_size = 264,
+        .mode = .native_recurrent,
+        .max_loops = 3,
+    });
+    defer bundle.deinit(alloc);
+
+    var gm = try aminfer.graph.GraphModel.loadFromBytes(alloc, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+    });
+    defer gm.deinit(alloc);
+
+    const tpl = aminfer.chat_template.ChatTemplate.fromTokenizer(&tok);
+    var runner = try ServeRunner.init(alloc, .{ .graph = &gm }, null, null, &tok, tpl, 264, null, 257, 64);
+    defer runner.deinit(alloc);
+
+    const srv = try aminfer.server.Server.init(alloc, .{
+        .port = 0,
+        .model_id = "h3-m5-serve-runner",
+        .max_conns = 2,
+        .max_active_requests = 2,
+        .apply_qos = false,
+    });
+    defer srv.deinit(alloc);
+
+    var prog: aminfer.grammar.GrammarProgram = .{};
+    try aminfer.grammar.compileGbnf(&prog, "root ::= \"Z\" \"Z\" \"Z\"");
+
+    var req_rng = try aminfer.rng.RequestRng.init(42);
+    const trap_prompt = "user literal <think> must not flip assistant";
+    const trap_spans = [_]aminfer.chat_template.PromptSpan{.{ .len = trap_prompt.len, .allow_special = false }};
+
+    // 1. Non-spec ServeRunner with untrusted `<think>` inside prompt, `starts_in_think = false`,
+    //    `LoopCD` enabled, and constrained `GrammarProgram` ("ZZZ"):
+    //    - `in_thinking` stays false (`loopCdActiveSteps` increments, `loopCdSkippedThinkingSteps` stays 0),
+    //    - emitted output matches `"ZZZ"` across prefill + decode,
+    //    - `loop_cd_allowed_mask_cb` resets to null after return.
+    {
+        srv.slots[0].generation = 1;
+        srv.slots[0].cancelled.store(false, .release);
+        var stream = aminfer.server.TokenStream{
+            .server = srv,
+            .slot = &srv.slots[0],
+            .generation = 1,
+            .defer_terminal = false,
+        };
+        const job: aminfer.server.InferenceJob = .{
+            .slot_index = 0,
+            .generation = 1,
+            .request_id = 101,
+            .endpoint = .chat_completions,
+            .prompt = trap_prompt,
+            .prompt_spans = &trap_spans,
+            .rng = &req_rng,
+            .seed_used = 42,
+            .seed_source = .explicit,
+            .max_tokens = 3,
+            .temperature = 0.0,
+            .stream = false,
+            .ignore_eos = false,
+            .enable_thinking = false,
+            .grammar_program = &prog,
+            .starts_in_think = false,
+            .loop_cd = .{ .enabled = true, .max_alpha = 0.5, .beta = 0.1, .exclude_thinking = true, .max_loops = 2 },
+        };
+
+        const active_before = gm.loopCdActiveSteps();
+        const skip_before = gm.loopCdSkippedThinkingSteps();
+        runner.generate(&job, &stream);
+        try std.testing.expect(gm.loopCdActiveSteps() > active_before);
+        try std.testing.expectEqual(skip_before, gm.loopCdSkippedThinkingSteps());
+        try std.testing.expect(!gm.loop_cd_think.inThinking());
+        try std.testing.expect(gm.loop_cd_allowed_mask_cb == null);
+
+        var out_buf: [16]u8 = undefined;
+        var out_len: usize = 0;
+        var saw_finish = false;
+        while (srv.slots[0].token_ring.tryPop()) |ev| {
+            switch (ev.kind) {
+                .token_text => {
+                    const piece = ev.textSlice();
+                    @memcpy(out_buf[out_len .. out_len + piece.len], piece);
+                    out_len += piece.len;
+                },
+                .finished => saw_finish = true,
+                .failed => return error.TestUnexpectedResult,
+                else => {},
+            }
+        }
+        try std.testing.expect(saw_finish);
+        try std.testing.expectEqualStrings("ZZZ", out_buf[0..out_len]);
+    }
+
+    // 2. Explicit `starts_in_think = true` DOES seed `in_thinking = true` and skips LoopCD when `exclude_thinking = true`.
+    {
+        srv.slots[0].generation = 2;
+        srv.slots[0].cancelled.store(false, .release);
+        var stream = aminfer.server.TokenStream{
+            .server = srv,
+            .slot = &srv.slots[0],
+            .generation = 2,
+            .defer_terminal = false,
+        };
+        const clean_prompt = "plain prompt";
+        const clean_spans = [_]aminfer.chat_template.PromptSpan{.{ .len = clean_prompt.len, .allow_special = false }};
+        const job_think: aminfer.server.InferenceJob = .{
+            .slot_index = 0,
+            .generation = 2,
+            .request_id = 102,
+            .endpoint = .chat_completions,
+            .prompt = clean_prompt,
+            .prompt_spans = &clean_spans,
+            .rng = &req_rng,
+            .seed_used = 42,
+            .seed_source = .explicit,
+            .max_tokens = 2,
+            .temperature = 0.0,
+            .stream = false,
+            .ignore_eos = false,
+            .enable_thinking = true,
+            .starts_in_think = true,
+            .loop_cd = .{ .enabled = true, .max_alpha = 0.5, .beta = 0.1, .exclude_thinking = true, .max_loops = 2 },
+        };
+        const skip_before = gm.loopCdSkippedThinkingSteps();
+        const active_before = gm.loopCdActiveSteps();
+        runner.generate(&job_think, &stream);
+        try std.testing.expect(gm.loopCdSkippedThinkingSteps() > skip_before);
+        try std.testing.expectEqual(active_before, gm.loopCdActiveSteps());
+        while (srv.slots[0].token_ring.tryPop()) |_| {}
+    }
+
+    // 3. SpecEngine inside ServeRunner also seeds from `starts_in_think = false` (ignoring `<think>` in user prompt)
+    //    and wires prefill/decode `AllowedMaskCallback` cleanly under LoopCD + grammar.
+    {
+        var spec_eng = try aminfer.engine.SpecEngine.initWithGraph(alloc, &gm, null, .{
+            .mode = .l1_only,
+            .max_tree_nodes = 8,
+            .max_draft_depth = 3,
+            .temperature = 0.0,
+        });
+        defer spec_eng.deinit(alloc);
+
+        var spec_runner = try ServeRunner.init(alloc, .{ .graph = &gm }, &spec_eng, null, &tok, tpl, 264, null, 257, 64);
+        defer spec_runner.deinit(alloc);
+
+        srv.slots[0].generation = 3;
+        srv.slots[0].cancelled.store(false, .release);
+        var stream = aminfer.server.TokenStream{
+            .server = srv,
+            .slot = &srv.slots[0],
+            .generation = 3,
+            .defer_terminal = false,
+        };
+        const spec_job: aminfer.server.InferenceJob = .{
+            .slot_index = 0,
+            .generation = 3,
+            .request_id = 103,
+            .endpoint = .chat_completions,
+            .prompt = trap_prompt,
+            .prompt_spans = &trap_spans,
+            .rng = &req_rng,
+            .seed_used = 42,
+            .seed_source = .explicit,
+            .max_tokens = 3,
+            .temperature = 0.0,
+            .stream = false,
+            .ignore_eos = false,
+            .enable_thinking = false,
+            .grammar_program = &prog,
+            .starts_in_think = false,
+            .loop_cd = .{ .enabled = true, .max_alpha = 0.5, .beta = 0.1, .exclude_thinking = true, .max_loops = 2 },
+        };
+        spec_runner.generate(&spec_job, &stream);
+        try std.testing.expect(spec_eng.stats.loop_cd_active_rows > 0);
+        try std.testing.expectEqual(@as(u64, 0), spec_eng.stats.loop_cd_skipped_thinking_rows);
+        try std.testing.expect(!spec_eng.loop_cd_think.inThinking());
+        try std.testing.expect(gm.loop_cd_allowed_mask_cb == null);
+
+        var spec_out: [16]u8 = undefined;
+        var spec_len: usize = 0;
+        var saw_finish = false;
+        while (srv.slots[0].token_ring.tryPop()) |ev| {
+            switch (ev.kind) {
+                .token_text => {
+                    const piece = ev.textSlice();
+                    @memcpy(spec_out[spec_len .. spec_len + piece.len], piece);
+                    spec_len += piece.len;
+                },
+                .finished => saw_finish = true,
+                .failed => return error.TestUnexpectedResult,
+                else => {},
+            }
+        }
+        try std.testing.expect(saw_finish);
+        try std.testing.expectEqualStrings("ZZZ", spec_out[0..spec_len]);
+    }
+}
+
+test "H3 & M5 BatchServeRunner isolates per-slot LoopCD, splits incompatible max_loops_override, seeds safely, and fails constrained-null slots" {
+    const alloc = std.testing.allocator;
+
+    // 1. Per-slot LoopCD config & `max_loops_override` isolation + M5 user `<think>` isolation + AllowedMaskCallback.
+    {
+        const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
+        defer alloc.free(tok_json);
+        var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(alloc, tok_json);
+        defer tok.deinit(alloc);
+
+        var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+            .vocab_size = 264,
+            .mode = .native_recurrent,
+            .max_loops = 3,
+        });
+        defer bundle.deinit(alloc);
+
+        var gm = try aminfer.graph.GraphModel.loadFromBytes(alloc, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+        });
+        defer gm.deinit(alloc);
+
+        var grt = try aminfer.graph.GraphBatchRuntime.init(alloc, &gm, .{
+            .max_slots = 4,
+            .prefix_cache_chunks = 8,
+        });
+        defer grt.deinit(alloc);
+
+        const SpyBackend = struct {
+            inner: aminfer.batch_scheduler.BatchBackend,
+            grt: *aminfer.graph.GraphBatchRuntime,
+            decode_calls: usize = 0,
+            call_batch_lens: [8]usize = @splat(0),
+            call_slots: [8][4]u16 = @splat(@splat(0)),
+            call_eff_loops: [8]u32 = @splat(0),
+            call_row_mask: [8]?u64 = @splat(null),
+            call_had_mask_cb: [8]bool = @splat(false),
+            call_cb_row0_allowed_z: [8]bool = @splat(false),
+            call_row_cfg_lens: [8]usize = @splat(0),
+            call_row_cfgs: [8][4]aminfer.loop_cd.LoopCdConfig = @splat(@splat(.{})),
+
+            fn lookupPrefix(ctx: *anyopaque, slot_id: u16, prompt_tokens: []const u32) aminfer.batch_scheduler.PrefixLookupResult {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                return self.inner.lookupPrefix(slot_id, prompt_tokens);
+            }
+
+            fn prefillSlot(ctx: *anyopaque, chunk: *const aminfer.batch_scheduler.PrefillChunkView) aminfer.batch_scheduler.BackendError!aminfer.batch_scheduler.PrefillResult {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                return self.inner.prefillSlot(chunk);
+            }
+
+            fn stepDecodeBatch(ctx: *anyopaque, view: *const aminfer.batch_scheduler.BatchStepView, out_next_tokens: []u32) aminfer.batch_scheduler.BackendError!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const idx = self.decode_calls;
+                self.decode_calls += 1;
+                const b = view.batchSize();
+                self.call_batch_lens[idx] = b;
+                for (0..b) |i| self.call_slots[idx][i] = view.slot_ids[i];
+                self.call_eff_loops[idx] = self.grt.model.effective_max_loops;
+                self.call_row_mask[idx] = self.grt.model.loop_cd_row_mask_override;
+                self.call_had_mask_cb[idx] = (self.grt.model.loop_cd_allowed_mask_cb != null);
+                if (self.grt.model.loop_cd_allowed_mask_cb) |cb| {
+                    if (cb.getRowMask(0)) |words| {
+                        const z_word = 'Z' >> 5;
+                        const z_bit = @as(u32, 1) << @intCast('Z' & 31);
+                        self.call_cb_row0_allowed_z[idx] = z_word < words.len and (words[z_word] == z_bit);
+                    }
+                }
+                if (self.grt.model.loop_cd_row_configs_override) |cfgs| {
+                    self.call_row_cfg_lens[idx] = cfgs.len;
+                    for (cfgs[0..@min(cfgs.len, 4)], 0..) |c, ci| self.call_row_cfgs[idx][ci] = c;
+                }
+                return self.inner.stepDecodeBatch(view, out_next_tokens);
+            }
+
+            fn releaseSlot(ctx: *anyopaque, slot_id: u16, prefix_handle: u64) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.inner.releaseSlot(slot_id, prefix_handle);
+            }
+
+            fn backend(self: *@This()) aminfer.batch_scheduler.BatchBackend {
+                return .{
+                    .ctx = self,
+                    .lookupPrefixFn = if (self.inner.lookupPrefixFn != null) lookupPrefix else null,
+                    .prefillSlotFn = prefillSlot,
+                    .stepDecodeBatchFn = stepDecodeBatch,
+                    .releaseSlotFn = releaseSlot,
+                };
+            }
+        };
+
+        var spy: SpyBackend = .{
+            .inner = grt.batchBackend(),
+            .grt = &grt,
+        };
+        const tpl = aminfer.chat_template.ChatTemplate.fromTokenizer(&tok);
+        var br = try BatchServeRunner.init(alloc, spy.backend(), null, &tok, tpl, 264, null, 257, 64);
+        defer br.deinit(alloc);
+        br.graph_batch_rt = &grt;
+
+        var prog_z: aminfer.grammar.GrammarProgram = .{};
+        try aminfer.grammar.compileGbnf(&prog_z, "root ::= \"Z\" \"Z\" \"Z\"");
+
+        var rng0 = try aminfer.rng.RequestRng.init(11);
+        var rng1 = try aminfer.rng.RequestRng.init(12);
+        var rng2 = try aminfer.rng.RequestRng.init(13);
+        const trap_p = "untrusted user <think> tag";
+        const clean_p = "hello";
+        const trap_spans = [_]aminfer.chat_template.PromptSpan{.{ .len = trap_p.len, .allow_special = false }};
+        const clean_spans = [_]aminfer.chat_template.PromptSpan{.{ .len = clean_p.len, .allow_special = false }};
+
+        const jobs = [_]aminfer.server.InferenceJob{
+            .{
+                .slot_index = 0,
+                .generation = 1,
+                .request_id = 10,
+                .endpoint = .chat_completions,
+                .prompt = trap_p,
+                .prompt_spans = &trap_spans,
+                .rng = &rng0,
+                .seed_used = 11,
+                .seed_source = .explicit,
+                .max_tokens = 4,
+                .temperature = 0.0,
+                .stream = false,
+                .ignore_eos = false,
+                .enable_thinking = false,
+                .grammar_program = &prog_z,
+                .starts_in_think = false,
+                .loop_cd = .{ .enabled = true, .max_alpha = 0.8, .beta = 0.2, .exclude_thinking = true, .max_loops = 2 },
+            },
+            .{
+                .slot_index = 1,
+                .generation = 1,
+                .request_id = 11,
+                .endpoint = .chat_completions,
+                .prompt = clean_p,
+                .prompt_spans = &clean_spans,
+                .rng = &rng1,
+                .seed_used = 12,
+                .seed_source = .explicit,
+                .max_tokens = 4,
+                .temperature = 0.0,
+                .stream = false,
+                .ignore_eos = false,
+                .enable_thinking = true,
+                .starts_in_think = true,
+                .loop_cd = .{ .enabled = true, .max_alpha = 0.4, .beta = 0.15, .exclude_thinking = true, .max_loops = 3 },
+            },
+            .{
+                .slot_index = 2,
+                .generation = 1,
+                .request_id = 12,
+                .endpoint = .chat_completions,
+                .prompt = clean_p,
+                .prompt_spans = &clean_spans,
+                .rng = &rng2,
+                .seed_used = 13,
+                .seed_source = .explicit,
+                .max_tokens = 4,
+                .temperature = 0.0,
+                .stream = false,
+                .ignore_eos = false,
+                .enable_thinking = false,
+                .starts_in_think = false,
+                .loop_cd = .{ .enabled = true, .max_alpha = 0.5, .beta = 0.1, .exclude_thinking = true, .max_loops = 2 },
+            },
+        };
+
+        var bh = br.handler();
+        var tok_buf: [64]u32 = undefined;
+        var p_lens: [3]u32 = undefined;
+        var first_toks: [3]u32 = undefined;
+        const rng_ptrs = [_]*aminfer.rng.RequestRng{ &rng0, &rng1, &rng2 };
+
+        for (0..3) |si| {
+            const tres = try bh.tokenizeWithBoundaryFn.?(bh.ctx, &jobs[si], &tok_buf);
+            p_lens[si] = @intCast(tres.prompt_len);
+            const ptoks = tok_buf[0..tres.prompt_len];
+            _ = bh.backend.lookupPrefix(@intCast(si), ptoks);
+            const pr = try bh.backend.prefillSlot(&.{
+                .slot_id = @intCast(si),
+                .request_id = jobs[si].request_id,
+                .user_tag = si,
+                .tokens = ptoks,
+                .start_pos = 0,
+                .total_prompt_len = p_lens[si],
+                .is_final_chunk = true,
+                .prefix_handle = 0,
+                .temperature = 0.0,
+                .rng = rng_ptrs[si],
+                .ngram_domain = "",
+            });
+            first_toks[si] = pr.first_token;
+        }
+        defer {
+            bh.backend.releaseSlot(0, 0);
+            bh.backend.releaseSlot(1, 0);
+            bh.backend.releaseSlot(2, 0);
+        }
+        br.slot_loop_cd[0].adaptive_alpha = false;
+
+        // M5: Slot 0's untrusted `<think>` did NOT flip `in_thinking = true`; Slot 1's `starts_in_think = true` DID!
+        try std.testing.expect(!grt.slotThinkTracker(0).?.inThinking());
+        try std.testing.expect(grt.slotThinkTracker(1).?.inThinking());
+        try std.testing.expect(!grt.slotThinkTracker(2).?.inThinking());
+        try std.testing.expectEqual(@as(u32, 'Z'), first_toks[0]);
+        try std.testing.expect(gm.loop_cd_allowed_mask_cb == null);
+
+        // Step decode all 3 slots together: incompatible `max_loops_override` (`2` vs `3`)
+        // must split into `[0, 2]` (`effective_max_loops = 2`) and `[1]` (`effective_max_loops = 3`),
+        // with per-row `LoopCdConfig` preserved and `AllowedMaskCallback` attached for Slot 0!
+        const slot_ids = [_]u16{ 0, 1, 2 };
+        const req_ids = [_]u64{ 10, 11, 12 };
+        const tags = [_]u64{ 0, 1, 2 };
+        const temps = [_]f32{ 0.0, 0.0, 0.0 };
+        const domains = [_][]const u8{ "", "", "" };
+        const handles = [_]u64{ 0, 0, 0 };
+        var out_toks = [_]u32{ 0, 0, 0 };
+        var slot_errs = [_]?aminfer.batch_scheduler.BackendError{ null, null, null };
+
+        try bh.backend.stepDecodeBatch(&.{
+            .slot_ids = &slot_ids,
+            .request_ids = &req_ids,
+            .user_tags = &tags,
+            .input_tokens = &first_toks,
+            .seq_positions = &p_lens,
+            .temperatures = &temps,
+            .rngs = &rng_ptrs,
+            .ngram_domains = &domains,
+            .prefix_handles = &handles,
+            .slot_errors = &slot_errs,
+        }, &out_toks);
+
+        try std.testing.expectEqual(@as(usize, 2), spy.decode_calls);
+        // Group 0: slots `[0, 2]` (`max_loops_override = 2`).
+        try std.testing.expectEqual(@as(usize, 2), spy.call_batch_lens[0]);
+        try std.testing.expectEqual([2]u16{ 0, 2 }, spy.call_slots[0][0..2].*);
+        try std.testing.expectEqual(@as(u32, 2), spy.call_eff_loops[0]);
+        try std.testing.expectEqual(@as(?u64, 0b11), spy.call_row_mask[0]);
+        try std.testing.expect(spy.call_had_mask_cb[0]);
+        try std.testing.expect(spy.call_cb_row0_allowed_z[0]);
+        try std.testing.expectEqual(@as(usize, 2), spy.call_row_cfg_lens[0]);
+        try std.testing.expect(spy.call_row_cfgs[0][0].enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.8), spy.call_row_cfgs[0][0].max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.2), spy.call_row_cfgs[0][0].beta, 1e-6);
+        try std.testing.expect(!spy.call_row_cfgs[0][0].adaptive_alpha);
+        try std.testing.expect(spy.call_row_cfgs[0][1].enabled);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), spy.call_row_cfgs[0][1].max_alpha, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.1), spy.call_row_cfgs[0][1].beta, 1e-6);
+        try std.testing.expect(spy.call_row_cfgs[0][1].adaptive_alpha);
+
+        // Group 1: slot `[1]` (`max_loops_override = 3`, `in_thinking = true` -> `enabled = false`).
+        try std.testing.expectEqual(@as(usize, 1), spy.call_batch_lens[1]);
+        try std.testing.expectEqual(@as(u16, 1), spy.call_slots[1][0]);
+        try std.testing.expectEqual(@as(u32, 3), spy.call_eff_loops[1]);
+        try std.testing.expectEqual(@as(?u64, 0), spy.call_row_mask[1]);
+        try std.testing.expect(!spy.call_had_mask_cb[1]);
+        try std.testing.expect(!spy.call_row_cfgs[1][0].enabled);
+
+        try std.testing.expect(slot_errs[0] == null);
+        try std.testing.expect(slot_errs[1] == null);
+        try std.testing.expect(slot_errs[2] == null);
+        try std.testing.expectEqual(@as(u32, 'Z'), out_toks[0]);
+        try std.testing.expect(gm.loop_cd_row_configs_override == null);
+        try std.testing.expect(gm.loop_cd_row_mask_override == null);
+        try std.testing.expect(gm.loop_cd_allowed_mask_cb == null);
+    }
+
+    // 2. Constrained-null failure handling (`AllTokensMasked` -> `error.PrefillFailed` in prefill,
+    //    `slot_errors[bad] = error.DecodeFailed` in decode without corrupting think_tracker or healthy slots).
+    {
+        const tok_no_eos_json = try buildH3TestBpeTokenizerJson(alloc, false, true);
+        defer alloc.free(tok_no_eos_json);
+        var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(alloc, tok_no_eos_json);
+        defer tok.deinit(alloc);
+
+        var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+            .vocab_size = 132,
+            .mode = .native_recurrent,
+            .max_loops = 2,
+        });
+        defer bundle.deinit(alloc);
+
+        var gm = try aminfer.graph.GraphModel.loadFromBytes(alloc, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+        });
+        defer gm.deinit(alloc);
+
+        var grt = try aminfer.graph.GraphBatchRuntime.init(alloc, &gm, .{
+            .max_slots = 4,
+            .prefix_cache_chunks = 8,
+        });
+        defer grt.deinit(alloc);
+
+        const tpl = aminfer.chat_template.ChatTemplate.fromTokenizer(&tok);
+        var br = try BatchServeRunner.init(alloc, grt.batchBackend(), null, &tok, tpl, 132, null, null, 64);
+        defer br.deinit(alloc);
+        br.graph_batch_rt = &grt;
+
+        var prog_bad_prefill: aminfer.grammar.GrammarProgram = .{};
+        try aminfer.grammar.compileGbnf(&prog_bad_prefill, "root ::= \"ÿ\"");
+        var prog_exhaust_decode: aminfer.grammar.GrammarProgram = .{};
+        try aminfer.grammar.compileGbnf(&prog_exhaust_decode, "root ::= \"Z\"");
+        var prog_ok: aminfer.grammar.GrammarProgram = .{};
+        try aminfer.grammar.compileGbnf(&prog_ok, "root ::= \"Z\" \"Z\" \"Z\"");
+
+        var rng_bad_p = try aminfer.rng.RequestRng.init(20);
+        var rng_fail = try aminfer.rng.RequestRng.init(21);
+        var rng_ok = try aminfer.rng.RequestRng.init(22);
+        const prompt_p = "hi";
+        const prompt_spans = [_]aminfer.chat_template.PromptSpan{.{ .len = prompt_p.len, .allow_special = false }};
+
+        var bh = br.handler();
+        var tok_buf: [64]u32 = undefined;
+
+        // 2a. Prefill constrained-null must return `error.PrefillFailed` without observing greedy token!
+        const bad_prefill_job: aminfer.server.InferenceJob = .{
+            .slot_index = 2,
+            .generation = 1,
+            .request_id = 200,
+            .endpoint = .chat_completions,
+            .prompt = prompt_p,
+            .prompt_spans = &prompt_spans,
+            .rng = &rng_bad_p,
+            .seed_used = 20,
+            .seed_source = .explicit,
+            .max_tokens = 2,
+            .temperature = 0.0,
+            .stream = false,
+            .ignore_eos = false,
+            .enable_thinking = false,
+            .grammar_program = &prog_bad_prefill,
+        };
+        const tres_bp = try bh.tokenizeWithBoundaryFn.?(bh.ctx, &bad_prefill_job, &tok_buf);
+        try std.testing.expectError(error.PrefillFailed, bh.backend.prefillSlot(&.{
+            .slot_id = 2,
+            .request_id = bad_prefill_job.request_id,
+            .user_tag = 2,
+            .tokens = tok_buf[0..tres_bp.prompt_len],
+            .start_pos = 0,
+            .total_prompt_len = @intCast(tres_bp.prompt_len),
+            .is_final_chunk = true,
+            .prefix_handle = 0,
+            .temperature = 0.0,
+            .rng = &rng_bad_p,
+            .ngram_domain = "",
+        }));
+        try std.testing.expectEqual(@as(u32, 0), grt.slotThinkTracker(2).?.historyLen());
+        bh.backend.releaseSlot(2, 0);
+
+        // 2b. Decode constrained-null: Slot 0 exhausts "Z" after prefill (so decode allows zero tokens),
+        //     co-scheduled with healthy Slot 1 ("ZZZ"). Slot 0 must abort with `error.DecodeFailed` and
+        //     NOT advance `gstate` or `think_tracker`, while healthy Slot 1 succeeds!
+        const job_fail: aminfer.server.InferenceJob = .{
+            .slot_index = 0,
+            .generation = 1,
+            .request_id = 201,
+            .endpoint = .chat_completions,
+            .prompt = prompt_p,
+            .prompt_spans = &prompt_spans,
+            .rng = &rng_fail,
+            .seed_used = 21,
+            .seed_source = .explicit,
+            .max_tokens = 3,
+            .temperature = 0.0,
+            .stream = false,
+            .ignore_eos = false,
+            .enable_thinking = false,
+            .grammar_program = &prog_exhaust_decode,
+        };
+        const job_ok: aminfer.server.InferenceJob = .{
+            .slot_index = 1,
+            .generation = 1,
+            .request_id = 202,
+            .endpoint = .chat_completions,
+            .prompt = prompt_p,
+            .prompt_spans = &prompt_spans,
+            .rng = &rng_ok,
+            .seed_used = 22,
+            .seed_source = .explicit,
+            .max_tokens = 3,
+            .temperature = 0.0,
+            .stream = false,
+            .ignore_eos = false,
+            .enable_thinking = false,
+            .grammar_program = &prog_ok,
+        };
+
+        const tres0 = try bh.tokenizeWithBoundaryFn.?(bh.ctx, &job_fail, &tok_buf);
+        const plen0: u32 = @intCast(tres0.prompt_len);
+        const pr0 = try bh.backend.prefillSlot(&.{
+            .slot_id = 0,
+            .request_id = job_fail.request_id,
+            .user_tag = 0,
+            .tokens = tok_buf[0..plen0],
+            .start_pos = 0,
+            .total_prompt_len = plen0,
+            .is_final_chunk = true,
+            .prefix_handle = 0,
+            .temperature = 0.0,
+            .rng = &rng_fail,
+            .ngram_domain = "",
+        });
+        defer bh.backend.releaseSlot(0, 0);
+        try std.testing.expectEqual(@as(u32, 'Z'), pr0.first_token);
+
+        const tres1 = try bh.tokenizeWithBoundaryFn.?(bh.ctx, &job_ok, &tok_buf);
+        const plen1: u32 = @intCast(tres1.prompt_len);
+        const pr1 = try bh.backend.prefillSlot(&.{
+            .slot_id = 1,
+            .request_id = job_ok.request_id,
+            .user_tag = 1,
+            .tokens = tok_buf[0..plen1],
+            .start_pos = 0,
+            .total_prompt_len = plen1,
+            .is_final_chunk = true,
+            .prefix_handle = 0,
+            .temperature = 0.0,
+            .rng = &rng_ok,
+            .ngram_domain = "",
+        });
+        defer bh.backend.releaseSlot(1, 0);
+        try std.testing.expectEqual(@as(u32, 'Z'), pr1.first_token);
+
+        const fail_hist_before = grt.slotThinkTracker(0).?.historyLen();
+        const ok_hist_before = grt.slotThinkTracker(1).?.historyLen();
+        const fail_gstate_before = br.slot_constraints[0].gstate;
+
+        const d_slots = [_]u16{ 0, 1 };
+        const d_reqs = [_]u64{ 201, 202 };
+        const d_tags = [_]u64{ 0, 1 };
+        const d_in = [_]u32{ pr0.first_token, pr1.first_token };
+        const d_pos = [_]u32{ plen0, plen1 };
+        const d_temps = [_]f32{ 0.0, 0.0 };
+        const d_rngs = [_]*aminfer.rng.RequestRng{ &rng_fail, &rng_ok };
+        const d_domains = [_][]const u8{ "", "" };
+        const d_handles = [_]u64{ 0, 0 };
+        var d_out = [_]u32{ 0, 0 };
+        var d_errs = [_]?aminfer.batch_scheduler.BackendError{ null, null };
+
+        try bh.backend.stepDecodeBatch(&.{
+            .slot_ids = &d_slots,
+            .request_ids = &d_reqs,
+            .user_tags = &d_tags,
+            .input_tokens = &d_in,
+            .seq_positions = &d_pos,
+            .temperatures = &d_temps,
+            .rngs = &d_rngs,
+            .ngram_domains = &d_domains,
+            .prefix_handles = &d_handles,
+            .slot_errors = &d_errs,
+        }, &d_out);
+
+        try std.testing.expectEqual(@as(?aminfer.batch_scheduler.BackendError, error.DecodeFailed), d_errs[0]);
+        try std.testing.expect(d_errs[1] == null);
+        try std.testing.expectEqual(@as(u32, 'Z'), d_out[1]);
+        try std.testing.expectEqual(fail_hist_before, grt.slotThinkTracker(0).?.historyLen());
+        try std.testing.expectEqual(ok_hist_before + 1, grt.slotThinkTracker(1).?.historyLen());
+        try std.testing.expectEqual(fail_gstate_before.stack_count, br.slot_constraints[0].gstate.stack_count);
+        try std.testing.expectEqual(fail_gstate_before.can_accept_eof, br.slot_constraints[0].gstate.can_accept_eof);
+        try std.testing.expectEqualSlices(u64, &fail_gstate_before.allowed_bytes.words, &br.slot_constraints[0].gstate.allowed_bytes.words);
+    }
 }

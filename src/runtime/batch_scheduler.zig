@@ -174,6 +174,10 @@ pub const BatchStepView = struct {
     rngs: []const *rng_mod.RequestRng,
     ngram_domains: []const []const u8,
     prefix_handles: []const u64,
+    /// Optional per-slot error output populated by `BatchScheduler.runDecodeBatch`
+    /// so a single slot's post-forward sampling/constraint failure (`H3`) aborts
+    /// only that slot without killing healthy co-scheduled slots.
+    slot_errors: ?[]?BackendError = null,
 
     pub inline fn batchSize(self: *const BatchStepView) usize {
         return self.slot_ids.len;
@@ -426,6 +430,7 @@ pub const BatchScheduler = struct {
     view_ngram_domains: [MAX_BATCH_SLOTS][]const u8,
     view_prefix_handles: [MAX_BATCH_SLOTS]u64,
     step_out_tokens: [MAX_BATCH_SLOTS]u32,
+    step_slot_errors: [MAX_BATCH_SLOTS]?BackendError = @splat(null),
 
     pub fn init(allocator: std.mem.Allocator, config: BatchConfig) InitError!BatchScheduler {
         if (config.max_batch_size == 0 or config.max_batch_size > MAX_BATCH_SLOTS) return error.InvalidConfig;
@@ -984,6 +989,9 @@ pub const BatchScheduler = struct {
 
         if (batch_len == 0) return;
 
+        const out_slice = self.step_out_tokens[0..batch_len];
+        const slot_err_slice = self.step_slot_errors[0..batch_len];
+        @memset(slot_err_slice, null);
         const view = BatchStepView{
             .slot_ids = self.view_slot_ids[0..batch_len],
             .request_ids = self.view_request_ids[0..batch_len],
@@ -994,9 +1002,9 @@ pub const BatchScheduler = struct {
             .rngs = self.view_rngs[0..batch_len],
             .ngram_domains = self.view_ngram_domains[0..batch_len],
             .prefix_handles = self.view_prefix_handles[0..batch_len],
+            .slot_errors = slot_err_slice,
         };
 
-        const out_slice = self.step_out_tokens[0..batch_len];
         backend.stepDecodeBatch(&view, out_slice) catch |err| {
             for (self.view_slot_ids[0..batch_len]) |sid| {
                 self.failSlotInternal(sid, err, backend, observer);
@@ -1015,6 +1023,11 @@ pub const BatchScheduler = struct {
 
         for (0..batch_len) |b| {
             const sid = self.view_slot_ids[b];
+            if (slot_err_slice[b]) |slot_err| {
+                self.failSlotInternal(sid, slot_err, backend, observer);
+                summary.slots_failed += 1;
+                continue;
+            }
             const slot = &self.slots[sid];
             const next_tok = out_slice[b];
 

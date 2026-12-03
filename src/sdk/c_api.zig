@@ -382,9 +382,7 @@ fn seedSpecSdkLoopCd(
     prompt_utf8: ?[]const u8,
     params: *const GenParams,
 ) void {
-    se.loop_cd_think.reset();
-    se.loop_cd_think.state = computeSpecSdkThinkState(eng, prompt_ids, prompt_utf8, params, null);
-    syncSpecSdkLoopCdToTarget(se);
+    se.setLoopCdSeededState(computeSpecSdkThinkState(eng, prompt_ids, prompt_utf8, params, null));
 }
 
 fn seedGraphSdkLoopCd(
@@ -1749,6 +1747,7 @@ fn mapRuntimeError(err: anytype) Status {
         error.Unsupported,
         error.UnsupportedArchitecture,
         error.UnsupportedOperatorAxis,
+        error.VisionWeightsMissing,
         => AMI_SDK_ERR_UNSUPPORTED,
         error.Timeout,
         error.NoDevice,
@@ -7983,6 +7982,26 @@ test "sdk.c_api: M9.8 C30 LoopCD end-to-end GraphModel + SpecEngine generation, 
         try std.testing.expect(!eng.spec_eng.?.loop_cd_think.inThinking());
         try std.testing.expect(!gm.getLoopCdConfig().enabled);
         try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
+    }
+
+    // 5. M4 follow-up: GraphModel without vision weights maps VisionWeightsMissing -> AMI_SDK_ERR_UNSUPPORTED.
+    {
+        var vis_in: ?*SdkVisionInput = null;
+        try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_vision_create_iosurface(eng, 1, 32, 32, &vis_in));
+        defer ami_sdk_vision_destroy(vis_in);
+
+        var vparams: VisionParams = undefined;
+        ami_sdk_vision_params_init(&vparams);
+        vparams.patch_size = 16;
+        vparams.spatial_merge = 2;
+        vparams.t_patch = 1;
+        const frames_arr = [_]?*const SdkVisionInput{vis_in};
+        var vres: VisionResult = std.mem.zeroes(VisionResult);
+        const vis_prompt = [_]u32{ 65, 66 };
+        try std.testing.expectEqual(
+            AMI_SDK_ERR_UNSUPPORTED,
+            ami_sdk_prefill_vision(eng, &vis_prompt, vis_prompt.len, &frames_arr, 1, &vis_prompt, vis_prompt.len, &vparams, &vres),
+        );
     }
 }
 

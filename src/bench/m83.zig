@@ -389,6 +389,7 @@ fn tlsSsePost(
 fn buildSyntheticRegistry(allocator: std.mem.Allocator) !lora.LoraRegistry {
     var reg = try lora.LoraRegistry.init(.{
         .pool_bytes = 2 * 1024 * 1024,
+        .allocator = allocator,
         .base_shape = .{
             .num_layers = 1,
             .hidden_size = 64,

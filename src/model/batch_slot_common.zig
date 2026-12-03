@@ -318,8 +318,9 @@ pub fn unpinSlotLora(
     lora_generation.* = 0;
 }
 
-/// Replace a batch slot's LoRA binding, unpinning any previous pin and pinning
-/// the new slot in `lora_registry` (if attached) to prevent ABA eviction races.
+/// Replace a batch slot's LoRA binding, pinning the new slot in `lora_registry`
+/// (if attached) before unpinning the previous slot so failed pins propagate
+/// `lora.LoraError` cleanly without silent fallback to `NO_ADAPTER` (`L1`).
 pub fn setSlotLoraBinding(
     lora_registry: ?*lora.LoraRegistry,
     target_lora_slot: u32,
@@ -327,18 +328,19 @@ pub fn setSlotLoraBinding(
     lora_generation: *u64,
     lora_pinned: *bool,
     teardown: TeardownCounters,
-) void {
-    unpinSlotLora(lora_registry, lora_slot, lora_generation, lora_pinned, teardown);
-    if (target_lora_slot == lora.NO_ADAPTER) return;
+) lora.LoraError!void {
+    if (target_lora_slot == lora.NO_ADAPTER) {
+        unpinSlotLora(lora_registry, lora_slot, lora_generation, lora_pinned, teardown);
+        return;
+    }
     if (lora_registry) |reg| {
-        const handle = reg.pinSlot(target_lora_slot) catch |err| {
-            teardown.record(err);
-            return;
-        };
+        const handle = try reg.pinSlot(target_lora_slot);
+        unpinSlotLora(lora_registry, lora_slot, lora_generation, lora_pinned, teardown);
         lora_slot.* = handle.slot_id;
         lora_generation.* = handle.generation;
         lora_pinned.* = true;
     } else {
+        unpinSlotLora(lora_registry, lora_slot, lora_generation, lora_pinned, teardown);
         lora_slot.* = target_lora_slot;
         lora_generation.* = 0;
         lora_pinned.* = false;

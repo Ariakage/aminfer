@@ -2002,7 +2002,7 @@ test "M9.5 W30: GraphBatchRuntime heterogeneous multi-slot LoRA + DoRA (base + a
     });
     defer rt.deinit(allocator);
 
-    rt.setSlotLora(0, lora.NO_ADAPTER);
+    try rt.setSlotLora(0, lora.NO_ADAPTER);
     try rt.setSlotLoraAdapter(1, "adp-a");
     try rt.setSlotLoraAdapter(2, "adp-b");
 
@@ -2232,4 +2232,73 @@ test "H4 GraphBatchRuntime multi-slot mla_csa2 stepDecodeBatch preserves distinc
     try std.testing.expectEqual(ref0_d2, out_toks_2[1]);
     try std.testing.expectEqualSlices(f16, ref1.logits_host[0..v_size], batch_m.logits_host[0..v_size]);
     try std.testing.expectEqualSlices(f16, ref0.logits_host[0..v_size], batch_m.logits_host[v_size .. 2 * v_size]);
+}
+
+test "L1 GraphBatchRuntime.setSlotLora propagates LoraError instead of falling back to NO_ADAPTER" {
+    const allocator = std.testing.allocator;
+    var bundle = try buildSynthLoopDenseBundle(allocator, .{ .mode = .native_recurrent, .max_loops = 2 });
+    defer bundle.deinit(allocator);
+
+    var model = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer model.deinit(allocator);
+
+    var reg = try lora.LoraRegistry.init(.{
+        .pool_bytes = 2 * 1024 * 1024,
+        .allocator = allocator,
+        .base_shape = model.baseModelShape(),
+    });
+    defer reg.deinit(allocator);
+    try model.attachLoraRegistry(&reg);
+    defer model.attachLoraRegistry(null) catch |err| {
+        std.debug.panic("attachLoraRegistry(null) failed in L1 test defer: {}", .{err});
+    };
+
+    const r: usize = 4;
+    const h: usize = model.config.hidden_size;
+    const q_n: usize = model.config.qDim();
+    const a_buf = try allocator.alloc(f32, r * h);
+    defer allocator.free(a_buf);
+    const b_buf = try allocator.alloc(f32, q_n * r);
+    defer allocator.free(b_buf);
+    @memset(a_buf, 0.05);
+    @memset(b_buf, 0.02);
+    const spec = [_]lora.SyntheticLoraSpec{.{
+        .layer = 0,
+        .target = .q_proj,
+        .n = @intCast(q_n),
+        .k = @intCast(h),
+        .rank = @intCast(r),
+        .a_f32 = a_buf,
+        .b_f32 = b_buf,
+    }};
+    const amlora_bytes = try lora.buildSyntheticAmloraBytes(allocator, "adp-ok", r, 8.0, &spec);
+    defer allocator.free(amlora_bytes);
+    const loaded_slot = try reg.loadAdapterFromBytes(allocator, "adp-ok", amlora_bytes);
+
+    var rt = try GraphBatchRuntime.init(allocator, &model, .{
+        .max_slots = 2,
+        .prefix_cache_chunks = 4,
+    });
+    defer rt.deinit(allocator);
+
+    // 1. Valid adapter slot pins cleanly.
+    try rt.setSlotLora(0, loaded_slot);
+    try std.testing.expectEqual(@as(u32, 1), reg.slots[loaded_slot].pin_count);
+    try std.testing.expectError(error.AdapterInUse, reg.unloadAdapter(allocator, "adp-ok"));
+
+    // 2. Failing `pinSlot` (non-existent LoRA slot) returns error.AdapterNotFound and preserves slot 0's prior pin!
+    try std.testing.expectError(error.AdapterNotFound, rt.setSlotLora(0, 7));
+    try std.testing.expectEqual(loaded_slot, rt.slots[0].lora_slot);
+    try std.testing.expectEqual(@as(u32, 1), reg.slots[loaded_slot].pin_count);
+
+    // 3. Out-of-range batch slot returns error.InvalidConfig.
+    try std.testing.expectError(error.InvalidConfig, rt.setSlotLora(99, lora.NO_ADAPTER));
+
+    // 4. Explicit unbind via NO_ADAPTER drops pin_count back to 0 so unload succeeds.
+    try rt.setSlotLora(0, lora.NO_ADAPTER);
+    try std.testing.expectEqual(@as(u32, 0), reg.slots[loaded_slot].pin_count);
+    try reg.unloadAdapter(allocator, "adp-ok");
 }

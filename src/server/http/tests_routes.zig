@@ -794,6 +794,7 @@ test "C28 GET /v1/models (>4096 B) and GET /v1/models/{id} with LoRA adapters, p
 
         var reg = try lora_mod.LoraRegistry.init(.{
             .pool_bytes = APPLE_PAGE_SIZE,
+            .allocator = gpa,
             .base_shape = .{ .num_layers = 1, .hidden_size = 64, .q_dim = 64, .kv_dim = 64, .intermediate_size = 128 },
         });
         defer reg.deinit(gpa);

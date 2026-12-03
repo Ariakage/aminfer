@@ -210,20 +210,22 @@ fn fillQuantTensor(
 
     const params = try allocator.alloc(u8, sb_bytes);
     errdefer allocator.free(params);
-    const sbs: []quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, params));
+    const n_sb = sb_bytes / @sizeOf(quant.ScaleBias);
     const mid: f32 = switch (bits) {
         .q2 => 1.5,
         .q3 => 3.5,
         .q4 => 7.5,
     };
-    for (sbs) |*sb| {
+    for (0..n_sb) |si| {
         const u = @as(f32, @floatFromInt(nextRng(&rng) & 0xFF)) / 255.0;
         const s = scale_base * (0.75 + 0.5 * u);
         const jitter = (@as(f32, @floatFromInt(nextRng(&rng) & 0xFF)) / 255.0 - 0.5) * 0.25 * s;
-        sb.* = .{
+        const sb: quant.ScaleBias = .{
             .scale = @floatCast(s),
             .bias = @floatCast(-mid * s + jitter),
         };
+        const off = si * @sizeOf(quant.ScaleBias);
+        @memcpy(params[off..][0..@sizeOf(quant.ScaleBias)], std.mem.asBytes(&sb));
     }
     return .{ .data = data, .params = params };
 }
@@ -238,11 +240,10 @@ fn fillFloat16Tensor(
 ) ![]u8 {
     var rng = seed ^ 0xA076_1D64_78BD_642F;
     const raw = try allocator.alloc(u8, elems * @sizeOf(u16));
-    const vals: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
-    for (vals) |*v| {
+    for (0..elems) |i| {
         const u = @as(f32, @floatFromInt(nextRng(&rng) & 0xFFFF)) / 65535.0;
         const f = if (centered_one) (0.95 + 0.1 * u) else ((u * 2.0 - 1.0) * amp);
-        v.* = quant.f32ToFloatBits(dtype, f);
+        std.mem.writeInt(u16, raw[i * 2 ..][0..2], quant.f32ToFloatBits(dtype, f), .little);
     }
     return raw;
 }
@@ -3151,6 +3152,7 @@ test "M7.5 W18+W19+C21 Qwen3Model single-file metadata, multi-LoRA single/batch 
     //    then hot-load two adapters (row_major + sme2_panel64) and test single + C14 multi-slot batching!
     var lora_reg = try lora.LoraRegistry.init(.{
         .pool_bytes = 16 * page.APPLE_PAGE_SIZE,
+        .allocator = gpa,
         .base_shape = model.baseLoraShape(),
     });
     defer lora_reg.deinit(gpa);
@@ -3221,7 +3223,7 @@ test "M7.5 W18+W19+C21 Qwen3Model single-file metadata, multi-LoRA single/batch 
     _ = batch_rt.lookupPrefix(2, &.{5});
     try batch_rt.setSlotModelSelector(0, "qwen3");
     try batch_rt.setSlotModelSelector(1, "qwen3:active");
-    batch_rt.setSlotLora(2, slot_zero);
+    try batch_rt.setSlotLora(2, slot_zero);
     try std.testing.expectEqual(slot_nz, batch_rt.slots[1].lora_slot);
 
     var rngs = [_]rng_mod.RequestRng{
@@ -3419,10 +3421,10 @@ test "F12.3 F14 L6 F22 Qwen3Model rejects NaN config, OOB token IDs, u32 positio
         .ngram_domain = "",
     }));
 
-    batch_rt.setSlotLora(0, lslot);
+    try batch_rt.setSlotLora(0, lslot);
     try std.testing.expectEqual(@as(u32, 1), reg.slotPinCount(lslot));
     try std.testing.expectError(error.AdapterInUse, reg.unloadAdapter(gpa, "pin-test"));
-    batch_rt.setSlotLora(0, lora.NO_ADAPTER);
+    try batch_rt.setSlotLora(0, lora.NO_ADAPTER);
     try std.testing.expectEqual(@as(u32, 0), reg.slotPinCount(lslot));
     try reg.unloadAdapter(gpa, "pin-test");
 }

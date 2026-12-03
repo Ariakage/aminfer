@@ -1220,7 +1220,7 @@ pub fn runM95WithConfig(allocator: std.mem.Allocator, cfg: M95Config) !M95Report
 
         var rt = try graph.GraphBatchRuntime.init(allocator, &batch_m, .{ .max_slots = 4, .prefix_cache_chunks = 8 });
         defer rt.deinit(allocator);
-        rt.setSlotLora(0, lora.NO_ADAPTER);
+        try rt.setSlotLora(0, lora.NO_ADAPTER);
         try rt.setSlotLoraAdapter(1, "adp-a");
         try rt.setSlotLoraAdapter(2, "adp-b");
 
