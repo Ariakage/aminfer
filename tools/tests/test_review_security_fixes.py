@@ -651,9 +651,15 @@ class TestReviewSecurityFixes(unittest.TestCase):
         #    while pure algorithmic stdlib (`math`, `heapq`, `collections`, `operator.add`) remains allowed.
         for bad in (
             'import pydoc\npydoc.locate("os.system")\n',
+            "import operator\n",
             'import operator\noperator.attrgetter("system")\n',
             'from operator import attrgetter\n',
             'from operator import methodcaller\n',
+            'import typing\nb = typing.sys.modules["builtins"]\no = typing.sys.modules["os"]\nb.getattr(o, "sys" + "tem")\n',
+            'import enum\nenum.bltns.eval("1+1")\n',
+            'import dataclasses\ndataclasses.inspect.os\n',
+            'import json\njson.codecs.open("/etc/passwd")\n',
+            'g = (x for x in [1])\nb = g.gi_frame.f_builtins\nb["__imp" + "ort__"]("os")\n',
             'import sysconfig\n',
             'import ast\n',
             'import site\n',
@@ -666,15 +672,20 @@ class TestReviewSecurityFixes(unittest.TestCase):
 
         self.assertIsNone(
             coding_calib._verify_no_forbidden_python_calls(
-                "import bisect, collections, heapq, itertools, math, operator\n"
+                "import bisect, collections, heapq, itertools, math\n"
                 "def merge_intervals(xs):\n"
-                "    return sorted(xs, key=operator.itemgetter(0))\n"
+                "    return sorted(xs, key=lambda x: x[0])\n"
             )
         )
 
-        # 2. Seatbelt blocks reading host secrets outside `cwd`, blocks cross-process `kill`, and reaps background orphans on normal exit.
+        # 2. Seatbelt blocks reading host secrets (including `$CARGO_HOME/credentials.toml`) outside `cwd`,
+        #    blocks cross-process `kill`, and reaps background orphans on normal exit.
         secret = self.tmp_dir / "secret.txt"
         secret.write_text("TOP_SECRET_TOKEN_42", encoding="utf-8")
+        fake_cargo = self.tmp_dir / "fake_cargo_home"
+        (fake_cargo / "bin").mkdir(parents=True)
+        cargo_creds = fake_cargo / "credentials.toml"
+        cargo_creds.write_text('token = "CARGO_REGISTRY_SECRET_99"\n', encoding="utf-8")
         work = self.tmp_dir / "work_h3"
         work.mkdir()
 
@@ -683,6 +694,15 @@ class TestReviewSecurityFixes(unittest.TestCase):
             self.assertNotEqual(r_cat.returncode, 0)
             self.assertNotIn("TOP_SECRET_TOKEN_42", r_cat.stdout)
             self.assertNotIn("TOP_SECRET_TOKEN_42", r_cat.stderr)
+
+            env_with_cargo = coding_calib._scrubbed_eval_env(work)
+            env_with_cargo["CARGO_HOME"] = str(fake_cargo)
+            r_cargo = coding_calib._run_subprocess(
+                ["/bin/cat", str(cargo_creds)], cwd=work, timeout_s=5.0, env=env_with_cargo
+            )
+            self.assertNotEqual(r_cargo.returncode, 0)
+            self.assertNotIn("CARGO_REGISTRY_SECRET_99", r_cargo.stdout)
+            self.assertNotIn("CARGO_REGISTRY_SECRET_99", r_cargo.stderr)
 
             victim = subprocess.Popen(["/bin/sleep", "30"])
             try:

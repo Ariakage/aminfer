@@ -1584,7 +1584,6 @@ _ALLOWED_PYTHON_MODULES = frozenset(
         "json",
         "math",
         "numbers",
-        "operator",
         "queue",
         "random",
         "re",
@@ -1614,6 +1613,60 @@ _FORBIDDEN_AST_ATTRS = frozenset(
         "__reduce__",
         "__reduce_ex__",
         "__wrapped__",
+        "sys",
+        "_sys",
+        "os",
+        "_os",
+        "io",
+        "_io",
+        "posix",
+        "nt",
+        "builtins",
+        "bltns",
+        "inspect",
+        "types",
+        "operator",
+        "warnings",
+        "contextlib",
+        "codecs",
+        "threading",
+        "_thread",
+        "copyreg",
+        "modules",
+        "open",
+        "input",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+        "eval",
+        "exec",
+        "compile",
+        "_getframe",
+        "_current_frames",
+        "_current_exceptions",
+        "_evaluate",
+        "gi_frame",
+        "gi_code",
+        "gi_yieldfrom",
+        "cr_frame",
+        "cr_code",
+        "cr_await",
+        "ag_frame",
+        "ag_code",
+        "ag_await",
+        "tb_frame",
+        "tb_next",
+        "f_builtins",
+        "f_globals",
+        "f_locals",
+        "f_back",
+        "f_code",
+        "func_globals",
+        "func_code",
         "attrgetter",
         "methodcaller",
         "get_type_hints",
@@ -1724,7 +1777,7 @@ def _verify_no_forbidden_python_calls(code: str) -> str | None:
                 ):
                     return f"forbidden imported symbol {alias.name!r} in solution"
         elif isinstance(node, ast.Attribute):
-            if node.attr in _FORBIDDEN_AST_ATTRS:
+            if node.attr in _FORBIDDEN_AST_ATTRS or (node.attr.startswith("__") and node.attr.endswith("__")):
                 return f"forbidden attribute access {node.attr!r} in solution"
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
             if node.id in _FORBIDDEN_AST_NAME_LOADS:
@@ -1989,14 +2042,17 @@ def _build_macos_sandbox_profile(
         sys.base_exec_prefix,
     ]
     eff = env or {}
-    for key in ("RUSTUP_HOME", "CARGO_HOME", "BUN_INSTALL", "DEVELOPER_DIR", "SDKROOT"):
+    for key in ("RUSTUP_HOME", "BUN_INSTALL", "DEVELOPER_DIR", "SDKROOT"):
         val = eff.get(key) or os.environ.get(key)
         if val:
             dyn_candidates.append(val)
+    cargo_val = eff.get("CARGO_HOME") or os.environ.get("CARGO_HOME")
+    if cargo_val:
+        dyn_candidates.append(str(pathlib.Path(cargo_val) / "bin"))
     orig_home = os.environ.get("HOME")
     if orig_home:
         hp = pathlib.Path(orig_home)
-        for rel in (".rustup", ".cargo", ".bun", ".local/share/uv"):
+        for rel in (".rustup", ".cargo/bin", ".bun", ".local/share/uv"):
             dyn_candidates.append(str(hp / rel))
 
     for raw_cand in dyn_candidates:
