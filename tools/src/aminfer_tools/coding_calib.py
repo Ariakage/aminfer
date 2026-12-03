@@ -11,10 +11,13 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from aminfer_tools.heat import ExpertHeatProfile, compute_expert_heat, write_heat_profile
@@ -1517,7 +1520,197 @@ MULTILANG_EVAL_TASKS: tuple[CodingEvalTask, ...] = (
     ),
 )
 
-_FORBIDDEN_AST_CALLS = frozenset({"eval", "exec", "compile", "__import__"})
+_FORBIDDEN_AST_CALLS = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "open",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+        "input",
+    }
+)
+_FORBIDDEN_AST_NAME_LOADS = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "__builtins__",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "breakpoint",
+    }
+)
+_FORBIDDEN_PYTHON_MODULES = frozenset(
+    {
+        "os",
+        "posix",
+        "nt",
+        "subprocess",
+        "sys",
+        "ctypes",
+        "_ctypes",
+        "socket",
+        "_socket",
+        "importlib",
+        "builtins",
+        "pty",
+        "shutil",
+        "pathlib",
+        "io",
+        "_io",
+        "tempfile",
+        "urllib",
+        "http",
+        "ftplib",
+        "smtplib",
+        "poplib",
+        "imaplib",
+        "ssl",
+        "socketserver",
+        "selectors",
+        "asyncio",
+        "multiprocessing",
+        "threading",
+        "concurrent",
+        "signal",
+        "resource",
+        "fcntl",
+        "mmap",
+        "marshal",
+        "pickle",
+        "_pickle",
+        "shelve",
+        "dbm",
+        "sqlite3",
+        "code",
+        "codeop",
+        "compileall",
+        "runpy",
+        "pkgutil",
+        "zipimport",
+        "inspect",
+        "gc",
+        "traceback",
+        "linecache",
+        "webbrowser",
+        "platform",
+        "glob",
+        "fnmatch",
+        "fileinput",
+        "tarfile",
+        "zipfile",
+        "gzip",
+        "bz2",
+        "lzma",
+        "codecs",
+        "types",
+        "weakref",
+        "pdb",
+        "bdb",
+        "venv",
+        "ensurepip",
+        "pip",
+        "tty",
+        "termios",
+        "syslog",
+        "grp",
+        "pwd",
+        "spwd",
+        "crypt",
+        "hmac",
+    }
+)
+_FORBIDDEN_AST_ATTRS = frozenset(
+    {
+        "__import__",
+        "__builtins__",
+        "__globals__",
+        "__closure__",
+        "__code__",
+        "__subclasses__",
+        "__bases__",
+        "__mro__",
+        "__class__",
+        "__dict__",
+        "__getattribute__",
+        "__setattr__",
+        "__delattr__",
+        "__loader__",
+        "__spec__",
+        "__reduce__",
+        "__reduce_ex__",
+        "__wrapped__",
+    }
+)
+_FORBIDDEN_AST_ATTR_CALLS = frozenset(
+    {
+        "system",
+        "popen",
+        "popen2",
+        "popen3",
+        "popen4",
+        "spawn",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "fork",
+        "forkpty",
+        "kill",
+        "killpg",
+        "import_module",
+        "load_module",
+        "exec_module",
+        "create_dynamic",
+        "eval",
+        "exec",
+        "compile",
+        "__import__",
+        "Popen",
+        "check_output",
+        "check_call",
+        "getoutput",
+        "getstatusoutput",
+        "rmtree",
+        "unlink",
+        "rmdir",
+        "makedirs",
+        "mkdir",
+        "chmod",
+        "chown",
+        "symlink",
+        "dlopen",
+        "CDLL",
+        "PyDLL",
+        "create_connection",
+        "create_server",
+    }
+)
 
 
 def _verify_no_forbidden_python_calls(code: str) -> str | None:
@@ -1526,10 +1719,231 @@ def _verify_no_forbidden_python_calls(code: str) -> str | None:
     except SyntaxError as exc:
         return f"SyntaxError: {exc}"
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in _FORBIDDEN_AST_CALLS:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in _FORBIDDEN_PYTHON_MODULES or top.startswith("_"):
+                    return f"forbidden import {alias.name!r} in solution"
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0:
+                return "forbidden relative import in solution"
+            mod_name = node.module or ""
+            top = mod_name.split(".", 1)[0]
+            if top in _FORBIDDEN_PYTHON_MODULES or top.startswith("_"):
+                return f"forbidden import from {mod_name!r} in solution"
+            for alias in node.names:
+                if alias.name == "*" or alias.name in _FORBIDDEN_AST_CALLS or alias.name in _FORBIDDEN_AST_ATTR_CALLS:
+                    return f"forbidden imported symbol {alias.name!r} in solution"
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _FORBIDDEN_AST_ATTRS:
+                return f"forbidden attribute access {node.attr!r} in solution"
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            if node.id in _FORBIDDEN_AST_NAME_LOADS:
+                return f"forbidden dynamic symbol {node.id!r} in solution"
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_AST_CALLS:
                 return f"forbidden dynamic call {node.func.id!r} in solution"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _FORBIDDEN_AST_ATTR_CALLS:
+                return f"forbidden attribute call {node.func.attr!r} in solution"
     return None
+
+
+def _verify_safe_sqlite_sql(sql: str) -> str | None:
+    """Reject sqlite3 leading dot meta-commands outside SQL string literals and comments."""
+    n = len(sql)
+    i = 0
+    line_no = 1
+    at_line_start = True
+    in_single = False
+    in_double = False
+    in_backtick = False
+    in_bracket = False
+    in_line_comment = False
+    in_block_comment = False
+
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                line_no += 1
+                at_line_start = True
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            if ch == "\n":
+                line_no += 1
+            i += 1
+            continue
+
+        if in_single:
+            if ch == "'":
+                if nxt == "'":
+                    i += 2
+                    continue
+                in_single = False
+            elif ch == "\n":
+                line_no += 1
+            i += 1
+            continue
+
+        if in_double:
+            if ch == '"':
+                if nxt == '"':
+                    i += 2
+                    continue
+                in_double = False
+            elif ch == "\n":
+                line_no += 1
+            i += 1
+            continue
+
+        if in_backtick:
+            if ch == "`":
+                if nxt == "`":
+                    i += 2
+                    continue
+                in_backtick = False
+            elif ch == "\n":
+                line_no += 1
+            i += 1
+            continue
+
+        if in_bracket:
+            if ch == "]":
+                in_bracket = False
+            elif ch == "\n":
+                line_no += 1
+            i += 1
+            continue
+
+        if at_line_start:
+            if ch in (" ", "\t", "\f", "\v"):
+                i += 1
+                continue
+            if ch == "\r":
+                i += 1
+                continue
+            if ch == "\n":
+                line_no += 1
+                i += 1
+                continue
+            if ch == ".":
+                return f"forbidden sqlite meta-command at line {line_no}"
+            at_line_start = False
+
+        if ch == "\n":
+            line_no += 1
+            at_line_start = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "`":
+            in_backtick = True
+            i += 1
+            continue
+        if ch == "[":
+            in_bracket = True
+            i += 1
+            continue
+        if ch == "-" and nxt == "-":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        i += 1
+    return None
+
+
+def _scrubbed_eval_env(work: pathlib.Path) -> dict[str, str]:
+    """Build a credential-free subprocess environment with caches/HOME/TMPDIR inside `work`."""
+    work_res = pathlib.Path(work).resolve()
+    home_dir = work_res / ".eval_home"
+    tmp_dir = work_res / ".eval_tmp"
+    gocache_dir = work_res / ".eval_gocache"
+    gopath_dir = work_res / ".eval_gopath"
+    zig_local_dir = work_res / ".eval_zig_local"
+    zig_global_dir = work_res / ".eval_zig_global"
+    xdg_cache_dir = work_res / ".eval_xdg_cache"
+    for d in (home_dir, tmp_dir, gocache_dir, gopath_dir, zig_local_dir, zig_global_dir, xdg_cache_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    env: dict[str, str] = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin"),
+        "HOME": str(home_dir),
+        "TMPDIR": str(tmp_dir),
+        "TEMP": str(tmp_dir),
+        "TMP": str(tmp_dir),
+        "XDG_CACHE_HOME": str(xdg_cache_dir),
+        "GOCACHE": str(gocache_dir),
+        "GOPATH": str(gopath_dir),
+        "GOTELEMETRY": "off",
+        "ZIG_LOCAL_CACHE_DIR": str(zig_local_dir),
+        "ZIG_GLOBAL_CACHE_DIR": str(zig_global_dir),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "LC_ALL": os.environ.get("LC_ALL", "C.UTF-8"),
+    }
+    orig_home = os.environ.get("HOME")
+    rustup_home = os.environ.get("RUSTUP_HOME")
+    if not rustup_home and orig_home and (pathlib.Path(orig_home) / ".rustup").is_dir():
+        rustup_home = str(pathlib.Path(orig_home) / ".rustup")
+    if rustup_home:
+        env["RUSTUP_HOME"] = rustup_home
+    cargo_home = os.environ.get("CARGO_HOME")
+    if not cargo_home and orig_home and (pathlib.Path(orig_home) / ".cargo").is_dir():
+        cargo_home = str(pathlib.Path(orig_home) / ".cargo")
+    if cargo_home:
+        env["CARGO_HOME"] = cargo_home
+    for key in ("DEVELOPER_DIR", "SDKROOT", "BUN_INSTALL"):
+        val = os.environ.get(key)
+        if val:
+            env[key] = val
+    return env
+
+
+def _build_macos_sandbox_profile(work: pathlib.Path) -> str:
+    """Build a macOS Seatbelt profile denying network access and writes outside `work`."""
+    raw_p = str(work)
+    res_p = str(pathlib.Path(work).resolve())
+
+    def _esc(val: str) -> str:
+        return val.replace("\\", "\\\\").replace('"', '\\"')
+
+    write_roots = [raw_p] if raw_p == res_p else [raw_p, res_p]
+    subpaths = "\n".join(f'    (subpath "{_esc(p)}")' for p in write_roots)
+    return "\n".join(
+        [
+            "(version 1)",
+            "(allow default)",
+            "(deny network*)",
+            "(deny file-write*)",
+            "(allow file-write*",
+            subpaths,
+            '    (literal "/dev/null")',
+            '    (literal "/dev/zero")',
+            '    (literal "/dev/dtracehelper")',
+            '    (literal "/dev/random")',
+            '    (literal "/dev/urandom")',
+            ")",
+        ]
+    )
 
 
 def _run_subprocess(
@@ -1538,17 +1952,59 @@ def _run_subprocess(
     cwd: pathlib.Path,
     timeout_s: float,
     stdin_text: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [str(c) for c in cmd],
-        cwd=str(cwd),
-        input=stdin_text,
-        shell=False,
-        capture_output=True,
+    cwd_path = pathlib.Path(cwd)
+    eff_env = dict(env) if env is not None else _scrubbed_eval_env(cwd_path)
+    exec_cmd = [str(c) for c in cmd]
+    if sys.platform == "darwin":
+        sb_bin = shutil.which("sandbox-exec") or ("/usr/bin/sandbox-exec" if os.path.exists("/usr/bin/sandbox-exec") else None)
+        if sb_bin is not None:
+            profile = _build_macos_sandbox_profile(cwd_path)
+            exec_cmd = [sb_bin, "-p", profile, *exec_cmd]
+
+    proc = subprocess.Popen(
+        exec_cmd,
+        cwd=str(cwd_path),
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=timeout_s,
+        start_new_session=True,
+        env=eff_env,
+    )
+    try:
+        stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_s)
+    except subprocess.TimeoutExpired as exc:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        out_rem = ""
+        err_rem = ""
+        try:
+            out_rem, err_rem = proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+            proc.wait()
+        else:
+            proc.wait()
+        raise subprocess.TimeoutExpired(
+            exec_cmd,
+            timeout_s,
+            output=out_rem,
+            stderr=err_rem,
+        ) from exc
+    return subprocess.CompletedProcess(
+        args=exec_cmd,
+        returncode=int(proc.returncode),
+        stdout=stdout,
+        stderr=stderr,
     )
 
 
@@ -1566,6 +2022,9 @@ def _evaluate_extracted_task(
         work = pathlib.Path(td)
         try:
             if task.task_id == "py_merge_intervals":
+                err_ast = _verify_no_forbidden_python_calls(code)
+                if err_ast is not None:
+                    return False, err_ast, ""
                 harness = (
                     "\nassert merge_intervals([]) == []\n"
                     "assert merge_intervals([(1, 3), (3, 5), (6, 8), (7, 10)]) == [(1, 5), (6, 10)]\n"
@@ -1765,6 +2224,9 @@ def _evaluate_extracted_task(
                 return True, None, "ZIG_OK"
 
             if task.task_id == "sql_window_rollup":
+                err_sql = _verify_safe_sqlite_sql(code)
+                if err_sql is not None:
+                    return False, err_sql, ""
                 setup_sql = (
                     "CREATE TABLE ledger(acct TEXT, seq INTEGER, amount INTEGER);\n"
                     "INSERT INTO ledger VALUES\n"
@@ -1775,7 +2237,7 @@ def _evaluate_extracted_task(
                     "  ('b', 2, 15);\n"
                 )
                 proc = _run_subprocess(
-                    ["sqlite3", "-batch", "-noheader", "-separator", "|", ":memory:"],
+                    ["sqlite3", "-safe", "-batch", "-noheader", "-separator", "|", ":memory:"],
                     cwd=work,
                     timeout_s=task_timeout_s,
                     stdin_text=setup_sql + code.rstrip(";") + ";\n",

@@ -1997,7 +1997,13 @@ def stream_safetensors_entry_lut16_sme2(
 # ---------------------------------------------------------------------------
 
 
-def _effective_payload_bytes(dtype: DType, shape: tuple[int, ...], group_size: int) -> tuple[int, int, int]:
+def _effective_payload_bytes(
+    dtype: DType,
+    shape: tuple[int, ...],
+    group_size: int,
+    *,
+    src_params_bytes: int | None = None,
+) -> tuple[int, int, int]:
     """Return `(data_bytes, params_offset, params_bytes)` for row-major storage."""
     numel = 1
     for d in shape:
@@ -2007,6 +2013,8 @@ def _effective_payload_bytes(dtype: DType, shape: tuple[int, ...], group_size: i
     if dtype in (DType.F32, DType.U32):
         return numel * 4, 0, 0
     if dtype == DType.FP8_E4M3_TENSOR:
+        if src_params_bytes is not None and len(shape) == 2 and src_params_bytes == shape[0] * 4:
+            return numel, _align_up(numel, 64), src_params_bytes
         return numel, _align_up(numel, 64), 4
     if len(shape) != 2:
         raise ValueError(f"quantized dtype {dtype.name} requires 2D shape, got {shape}")
@@ -2038,8 +2046,14 @@ def _effective_payload_bytes(dtype: DType, shape: tuple[int, ...], group_size: i
     return data_bytes, params_offset, params_bytes
 
 
-def _algorithmic_bytes(dtype: DType, shape: tuple[int, ...], group_size: int) -> int:
-    d, _, p = _effective_payload_bytes(dtype, shape, group_size)
+def _algorithmic_bytes(
+    dtype: DType,
+    shape: tuple[int, ...],
+    group_size: int,
+    *,
+    src_params_bytes: int | None = None,
+) -> int:
+    d, _, p = _effective_payload_bytes(dtype, shape, group_size, src_params_bytes=src_params_bytes)
     return d + p
 
 
@@ -2301,6 +2315,17 @@ def _pool_folded_imatrix_vectors(
     return out
 
 
+def _exact_read(fh, n: int, *, context: str = "imatrix") -> bytes:
+    if n < 0:
+        raise ValueError(f"negative read length {n} in {context}")
+    if n == 0:
+        return b""
+    buf = fh.read(n)
+    if len(buf) != n:
+        raise ValueError(f"truncated {context}: expected {n} bytes, got {len(buf)}")
+    return buf
+
+
 def parse_gguf_imatrix(
     path: pathlib.Path,
     *,
@@ -2317,11 +2342,12 @@ def parse_gguf_imatrix(
     tracks mean squared calibration activation `E[x^2]`.
     """
     p = pathlib.Path(path)
-    raw = p.read_bytes()
-    if len(raw) < 4:
+    with p.open("rb") as probe_fh:
+        magic = probe_fh.read(4)
+    if len(magic) < 4:
         raise ValueError(f"imatrix file is too small: {p}")
 
-    if raw[:4] == b"GGUF":
+    if magic == b"GGUF":
         from aminfer_tools.gguf import normalize_gguf_tensor_name, read_gguf_header
 
         g = read_gguf_header(p)
@@ -2339,14 +2365,21 @@ def parse_gguf_imatrix(
                     continue
                 base_raw = t.name.removesuffix(".in_sum2")
                 fh.seek(g.data_offset + t.offset)
-                vals = list(struct.unpack(f"<{t.numel}f", fh.read(t.numel * 4)))
+                raw_vals = _exact_read(fh, t.numel * 4, context=f"GGUF imatrix {p} tensor {t.name!r}")
+                vals = list(struct.unpack(f"<{t.numel}f", raw_vals))
                 cnts: list[float] | None = None
                 cnt_t = by_name.get(f"{base_raw}.counts")
                 if cnt_t is None and base_raw.endswith(".weight"):
                     cnt_t = by_name.get(f"{base_raw[:-7]}.counts")
                 if cnt_t is not None and cnt_t.ggml_type == 0 and cnt_t.numel > 0 and t.numel % cnt_t.numel == 0:
                     fh.seek(g.data_offset + cnt_t.offset)
-                    cnts = [float(c) if math.isfinite(c) and c > 0.0 else 0.0 for c in struct.unpack(f"<{cnt_t.numel}f", fh.read(cnt_t.numel * 4))]
+                    raw_cnts = _exact_read(
+                        fh, cnt_t.numel * 4, context=f"GGUF imatrix {p} tensor {cnt_t.name!r}"
+                    )
+                    cnts = [
+                        float(c) if math.isfinite(c) and c > 0.0 else 0.0
+                        for c in struct.unpack(f"<{cnt_t.numel}f", raw_cnts)
+                    ]
                 mb = _INKLING2_IMATRIX_BLK_RE.match(base_raw)
                 if mb is not None and eff_sched is not None:
                     phys_l = _resolve_unrolled_loop_layer(int(mb.group(1)), eff_sched)
@@ -2369,6 +2402,7 @@ def parse_gguf_imatrix(
                         accum[norm] = (p_vals, list(cnts))
         return _pool_folded_imatrix_vectors(accum)
 
+    raw = p.read_bytes()
     if raw[:1] in (b"{", b"["):
         loaded = json.loads(raw.decode("utf-8"))
         if not isinstance(loaded, dict):
@@ -3412,6 +3446,19 @@ class _UnifiedSource:
             return out
 
         if e.dtype == DType.FP8_E4M3_TENSOR:
+            if e.scales is not None:
+                sc_elem = 2 if e.scales.dtype in ("F16", "BF16") else 4
+                is_per_row = e.params_bytes == n_rows * 4 or (n_rows > 1 and e.scales.length // sc_elem == n_rows)
+                if is_per_row:
+                    s_fh = self._sf_readers.get(e.scales.path)
+                    sc_raw = _read_exact(s_fh, e.scales.offset, e.scales.length)
+                    sc_f32 = _decode_sf_floats(sc_raw, e.scales.dtype)
+                    for r in row_indices:
+                        if r < 0 or r >= n_rows:
+                            raise IndexError(f"row {r} out of bounds for {e.name}")
+                        d_raw = _read_exact(fh, e.data.offset + r * k, k)
+                        out.append(dequantize_fp8_tensor_f32(d_raw, sc_f32[r], k))
+                    return out
             sc_val = _decode_scalar_f32_at(self._sf_readers, e.scales, 0) if e.scales is not None else e.outer_scale_const
             for r in row_indices:
                 if r < 0 or r >= n_rows:
@@ -4828,7 +4875,10 @@ def gsq_convert(
                         for lid, gt in sorted(chosen_cnt.items()):
                             gfh.seek(g_im.data_offset + gt.offset)  # type: ignore[attr-defined]
                             n_e = int(gt.numel)  # type: ignore[attr-defined]
-                            vals = [max(0.0, float(v)) if math.isfinite(v) else 0.0 for v in struct.unpack(f"<{n_e}f", gfh.read(n_e * 4))]
+                            raw_cnt_b = _exact_read(
+                                gfh, n_e * 4, context=f"GGUF imatrix counts {im_file} layer {lid}"
+                            )
+                            vals = [max(0.0, float(v)) if math.isfinite(v) else 0.0 for v in struct.unpack(f"<{n_e}f", raw_cnt_b)]
                             mean_v = (sum(vals) / n_e) if n_e > 0 else 0.0
                             denom = mean_v if mean_v > 0.0 else 1.0
                             for eid, v in enumerate(vals):
@@ -5265,7 +5315,19 @@ def gsq_convert(
             candidates: list[QuantUnitCandidate] = []
             for cdt, c_gs in cand_specs:
                 eff_gs = c_gs if c_gs > 0 else group_size
-                alg_b = sum(_algorithmic_bytes(cdt, m.shape, eff_gs) for m in members)
+                alg_b = sum(
+                    _algorithmic_bytes(
+                        cdt,
+                        m.shape,
+                        eff_gs,
+                        src_params_bytes=(
+                            (m.amf_meta.params_bytes if m.amf_meta is not None else m.sf_entry.params_bytes if m.sf_entry is not None else None)
+                            if cdt == m.dtype
+                            else None
+                        ),
+                    )
+                    for m in members
+                )
                 if cdt in _QUANT_DTYPES:
                     raw_mse = mse_weighted[(cdt, c_gs)] / max(1, total_numel)
                 else:
@@ -5314,7 +5376,8 @@ def gsq_convert(
             for d in t.shape:
                 numel_t *= d
             pinned_weights += numel_t
-            pinned_alg_bytes += _algorithmic_bytes(t.dtype, t.shape, t.group_size or group_size)
+            src_pb = t.amf_meta.params_bytes if t.amf_meta is not None else (t.sf_entry.params_bytes if t.sf_entry is not None else None)
+            pinned_alg_bytes += _algorithmic_bytes(t.dtype, t.shape, t.group_size or group_size, src_params_bytes=src_pb)
 
         existing_names = {t.name for t in src.tensors}
         prepacked_list = list(prepacked_records)
@@ -5500,8 +5563,13 @@ def gsq_convert(
                 else:
                     layout = TensorLayout.ROW_MAJOR
                     param_kind = QuantParamKind.AFFINE_SCALE_BIAS
+                    src_pb = (
+                        (t.amf_meta.params_bytes if t.amf_meta is not None else (t.sf_entry.params_bytes if t.sf_entry is not None else None))
+                        if target_dtype == t.dtype
+                        else None
+                    )
                     data_bytes, params_offset, params_bytes = _effective_payload_bytes(
-                        target_dtype, t.shape, g_size or group_size
+                        target_dtype, t.shape, g_size or group_size, src_params_bytes=src_pb
                     )
                     content = (params_offset + params_bytes) if params_bytes > 0 else data_bytes
 

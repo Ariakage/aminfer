@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 
 from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.amf import (
+    _SAFETENSORS_DTYPE_BYTES,
     DTYPE_MODES,
     NO_EXPERT,
     NO_LAYER,
@@ -54,6 +55,7 @@ from aminfer_tools.amf import (
     _ShardReaders,
     _ShardTensor,
     _write_planned_amf,
+    dequantize_fp8_block_row_f32,
     embed_metadata_into_amf,
     f32_to_bf16_bytes,
     f32_to_f16_bytes,
@@ -198,6 +200,74 @@ def _write_safetensors_file(path: pathlib.Path, tensors: dict[str, tuple[str, tu
 # ---------------------------------------------------------------------------
 
 
+_HY4_ENGRAM_SCALE_SUFFIXES = (
+    "_weight_scale_inv",
+    "_weight_scale",
+    "_scale_inv",
+    "_scale",
+    ".weight_scale_inv",
+    ".weight_scale",
+    ".scale_inv",
+    ".scale",
+)
+_HY4_ENGRAM_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
+
+
+def _read_bounded_engram_slice(fh: object, st: _ShardTensor, rel_offset: int, length: int) -> bytes:
+    if rel_offset < 0 or length < 0 or rel_offset + length > st.length:
+        raise ValueError(
+            f"out-of-bounds safetensors read for {st.name!r}: rel_offset={rel_offset}, "
+            f"length={length}, tensor_bytes={st.length}"
+        )
+    return _read_exact(fh, st.offset + rel_offset, length)
+
+
+def _validate_engram_fp8_scale(sc: _ShardTensor, weight_name: str, n_rows: int, dim: int) -> str:
+    if sc.dtype not in ("F32", "BF16", "F16"):
+        raise ValueError(
+            f"unsupported Engram FP8 scale dtype {sc.dtype!r} for {weight_name!r} (scale {sc.name!r})"
+        )
+    if any(d <= 0 for d in sc.shape):
+        raise ValueError(f"invalid non-positive Engram scale shape {list(sc.shape)} for {sc.name!r}")
+    sc_elem = _SAFETENSORS_DTYPE_BYTES[sc.dtype]
+    numel = math.prod(sc.shape) if sc.shape else 1
+    if sc.length != numel * sc_elem:
+        raise ValueError(
+            f"Engram scale {sc.name!r} byte length {sc.length} != shape {list(sc.shape)} * {sc_elem}"
+        )
+    if sc.shape in ((), (1,), (1, 1)):
+        return "scalar"
+    if sc.shape in ((n_rows,), (n_rows, 1)):
+        return "row"
+    nb128 = (n_rows + 127) // 128
+    kb128 = (dim + 127) // 128
+    if sc.shape == (nb128, kb128):
+        return "block"
+    raise ValueError(
+        f"unsupported Engram FP8 scale shape {list(sc.shape)} for {weight_name!r} [{n_rows}, {dim}] "
+        f"(scale {sc.name!r})"
+    )
+
+
+def _decode_engram_scales_to_f32_bytes(raw_sc: bytes, dtype: str, count: int) -> bytes:
+    if dtype == "F32":
+        return raw_sc
+    if dtype == "BF16":
+        return bytes(_bf16_to_f32_bytes(raw_sc))
+    if dtype == "F16":
+        return struct.pack(f"<{count}f", *struct.unpack(f"<{count}e", raw_sc))
+    raise ValueError(f"unsupported Engram scale dtype {dtype!r}")
+
+
+def _write_repeated_f32_scale(w: _BlobWriter, scale_val: float, count: int) -> None:
+    packed_one = struct.pack("<f", scale_val)
+    rem = count
+    while rem > 0:
+        take = min(65536, rem)
+        w.write(packed_one * take)
+        rem -= take
+
+
 def pack_hy4_engram_shards(
     engram_tensors: dict[str, _ShardTensor],
     output_base_path: pathlib.Path,
@@ -208,7 +278,7 @@ def pack_hy4_engram_shards(
 ) -> tuple[list[pathlib.Path], list[list[PackedTensorMeta]]]:
     """Pack Hy4-flash Engram tables into `num_shards` 16 KiB-aligned `SPARSE_TABLE` `.amf` shards.
 
-    Preserves native `F8_E4M3` + per-row `F32`/`BF16`/`F16` scales losslessly as
+    Preserves native `F8_E4M3` + scalar / per-row / 2D-block `F32`/`BF16`/`F16` scales as
     `DType.FP8_E4M3_ROW`, or quantizes `BF16`/`F16`/`F32` rows to `fp8_e4m3_row`
     when `engram_dtype == 'fp8_e4m3_row'`.
     """
@@ -220,20 +290,39 @@ def pack_hy4_engram_shards(
 
     # Identify weight tables vs companion row-scale tensors (`*.weight_scale`, `*.scale`).
     scale_names: set[str] = set()
+    all_scale_candidates: set[str] = set()
     weight_to_scale: dict[str, _ShardTensor | None] = {}
     for name, st in sorted(engram_tensors.items()):
-        if name.endswith((".weight_scale", ".scale", ".weight_scale_inv", ".scale_inv", "_scale")):
+        if name.endswith(_HY4_ENGRAM_SCALE_SUFFIXES):
+            all_scale_candidates.add(name)
             continue
         if st.dtype in ("F32", "BF16", "F16") and len(st.shape) == 1:
             continue
         base = name[:-7] if name.endswith(".weight") else name
         sc = None
-        for cand in (f"{name}_scale", f"{name}.scale", f"{base}.weight_scale", f"{base}.scale", f"{base}.weight_scale_inv"):
+        for cand in (
+            f"{name}_scale",
+            f"{name}_scale_inv",
+            f"{name}.scale",
+            f"{name}.scale_inv",
+            f"{base}.weight_scale",
+            f"{base}.weight_scale_inv",
+            f"{base}.scale",
+            f"{base}.scale_inv",
+            f"{base}_weight_scale",
+            f"{base}_weight_scale_inv",
+            f"{base}_scale",
+            f"{base}_scale_inv",
+        ):
             if cand in engram_tensors:
                 sc = engram_tensors[cand]
                 scale_names.add(cand)
                 break
         weight_to_scale[name] = sc
+
+    unpaired_scales = sorted(all_scale_candidates - scale_names)
+    if unpaired_scales:
+        raise ValueError(f"unpaired Engram scale tensor(s): {unpaired_scales}")
 
     @dataclass(frozen=True)
     class _ShardTask:
@@ -241,6 +330,7 @@ def pack_hy4_engram_shards(
         layer: int
         src_w: _ShardTensor
         src_scale: _ShardTensor | None
+        scale_kind: str | None
         r0: int
         r1: int
         out_dtype: DType
@@ -253,26 +343,45 @@ def pack_hy4_engram_shards(
         if raw_name in scale_names or len(w.shape) != 2:
             continue
         n_rows, dim = w.shape
+        if n_rows <= 0 or dim <= 0:
+            raise ValueError(f"Engram table {raw_name!r} must have positive 2D shape, got {list(w.shape)}")
         m = _HY4_ENGRAM_LAYER_RE.search(raw_name)
         layer = int(m.group(1)) if m else 0
         tbl_idx = layer_table_counts.get(layer, 0)
         layer_table_counts[layer] = tbl_idx + 1
 
-        if w.dtype == "F8_E4M3":
+        scale_kind: str | None = None
+        if w.dtype in ("F8_E4M3", "FLOAT8_E4M3FN"):
+            if w.length != n_rows * dim:
+                raise ValueError(f"Engram FP8 table {raw_name!r} byte length {w.length} != {n_rows * dim}")
+            if sc is not None:
+                scale_kind = _validate_engram_fp8_scale(sc, raw_name, n_rows, dim)
             out_dt = DType.FP8_E4M3_ROW
             quant_f8 = False
-        elif engram_dtype in ("fp8_e4m3_row", "auto") and w.dtype in ("BF16", "F16", "F32"):
-            out_dt = DType.FP8_E4M3_ROW
-            quant_f8 = True
-        elif w.dtype == "BF16" and engram_dtype in ("bf16", "auto"):
-            out_dt = DType.BF16
-            quant_f8 = False
-        elif w.dtype == "F16" and engram_dtype in ("f16", "auto"):
-            out_dt = DType.F16
-            quant_f8 = False
+        elif w.dtype in ("BF16", "F16", "F32"):
+            src_elem_b = 4 if w.dtype == "F32" else 2
+            if w.length != n_rows * dim * src_elem_b:
+                raise ValueError(
+                    f"Engram float table {raw_name!r} byte length {w.length} != {n_rows * dim * src_elem_b}"
+                )
+            if sc is not None:
+                raise ValueError(
+                    f"unexpected FP8 scale {sc.name!r} paired with unquantized Engram table {raw_name!r} ({w.dtype})"
+                )
+            if engram_dtype in ("fp8_e4m3_row", "auto"):
+                out_dt = DType.FP8_E4M3_ROW
+                quant_f8 = True
+            elif w.dtype == "BF16" and engram_dtype == "bf16":
+                out_dt = DType.BF16
+                quant_f8 = False
+            elif w.dtype == "F16" and engram_dtype == "f16":
+                out_dt = DType.F16
+                quant_f8 = False
+            else:
+                out_dt = DType.FP8_E4M3_ROW
+                quant_f8 = True
         else:
-            out_dt = DType.FP8_E4M3_ROW
-            quant_f8 = True
+            raise ValueError(f"unsupported Engram table dtype {w.dtype!r} for {raw_name!r}")
 
         ranges = _split_row_ranges(n_rows, num_shards)
         for s_idx, (r0, r1) in enumerate(ranges):
@@ -288,7 +397,7 @@ def pack_hy4_engram_shards(
                 )
             if len(out_name.encode("utf-8")) > 47:
                 out_name = f"engram.l{layer}.t{tbl_idx}.s{s_idx}.weight" if tbl_idx > 0 else f"engram.l{layer}.s{s_idx}.weight"
-            per_shard[s_idx].append(_ShardTask(out_name, layer, w, sc, r0, r1, out_dt, quant_f8))
+            per_shard[s_idx].append(_ShardTask(out_name, layer, w, sc, scale_kind, r0, r1, out_dt, quant_f8))
 
     readers = _ShardReaders()
     all_metas: list[list[PackedTensorMeta]] = []
@@ -329,40 +438,112 @@ def pack_hy4_engram_shards(
                     for t, blob_off, blob_b, data_b, p_off, p_b in planned_layout:
                         w = _BlobWriter(out_fh)
                         cnt = t.r1 - t.r0
-                        dim = t.src_w.shape[1]
+                        n_total_rows, dim = t.src_w.shape
                         w_fh = readers.get(t.src_w.path)
                         if t.out_dtype == DType.FP8_E4M3_ROW and not t.quantize_f8:
-                            row_bytes = dim
-                            raw_w = _read_exact(w_fh, t.src_w.offset + t.r0 * row_bytes, cnt * row_bytes)
-                            w.write(raw_w)
-                            w.zeros(p_off - data_b)
-                            if t.src_scale is not None:
-                                sc_elem = 4 if t.src_scale.dtype == "F32" else 2
+                            kb128 = (dim + 127) // 128
+                            chunk_rows = max(1, min(cnt, _HY4_ENGRAM_STREAM_CHUNK_BYTES // max(1, dim)))
+                            if t.scale_kind == "block" and kb128 > 1:
+                                assert t.src_scale is not None
                                 sc_fh = readers.get(t.src_scale.path)
-                                raw_sc = _read_exact(sc_fh, t.src_scale.offset + t.r0 * sc_elem, cnt * sc_elem)
-                                if t.src_scale.dtype == "F32":
-                                    w.write(raw_sc)
-                                elif t.src_scale.dtype == "BF16":
-                                    w.write(bytes(_bf16_to_f32_bytes(raw_sc)))
-                                else:
-                                    w.write(struct.pack(f"<{cnt}f", *struct.unpack(f"<{cnt}e", raw_sc)))
+                                sc_raw = _read_bounded_engram_slice(sc_fh, t.src_scale, 0, t.src_scale.length)
+                                scales_f32_blk = _decode_sf_row_f32(sc_raw, t.src_scale.dtype)
+                                row_scales_arr = array.array("f")
+                                cur = t.r0
+                                while cur < t.r1:
+                                    take = min(chunk_rows, t.r1 - cur)
+                                    raw_chunk = _read_bounded_engram_slice(
+                                        w_fh, t.src_w, cur * dim, take * dim
+                                    )
+                                    mv = memoryview(raw_chunk)
+                                    for i in range(take):
+                                        vals = dequantize_fp8_block_row_f32(
+                                            mv[i * dim : (i + 1) * dim],
+                                            cur + i,
+                                            scales_f32_blk,
+                                            n_total_rows,
+                                            dim,
+                                        )
+                                        q_row, r_sc = quantize_row_f32_to_e4m3_row(vals)
+                                        w.write(q_row)
+                                        row_scales_arr.append(r_sc)
+                                    cur += take
+                                w.zeros(p_off - data_b)
+                                sc_bytes_all = row_scales_arr.tobytes()
+                                for off in range(0, len(sc_bytes_all), _HY4_ENGRAM_STREAM_CHUNK_BYTES):
+                                    w.write(sc_bytes_all[off : off + _HY4_ENGRAM_STREAM_CHUNK_BYTES])
                             else:
-                                w.write(struct.pack(f"<{cnt}f", *([1.0] * cnt)))
+                                cur = t.r0
+                                while cur < t.r1:
+                                    take = min(chunk_rows, t.r1 - cur)
+                                    w.write(_read_bounded_engram_slice(w_fh, t.src_w, cur * dim, take * dim))
+                                    cur += take
+                                w.zeros(p_off - data_b)
+                                if t.src_scale is None:
+                                    _write_repeated_f32_scale(w, 1.0, cnt)
+                                elif t.scale_kind == "scalar":
+                                    sc_elem = _SAFETENSORS_DTYPE_BYTES[t.src_scale.dtype]
+                                    sc_fh = readers.get(t.src_scale.path)
+                                    sc_raw = _read_bounded_engram_slice(sc_fh, t.src_scale, 0, sc_elem)
+                                    scalar_val = _decode_sf_row_f32(sc_raw, t.src_scale.dtype)[0]
+                                    _write_repeated_f32_scale(w, scalar_val, cnt)
+                                elif t.scale_kind == "row":
+                                    sc_elem = _SAFETENSORS_DTYPE_BYTES[t.src_scale.dtype]
+                                    sc_fh = readers.get(t.src_scale.path)
+                                    cur_sc = t.r0
+                                    while cur_sc < t.r1:
+                                        take = min(65536, t.r1 - cur_sc)
+                                        raw_sc = _read_bounded_engram_slice(
+                                            sc_fh, t.src_scale, cur_sc * sc_elem, take * sc_elem
+                                        )
+                                        w.write(
+                                            _decode_engram_scales_to_f32_bytes(raw_sc, t.src_scale.dtype, take)
+                                        )
+                                        cur_sc += take
+                                elif t.scale_kind == "block":
+                                    sc_fh = readers.get(t.src_scale.path)
+                                    sc_raw = _read_bounded_engram_slice(sc_fh, t.src_scale, 0, t.src_scale.length)
+                                    scales_f32_blk = _decode_sf_row_f32(sc_raw, t.src_scale.dtype)
+                                    cur_sc = t.r0
+                                    while cur_sc < t.r1:
+                                        take = min(65536, t.r1 - cur_sc)
+                                        w.write(
+                                            struct.pack(
+                                                f"<{take}f",
+                                                *(scales_f32_blk[r // 128] for r in range(cur_sc, cur_sc + take)),
+                                            )
+                                        )
+                                        cur_sc += take
+                                else:
+                                    raise ValueError(f"unsupported Engram scale_kind {t.scale_kind!r}")
                         elif t.out_dtype == DType.FP8_E4M3_ROW and t.quantize_f8:
                             elem_b = 4 if t.src_w.dtype == "F32" else 2
                             row_b = dim * elem_b
-                            scales_f32: list[float] = []
-                            for r in range(t.r0, t.r1):
-                                raw_row = _read_exact(w_fh, t.src_w.offset + r * row_b, row_b)
-                                vals = _decode_sf_row_f32(raw_row, t.src_w.dtype)
-                                q_row, r_sc = quantize_row_f32_to_e4m3_row(vals)
-                                w.write(q_row)
-                                scales_f32.append(r_sc)
+                            chunk_rows = max(1, min(cnt, _HY4_ENGRAM_STREAM_CHUNK_BYTES // max(1, row_b)))
+                            scales_arr = array.array("f")
+                            cur = t.r0
+                            while cur < t.r1:
+                                take = min(chunk_rows, t.r1 - cur)
+                                raw_chunk = _read_bounded_engram_slice(w_fh, t.src_w, cur * row_b, take * row_b)
+                                mv = memoryview(raw_chunk)
+                                for i in range(take):
+                                    vals = _decode_sf_row_f32(bytes(mv[i * row_b : (i + 1) * row_b]), t.src_w.dtype)
+                                    q_row, r_sc = quantize_row_f32_to_e4m3_row(vals)
+                                    w.write(q_row)
+                                    scales_arr.append(r_sc)
+                                cur += take
                             w.zeros(p_off - data_b)
-                            w.write(struct.pack(f"<{cnt}f", *scales_f32))
+                            sc_bytes_all = scales_arr.tobytes()
+                            for off in range(0, len(sc_bytes_all), _HY4_ENGRAM_STREAM_CHUNK_BYTES):
+                                w.write(sc_bytes_all[off : off + _HY4_ENGRAM_STREAM_CHUNK_BYTES])
                         else:
                             row_b = dim * 2
-                            w.write(_read_exact(w_fh, t.src_w.offset + t.r0 * row_b, cnt * row_b))
+                            chunk_rows = max(1, min(cnt, _HY4_ENGRAM_STREAM_CHUNK_BYTES // max(1, row_b)))
+                            cur = t.r0
+                            while cur < t.r1:
+                                take = min(chunk_rows, t.r1 - cur)
+                                w.write(_read_bounded_engram_slice(w_fh, t.src_w, cur * row_b, take * row_b))
+                                cur += take
                         content_done = (p_off + p_b) if p_b > 0 else data_b
                         w.zeros(blob_b - content_done)
                         metas.append(

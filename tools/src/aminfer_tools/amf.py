@@ -6057,6 +6057,20 @@ class AmfReader:
             return out
 
         if entry.dtype == DType.FP8_E4M3_TENSOR:
+            if entry.params_bytes == n_rows * 4:
+                scales_raw = _read_exact(self._fh, entry.blob_offset + entry.params_offset, n_rows * 4)
+                scales_f32 = struct.unpack(f"<{n_rows}f", scales_raw)
+                for r in row_indices:
+                    if r < 0 or r >= n_rows:
+                        raise IndexError(f"row {r} out of bounds for {entry.name!r} with {n_rows} rows")
+                    d_raw = _read_exact(self._fh, entry.blob_offset + r * k, k)
+                    out.append(dequantize_fp8_tensor_f32(d_raw, scales_f32[r], k))
+                return out
+            if entry.params_bytes != 4:
+                raise ValueError(
+                    f"invalid FP8_E4M3_TENSOR params_bytes={entry.params_bytes} for {entry.name!r} "
+                    f"(expected 4 or {n_rows * 4})"
+                )
             sc = struct.unpack("<f", _read_exact(self._fh, entry.blob_offset + entry.params_offset, 4))[0]
             for r in row_indices:
                 if r < 0 or r >= n_rows:

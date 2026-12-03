@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 
 from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.amf import (
+    _SAFETENSORS_DTYPE_BYTES,
     DTYPE_MODES,
     ENTRY_STRUCT,
     META_CONFIG_JSON,
@@ -69,6 +70,7 @@ from aminfer_tools.amf import (
     _unquantized_target,
     bf16_bytes_to_f16_bytes,
     bf16_bytes_to_f32_list,
+    dequantize_fp8_block_row_f32,
     embed_metadata_into_amf,
     extract_vision_config_summary,
     f16_bytes_to_bf16_bytes,
@@ -80,6 +82,7 @@ from aminfer_tools.amf import (
     pack_sme2_panel64_f16_panel,
     pack_vision_tower_amf,
     plan_amf_entries,
+    quantize_row_f32_to_e4m3_row,
     resolve_checkpoint,
     resolve_vision_mode,
     sme2_panel64_data_bytes,
@@ -350,6 +353,113 @@ def _slice_row_byte_range(t: _ShardTensor, r0: int, r1: int) -> _ByteRange:
     return _ByteRange(t.path, t.offset + r0 * row_bytes, (r1 - r0) * row_bytes, t.dtype)
 
 
+_PLE_FP8_SCALE_SUFFIXES = (
+    ".weight_scale_inv",
+    ".weight_scale",
+    ".scale_inv",
+    ".scale",
+    "_weight_scale_inv",
+    "_weight_scale",
+    "_scale_inv",
+    "_scale",
+)
+
+
+def _validate_ple_fp8_scale_tensor(st: _ShardTensor) -> int:
+    if st.dtype not in ("F32", "BF16", "F16"):
+        raise ValueError(f"unsupported FP8 scale dtype {st.dtype!r} for PLE scale {st.name!r}")
+    if any(d <= 0 for d in st.shape):
+        raise ValueError(f"invalid non-positive FP8 scale shape {list(st.shape)} for {st.name!r}")
+    elem_b = _SAFETENSORS_DTYPE_BYTES[st.dtype]
+    numel = math.prod(st.shape) if st.shape else 1
+    if st.length != numel * elem_b:
+        raise ValueError(
+            f"FP8 PLE scale {st.name!r} byte length {st.length} != shape {list(st.shape)} * {elem_b}"
+        )
+    return elem_b
+
+
+def _read_bounded_tensor_slice(fh: object, st: _ShardTensor, rel_offset: int, length: int) -> bytes:
+    if rel_offset < 0 or length < 0 or rel_offset + length > st.length:
+        raise ValueError(
+            f"out-of-bounds safetensors read for {st.name!r}: rel_offset={rel_offset}, "
+            f"length={length}, tensor_bytes={st.length}"
+        )
+    return _read_exact(fh, st.offset + rel_offset, length)
+
+
+def _decode_ple_scale_floats(raw: bytes, dtype: str) -> list[float]:
+    if dtype == "F32":
+        return f32_bytes_to_f32_list(raw)
+    if dtype == "BF16":
+        return bf16_bytes_to_f32_list(raw)
+    if dtype == "F16":
+        return f16_bytes_to_f32_list(raw)
+    raise ValueError(f"unsupported FP8 scale dtype {dtype!r}")
+
+
+def _stream_ple_block_fp8_to_row_entry(
+    entry: _PlannedEntry,
+    src_weight: _ShardTensor,
+    src_scale: _ShardTensor,
+    r0: int,
+    r1: int,
+    total_rows: int,
+    embed_dim: int,
+    readers: _ShardReaders,
+    w: _BlobWriter,
+) -> None:
+    cnt = r1 - r0
+    sc_fh = readers.get(src_scale.path)
+    sc_raw = _read_bounded_tensor_slice(sc_fh, src_scale, 0, src_scale.length)
+    scales_f32 = _decode_ple_scale_floats(sc_raw, src_scale.dtype)
+    kb128 = (embed_dim + 127) // 128
+    nb128 = (total_rows + 127) // 128
+    if len(scales_f32) != nb128 * kb128:
+        raise ValueError(
+            f"PLE FP8 block scale count {len(scales_f32)} != {nb128}*{kb128} for {src_weight.name!r}"
+        )
+
+    w_fh = readers.get(src_weight.path)
+    chunk_rows = max(1, min(cnt, (4 * 1024 * 1024) // max(1, embed_dim)))
+    if kb128 == 1:
+        cur = r0
+        while cur < r1:
+            take = min(chunk_rows, r1 - cur)
+            w.write(_read_bounded_tensor_slice(w_fh, src_weight, cur * embed_dim, take * embed_dim))
+            cur += take
+        w.zeros(entry.params_offset - entry.data_bytes)
+        cur = r0
+        while cur < r1:
+            take = min(65536, r1 - cur)
+            w.write(struct.pack(f"<{take}f", *(scales_f32[r // 128] for r in range(cur, cur + take))))
+            cur += take
+    else:
+        row_scales: list[float] = []
+        cur = r0
+        while cur < r1:
+            take = min(chunk_rows, r1 - cur)
+            raw_chunk = _read_bounded_tensor_slice(w_fh, src_weight, cur * embed_dim, take * embed_dim)
+            mv = memoryview(raw_chunk)
+            for i in range(take):
+                vals = dequantize_fp8_block_row_f32(
+                    mv[i * embed_dim : (i + 1) * embed_dim],
+                    cur + i,
+                    scales_f32,
+                    total_rows,
+                    embed_dim,
+                )
+                q_row, r_sc = quantize_row_f32_to_e4m3_row(vals)
+                w.write(q_row)
+                row_scales.append(r_sc)
+            cur += take
+        w.zeros(entry.params_offset - entry.data_bytes)
+        for off in range(0, len(row_scales), 65536):
+            sl = row_scales[off : off + 65536]
+            w.write(struct.pack(f"<{len(sl)}f", *sl))
+    w.zeros(entry.blob_bytes - (entry.params_offset + entry.params_bytes))
+
+
 def pack_ple_shards_from_safetensors(
     ple_tensors: dict[str, _ShardTensor],
     output_base_path: pathlib.Path,
@@ -373,26 +483,51 @@ def pack_ple_shards_from_safetensors(
         return [], []
 
     quant_prefixes: set[str] = set()
-    layer_fp8_scales: dict[int, _ByteRange] = {}
-    per_tensor_fp8_scales: dict[str, _ByteRange] = {}
+    shard_fp8_scales: dict[tuple[int, int], _ShardTensor] = {}
+    layer_fp8_scales: dict[int, _ShardTensor] = {}
+    per_tensor_fp8_scales: dict[str, _ShardTensor] = {}
+    discovered_scale_names: set[str] = set()
     consumed: set[str] = set()
-    for name, st_obj in ple_tensors.items():
+    for name in sorted(ple_tensors):
         if name.endswith(".scales"):
             prefix = name[: -len(".scales")]
             if f"{prefix}.weight" in ple_tensors and f"{prefix}.biases" in ple_tensors:
                 quant_prefixes.add(prefix)
-        elif name.endswith((".weight_scale", ".weight_scale_inv")) and math.prod(st_obj.shape or (1,)) == 1:
-            consumed.add(name)
-            rng_sc = _ByteRange(st_obj.path, st_obj.offset, st_obj.length, st_obj.dtype)
-            suf = ".weight_scale_inv" if name.endswith(".weight_scale_inv") else ".weight_scale"
-            base_w = name[: -len(suf)] + ".weight"
-            if base_w in ple_tensors:
-                per_tensor_fp8_scales[base_w] = rng_sc
-            m_l = _PLE_LAYER_RE.search(_strip_model_prefix(name))
-            layer_fp8_scales[int(m_l.group(1)) if m_l else 0] = rng_sc
+
+    for name in sorted(ple_tensors):
+        if name.endswith(".scales") and name[: -len(".scales")] in quant_prefixes:
+            continue
+        st_obj = ple_tensors[name]
+        leaf = _strip_model_prefix(name).lower().rsplit(".", 1)[-1]
+        is_scale_name = name.endswith(_PLE_FP8_SCALE_SUFFIXES) or "scale" in leaf
+        if not is_scale_name:
+            continue
+        matched_suf = next((suf for suf in _PLE_FP8_SCALE_SUFFIXES if name.endswith(suf)), None)
+        if matched_suf is None:
+            raise ValueError(f"unrecognized PLE scale tensor name {name!r}")
+        _validate_ple_fp8_scale_tensor(st_obj)
+        consumed.add(name)
+        discovered_scale_names.add(name)
+
+        base = name[: -len(matched_suf)]
+        direct_candidates = (f"{base}.weight", base)
+        direct_hit = next((c for c in direct_candidates if c in ple_tensors and c not in consumed), None)
+        if direct_hit is not None:
+            per_tensor_fp8_scales[direct_hit] = st_obj
+            continue
+
+        norm_sc = _strip_model_prefix(name)
+        m_l = _PLE_LAYER_RE.search(norm_sc)
+        layer = int(m_l.group(1)) if m_l else 0
+        sm_sc = _PLE_SHARD_RE.search(norm_sc)
+        if sm_sc is not None:
+            shard_fp8_scales[(layer, int(sm_sc.group(1)))] = st_obj
+        else:
+            layer_fp8_scales[layer] = st_obj
 
     # Plan per-shard entries.
     per_shard_entries: list[list[_PlannedEntry]] = [[] for _ in range(num_shards)]
+    block_fp8_to_row: dict[tuple[int, int], tuple[_ShardTensor, _ShardTensor, int, int, int, int]] = {}
 
     for prefix in sorted(quant_prefixes):
         w = ple_tensors[f"{prefix}.weight"]
@@ -451,52 +586,179 @@ def pack_ple_shards_from_safetensors(
         if sm is not None:
             presharded_pairs.append((int(sm.group(1)), name))
     use_presharded = len(unconsumed) > 1 and len(presharded_pairs) == len(unconsumed) and num_shards <= len(presharded_pairs)
+    used_scale_names: set[str] = set()
+
+    def _plan_fp8_ple_entry(
+        entry_name: str,
+        s_idx: int,
+        t: _ShardTensor,
+        r0: int,
+        r1: int,
+        layer: int,
+        sc_st: _ShardTensor | None,
+    ) -> None:
+        cnt = r1 - r0
+        n_rows, embed_dim = t.shape
+        d_rng = _slice_row_byte_range(t, r0, r1)
+        data_bytes = d_rng.length
+        p_off = _align_up(data_bytes, 64)
+
+        if sc_st is None:
+            b_bytes = _align_up(p_off + 4, APPLE_PAGE_SIZE)
+            per_shard_entries[s_idx].append(
+                _PlannedEntry(
+                    name=entry_name,
+                    kind=TensorKind.SPARSE_TABLE,
+                    dtype=DType.FP8_E4M3_TENSOR,
+                    quant_bits=8,
+                    group_size=0,
+                    layer=layer,
+                    expert=NO_EXPERT,
+                    shape=(cnt, embed_dim),
+                    data=d_rng,
+                    data_convert=None,
+                    scales=None,
+                    biases=None,
+                    data_bytes=data_bytes,
+                    params_offset=p_off,
+                    params_bytes=4,
+                    blob_bytes=b_bytes,
+                    layout=TensorLayout.ROW_MAJOR,
+                    quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                    params_mode="fp8_tensor",
+                    outer_scale_const=1.0,
+                )
+            )
+            return
+
+        used_scale_names.add(sc_st.name)
+        nb128 = (n_rows + 127) // 128
+        kb128 = (embed_dim + 127) // 128
+        if sc_st.shape in ((), (1,), (1, 1)):
+            sc_rng = _ByteRange(sc_st.path, sc_st.offset, sc_st.length, sc_st.dtype)
+            b_bytes = _align_up(p_off + 4, APPLE_PAGE_SIZE)
+            per_shard_entries[s_idx].append(
+                _PlannedEntry(
+                    name=entry_name,
+                    kind=TensorKind.SPARSE_TABLE,
+                    dtype=DType.FP8_E4M3_TENSOR,
+                    quant_bits=8,
+                    group_size=0,
+                    layer=layer,
+                    expert=NO_EXPERT,
+                    shape=(cnt, embed_dim),
+                    data=d_rng,
+                    data_convert=None,
+                    scales=sc_rng,
+                    biases=None,
+                    data_bytes=data_bytes,
+                    params_offset=p_off,
+                    params_bytes=4,
+                    blob_bytes=b_bytes,
+                    layout=TensorLayout.ROW_MAJOR,
+                    quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                    params_mode="fp8_tensor",
+                    outer_scale_const=1.0,
+                )
+            )
+            return
+
+        if sc_st.shape in ((n_rows,), (n_rows, 1)):
+            sc_rng = _slice_row_byte_range(sc_st, r0, r1)
+            p_bytes = cnt * 4
+            b_bytes = _align_up(p_off + p_bytes, APPLE_PAGE_SIZE)
+            per_shard_entries[s_idx].append(
+                _PlannedEntry(
+                    name=entry_name,
+                    kind=TensorKind.SPARSE_TABLE,
+                    dtype=DType.FP8_E4M3_ROW,
+                    quant_bits=8,
+                    group_size=0,
+                    layer=layer,
+                    expert=NO_EXPERT,
+                    shape=(cnt, embed_dim),
+                    data=d_rng,
+                    data_convert=None,
+                    scales=sc_rng,
+                    biases=None,
+                    data_bytes=data_bytes,
+                    params_offset=p_off,
+                    params_bytes=p_bytes,
+                    blob_bytes=b_bytes,
+                    layout=TensorLayout.ROW_MAJOR,
+                    quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                    params_mode="fp8_row",
+                )
+            )
+            return
+
+        if sc_st.shape == (nb128, kb128):
+            p_bytes = cnt * 4
+            b_bytes = _align_up(p_off + p_bytes, APPLE_PAGE_SIZE)
+            e_idx = len(per_shard_entries[s_idx])
+            per_shard_entries[s_idx].append(
+                _PlannedEntry(
+                    name=entry_name,
+                    kind=TensorKind.SPARSE_TABLE,
+                    dtype=DType.FP8_E4M3_ROW,
+                    quant_bits=8,
+                    group_size=0,
+                    layer=layer,
+                    expert=NO_EXPERT,
+                    shape=(cnt, embed_dim),
+                    data=d_rng,
+                    data_convert=None,
+                    scales=None,
+                    biases=None,
+                    data_bytes=data_bytes,
+                    params_offset=p_off,
+                    params_bytes=p_bytes,
+                    blob_bytes=b_bytes,
+                    layout=TensorLayout.ROW_MAJOR,
+                    quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                    params_mode="fp8_row",
+                )
+            )
+            block_fp8_to_row[(s_idx, e_idx)] = (t, sc_st, r0, r1, n_rows, embed_dim)
+            return
+
+        raise ValueError(
+            f"unsupported FP8 PLE scale shape {list(sc_st.shape)} for {t.name!r} {list(t.shape)} "
+            f"(scale {sc_st.name!r})"
+        )
 
     for idx_in_list, name in enumerate(unconsumed):
         t = ple_tensors[name]
-        if len(t.shape) != 2:
-            raise ValueError(f"PLE tensor {name!r} must be 2D [num_rows, embed_dim], got {t.shape}")
+        if len(t.shape) != 2 or t.shape[0] <= 0 or t.shape[1] <= 0:
+            raise ValueError(f"PLE tensor {name!r} must be positive 2D [num_rows, embed_dim], got {t.shape}")
         n_rows, embed_dim = t.shape
         m = _PLE_LAYER_RE.search(_strip_model_prefix(name))
         layer = int(m.group(1)) if m else 0
         is_fp8_ple = t.dtype in ("F8_E4M3", "FLOAT8_E4M3FN")
-        fp8_sc_rng = per_tensor_fp8_scales.get(name) or layer_fp8_scales.get(layer)
-        if not is_fp8_ple:
+        if is_fp8_ple:
+            if t.length != n_rows * embed_dim:
+                raise ValueError(f"PLE FP8 tensor {name!r} byte length {t.length} != {n_rows * embed_dim}")
+        else:
             amf_dtype, convert = _unquantized_target(t.dtype, dtype_mode, name)
+            if name in per_tensor_fp8_scales:
+                raise ValueError(
+                    f"FP8 PLE scale {per_tensor_fp8_scales[name].name!r} paired with non-FP8 tensor {name!r} ({t.dtype})"
+                )
+
         if use_presharded:
             orig_s, _ = presharded_pairs[idx_in_list]
             s_idx = orig_s % num_shards if num_shards > 1 else 0
             entry_name = normalize_ple_name(name, shard_idx=orig_s, quantized=False)
-            d_rng = _slice_row_byte_range(t, 0, n_rows)
-            data_bytes = d_rng.length
             if is_fp8_ple:
-                p_off = _align_up(data_bytes, 64)
-                b_bytes = _align_up(p_off + 4, APPLE_PAGE_SIZE)
-                per_shard_entries[s_idx].append(
-                    _PlannedEntry(
-                        name=entry_name,
-                        kind=TensorKind.SPARSE_TABLE,
-                        dtype=DType.FP8_E4M3_TENSOR,
-                        quant_bits=8,
-                        group_size=0,
-                        layer=layer,
-                        expert=NO_EXPERT,
-                        shape=(n_rows, embed_dim),
-                        data=d_rng,
-                        data_convert=None,
-                        scales=fp8_sc_rng,
-                        biases=None,
-                        data_bytes=data_bytes,
-                        params_offset=p_off,
-                        params_bytes=4,
-                        blob_bytes=b_bytes,
-                        layout=TensorLayout.ROW_MAJOR,
-                        quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
-                        params_mode="fp8_tensor",
-                        outer_scale_const=1.0,
-                    )
+                sc_st = (
+                    per_tensor_fp8_scales.get(name)
+                    or shard_fp8_scales.get((layer, orig_s))
+                    or layer_fp8_scales.get(layer)
                 )
+                _plan_fp8_ple_entry(entry_name, s_idx, t, 0, n_rows, layer, sc_st)
             else:
+                d_rng = _slice_row_byte_range(t, 0, n_rows)
+                data_bytes = d_rng.length
                 blob_bytes = _align_up(max(data_bytes, 1), APPLE_PAGE_SIZE)
                 per_shard_entries[s_idx].append(
                     _PlannedEntry(
@@ -521,40 +783,23 @@ def pack_ple_shards_from_safetensors(
                     )
                 )
             continue
+
+        sm_w = _PLE_SHARD_RE.search(_strip_model_prefix(name))
+        w_shard_id = int(sm_w.group(1)) if sm_w is not None else None
         ranges = _split_row_ranges(n_rows, num_shards)
         for s_idx, (r0, r1) in enumerate(ranges):
             cnt = r1 - r0
             entry_name = normalize_ple_name(name, shard_idx=(s_idx if num_shards > 1 else None), quantized=False)
-            d_rng = _slice_row_byte_range(t, r0, r1)
-            data_bytes = d_rng.length
             if is_fp8_ple:
-                p_off = _align_up(data_bytes, 64)
-                b_bytes = _align_up(p_off + 4, APPLE_PAGE_SIZE)
-                per_shard_entries[s_idx].append(
-                    _PlannedEntry(
-                        name=entry_name,
-                        kind=TensorKind.SPARSE_TABLE,
-                        dtype=DType.FP8_E4M3_TENSOR,
-                        quant_bits=8,
-                        group_size=0,
-                        layer=layer,
-                        expert=NO_EXPERT,
-                        shape=(cnt, embed_dim),
-                        data=d_rng,
-                        data_convert=None,
-                        scales=fp8_sc_rng,
-                        biases=None,
-                        data_bytes=data_bytes,
-                        params_offset=p_off,
-                        params_bytes=4,
-                        blob_bytes=b_bytes,
-                        layout=TensorLayout.ROW_MAJOR,
-                        quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
-                        params_mode="fp8_tensor",
-                        outer_scale_const=1.0,
-                    )
-                )
+                sc_st = per_tensor_fp8_scales.get(name)
+                if sc_st is None and w_shard_id is not None:
+                    sc_st = shard_fp8_scales.get((layer, w_shard_id))
+                if sc_st is None:
+                    sc_st = layer_fp8_scales.get(layer)
+                _plan_fp8_ple_entry(entry_name, s_idx, t, r0, r1, layer, sc_st)
             else:
+                d_rng = _slice_row_byte_range(t, r0, r1)
+                data_bytes = d_rng.length
                 blob_bytes = _align_up(max(data_bytes, 1), APPLE_PAGE_SIZE)
                 per_shard_entries[s_idx].append(
                     _PlannedEntry(
@@ -579,6 +824,10 @@ def pack_ple_shards_from_safetensors(
                     )
                 )
 
+    unused_scales = sorted(discovered_scale_names - used_scale_names)
+    if unused_scales:
+        raise ValueError(f"unmatched FP8 PLE scale tensor(s): {unused_scales}")
+
     readers = _ShardReaders()
     all_metas: list[list[PackedTensorMeta]] = []
     try:
@@ -602,9 +851,16 @@ def pack_ple_shards_from_safetensors(
                 with partial.open("wb") as out:
                     _set_nocache(out.fileno())
                     _BlobWriter(out).zeros(dir_offset + dir_bytes)
-                    for e, blob_offset in zip(plan, offsets):
+                    for e_idx, (e, blob_offset) in enumerate(zip(plan, offsets)):
                         w = _BlobWriter(out)
-                        _stream_entry(e, readers, w)
+                        blk_info = block_fp8_to_row.get((s_idx, e_idx))
+                        if blk_info is not None:
+                            src_w, src_sc, r0, r1, tot_r, emb_d = blk_info
+                            _stream_ple_block_fp8_to_row_entry(
+                                e, src_w, src_sc, r0, r1, tot_r, emb_d, readers, w
+                            )
+                        else:
+                            _stream_entry(e, readers, w)
                         if w.written != e.blob_bytes:
                             raise AssertionError(f"wrote {w.written} B for {e.name}, planned {e.blob_bytes}")
                         metas.append(
