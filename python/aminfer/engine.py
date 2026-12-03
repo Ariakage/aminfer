@@ -1,8 +1,8 @@
 """Pythonic zero-dependency ctypes SDK for aminfer (ADR-0022 C17/C21).
 
 Provides Engine, Tokenizer, CancelToken, GenerationConfig, streaming iterators
-and callbacks, read-only zero-copy memoryview access to logits and hidden_states
-(PEP 3118 buffer-protocol compatible with NumPy np.frombuffer / np.asarray),
+and callbacks, read-only PEP 3118 memoryview snapshots of logits and hidden_states
+(buffer-protocol compatible with NumPy np.frombuffer / np.asarray),
 native embeddings (lm_head elided) & cross-encoder reranking, and zero-copy
 CVPixelBufferRef / IOSurfaceRef / IOSurfaceID vision ingress (G14).
 """
@@ -17,7 +17,6 @@ import math
 import os
 import queue
 import threading
-import weakref
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, overload
 
@@ -67,27 +66,16 @@ from aminfer._bindings import (
     load_lib,
 )
 
-# CPython read-only memoryview helper (falls back to ctypes buffer view on non-CPython).
-_PYBUF_READ = 0x100
-_PYBUF_WRITE = 0x200
-_HAS_PY_MEMVIEW = hasattr(ctypes, "pythonapi") and hasattr(
-    ctypes.pythonapi, "PyMemoryView_FromMemory"
-)
-if _HAS_PY_MEMVIEW:
-    _PyMemoryView_FromMemory = ctypes.pythonapi.PyMemoryView_FromMemory
-    _PyMemoryView_FromMemory.argtypes = [ctypes.c_void_p, ctypes.c_ssize_t, ctypes.c_int]
-    _PyMemoryView_FromMemory.restype = ctypes.py_object
-
-
-def _make_memoryview(addr: int, byte_len: int, *, read_only: bool, fmt: str, shape: tuple[int, ...]) -> memoryview:
-    if _HAS_PY_MEMVIEW:
-        flags = _PYBUF_READ if read_only else _PYBUF_WRITE
-        raw_mv: memoryview = _PyMemoryView_FromMemory(
-            ctypes.c_void_p(addr), ctypes.c_ssize_t(byte_len), ctypes.c_int(flags)
-        )
-        return raw_mv.cast(fmt, shape=shape)
-    raw_arr = (ctypes.c_uint8 * byte_len).from_address(addr)
-    return memoryview(raw_arr).cast(fmt, shape=shape)
+def _make_owned_readonly_memoryview(
+    addr: int, byte_len: int, *, fmt: str, shape: tuple[int, ...]
+) -> memoryview:
+    """Copies native bytes into an owned immutable `bytes` buffer wrapped in a read-only PEP 3118 `memoryview`."""
+    if byte_len < 0:
+        raise ValueError(f"negative memoryview byte_len: {byte_len}")
+    if byte_len > 0 and addr == 0:
+        raise RuntimeError("native tensor view returned NULL pointer")
+    raw_bytes = ctypes.string_at(addr, byte_len) if byte_len > 0 else b""
+    return memoryview(raw_bytes).cast(fmt, shape=shape)
 
 
 class DType(enum.IntEnum):
@@ -622,6 +610,10 @@ class Tokenizer:
         self._handle: ctypes.c_void_p | None = _handle
         self._owned = _owned
         self._owner = _owner
+        self._state_lock = threading.Lock()
+        self._op_cond = threading.Condition(self._state_lock)
+        self._closing = False
+        self._active_ops = 0
 
     @classmethod
     def from_file(
@@ -652,121 +644,182 @@ class Tokenizer:
         )
         return cls(lib, handle, _owned=True)
 
-    def close(self) -> None:
-        if getattr(self, "_handle", None) is not None:
-            if self._owned:
-                self._lib.ami_sdk_tokenizer_destroy(self._handle)
+    def _invalidate_borrowed(self) -> None:
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            self._handle = None
+            self._owner = None
+            return
+        with lock:
+            self._closing = True
             self._handle = None
             self._owner = None
 
+    def close(self) -> None:
+        if not getattr(self, "_owned", True):
+            return
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            if getattr(self, "_handle", None) is not None:
+                self._lib.ami_sdk_tokenizer_destroy(self._handle)
+                self._handle = None
+            self._owner = None
+            return
+        with lock:
+            if self._handle is None and self._active_ops == 0:
+                self._closing = True
+                return
+            self._closing = True
+            self._op_cond.wait_for(lambda: self._active_ops == 0)
+            handle = self._handle
+            self._handle = None
+            self._owner = None
+        if handle is not None:
+            self._lib.ami_sdk_tokenizer_destroy(handle)
+
     def __del__(self) -> None:
-        self.close()
+        if getattr(self, "_owned", False):
+            self.close()
 
     def __enter__(self) -> Tokenizer:
         return self
 
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
-        self.close()
+        if self._owned:
+            self.close()
 
     def _require_open(self) -> ctypes.c_void_p:
-        if self._handle is None:
-            raise RuntimeError("Tokenizer is closed")
-        return self._handle
+        with self._state_lock:
+            if self._closing or self._handle is None:
+                raise RuntimeError("Tokenizer is closed")
+            return self._handle
+
+    @contextlib.contextmanager
+    def _use_handle(self) -> Iterator[ctypes.c_void_p]:
+        if not self._owned:
+            with self._state_lock:
+                owner = self._owner
+                if self._closing or self._handle is None or owner is None:
+                    raise RuntimeError("Tokenizer is closed")
+            with owner._use_handle():
+                with self._state_lock:
+                    if self._closing or self._handle is None:
+                        raise RuntimeError("Tokenizer is closed")
+                    handle = self._handle
+                yield handle
+            return
+
+        with self._state_lock:
+            if self._closing or self._handle is None:
+                raise RuntimeError("Tokenizer is closed")
+            self._active_ops += 1
+            handle = self._handle
+        try:
+            yield handle
+        finally:
+            with self._state_lock:
+                self._active_ops -= 1
+                if self._active_ops == 0:
+                    self._op_cond.notify_all()
 
     @property
     def vocab_size(self) -> int:
-        return int(self._lib.ami_sdk_tokenizer_vocab_size(self._require_open()))
+        with self._use_handle() as handle:
+            return int(self._lib.ami_sdk_tokenizer_vocab_size(handle))
 
     @property
     def dialect(self) -> Dialect:
-        return Dialect(int(self._lib.ami_sdk_tokenizer_dialect(self._require_open())))
+        with self._use_handle() as handle:
+            return Dialect(int(self._lib.ami_sdk_tokenizer_dialect(handle)))
 
     def special_token_id(self, token: str | bytes) -> int | None:
         raw = _as_utf8(token)
         out_id = ctypes.c_uint32()
-        rc = self._lib.ami_sdk_tokenizer_special_id(
-            self._require_open(), raw, len(raw), ctypes.byref(out_id)
-        )
+        with self._use_handle() as handle:
+            rc = self._lib.ami_sdk_tokenizer_special_id(
+                handle, raw, len(raw), ctypes.byref(out_id)
+            )
         if rc != AMI_SDK_OK:
             return None
         return int(out_id.value)
 
     def count_tokens(self, text: str | bytes, *, allow_special_tokens: bool = True) -> int:
         raw = _as_utf8(text)
-        if not raw:
-            return 0
-        out_count = ctypes.c_size_t()
-        check_status(
-            self._lib,
-            self._lib.ami_sdk_count_tokens(
-                self._require_open(),
-                raw,
-                len(raw),
-                1 if allow_special_tokens else 0,
-                ctypes.byref(out_count),
-            ),
-        )
-        return int(out_count.value)
+        with self._use_handle() as handle:
+            if not raw:
+                return 0
+            out_count = ctypes.c_size_t()
+            check_status(
+                self._lib,
+                self._lib.ami_sdk_count_tokens(
+                    handle,
+                    raw,
+                    len(raw),
+                    1 if allow_special_tokens else 0,
+                    ctypes.byref(out_count),
+                ),
+            )
+            return int(out_count.value)
 
     def tokenize(self, text: str | bytes, *, allow_special_tokens: bool = True) -> list[int]:
         raw = _as_utf8(text)
-        if not raw:
-            return []
-        handle = self._require_open()
-        allow = 1 if allow_special_tokens else 0
-        cap = max(16, len(raw))
-        buf = (ctypes.c_uint32 * cap)()
-        out_len = ctypes.c_size_t()
-        rc = self._lib.ami_sdk_tokenize(
-            handle, raw, len(raw), allow, buf, cap, ctypes.byref(out_len)
-        )
-        if rc == AMI_SDK_ERR_BUFFER_TOO_SMALL:
-            needed = int(out_len.value)
-            buf = (ctypes.c_uint32 * needed)()
+        with self._use_handle() as handle:
+            if not raw:
+                return []
+            allow = 1 if allow_special_tokens else 0
+            cap = max(16, len(raw))
+            buf = (ctypes.c_uint32 * cap)()
+            out_len = ctypes.c_size_t()
             rc = self._lib.ami_sdk_tokenize(
-                handle, raw, len(raw), allow, buf, needed, ctypes.byref(out_len)
+                handle, raw, len(raw), allow, buf, cap, ctypes.byref(out_len)
             )
-        check_status(self._lib, rc)
-        return list(buf[: int(out_len.value)])
+            if rc == AMI_SDK_ERR_BUFFER_TOO_SMALL:
+                needed = int(out_len.value)
+                buf = (ctypes.c_uint32 * needed)()
+                rc = self._lib.ami_sdk_tokenize(
+                    handle, raw, len(raw), allow, buf, needed, ctypes.byref(out_len)
+                )
+            check_status(self._lib, rc)
+            return list(buf[: int(out_len.value)])
 
     def detokenize_bytes(
         self, token_ids: Sequence[int], *, skip_special_tokens: bool = True
     ) -> bytes:
-        handle = self._require_open()
-        vocab = self.vocab_size
-        validated = _validate_token_ids(
-            token_ids, vocab_size=vocab if vocab > 0 else None, name="token_ids"
-        )
-        n = len(validated)
-        if n == 0:
-            return b""
-        ids_arr = (ctypes.c_uint32 * n)(*validated)
-        skip = 1 if skip_special_tokens else 0
-        needed = ctypes.c_size_t()
-        check_status(
-            self._lib,
-            self._lib.ami_sdk_detokenize(
-                handle, ids_arr, n, skip, None, 0, ctypes.byref(needed)
-            ),
-        )
-        byte_len = int(needed.value)
-        if byte_len == 0:
-            return b""
-        out_buf = (ctypes.c_uint8 * byte_len)()
-        written = ctypes.c_size_t()
-        check_status(
-            self._lib,
-            self._lib.ami_sdk_detokenize(
-                handle,
-                ids_arr,
-                n,
-                skip,
-                ctypes.cast(out_buf, ctypes.c_void_p),
-                byte_len,
-                ctypes.byref(written),
-            ),
-        )
-        return bytes(out_buf[: int(written.value)])
+        with self._use_handle() as handle:
+            vocab = int(self._lib.ami_sdk_tokenizer_vocab_size(handle))
+            validated = _validate_token_ids(
+                token_ids, vocab_size=vocab if vocab > 0 else None, name="token_ids"
+            )
+            n = len(validated)
+            if n == 0:
+                return b""
+            ids_arr = (ctypes.c_uint32 * n)(*validated)
+            skip = 1 if skip_special_tokens else 0
+            needed = ctypes.c_size_t()
+            check_status(
+                self._lib,
+                self._lib.ami_sdk_detokenize(
+                    handle, ids_arr, n, skip, None, 0, ctypes.byref(needed)
+                ),
+            )
+            byte_len = int(needed.value)
+            if byte_len == 0:
+                return b""
+            out_buf = (ctypes.c_uint8 * byte_len)()
+            written = ctypes.c_size_t()
+            check_status(
+                self._lib,
+                self._lib.ami_sdk_detokenize(
+                    handle,
+                    ids_arr,
+                    n,
+                    skip,
+                    ctypes.cast(out_buf, ctypes.c_void_p),
+                    byte_len,
+                    ctypes.byref(written),
+                ),
+            )
+            return bytes(out_buf[: int(written.value)])
 
     def detokenize(self, token_ids: Sequence[int], *, skip_special_tokens: bool = True) -> str:
         return self.detokenize_bytes(token_ids, skip_special_tokens=skip_special_tokens).decode(
@@ -781,6 +834,11 @@ class VisionInput:
         self._lib = _lib
         self._handle: ctypes.c_void_p | None = _handle
         self._engine = _engine
+        self._state_lock = threading.Lock()
+        self._op_cond = threading.Condition(self._state_lock)
+        self._closing = False
+        self._active_ops = 0
+        self._lock_threads: list[int] = []
 
     @staticmethod
     def _coerce_ptr(ptr: int | ctypes.c_void_p) -> ctypes.c_void_p:
@@ -857,9 +915,25 @@ class VisionInput:
         return cls(engine._lib, handle, engine)
 
     def close(self) -> None:
-        if getattr(self, "_handle", None) is not None:
-            self._lib.ami_sdk_vision_destroy(self._handle)
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            if getattr(self, "_handle", None) is not None:
+                self._lib.ami_sdk_vision_destroy(self._handle)
+                self._handle = None
+            return
+        tid = threading.get_ident()
+        with lock:
+            if tid in self._lock_threads:
+                raise RuntimeError("Cannot close VisionInput while a plane is locked on this thread")
+            if self._handle is None and self._active_ops == 0:
+                self._closing = True
+                return
+            self._closing = True
+            self._op_cond.wait_for(lambda: self._active_ops == 0)
+            handle = self._handle
             self._handle = None
+        if handle is not None:
+            self._lib.ami_sdk_vision_destroy(handle)
 
     def __del__(self) -> None:
         self.close()
@@ -871,16 +945,38 @@ class VisionInput:
         self.close()
 
     def _require_open(self) -> ctypes.c_void_p:
-        if self._handle is None:
-            raise RuntimeError("VisionInput is closed")
-        return self._handle
+        with self._state_lock:
+            if self._closing or self._handle is None:
+                raise RuntimeError("VisionInput is closed")
+            return self._handle
+
+    @contextlib.contextmanager
+    def _use_handle(self, *, track_lock_thread: bool = False) -> Iterator[ctypes.c_void_p]:
+        tid = threading.get_ident() if track_lock_thread else 0
+        with self._state_lock:
+            if self._closing or self._handle is None:
+                raise RuntimeError("VisionInput is closed")
+            self._active_ops += 1
+            if track_lock_thread:
+                self._lock_threads.append(tid)
+            handle = self._handle
+        try:
+            yield handle
+        finally:
+            with self._state_lock:
+                if track_lock_thread:
+                    self._lock_threads.remove(tid)
+                self._active_ops -= 1
+                if self._active_ops == 0:
+                    self._op_cond.notify_all()
 
     @property
     def info(self) -> VisionFrameInfo:
         raw = VisionInfoC(struct_size=ctypes.sizeof(VisionInfoC))
-        check_status(
-            self._lib, self._lib.ami_sdk_vision_query(self._require_open(), ctypes.byref(raw))
-        )
+        with self._use_handle() as handle:
+            check_status(
+                self._lib, self._lib.ami_sdk_vision_query(handle, ctypes.byref(raw))
+            )
         return VisionFrameInfo(
             format=VisionFormat(int(raw.format)),
             cv_pixel_format=int(raw.cv_pixel_format),
@@ -900,49 +996,69 @@ class VisionInput:
 
     @property
     def cvpixelbuffer_ptr(self) -> int:
-        ptr = self._lib.ami_sdk_vision_cvpixelbuffer(self._require_open())
-        return int(ptr or 0)
+        with self._use_handle() as handle:
+            ptr = self._lib.ami_sdk_vision_cvpixelbuffer(handle)
+            return int(ptr or 0)
 
     @property
     def iosurface_ptr(self) -> int:
-        ptr = self._lib.ami_sdk_vision_iosurface(self._require_open())
-        return int(ptr or 0)
+        with self._use_handle() as handle:
+            ptr = self._lib.ami_sdk_vision_iosurface(handle)
+            return int(ptr or 0)
 
     @contextlib.contextmanager
-    def lock_plane(self, plane: int = 0, *, read_only: bool = False) -> Iterator[memoryview]:
-        handle = self._require_open()
-        ro_flag = 1 if read_only else 0
-        base_ptr = ctypes.c_void_p()
-        bpr = ctypes.c_size_t()
-        height = ctypes.c_uint32()
-        check_status(
-            self._lib,
-            self._lib.ami_sdk_vision_lock_plane(
-                handle,
-                int(plane),
-                ro_flag,
-                ctypes.byref(base_ptr),
-                ctypes.byref(bpr),
-                ctypes.byref(height),
-            ),
-        )
-        mv: memoryview | None = None
-        try:
-            byte_len = int(bpr.value) * int(height.value)
-            mv = _make_memoryview(
-                int(base_ptr.value or 0),
-                byte_len,
-                read_only=read_only,
-                fmt="B",
-                shape=(int(height.value), int(bpr.value)),
+    def lock_plane(self, plane: int = 0, *, read_only: bool = True) -> Iterator[memoryview]:
+        ro_mode = bool(read_only)
+        ro_flag = 1 if ro_mode else 0
+        with self._use_handle(track_lock_thread=True) as handle:
+            base_ptr = ctypes.c_void_p()
+            bpr = ctypes.c_size_t()
+            height = ctypes.c_uint32()
+            check_status(
+                self._lib,
+                self._lib.ami_sdk_vision_lock_plane(
+                    handle,
+                    int(plane),
+                    ro_flag,
+                    ctypes.byref(base_ptr),
+                    ctypes.byref(bpr),
+                    ctypes.byref(height),
+                ),
             )
-            yield mv
-        finally:
+            mv: memoryview | None = None
+            rw_buf: bytearray | None = None
+            addr = int(base_ptr.value or 0)
+            bpr_val = int(bpr.value)
+            h_val = int(height.value)
+            byte_len = bpr_val * h_val
             try:
-                if mv is not None:
-                    mv.release()
+                if byte_len > 0 and addr == 0:
+                    raise RuntimeError("ami_sdk_vision_lock_plane returned NULL base_ptr")
+                if ro_mode:
+                    raw_bytes = ctypes.string_at(addr, byte_len) if byte_len > 0 else b""
+                    mv = memoryview(raw_bytes).cast("B", shape=(h_val, bpr_val))
+                else:
+                    rw_buf = (
+                        bytearray(ctypes.string_at(addr, byte_len)) if byte_len > 0 else bytearray()
+                    )
+                    mv = memoryview(rw_buf).cast("B", shape=(h_val, bpr_val))
+                yield mv
             finally:
-                check_status(self._lib, self._lib.ami_sdk_vision_unlock(handle, ro_flag))
+                try:
+                    if not ro_mode and rw_buf is not None and byte_len > 0:
+                        src_arr = (ctypes.c_uint8 * byte_len).from_buffer(rw_buf)
+                        try:
+                            ctypes.memmove(addr, src_arr, byte_len)
+                        finally:
+                            del src_arr
+                finally:
+                    try:
+                        if mv is not None:
+                            mv.release()
+                    finally:
+                        check_status(
+                            self._lib, self._lib.ami_sdk_vision_unlock(handle, ro_flag)
+                        )
 
 
 class Engine:
@@ -976,7 +1092,6 @@ class Engine:
         self._closing = False
         self._active_ops = 0
         self._active_streams: list[tuple[threading.Thread, threading.Event, CancelToken | None]] = []
-        self._live_views: list[weakref.ref[memoryview]] = []
         self._lib_path = lib_path
         self._lib = load_lib(lib_path)
         self._handle: ctypes.c_void_p | None = None
@@ -1055,7 +1170,7 @@ class Engine:
         lock = getattr(self, "_state_lock", None)
         if lock is None:
             if getattr(self, "_tokenizer_view", None) is not None:
-                self._tokenizer_view.close()
+                self._tokenizer_view._invalidate_borrowed()
                 self._tokenizer_view = None
             if getattr(self, "_handle", None) is not None:
                 self._lib.ami_sdk_engine_destroy(self._handle)
@@ -1081,17 +1196,13 @@ class Engine:
 
         with lock:
             self._op_cond.wait_for(lambda: self._active_ops == 0)
-            live_views = [mv for ref in self._live_views if (mv := ref()) is not None]
-            self._live_views.clear()
             tok_view = getattr(self, "_tokenizer_view", None)
             self._tokenizer_view = None
             handle = getattr(self, "_handle", None)
             self._handle = None
 
-        for mv in live_views:
-            mv.release()
         if tok_view is not None:
-            tok_view.close()
+            tok_view._invalidate_borrowed()
         if handle is not None:
             self._lib.ami_sdk_engine_destroy(handle)
 
@@ -1124,14 +1235,6 @@ class Engine:
                 self._active_ops -= 1
                 if self._active_ops == 0:
                     self._op_cond.notify_all()
-
-    def _track_view(self, mv: memoryview) -> None:
-        # Store weakref.ref instead of WeakSet because typed memoryviews ('f'/'e') are unhashable.
-        ref = weakref.ref(mv)
-        with self._state_lock:
-            if len(self._live_views) >= 16:
-                self._live_views = [r for r in self._live_views if r() is not None]
-            self._live_views.append(ref)
 
     @property
     def tokenizer(self) -> Tokenizer | None:
@@ -1634,7 +1737,7 @@ class Engine:
                 internal_cancel.close()
 
     def logits_view(self, dtype: DType | str = DType.F32) -> memoryview:
-        """Returns a read-only zero-copy PEP 3118 memoryview over wired logits."""
+        """Returns a read-only PEP 3118 memoryview snapshot over the latest logits."""
         dt = _coerce_dtype(dtype)
         view = TensorViewC(struct_size=ctypes.sizeof(TensorViewC))
         with self._use_handle() as handle:
@@ -1644,20 +1747,17 @@ class Engine:
             )
             fmt = "e" if dt == DType.F16 else "f"
             cols = int(view.shape[1])
-            mv = _make_memoryview(
+            return _make_owned_readonly_memoryview(
                 int(view.data or 0),
                 int(view.byte_len),
-                read_only=True,
                 fmt=fmt,
                 shape=(cols,),
             )
-            self._track_view(mv)
-            return mv
 
     def hidden_states_view(
         self, dtype: DType | str = DType.F32, *, normalized: bool = True
     ) -> memoryview:
-        """Returns a read-only zero-copy PEP 3118 memoryview over the latest hidden state."""
+        """Returns a read-only PEP 3118 memoryview snapshot over the latest hidden state."""
         dt = _coerce_dtype(dtype)
         view = TensorViewC(struct_size=ctypes.sizeof(TensorViewC))
         with self._use_handle() as handle:
@@ -1672,15 +1772,12 @@ class Engine:
             )
             fmt = "e" if dt == DType.F16 else "f"
             cols = int(view.shape[1])
-            mv = _make_memoryview(
+            return _make_owned_readonly_memoryview(
                 int(view.data or 0),
                 int(view.byte_len),
-                read_only=True,
                 fmt=fmt,
                 shape=(cols,),
             )
-            self._track_view(mv)
-            return mv
 
     @overload
     def embed(
@@ -1793,77 +1890,77 @@ class Engine:
             if num_docs == 0:
                 return []
 
-        rmode = _coerce_rerank_mode(mode)
-        c_params = RerankParamsC()
-        self._lib.ami_sdk_rerank_params_init(ctypes.byref(c_params))
-        c_params.score_mode = int(rmode)
-        c_params.positive_token_id = (
-            AMI_SDK_TOKEN_NONE
-            if positive_token_id is None
-            else _validate_u32(positive_token_id, "positive_token_id")
-        )
-        c_params.negative_token_id = (
-            AMI_SDK_TOKEN_NONE
-            if negative_token_id is None
-            else _validate_u32(negative_token_id, "negative_token_id")
-        )
-        c_params.cancel_token = (
-            cancel_token._require_open() if cancel_token is not None else None
-        )
-
-        scores_arr = (ctypes.c_float * num_docs)()
-
-        if isinstance(query, (str, bytes)):
-            q_bytes = _as_utf8(query)
-            encoded_docs = [_as_utf8(d) for d in documents]  # type: ignore[arg-type]
-            doc_ptrs = (ctypes.c_char_p * num_docs)(*encoded_docs)
-            doc_lens = (ctypes.c_size_t * num_docs)(*(len(b) for b in encoded_docs))
-            check_status(
-                self._lib,
-                self._lib.ami_sdk_rerank_texts(
-                    handle,
-                    q_bytes,
-                    len(q_bytes),
-                    doc_ptrs,
-                    doc_lens,
-                    num_docs,
-                    ctypes.byref(c_params),
-                    scores_arr,
-                ),
+            rmode = _coerce_rerank_mode(mode)
+            c_params = RerankParamsC()
+            self._lib.ami_sdk_rerank_params_init(ctypes.byref(c_params))
+            c_params.score_mode = int(rmode)
+            c_params.positive_token_id = (
+                AMI_SDK_TOKEN_NONE
+                if positive_token_id is None
+                else _validate_u32(positive_token_id, "positive_token_id")
             )
-        else:
-            v = self._vocab_size if self._vocab_size > 0 else None
-            q_ids = _validate_token_ids(query, vocab_size=v, name="query")
-            q_arr = (ctypes.c_uint32 * len(q_ids))(*q_ids) if q_ids else None
-            c_u32_p = ctypes.POINTER(ctypes.c_uint32)
-            doc_arrays = []
-            doc_ptrs_tok = (c_u32_p * num_docs)()
-            doc_lens_tok = (ctypes.c_size_t * num_docs)()
-            for i, d_seq in enumerate(documents):
-                d_ids = _validate_token_ids(d_seq, vocab_size=v, name=f"documents[{i}]")  # type: ignore[arg-type]
-                arr = (ctypes.c_uint32 * len(d_ids))(*d_ids) if d_ids else None
-                doc_arrays.append(arr)
-                doc_ptrs_tok[i] = ctypes.cast(arr, c_u32_p) if arr is not None else c_u32_p()
-                doc_lens_tok[i] = len(d_ids)
-            check_status(
-                self._lib,
-                self._lib.ami_sdk_rerank_tokens(
-                    handle,
-                    q_arr,
-                    len(q_ids),
-                    doc_ptrs_tok,
-                    doc_lens_tok,
-                    num_docs,
-                    ctypes.byref(c_params),
-                    scores_arr,
-                ),
+            c_params.negative_token_id = (
+                AMI_SDK_TOKEN_NONE
+                if negative_token_id is None
+                else _validate_u32(negative_token_id, "negative_token_id")
+            )
+            c_params.cancel_token = (
+                cancel_token._require_open() if cancel_token is not None else None
             )
 
-        items = [RerankItem(index=i, score=float(scores_arr[i])) for i in range(num_docs)]
-        items.sort(key=lambda it: it.score, reverse=True)
-        if top_n is not None:
-            return items[: max(0, int(top_n))]
-        return items
+            scores_arr = (ctypes.c_float * num_docs)()
+
+            if isinstance(query, (str, bytes)):
+                q_bytes = _as_utf8(query)
+                encoded_docs = [_as_utf8(d) for d in documents]  # type: ignore[arg-type]
+                doc_ptrs = (ctypes.c_char_p * num_docs)(*encoded_docs)
+                doc_lens = (ctypes.c_size_t * num_docs)(*(len(b) for b in encoded_docs))
+                check_status(
+                    self._lib,
+                    self._lib.ami_sdk_rerank_texts(
+                        handle,
+                        q_bytes,
+                        len(q_bytes),
+                        doc_ptrs,
+                        doc_lens,
+                        num_docs,
+                        ctypes.byref(c_params),
+                        scores_arr,
+                    ),
+                )
+            else:
+                v = self._vocab_size if self._vocab_size > 0 else None
+                q_ids = _validate_token_ids(query, vocab_size=v, name="query")
+                q_arr = (ctypes.c_uint32 * len(q_ids))(*q_ids) if q_ids else None
+                c_u32_p = ctypes.POINTER(ctypes.c_uint32)
+                doc_arrays = []
+                doc_ptrs_tok = (c_u32_p * num_docs)()
+                doc_lens_tok = (ctypes.c_size_t * num_docs)()
+                for i, d_seq in enumerate(documents):
+                    d_ids = _validate_token_ids(d_seq, vocab_size=v, name=f"documents[{i}]")  # type: ignore[arg-type]
+                    arr = (ctypes.c_uint32 * len(d_ids))(*d_ids) if d_ids else None
+                    doc_arrays.append(arr)
+                    doc_ptrs_tok[i] = ctypes.cast(arr, c_u32_p) if arr is not None else c_u32_p()
+                    doc_lens_tok[i] = len(d_ids)
+                check_status(
+                    self._lib,
+                    self._lib.ami_sdk_rerank_tokens(
+                        handle,
+                        q_arr,
+                        len(q_ids),
+                        doc_ptrs_tok,
+                        doc_lens_tok,
+                        num_docs,
+                        ctypes.byref(c_params),
+                        scores_arr,
+                    ),
+                )
+
+            items = [RerankItem(index=i, score=float(scores_arr[i])) for i in range(num_docs)]
+            items.sort(key=lambda it: it.score, reverse=True)
+            if top_n is not None:
+                return items[: max(0, int(top_n))]
+            return items
 
     def prefill_vision(
         self,
@@ -1888,7 +1985,6 @@ class Engine:
 
             p_arr = (ctypes.c_uint32 * len(prefix_ids))(*prefix_ids) if prefix_ids else None
             s_arr = (ctypes.c_uint32 * len(suffix_ids))(*suffix_ids) if suffix_ids else None
-            f_ptrs = (ctypes.c_void_p * len(frame_list))(*(f._require_open() for f in frame_list))
 
             c_params = VisionParamsC()
             self._lib.ami_sdk_vision_params_init(ctypes.byref(c_params))
@@ -1901,20 +1997,23 @@ class Engine:
             )
 
             c_res = VisionResultC(struct_size=ctypes.sizeof(VisionResultC))
-            check_status(
-                self._lib,
-                self._lib.ami_sdk_prefill_vision(
-                    handle,
-                    p_arr,
-                    len(prefix_ids),
-                    f_ptrs,
-                    len(frame_list),
-                    s_arr,
-                    len(suffix_ids),
-                    ctypes.byref(c_params),
-                    ctypes.byref(c_res),
-                ),
-            )
+            with contextlib.ExitStack() as stack:
+                frame_handles = [stack.enter_context(f._use_handle()) for f in frame_list]
+                f_ptrs = (ctypes.c_void_p * len(frame_handles))(*frame_handles)
+                check_status(
+                    self._lib,
+                    self._lib.ami_sdk_prefill_vision(
+                        handle,
+                        p_arr,
+                        len(prefix_ids),
+                        f_ptrs,
+                        len(frame_handles),
+                        s_arr,
+                        len(suffix_ids),
+                        ctypes.byref(c_params),
+                        ctypes.byref(c_res),
+                    ),
+                )
             return VisionPrefillResult(
                 first_token_id=int(c_res.first_token_id),
                 prefix_tokens=int(c_res.prefix_tokens),

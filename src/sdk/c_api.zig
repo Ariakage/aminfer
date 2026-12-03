@@ -330,6 +330,63 @@ fn observeSdkLoopCdToken(gm: *graph.GraphModel, eng: *const SdkEngine, tid: u32)
     }
 }
 
+fn resetGraphSdkLoopCd(gm: *graph.GraphModel) void {
+    gm.setLoopCdConfig(.{}) catch |err| {
+        std.debug.panic("GraphModel.setLoopCdConfig reset failed: {}", .{err});
+    };
+    gm.loop_cd_think.reset();
+    if (gm.m82) |rt| {
+        rt.loop_cd_think.reset();
+    }
+}
+
+fn syncSpecSdkLoopCdToTarget(se: *spec_engine.SpecEngine) void {
+    if (se.target == .graph) {
+        se.target.graph.loop_cd_think = se.loop_cd_think;
+        if (se.target.graph.m82) |rt| {
+            rt.loop_cd_think = se.loop_cd_think;
+        }
+    }
+}
+
+fn computeSpecSdkThinkState(
+    eng: *const SdkEngine,
+    prompt_ids: []const u32,
+    prompt_utf8: ?[]const u8,
+    params: *const GenParams,
+    first_tok: ?u32,
+) loop_cd_mod.LoopCdThinkTracker.State {
+    var st: loop_cd_mod.LoopCdThinkTracker.State = .{};
+    if (prompt_utf8) |ptext| {
+        st.observeBytes(ptext);
+    } else if (eng.owned_tokenizer) |stok| {
+        for (prompt_ids) |tid| {
+            if (sdkTokenBytesForSpec(stok, tid)) |tb| st.observeBytes(tb);
+        }
+    }
+    if (params.start_in_think != 0 and !st.in_thinking) {
+        st.observeBytes("<think>");
+    }
+    if (first_tok) |ftok| {
+        if (eng.owned_tokenizer) |stok| {
+            if (sdkTokenBytesForSpec(stok, ftok)) |tb| st.observeBytes(tb);
+        }
+    }
+    return st;
+}
+
+fn seedSpecSdkLoopCd(
+    se: *spec_engine.SpecEngine,
+    eng: *const SdkEngine,
+    prompt_ids: []const u32,
+    prompt_utf8: ?[]const u8,
+    params: *const GenParams,
+) void {
+    se.loop_cd_think.reset();
+    se.loop_cd_think.state = computeSpecSdkThinkState(eng, prompt_ids, prompt_utf8, params, null);
+    syncSpecSdkLoopCdToTarget(se);
+}
+
 fn seedGraphSdkLoopCd(
     gm: *graph.GraphModel,
     eng: *const SdkEngine,
@@ -342,6 +399,9 @@ fn seedGraphSdkLoopCd(
             gm.seedLoopCdPromptBytes(ptext);
         } else {
             gm.observeLoopCdBytes(ptext);
+        }
+        if (params.start_in_think != 0 and !gm.loop_cd_think.inThinking()) {
+            gm.observeLoopCdBytes("<think>");
         }
         return;
     }
@@ -1229,19 +1289,19 @@ pub const SdkEngine = struct {
     }
 
     fn beginSharedRef(self: *SdkEngine) Status {
-        if (self.closing.load(.acquire) != 0) {
+        if (self.closing.load(.seq_cst) != 0) {
             return fail(AMI_SDK_ERR_BUSY, "engine is closing");
         }
-        _ = self.active_calls.fetchAdd(1, .acq_rel);
-        if (self.closing.load(.acquire) != 0) {
-            _ = self.active_calls.fetchSub(1, .acq_rel);
+        _ = self.active_calls.fetchAdd(1, .seq_cst);
+        if (self.closing.load(.seq_cst) != 0) {
+            _ = self.active_calls.fetchSub(1, .seq_cst);
             return fail(AMI_SDK_ERR_BUSY, "engine is closing");
         }
         return AMI_SDK_OK;
     }
 
     fn endSharedRef(self: *SdkEngine) void {
-        _ = self.active_calls.fetchSub(1, .acq_rel);
+        _ = self.active_calls.fetchSub(1, .seq_cst);
     }
 
     fn invalidateViews(self: *SdkEngine) void {
@@ -2465,7 +2525,7 @@ pub export fn ami_sdk_engine_destroy(engine: ?*SdkEngine) callconv(.c) void {
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
 
-    eng.closing.store(1, .release);
+    eng.closing.store(1, .seq_cst);
     _ = std.c.pthread_mutex_lock(&eng.cancel_mutex);
     if (eng.active_cancel_token) |tok| {
         @constCast(tok).cancelled.store(1, .release);
@@ -2473,7 +2533,7 @@ pub export fn ami_sdk_engine_destroy(engine: ?*SdkEngine) callconv(.c) void {
     _ = std.c.pthread_mutex_unlock(&eng.cancel_mutex);
 
     _ = std.c.pthread_mutex_lock(&eng.call_mutex);
-    while (eng.active_calls.load(.acquire) > 0) {
+    while (eng.active_calls.load(.seq_cst) > 0) {
         std.atomic.spinLoopHint();
         _ = std.c.sched_yield();
     }
@@ -2497,9 +2557,11 @@ pub export fn ami_sdk_engine_query_stats(
     engine: ?*const SdkEngine,
     out_stats: ?*EngineStats,
 ) callconv(.c) Status {
-    const eng = engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL");
+    const eng = @constCast(engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL"));
     const stats = out_stats orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "out_stats is NULL");
-    if (eng.closing.load(.acquire) != 0) return fail(AMI_SDK_ERR_BUSY, "engine is closing");
+    const guard_st = eng.beginExclusiveCall(null);
+    if (guard_st != AMI_SDK_OK) return guard_st;
+    defer eng.endExclusiveCall();
     const sdk_bytes: u64 = eng.sdk_arena.bytes().len;
     stats.* = std.mem.zeroes(EngineStats);
     stats.* = .{
@@ -2524,7 +2586,9 @@ pub export fn ami_sdk_engine_query_stats(
 }
 
 pub export fn ami_sdk_engine_tokenizer(engine: ?*const SdkEngine) callconv(.c) ?*const SdkTokenizer {
-    const eng = engine orelse return null;
+    const eng = @constCast(engine orelse return null);
+    if (eng.beginSharedRef() != AMI_SDK_OK) return null;
+    defer eng.endSharedRef();
     return eng.owned_tokenizer;
 }
 
@@ -2550,9 +2614,11 @@ pub export fn ami_sdk_engine_get_cold_expert_min_weight(
     engine: ?*const SdkEngine,
     out_min_weight: ?*f32,
 ) callconv(.c) Status {
-    const eng = engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL");
+    const eng = @constCast(engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL"));
     const out = out_min_weight orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "out_min_weight is NULL");
-    if (eng.closing.load(.acquire) != 0) return fail(AMI_SDK_ERR_BUSY, "engine is closing");
+    const guard_st = eng.beginExclusiveCall(null);
+    if (guard_st != AMI_SDK_OK) return guard_st;
+    defer eng.endExclusiveCall();
     out.* = switch (eng.backend) {
         .qwen3 => |*m| m.coldExpertMinWeight(),
         .graph => |*m| m.coldExpertMinWeight(),
@@ -2787,9 +2853,11 @@ pub export fn ami_sdk_engine_query_lora_info(
     engine: ?*const SdkEngine,
     out_info: ?*LoraInfo,
 ) callconv(.c) Status {
-    const eng = engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL");
+    const eng = @constCast(engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL"));
     const info = out_info orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "out_info is NULL");
-    if (eng.closing.load(.acquire) != 0) return fail(AMI_SDK_ERR_BUSY, "engine is closing");
+    const guard_st = eng.beginExclusiveCall(null);
+    if (guard_st != AMI_SDK_OK) return guard_st;
+    defer eng.endExclusiveCall();
     info.* = std.mem.zeroes(LoraInfo);
     if (eng.lora_registry) |reg| {
         const st = reg.stats();
@@ -3060,9 +3128,11 @@ pub export fn ami_sdk_engine_query_spec_stats(
     engine: ?*const SdkEngine,
     out_stats: ?*SpecStats,
 ) callconv(.c) Status {
-    const eng = engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL");
+    const eng = @constCast(engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL"));
     const stats = out_stats orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "out_stats is NULL");
-    if (eng.closing.load(.acquire) != 0) return fail(AMI_SDK_ERR_BUSY, "engine is closing");
+    const guard_st = eng.beginExclusiveCall(null);
+    if (guard_st != AMI_SDK_OK) return guard_st;
+    defer eng.endExclusiveCall();
     stats.* = std.mem.zeroes(SpecStats);
     if (eng.spec_eng) |se| {
         const s = se.stats;
@@ -3658,6 +3728,15 @@ fn generateTokensSpeculativeImpl(
 
     const lcd_cfg = loopCdConfigFromGenParams(params);
     se.setLoopCdConfig(lcd_cfg) catch |err| return mapRuntimeError(err);
+    defer {
+        se.setLoopCdConfig(.{}) catch |err| {
+            std.debug.panic("SpecEngine.setLoopCdConfig reset failed: {}", .{err});
+        };
+        se.loop_cd_think.reset();
+        if (eng.backend == .graph) {
+            resetGraphSdkLoopCd(&eng.backend.graph);
+        }
+    }
     if (eng.owned_tokenizer) |stok| {
         se.setConstraints(.{
             .token_bytes_fn = sdkTokenBytesForSpec,
@@ -3668,9 +3747,7 @@ fn generateTokensSpeculativeImpl(
         se.clearConstraints();
     }
     defer se.clearConstraints();
-    if (prompt_utf8) |ptext| {
-        se.seedLoopCdPromptBytes(ptext);
-    }
+    seedSpecSdkLoopCd(se, eng, prompt_ids, prompt_utf8, params);
 
     se.config.temperature = params.temperature;
     eng.history_len = 0;
@@ -3678,6 +3755,10 @@ fn generateTokensSpeculativeImpl(
 
     const t0 = vmstat.nowNs() catch |err| return mapVmstatError(err);
     const first_tok = se.prefill(prompt_ids, rng_opt) catch |err| return mapRuntimeError(err);
+    if (params.start_in_think != 0 or (prompt_utf8 != null and eng.owned_tokenizer == null)) {
+        se.loop_cd_think.state = computeSpecSdkThinkState(eng, prompt_ids, prompt_utf8, params, first_tok);
+        syncSpecSdkLoopCdToTarget(se);
+    }
     const t_prefill = vmstat.nowNs() catch |err| return mapVmstatError(err);
 
     for (prompt_ids) |tid| eng.recordToken(tid);
@@ -3807,6 +3888,9 @@ fn generateTokensImpl(
     if (eng.backend == .graph) {
         eng.backend.graph.setLoopCdConfig(lcd_cfg) catch |err| return mapRuntimeError(err);
     }
+    defer if (eng.backend == .graph) {
+        resetGraphSdkLoopCd(&eng.backend.graph);
+    };
 
     if (eng.spec_eng) |se| {
         const spec_compatible = prompt_ids.len > 0 and
@@ -4044,7 +4128,6 @@ pub export fn ami_sdk_generate_text(
     defer objc_autoreleasePoolPop(pool);
 
     const eng = engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL");
-    const stok = eng.owned_tokenizer orelse return fail(AMI_SDK_ERR_TOKENIZER, "engine has no loaded tokenizer");
     if (prompt_len == 0) return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "prompt_len is 0");
     const pstr = prompt_utf8 orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "prompt_utf8 is NULL");
     const params = params_ptr orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "params is NULL");
@@ -4057,6 +4140,7 @@ pub export fn ami_sdk_generate_text(
     const guard_st = eng.beginExclusiveCall(params.cancel_token);
     if (guard_st != AMI_SDK_OK) return guard_st;
     defer eng.endExclusiveCall();
+    const stok = eng.owned_tokenizer orelse return fail(AMI_SDK_ERR_TOKENIZER, "engine has no loaded tokenizer");
 
     var eff_params = params.*;
     var effective_prompt: []const u8 = pstr[0..prompt_len];
@@ -4292,6 +4376,9 @@ fn embedTokensImpl(
         return fail(AMI_SDK_ERR_CANCELLED, "embed cancelled");
     }
 
+    if (eng.backend == .graph) {
+        resetGraphSdkLoopCd(&eng.backend.graph);
+    }
     eng.resetKv();
     const accum = eng.embed_accum_f32[0..h];
     @memset(accum, 0.0);
@@ -4467,7 +4554,6 @@ pub export fn ami_sdk_embed_text(
     const eng = engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL");
     const dims_out = out_dims orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "out_dims is NULL");
     dims_out.* = 0;
-    const stok = eng.owned_tokenizer orelse return fail(AMI_SDK_ERR_TOKENIZER, "engine has no loaded tokenizer");
     if (text_len == 0) return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "text_len is 0");
     const tptr = text_ptr orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "text_ptr is NULL");
     const params = params_ptr orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "params is NULL");
@@ -4475,6 +4561,7 @@ pub export fn ami_sdk_embed_text(
     const guard_st = eng.beginExclusiveCall(params.cancel_token);
     if (guard_st != AMI_SDK_OK) return guard_st;
     defer eng.endExclusiveCall();
+    const stok = eng.owned_tokenizer orelse return fail(AMI_SDK_ERR_TOKENIZER, "engine has no loaded tokenizer");
 
     var tok_len: usize = 0;
     const tok_st = ami_sdk_tokenize(
@@ -4599,6 +4686,9 @@ pub export fn ami_sdk_rerank_tokens(
     const guard_st = eng.beginExclusiveCall(params.cancel_token);
     if (guard_st != AMI_SDK_OK) return guard_st;
     defer eng.endExclusiveCall();
+    if (eng.backend == .graph) {
+        resetGraphSdkLoopCd(&eng.backend.graph);
+    }
 
     const mode = parseRerankMode(params.score_mode) orelse {
         return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "invalid rerank score_mode");
@@ -4674,12 +4764,17 @@ pub export fn ami_sdk_rerank_texts(
     defer objc_autoreleasePoolPop(pool);
 
     const eng = engine orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "engine is NULL");
-    const stok = eng.owned_tokenizer orelse return fail(AMI_SDK_ERR_TOKENIZER, "engine has no loaded tokenizer");
     const params = params_ptr orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "params is NULL");
     if (params.struct_size != 0 and params.struct_size != @sizeOf(RerankParams)) {
         return fail(AMI_SDK_ERR_ABI_MISMATCH, "RerankParams struct_size mismatch");
     }
-    if (num_docs == 0) return AMI_SDK_OK;
+    if (num_docs == 0) {
+        const guard0 = eng.beginExclusiveCall(params.cancel_token);
+        if (guard0 != AMI_SDK_OK) return guard0;
+        defer eng.endExclusiveCall();
+        _ = eng.owned_tokenizer orelse return fail(AMI_SDK_ERR_TOKENIZER, "engine has no loaded tokenizer");
+        return AMI_SDK_OK;
+    }
     if (query_len == 0) return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "query_len is 0");
     const qptr = query_ptr orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "query_ptr is NULL");
     const dptrs = doc_ptrs orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "doc_ptrs is NULL");
@@ -4689,6 +4784,10 @@ pub export fn ami_sdk_rerank_texts(
     const guard_st = eng.beginExclusiveCall(params.cancel_token);
     if (guard_st != AMI_SDK_OK) return guard_st;
     defer eng.endExclusiveCall();
+    const stok = eng.owned_tokenizer orelse return fail(AMI_SDK_ERR_TOKENIZER, "engine has no loaded tokenizer");
+    if (eng.backend == .graph) {
+        resetGraphSdkLoopCd(&eng.backend.graph);
+    }
 
     const mode = parseRerankMode(params.score_mode) orelse {
         return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "invalid rerank score_mode");
@@ -7718,7 +7817,21 @@ test "sdk.c_api: M9.8 C30 LoopCD end-to-end GraphModel + SpecEngine generation, 
     var out_toks: [8]u32 = undefined;
     var gres: GenResult = undefined;
 
-    // 1. ami_sdk_generate_tokens with loop_cd = 1, max_loops = 2.
+    // Baseline embed output before any LoopCD / max_loops_override generation.
+    var eparams: EmbedParams = undefined;
+    ami_sdk_embed_params_init(&eparams);
+    eparams.pooling = @backingInt(PoolingMode.last_token);
+    eparams.normalize = 1;
+    var base_emb: [64]f32 = undefined;
+    var base_emb_dims: usize = 0;
+    const emb_prompt = [_]u32{ 65, 66, 67 };
+    try std.testing.expectEqual(
+        AMI_SDK_OK,
+        ami_sdk_embed_tokens(eng, &emb_prompt, emb_prompt.len, &eparams, &base_emb, base_emb.len, &base_emb_dims),
+    );
+    try std.testing.expectEqual(@as(usize, 64), base_emb_dims);
+
+    // 1. ami_sdk_generate_tokens with loop_cd = 1, max_loops = 2 executes LoopCD during call and defers clean reset.
     {
         var gp: GenParams = undefined;
         ami_sdk_gen_params_init(&gp);
@@ -7734,26 +7847,48 @@ test "sdk.c_api: M9.8 C30 LoopCD end-to-end GraphModel + SpecEngine generation, 
             ami_sdk_generate_tokens(eng, &prompt_ids, prompt_ids.len, &gp, null, null, &out_toks, out_toks.len, &gres),
         );
         try std.testing.expectEqual(@as(u32, 3), gres.generated_tokens);
-        try std.testing.expect(gm.getLoopCdConfig().enabled);
-        try std.testing.expectEqual(@as(u32, 2), gm.effective_max_loops);
         try std.testing.expect(gm.loopCdActiveSteps() >= 1);
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
+        try std.testing.expect(!gm.loop_cd_think.inThinking());
     }
 
-    // 2. Subsequent call with loop_cd = 0 resets LoopCD to disabled and restores configured max_loops = 3.
+    // 2. Subsequent embed, prefill, step_decode, and rerank execute with LoopCD disabled and full configured_max_loops = 3.
     {
-        var gp_off: GenParams = undefined;
-        ami_sdk_gen_params_init(&gp_off);
-        gp_off.max_tokens = 2;
-        const prompt_ids = [_]u32{ 65, 66, 67 };
+        var post_emb: [64]f32 = undefined;
+        var post_emb_dims: usize = 0;
         try std.testing.expectEqual(
             AMI_SDK_OK,
-            ami_sdk_generate_tokens(eng, &prompt_ids, prompt_ids.len, &gp_off, null, null, &out_toks, out_toks.len, &gres),
+            ami_sdk_embed_tokens(eng, &emb_prompt, emb_prompt.len, &eparams, &post_emb, post_emb.len, &post_emb_dims),
+        );
+        try std.testing.expectEqualSlices(f32, &base_emb, &post_emb);
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
+
+        try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_prefill_tokens(eng, &emb_prompt, emb_prompt.len, 1, 1, null));
+        var next_tok: u32 = 0;
+        try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_step_decode(eng, 68, &next_tok));
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
+
+        var rparams: RerankParams = undefined;
+        ami_sdk_rerank_params_init(&rparams);
+        rparams.score_mode = @backingInt(RerankMode.raw_logit);
+        rparams.positive_token_id = 1;
+        rparams.negative_token_id = 2;
+        const rdoc = [_]u32{68};
+        const rdoc_ptrs = [_]?[*]const u32{&rdoc};
+        const rdoc_lens = [_]usize{rdoc.len};
+        var rscore = [_]f32{0.0};
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_rerank_tokens(eng, &emb_prompt, emb_prompt.len, &rdoc_ptrs, &rdoc_lens, 1, &rparams, &rscore),
         );
         try std.testing.expect(!gm.getLoopCdConfig().enabled);
         try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
     }
 
-    // 3. ami_sdk_generate_text with <think>...</think> tracking + streaming callback.
+    // 3. ami_sdk_generate_text with <think>...</think> tracking + streaming callback + deferred reset.
     {
         const StreamCount = struct {
             events: u32 = 0,
@@ -7779,6 +7914,9 @@ test "sdk.c_api: M9.8 C30 LoopCD end-to-end GraphModel + SpecEngine generation, 
         );
         try std.testing.expect(sc.events >= 1);
         try std.testing.expect(gm.loopCdSkippedThinkingSteps() > prev_skip);
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
+        try std.testing.expect(!gm.loop_cd_think.inThinking());
 
         const prev_active = gm.loopCdActiveSteps();
         const ans_prompt = "<think>done</think>final";
@@ -7787,9 +7925,11 @@ test "sdk.c_api: M9.8 C30 LoopCD end-to-end GraphModel + SpecEngine generation, 
             ami_sdk_generate_text(eng, ans_prompt.ptr, ans_prompt.len, &gp_think, null, null, &out_toks, out_toks.len, &gres),
         );
         try std.testing.expect(gm.loopCdActiveSteps() > prev_active);
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
     }
 
-    // 4. SpecEngine (.l1) LoopCD activation & clean reset on subsequent loop_cd = 0 call.
+    // 4. SpecEngine (.l1) LoopCD activation, token-ID / start_in_think seeding, and deferred reset.
     {
         var sopts: SpecOptions = undefined;
         ami_sdk_spec_options_init(&sopts);
@@ -7801,25 +7941,160 @@ test "sdk.c_api: M9.8 C30 LoopCD end-to-end GraphModel + SpecEngine generation, 
         ami_sdk_gen_params_init(&gp_spec);
         gp_spec.max_tokens = 3;
         gp_spec.loop_cd = 1;
+        gp_spec.loop_cd_exclude_thinking = 1;
         gp_spec.max_loops = 2;
         const ans_prompt = "<think>done</think>spec";
         try std.testing.expectEqual(
             AMI_SDK_OK,
             ami_sdk_generate_text(eng, ans_prompt.ptr, ans_prompt.len, &gp_spec, null, null, &out_toks, out_toks.len, &gres),
         );
-        try std.testing.expect(eng.spec_eng.?.config.loop_cd.enabled);
-        try std.testing.expectEqual(@as(u32, 2), gm.effective_max_loops);
         try std.testing.expect(eng.spec_eng.?.stats.loop_cd_active_rows >= 1);
+        try std.testing.expect(!eng.spec_eng.?.config.loop_cd.enabled);
+        try std.testing.expect(!eng.spec_eng.?.loop_cd_think.inThinking());
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
 
-        var gp_spec_off: GenParams = undefined;
-        ami_sdk_gen_params_init(&gp_spec_off);
-        gp_spec_off.max_tokens = 2;
+        // Token-ID prompt (`prompt_utf8 == null`) containing `<think>` (token 258) skips thinking rows in SpecEngine.
+        const prev_spec_skip = eng.spec_eng.?.stats.loop_cd_skipped_thinking_rows;
+        const think_tok_prompt = [_]u32{ 258, 65, 66 };
         try std.testing.expectEqual(
             AMI_SDK_OK,
-            ami_sdk_generate_text(eng, ans_prompt.ptr, ans_prompt.len, &gp_spec_off, null, null, &out_toks, out_toks.len, &gres),
+            ami_sdk_generate_tokens(eng, &think_tok_prompt, think_tok_prompt.len, &gp_spec, null, null, &out_toks, out_toks.len, &gres),
         );
+        try std.testing.expect(eng.spec_eng.?.stats.loop_cd_skipped_thinking_rows > prev_spec_skip);
         try std.testing.expect(!eng.spec_eng.?.config.loop_cd.enabled);
+        try std.testing.expect(!eng.spec_eng.?.loop_cd_think.inThinking());
+        try std.testing.expect(!gm.getLoopCdConfig().enabled);
+        try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
+
+        // Token-ID prompt (`prompt_utf8 == null`) without `<think>` token but with `start_in_think = 1`
+        // seeds `se.loop_cd_think` into thinking mode across speculative rounds and resets on return.
+        const prev_spec_skip2 = eng.spec_eng.?.stats.loop_cd_skipped_thinking_rows;
+        var gp_start_think = gp_spec;
+        gp_start_think.max_tokens = 4;
+        gp_start_think.start_in_think = 1;
+        const plain_tok_prompt = [_]u32{ 65, 66, 67 };
+        try std.testing.expectEqual(
+            AMI_SDK_OK,
+            ami_sdk_generate_tokens(eng, &plain_tok_prompt, plain_tok_prompt.len, &gp_start_think, null, null, &out_toks, out_toks.len, &gres),
+        );
+        try std.testing.expect(eng.spec_eng.?.stats.loop_cd_skipped_thinking_rows > prev_spec_skip2);
+        try std.testing.expect(!eng.spec_eng.?.config.loop_cd.enabled);
+        try std.testing.expect(!eng.spec_eng.?.loop_cd_think.inThinking());
         try std.testing.expect(!gm.getLoopCdConfig().enabled);
         try std.testing.expectEqual(@as(u32, 3), gm.effective_max_loops);
     }
+}
+
+test "sdk.c_api: H1 synchronized query/accessor exports vs active call, configure_speculative, lora, and destroy" {
+    var bundle = try CapiEmbeddedTestBundle.create("h1_sync", false);
+    defer bundle.deinit();
+    const eng = try bundle.createEngine();
+
+    var ctok: ?*SdkCancelToken = null;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_cancel_token_create(&ctok));
+    defer ami_sdk_cancel_token_destroy(ctok);
+
+    // 1. All 4 query exports reject with AMI_SDK_ERR_BUSY while an exclusive call is active,
+    //    while `ami_sdk_engine_tokenizer` remains accessible via shared ref.
+    var ctx: F3StreamBarrierCtx = .{ .cancel_tok = ctok.? };
+    var gp: GenParams = undefined;
+    ami_sdk_gen_params_init(&gp);
+    gp.max_tokens = 8;
+    gp.ignore_eos = 1;
+    gp.temperature = 0.0;
+    gp.cancel_token = ctok;
+
+    const prompt = [_]u32{ 1, 2, 3 };
+    var worker_st: Status = -999;
+    const worker_thread = try std.Thread.spawn(.{}, f3WorkerGenerate, .{ eng, &prompt, prompt.len, &gp, &ctx, &worker_st });
+
+    while (ctx.entered.load(.acquire) == 0) {
+        std.atomic.spinLoopHint();
+        _ = std.c.sched_yield();
+    }
+
+    var stats: EngineStats = std.mem.zeroes(EngineStats);
+    var min_w: f32 = -1.0;
+    var linfo: LoraInfo = std.mem.zeroes(LoraInfo);
+    var sstats: SpecStats = std.mem.zeroes(SpecStats);
+    try std.testing.expectEqual(AMI_SDK_ERR_BUSY, ami_sdk_engine_query_stats(eng, &stats));
+    try std.testing.expectEqual(AMI_SDK_ERR_BUSY, ami_sdk_engine_get_cold_expert_min_weight(eng, &min_w));
+    try std.testing.expectEqual(AMI_SDK_ERR_BUSY, ami_sdk_engine_query_lora_info(eng, &linfo));
+    try std.testing.expectEqual(AMI_SDK_ERR_BUSY, ami_sdk_engine_query_spec_stats(eng, &sstats));
+    try std.testing.expect(ami_sdk_engine_tokenizer(eng) != null);
+
+    ami_sdk_cancel_token_cancel(ctok);
+    worker_thread.join();
+    try std.testing.expect(worker_st == AMI_SDK_OK or worker_st == AMI_SDK_ERR_CANCELLED);
+
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_query_stats(eng, &stats));
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_get_cold_expert_min_weight(eng, &min_w));
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_query_lora_info(eng, &linfo));
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_query_spec_stats(eng, &sstats));
+
+    // 2. Concurrent readers hammering query_* exports against configure_speculative & set_cold_expert_min_weight
+    //    never race or UAF; every status is cleanly AMI_SDK_OK or AMI_SDK_ERR_BUSY.
+    const HammerCtx = struct {
+        eng: *SdkEngine,
+        stop: std.atomic.Value(u8) = .init(0),
+        bad_status: std.atomic.Value(u8) = .init(0),
+        null_tok: std.atomic.Value(u8) = .init(0),
+
+        fn readerFn(self: *@This()) void {
+            while (self.stop.load(.acquire) == 0) {
+                var st: EngineStats = std.mem.zeroes(EngineStats);
+                const r1 = ami_sdk_engine_query_stats(self.eng, &st);
+                if (r1 != AMI_SDK_OK and r1 != AMI_SDK_ERR_BUSY) self.bad_status.store(1, .release);
+
+                var mw: f32 = 0.0;
+                const r2 = ami_sdk_engine_get_cold_expert_min_weight(self.eng, &mw);
+                if (r2 != AMI_SDK_OK and r2 != AMI_SDK_ERR_BUSY) self.bad_status.store(1, .release);
+
+                var li: LoraInfo = std.mem.zeroes(LoraInfo);
+                const r3 = ami_sdk_engine_query_lora_info(self.eng, &li);
+                if (r3 != AMI_SDK_OK and r3 != AMI_SDK_ERR_BUSY) self.bad_status.store(1, .release);
+
+                var ss: SpecStats = std.mem.zeroes(SpecStats);
+                const r4 = ami_sdk_engine_query_spec_stats(self.eng, &ss);
+                if (r4 != AMI_SDK_OK and r4 != AMI_SDK_ERR_BUSY) self.bad_status.store(1, .release);
+
+                if (ami_sdk_engine_tokenizer(self.eng) == null) {
+                    self.null_tok.store(1, .release);
+                }
+            }
+        }
+    };
+    var hctx: HammerCtx = .{ .eng = eng };
+    const rthread1 = try std.Thread.spawn(.{}, HammerCtx.readerFn, .{&hctx});
+    const rthread2 = try std.Thread.spawn(.{}, HammerCtx.readerFn, .{&hctx});
+    for (0..40) |iter| {
+        var sopts: SpecOptions = undefined;
+        ami_sdk_spec_options_init(&sopts);
+        sopts.draft_mode = if ((iter & 1) == 0) @backingInt(DraftMode.l1) else @backingInt(DraftMode.none);
+        sopts.max_tree_nodes = 8;
+        const sr = ami_sdk_engine_configure_speculative(eng, &sopts);
+        try std.testing.expect(sr == AMI_SDK_OK or sr == AMI_SDK_ERR_BUSY);
+        const wr = ami_sdk_engine_set_cold_expert_min_weight(eng, if ((iter & 1) == 0) 0.02 else 0.0);
+        try std.testing.expect(wr == AMI_SDK_OK or wr == AMI_SDK_ERR_BUSY);
+        _ = std.c.sched_yield();
+    }
+    hctx.stop.store(1, .release);
+    rthread1.join();
+    rthread2.join();
+    try std.testing.expectEqual(@as(u8, 0), hctx.bad_status.load(.acquire));
+    try std.testing.expectEqual(@as(u8, 0), hctx.null_tok.load(.acquire));
+
+    // 3. Concurrent destroy drains active exclusive call cleanly.
+    ami_sdk_cancel_token_reset(ctok);
+    ctx.entered.store(0, .release);
+    const worker_thread2 = try std.Thread.spawn(.{}, f3WorkerGenerate, .{ eng, &prompt, prompt.len, &gp, &ctx, &worker_st });
+    while (ctx.entered.load(.acquire) == 0) {
+        std.atomic.spinLoopHint();
+        _ = std.c.sched_yield();
+    }
+    const destroy_thread = try std.Thread.spawn(.{}, f3DestroyThread, .{eng});
+    destroy_thread.join();
+    worker_thread2.join();
+    try std.testing.expectEqual(@as(u32, 1), ami_sdk_cancel_token_is_cancelled(ctok));
 }

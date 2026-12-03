@@ -689,15 +689,26 @@ class TestAminferPythonSdk(unittest.TestCase):
             self.assertEqual(eng.embed([]), [])
             self.assertEqual(eng.embed([], dimensions=32), [])
 
-            # F17: VisionInput.lock_plane releases memoryview on context exit before unlocking.
+            # F17: VisionInput.lock_plane defaults to read_only=True and releases memoryview before unlocking.
             with VisionInput.create_iosurface(eng, 32, 32, fmt=VisionFormat.BGRA8) as vis:
-                with vis.lock_plane(0) as mv:
+                with vis.lock_plane(0) as ro_mv:
+                    self.assertTrue(ro_mv.readonly)
+                    with self.assertRaises(TypeError):
+                        ro_mv[0, 0] = 0x5A
+                    held_ro = ro_mv
+                with self.assertRaisesRegex(ValueError, "released memoryview"):
+                    _ = bytes(held_ro)
+
+                with vis.lock_plane(0, read_only=False) as mv:
+                    self.assertFalse(mv.readonly)
                     mv[0, 0] = 0x5A
                     held_mv = mv
                 with self.assertRaisesRegex(ValueError, "released memoryview"):
                     _ = bytes(held_mv)
                 with self.assertRaisesRegex(ValueError, "released memoryview"):
                     held_mv[0, 0] = 0x11
+                with vis.lock_plane(0) as verify_mv:
+                    self.assertEqual(verify_mv[0, 0], 0x5A)
 
             # F13: rerank disables special-token parsing for untrusted query/documents.
             ranked = eng.rerank(
@@ -990,6 +1001,191 @@ class TestAminferPythonSdk(unittest.TestCase):
             self.assertGreaterEqual(len(stream_chunks), 1)
             with self.assertRaises(InvalidArgumentError):
                 eng.generate([1, 2, 3], base_cfg, loop_cd=True, loop_cd_beta=0.0)
+
+    def test_12_h1_view_lifetime_vision_readonly_and_borrowed_tokenizer(self) -> None:
+        # 1. Sliced and cast Engine.logits_view() / hidden_states_view() stay safe after Engine.close().
+        eng = Engine(
+            self.amf_path,
+            config_json_path=self.config_path,
+            tokenizer_json_path=self.tokenizer_path,
+            max_seq_len=64,
+            startup_canary=False,
+        )
+        eng.prefill([1, 2], compute_logits=True, reset_kv_cache=True)
+        sub_logits = eng.logits_view(DType.F32)[:4]
+        cast_logits = eng.logits_view(DType.F16).cast("B")[:8]
+        sub_hidden = eng.hidden_states_view(DType.F32, normalized=True)[:4]
+        cast_hidden = eng.hidden_states_view(DType.F16, normalized=False).cast("B")[:8]
+        exp_logit0 = float(sub_logits[0])
+        exp_hidden0 = float(sub_hidden[0])
+        exp_cast_l = bytes(cast_logits)
+        exp_cast_h = bytes(cast_hidden)
+        eng.close()
+
+        self.assertTrue(sub_logits.readonly)
+        self.assertTrue(cast_logits.readonly)
+        self.assertTrue(sub_hidden.readonly)
+        self.assertTrue(cast_hidden.readonly)
+        self.assertEqual(float(sub_logits[0]), exp_logit0)
+        self.assertEqual(float(sub_hidden[0]), exp_hidden0)
+        self.assertEqual(bytes(cast_logits), exp_cast_l)
+        self.assertEqual(bytes(cast_hidden), exp_cast_h)
+        with self.assertRaises(TypeError):
+            sub_logits[0] = 0.0  # type: ignore[index]
+
+        # 2. Subprocess reproductions matching Appendix A.1 (logits_view slice + VisionInput.lock_plane cast/slice).
+        repro_code = """
+import gc
+import pathlib
+import sys
+sys.path.insert(0, str(pathlib.Path({py_src!r})))
+from aminfer import Engine, VisionFormat, VisionInput
+
+amf_path = pathlib.Path({amf!r})
+cfg_path = pathlib.Path({cfg!r})
+tok_path = pathlib.Path({tok!r})
+
+eng = Engine(amf_path, config_json_path=cfg_path, tokenizer_json_path=tok_path, max_seq_len=64, startup_canary=False)
+eng.prefill([1, 2], compute_logits=True)
+sub = eng.logits_view()[:4]
+sub_h = eng.hidden_states_view()[:4]
+gc.collect()
+eng.close()
+_ = sub[0]
+_ = sub_h[0]
+
+eng2 = Engine(amf_path, config_json_path=cfg_path, tokenizer_json_path=tok_path, max_seq_len=64, startup_canary=False)
+vis = VisionInput.create_iosurface(eng2, 32, 32, fmt=VisionFormat.BGRA8)
+with vis.lock_plane(0) as mv:
+    assert mv.readonly is True
+    flat_ro = mv.cast("B")[:16]
+vis.close()
+_ = flat_ro[0]
+try:
+    flat_ro[0] = 0x41
+    raise AssertionError("expected TypeError on read-only flat_ro")
+except TypeError:
+    pass
+
+vis_rw = VisionInput.create_iosurface(eng2, 32, 32, fmt=VisionFormat.BGRA8)
+with vis_rw.lock_plane(0, read_only=False) as mv_rw:
+    assert mv_rw.readonly is False
+    flat_rw = mv_rw.cast("B")[:16]
+    flat_rw[0] = 0x5B
+with vis_rw.lock_plane(0) as mv_chk:
+    assert mv_chk[0, 0] == 0x5B
+vis_rw.close()
+flat_rw[0] = 0x41  # Detached staging bytearray; must never SIGSEGV after close().
+eng2.close()
+print("APPENDIX_A1_SAFE_OK")
+""".format(
+            py_src=str(PYTHON_SRC),
+            amf=str(self.amf_path),
+            cfg=str(self.config_path),
+            tok=str(self.tokenizer_path),
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", repro_code],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            msg=f"Appendix A.1 subprocess failed (rc={proc.returncode}): stdout={proc.stdout!r} stderr={proc.stderr!r}",
+        )
+        self.assertIn("APPENDIX_A1_SAFE_OK", proc.stdout)
+
+        # 3. Borrowed Engine.tokenizer drains safely across concurrent Engine.close() and rejects post-close calls.
+        tok_eng = Engine(
+            self.amf_path,
+            config_json_path=self.config_path,
+            tokenizer_json_path=self.tokenizer_path,
+            max_seq_len=64,
+            startup_canary=False,
+        )
+        tok = tok_eng.tokenizer
+        assert tok is not None
+        started = threading.Event()
+        unexpected_errors: list[BaseException] = []
+
+        def _tok_worker() -> None:
+            started.set()
+            for _ in range(200):
+                try:
+                    ids = tok.tokenize("Hello aminfer SDK")
+                    _ = tok.count_tokens("Hello aminfer SDK")
+                    _ = tok.detokenize(ids)
+                    _ = tok.vocab_size
+                    _ = tok.dialect
+                    _ = tok.special_token_id("<|im_start|>")
+                except RuntimeError:
+                    return
+                except BaseException as exc:  # noqa: BLE001
+                    unexpected_errors.append(exc)
+                    return
+
+        wt = threading.Thread(target=_tok_worker)
+        wt.start()
+        self.assertTrue(started.wait(timeout=5.0))
+        tok_eng.close()
+        wt.join(timeout=5.0)
+        self.assertFalse(wt.is_alive())
+        self.assertEqual(unexpected_errors, [])
+        with self.assertRaises(RuntimeError):
+            tok.tokenize("after close")
+        with self.assertRaises(RuntimeError):
+            tok.count_tokens("after close")
+        with self.assertRaises(RuntimeError):
+            tok.detokenize([1, 2])
+
+        # 4. Concurrent Python query properties vs configure_speculative/generate and LoopCD reset across embed/rerank.
+        with Engine(
+            self.amf_path,
+            config_json_path=self.config_path,
+            tokenizer_json_path=self.tokenizer_path,
+            max_seq_len=64,
+            startup_canary=False,
+        ) as sync_eng:
+            base_emb = sync_eng.embed([1, 2, 3], pooling=PoolingMode.LAST_TOKEN, normalize=True)
+            _ = sync_eng.generate(
+                [1, 2, 3],
+                GenerateParams(max_tokens=2, temperature=0.0, ignore_eos=True),
+                loop_cd=True,
+                max_loops=2,
+            )
+            post_emb = sync_eng.embed([1, 2, 3], pooling=PoolingMode.LAST_TOKEN, normalize=True)
+            self.assertEqual(post_emb, base_emb)
+
+            stop_flag = threading.Event()
+            query_errors: list[BaseException] = []
+
+            def _query_hammer() -> None:
+                while not stop_flag.is_set():
+                    try:
+                        _ = sync_eng.stats
+                        _ = sync_eng.spec_stats
+                        _ = sync_eng.lora_info
+                        _ = sync_eng.cold_expert_min_weight
+                    except BusyError:
+                        continue
+                    except BaseException as exc:  # noqa: BLE001
+                        query_errors.append(exc)
+                        return
+
+            qt = threading.Thread(target=_query_hammer)
+            qt.start()
+            try:
+                for idx in range(20):
+                    try:
+                        sync_eng.configure_speculative("l1" if idx % 2 == 0 else "none")
+                    except BusyError:
+                        continue
+            finally:
+                stop_flag.set()
+                qt.join(timeout=5.0)
+            self.assertEqual(query_errors, [])
 
 
 if __name__ == "__main__":
