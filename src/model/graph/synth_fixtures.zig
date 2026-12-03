@@ -1901,11 +1901,15 @@ pub fn cosSimF32(a: []const f32, b: []const f32) f64 {
 }
 
 pub fn cpuMatvecF16(w_bytes: []const u8, x: []const f32, out: []f32, n: usize, k: usize) void {
-    const w: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, w_bytes[0 .. n * k * 2]));
+    const total_elems = n * k;
+    std.debug.assert(w_bytes.len >= total_elems * 2);
     for (0..n) |r| {
         var acc: f32 = 0.0;
-        const row = w[r * k ..][0..k];
-        for (0..k) |c| acc += @as(f32, @floatCast(row[c])) * x[c];
+        const row_off = r * k * 2;
+        for (0..k) |c| {
+            const h: f16 = @bitCast(std.mem.readInt(u16, w_bytes[row_off + c * 2 ..][0..2], .little));
+            acc += @as(f32, @floatCast(h)) * x[c];
+        }
         out[r] = acc;
     }
 }

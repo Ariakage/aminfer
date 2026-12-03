@@ -90,6 +90,16 @@ pub const SamplingParams = struct {
             self.allowed_token_mask == null;
     }
 
+    pub const LOGIT_BIAS_BAN_THRESHOLD: f32 = -100.0;
+
+    pub fn hasLogitBiasBans(self: SamplingParams) bool {
+        return sliceHasLogitBiasBans(self.logit_bias);
+    }
+
+    pub fn applyLogitBiasBansToMask(self: SamplingParams, vocab_size: usize, mask: []u32) void {
+        applyLogitBiasBansSliceToMask(self.logit_bias, vocab_size, mask);
+    }
+
     pub fn validate(self: SamplingParams) SampleError!void {
         if (!std.math.isFinite(self.temperature) or self.temperature < 0.0) {
             return error.InvalidTemperature;
@@ -111,6 +121,53 @@ pub const SamplingParams = struct {
         }
     }
 };
+
+pub fn sliceHasLogitBiasBans(entries: []const LogitBiasEntry) bool {
+    for (entries) |lb| {
+        if (lb.bias <= SamplingParams.LOGIT_BIAS_BAN_THRESHOLD) return true;
+    }
+    return false;
+}
+
+pub fn applyLogitBiasBansSliceToMask(entries: []const LogitBiasEntry, vocab_size: usize, mask: []u32) void {
+    if (entries.len == 0 or vocab_size == 0 or mask.len == 0) return;
+    // Always clear explicit `-Inf` bans.
+    var has_finite_ban = false;
+    for (entries) |lb| {
+        if (lb.token_id >= vocab_size) continue;
+        if (std.math.isInf(lb.bias) and lb.bias < 0.0) {
+            const w = lb.token_id >> 5;
+            if (w < mask.len) mask[w] &= ~(@as(u32, 1) << @intCast(lb.token_id & 31));
+        } else if (lb.bias <= SamplingParams.LOGIT_BIAS_BAN_THRESHOLD) {
+            has_finite_ban = true;
+        }
+    }
+    if (!has_finite_ban) return;
+    // Clear finite `<= -100` suppression entries whenever at least one allowed token remains unbanned.
+    const words = @min(mask.len, grammar.bitmaskWordCount(vocab_size));
+    var total_allowed: usize = 0;
+    for (0..words) |wi| {
+        var wv = mask[wi];
+        if (wi + 1 == words and (vocab_size & 31) != 0) {
+            wv &= (@as(u32, 1) << @intCast(vocab_size & 31)) - 1;
+        }
+        total_allowed += @popCount(wv);
+    }
+    var banned_allowed: usize = 0;
+    for (entries) |lb| {
+        if (lb.token_id >= vocab_size or !(lb.bias <= SamplingParams.LOGIT_BIAS_BAN_THRESHOLD) or std.math.isInf(lb.bias)) continue;
+        if (grammar.isTokenAllowed(mask[0..words], lb.token_id)) banned_allowed += 1;
+    }
+    if (total_allowed > banned_allowed) {
+        for (entries) |lb| {
+            if (lb.token_id >= vocab_size) continue;
+            if (lb.bias <= SamplingParams.LOGIT_BIAS_BAN_THRESHOLD) {
+                const w = lb.token_id >> 5;
+                if (w < words) mask[w] &= ~(@as(u32, 1) << @intCast(lb.token_id & 31));
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Sparse Zero-Allocation Penalty Tracker (O(unique_seen) apply & reset)

@@ -702,6 +702,11 @@ pub const ToolCallParser = struct {
     const CLOSE_HY4 = "</tool_call:opensource>";
     const WRAP_HY4_OPEN = "<tool_calls:opensource>";
     const WRAP_HY4_CLOSE = "</tool_calls:opensource>";
+    const OPEN_DEEPSEEK = "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81begin\xef\xbd\x9c>";
+    const CLOSE_DEEPSEEK = "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81end\xef\xbd\x9c>";
+    const WRAP_DEEPSEEK_OPEN = "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81begin\xef\xbd\x9c>";
+    const WRAP_DEEPSEEK_CLOSE = "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81end\xef\xbd\x9c>";
+    const DEEPSEEK_SEP = "<\xef\xbd\x9ctool\xe2\x96\x81sep\xef\xbd\x9c>";
     const INKLING_MODEL_TAG = "<|message_model|>";
     const INKLING_TEXT_TAG = "<|content_text|>";
     const INKLING_EOS_TAG = "<|content_model_end_sampling|>";
@@ -711,6 +716,7 @@ pub const ToolCallParser = struct {
         qwen = 0,
         inkling2 = 1,
         hy4 = 2,
+        deepseek = 3,
     };
 
     const Mode = enum(u8) {
@@ -801,6 +807,7 @@ pub const ToolCallParser = struct {
             .qwen => CLOSE_TAG,
             .inkling2 => CLOSE_INKLING,
             .hy4 => CLOSE_HY4,
+            .deepseek => CLOSE_DEEPSEEK,
         };
     }
 
@@ -810,15 +817,18 @@ pub const ToolCallParser = struct {
         open_qwen,
         open_inkling,
         open_hy4,
+        open_deepseek,
         inkling_model,
         strip_tag,
     } {
         if (std.mem.eql(u8, cand, OPEN_TAG)) return .open_qwen;
         if (std.mem.eql(u8, cand, OPEN_INKLING)) return .open_inkling;
         if (std.mem.eql(u8, cand, OPEN_HY4)) return .open_hy4;
+        if (std.mem.eql(u8, cand, OPEN_DEEPSEEK)) return .open_deepseek;
 
         const strip_hy4 = (self.dialect == .hy4);
         const strip_ink = (self.dialect == .inkling2);
+        if (std.mem.eql(u8, cand, WRAP_DEEPSEEK_OPEN) or std.mem.eql(u8, cand, WRAP_DEEPSEEK_CLOSE)) return .strip_tag;
         if (strip_hy4 and (std.mem.eql(u8, cand, WRAP_HY4_OPEN) or std.mem.eql(u8, cand, WRAP_HY4_CLOSE))) return .strip_tag;
         if (strip_ink and std.mem.eql(u8, cand, INKLING_MODEL_TAG)) return .inkling_model;
         if (strip_ink and (std.mem.eql(u8, cand, INKLING_TEXT_TAG) or std.mem.eql(u8, cand, INKLING_EOS_TAG) or std.mem.eql(u8, cand, CLOSE_INKLING))) return .strip_tag;
@@ -826,6 +836,9 @@ pub const ToolCallParser = struct {
         if ((cand.len < OPEN_TAG.len and std.mem.startsWith(u8, OPEN_TAG, cand)) or
             (cand.len < OPEN_INKLING.len and std.mem.startsWith(u8, OPEN_INKLING, cand)) or
             (cand.len < OPEN_HY4.len and std.mem.startsWith(u8, OPEN_HY4, cand)) or
+            (cand.len < OPEN_DEEPSEEK.len and std.mem.startsWith(u8, OPEN_DEEPSEEK, cand)) or
+            (cand.len < WRAP_DEEPSEEK_OPEN.len and std.mem.startsWith(u8, WRAP_DEEPSEEK_OPEN, cand)) or
+            (cand.len < WRAP_DEEPSEEK_CLOSE.len and std.mem.startsWith(u8, WRAP_DEEPSEEK_CLOSE, cand)) or
             (strip_hy4 and ((cand.len < WRAP_HY4_OPEN.len and std.mem.startsWith(u8, WRAP_HY4_OPEN, cand)) or
                 (cand.len < WRAP_HY4_CLOSE.len and std.mem.startsWith(u8, WRAP_HY4_CLOSE, cand)))) or
             (strip_ink and ((cand.len < INKLING_MODEL_TAG.len and std.mem.startsWith(u8, INKLING_MODEL_TAG, cand)) or
@@ -946,6 +959,10 @@ pub const ToolCallParser = struct {
                                 i += 1;
                                 self.beginOpenToolCall(.hy4);
                             },
+                            .open_deepseek => {
+                                i += 1;
+                                self.beginOpenToolCall(.deepseek);
+                            },
                             .inkling_model => {
                                 self.pending_len = 0;
                                 self.header_len = 0;
@@ -1061,16 +1078,39 @@ pub const ToolCallParser = struct {
         const buf = self.preamble_buf[0..self.preamble_len];
         // Locate `"name"` value first (if not yet captured).
         if (self.name_len == 0) {
-            if (findJsonStringField(buf, "name", &self.name_buf)) |n_slice| {
+            if (self.active_format == .deepseek) {
+                if (std.mem.indexOf(u8, buf, DEEPSEEK_SEP)) |sep_pos| {
+                    const after_sep = buf[sep_pos + DEEPSEEK_SEP.len ..];
+                    if (std.mem.indexOfAny(u8, after_sep, "\n{`")) |end_pos| {
+                        const ds_name = std.mem.trim(u8, after_sep[0..end_pos], " \t\r");
+                        if (ds_name.len > 0) {
+                            const nlen = @min(ds_name.len, self.name_buf.len);
+                            @memcpy(self.name_buf[0..nlen], ds_name[0..nlen]);
+                            self.name_len = @intCast(nlen);
+                            self.has_header_name = true;
+                        }
+                    }
+                }
+            } else if (findJsonStringField(buf, "name", &self.name_buf)) |n_slice| {
                 self.name_len = @intCast(n_slice.len);
             }
         }
         if (self.name_len == 0) return;
 
         // Locate `"arguments"`, `"args"` (Inkling 2), or `"input"` key followed by `:` and first value byte!
-        var val_pos_opt = findJsonFieldValueStart(buf, "arguments") orelse
-            findJsonFieldValueStart(buf, "args") orelse
-            findJsonFieldValueStart(buf, "input");
+        var val_pos_opt: ?usize = null;
+        if (self.active_format == .deepseek and self.has_header_name) {
+            if (std.mem.indexOf(u8, buf, DEEPSEEK_SEP)) |sep_pos| {
+                const after_sep = buf[sep_pos + DEEPSEEK_SEP.len ..];
+                if (std.mem.indexOfScalar(u8, after_sep, '{')) |rel_brace| {
+                    val_pos_opt = sep_pos + DEEPSEEK_SEP.len + rel_brace;
+                }
+            }
+        } else {
+            val_pos_opt = findJsonFieldValueStart(buf, "arguments") orelse
+                findJsonFieldValueStart(buf, "args") orelse
+                findJsonFieldValueStart(buf, "input");
+        }
         if (val_pos_opt == null and self.active_format == .inkling2 and self.has_header_name) {
             // Inkling 2 recipient-header form: `<|message_model|>{tool_name}<|content_invoke_tool_json|>{"city":"Tokyo"}<|end_message|>`
             // When the first JSON key is NOT `"name"`/`"args"`/`"arguments"`/`"input"`, stream the raw JSON object directly!

@@ -424,6 +424,8 @@ pub const TurnRequest = struct {
     parent_full_block_id: u32 = prefix_cache.NONE_ID,
     /// Zero-copy `G14` image/video attachments bound to this turn.
     attachments: []const AttachmentView,
+    /// Cumulative `G14` image/video attachments across all active history turns + this turn (`M4`).
+    session_attachments: []const AttachmentView = &.{},
     max_tokens: u32,
     temperature: f32,
     top_k: u32 = 0,
@@ -1124,6 +1126,25 @@ pub const ChatSession = struct {
                 .native_handle = a.native_handle,
             };
         }
+        var session_attach_views: [MAX_TOTAL_ATTACHMENTS]AttachmentView = undefined;
+        var session_attach_len: usize = 0;
+        for (self.turns[0..self.turn_count]) |t| {
+            for (0..t.attach_count) |ti| {
+                if (session_attach_len >= MAX_TOTAL_ATTACHMENTS) break;
+                const ha = self.attachments[@as(usize, t.attach_start) + ti];
+                session_attach_views[session_attach_len] = .{
+                    .kind = ha.kind,
+                    .path = self.sliceText(ha.path_off, ha.path_len),
+                    .native_handle = ha.native_handle,
+                };
+                session_attach_len += 1;
+            }
+        }
+        for (attach_views[0..attach_count]) |ca| {
+            if (session_attach_len >= MAX_TOTAL_ATTACHMENTS) break;
+            session_attach_views[session_attach_len] = ca;
+            session_attach_len += 1;
+        }
 
         const effective_enable_thinking = if (self.cfg.reasoning_effort) |re|
             (self.cfg.enable_thinking and re.isThinkingEnabled())
@@ -1139,6 +1160,7 @@ pub const ChatSession = struct {
             .parent_checkpoint_entry_id = parent_ckpt,
             .parent_full_block_id = parent_full_blk,
             .attachments = attach_views[0..attach_count],
+            .session_attachments = session_attach_views[0..session_attach_len],
             .max_tokens = self.cfg.max_tokens,
             .temperature = self.cfg.temperature,
             .top_k = self.cfg.top_k,

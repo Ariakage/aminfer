@@ -383,6 +383,7 @@ pub const Server = struct {
                 .is_network_tcp = false,
                 .peer_ipv4 = null,
                 .sent_continue = false,
+                .rx_eof_seen = false,
                 .request_counted = false,
                 .api_cancelled = false,
                 .aux_kind = .generate,
@@ -1701,10 +1702,10 @@ pub const Server = struct {
         }
     }
 
-    fn handleReadable(self: *Server, slot: *ConnectionSlot, ev_flags: u16) void {
+    pub fn handleReadable(self: *Server, slot: *ConnectionSlot, ev_flags: u16) void {
         switch (slot.state) {
             .reading_request => {
-                var eof_seen = (ev_flags & std.c.EV.EOF) != 0;
+                var eof_seen = slot.rx_eof_seen or ((ev_flags & std.c.EV.EOF) != 0);
                 while (slot.rx_len < slot.rx_buf.len) {
                     const avail = slot.rx_buf[slot.rx_len..];
                     const n = std.c.recv(slot.fd, avail.ptr, avail.len, 0);
@@ -1724,8 +1725,9 @@ pub const Server = struct {
                         return;
                     }
                 }
+                if (eof_seen) slot.rx_eof_seen = true;
 
-                self.tryDispatchHttpRequest(slot, eof_seen);
+                self.tryDispatchHttpRequest(slot, slot.rx_eof_seen);
             },
             .streaming_active => {
                 // Detect mid-stream client disconnect immediately via EV_EOF or recv == 0.
@@ -1751,7 +1753,7 @@ pub const Server = struct {
         }
     }
 
-    fn handleWritable(self: *Server, slot: *ConnectionSlot, ev_flags: u16) void {
+    pub fn handleWritable(self: *Server, slot: *ConnectionSlot, ev_flags: u16) void {
         if ((ev_flags & std.c.EV.ERROR) != 0) {
             self.closeSlotSocketAndRelease(slot, true);
             return;
@@ -1762,7 +1764,7 @@ pub const Server = struct {
         } else if (slot.state == .draining_response and slot.pendingTxLen() == 0) {
             self.finishHttpExchange(slot);
         } else if (slot.state == .reading_request and slot.pendingTxLen() == 0 and slot.rx_len > 0) {
-            self.tryDispatchHttpRequest(slot, false);
+            self.tryDispatchHttpRequest(slot, slot.rx_eof_seen);
         }
     }
 
@@ -1892,6 +1894,8 @@ pub const Server = struct {
                 }
             }
         }
+
+        if (slot.pendingTxLen() > 0) return;
 
         // Wait until the full request body (if any) has arrived.
         var body: []const u8 = "";
@@ -2109,7 +2113,7 @@ pub const Server = struct {
     const setWriteInterest = internal.setWriteInterest;
     const finishHttpExchange = internal.finishHttpExchange;
     const completeKeepAliveRecycle = internal.completeKeepAliveRecycle;
-    const closeSlotSocketAndRelease = internal.closeSlotSocketAndRelease;
+    pub const closeSlotSocketAndRelease = internal.closeSlotSocketAndRelease;
     const flushTx = internal.flushTx;
     const shouldRejectPeerLimit = internal.shouldRejectPeerLimit;
 
@@ -2224,7 +2228,7 @@ pub const internal = struct {
         self.setReadInterest(slot, true);
         slot.resetForNextKeepAliveRequest(rem, monotonicNowNs());
         if (rem > 0) {
-            self.tryDispatchHttpRequest(slot, false);
+            self.tryDispatchHttpRequest(slot, slot.rx_eof_seen);
         }
     }
 

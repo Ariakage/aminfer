@@ -1411,15 +1411,42 @@ test "M9.3 G28: bailing_hybrid (Ling-3.1) config, dense Q3 KDA, head_wise Gated 
 
     // 3. Exact CPU-FP32 forward reference for `bailing_hybrid` (dense Q3 KDA + head_wise Gated MLA + group-limited top-2 MoE)
     const prompt = [_]u32{ 5, 19, 33, 47, 12, 28 };
-    const w_embed_h: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, w_embed[0 .. vocab * h * 2]));
-    const qc_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l0_qc[0 .. qkv_d * 4 * 4]));
-    const kc_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l0_kc[0 .. qkv_d * 4 * 4]));
-    const vc_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l0_vc[0 .. qkv_d * 4 * 4]));
-    const alog_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l0_alog[0 .. cfg.kda_num_heads * 4]));
-    const dt_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l0_dt[0 .. qkv_d * 4]));
-    const rw_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l1_rw[0 .. n_exp * h * 4]));
-    const rb_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l1_rb[0 .. n_exp * 4]));
-    const kvb_h: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, l1_kvb[0 .. cfg.mlaKvBDim() * kv_rank * 2]));
+    const copyLeF16 = struct {
+        fn go(alloc: std.mem.Allocator, raw: []const u8, count: usize) ![]f16 {
+            const out = try alloc.alloc(f16, count);
+            for (0..count) |i| {
+                out[i] = @bitCast(std.mem.readInt(u16, raw[i * 2 ..][0..2], .little));
+            }
+            return out;
+        }
+    }.go;
+    const copyLeF32 = struct {
+        fn go(alloc: std.mem.Allocator, raw: []const u8, count: usize) ![]f32 {
+            const out = try alloc.alloc(f32, count);
+            for (0..count) |i| {
+                out[i] = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+            }
+            return out;
+        }
+    }.go;
+    const w_embed_h = try copyLeF16(allocator, w_embed, vocab * h);
+    defer allocator.free(w_embed_h);
+    const qc_f32 = try copyLeF32(allocator, l0_qc, qkv_d * 4);
+    defer allocator.free(qc_f32);
+    const kc_f32 = try copyLeF32(allocator, l0_kc, qkv_d * 4);
+    defer allocator.free(kc_f32);
+    const vc_f32 = try copyLeF32(allocator, l0_vc, qkv_d * 4);
+    defer allocator.free(vc_f32);
+    const alog_f32 = try copyLeF32(allocator, l0_alog, cfg.kda_num_heads);
+    defer allocator.free(alog_f32);
+    const dt_f32 = try copyLeF32(allocator, l0_dt, qkv_d);
+    defer allocator.free(dt_f32);
+    const rw_f32 = try copyLeF32(allocator, l1_rw, n_exp * h);
+    defer allocator.free(rw_f32);
+    const rb_f32 = try copyLeF32(allocator, l1_rb, n_exp);
+    defer allocator.free(rb_f32);
+    const kvb_h = try copyLeF16(allocator, l1_kvb, cfg.mlaKvBDim() * kv_rank);
+    defer allocator.free(kvb_h);
 
     var cpu_conv_q: [3 * 128]f32 = @splat(0.0);
     var cpu_conv_k: [3 * 128]f32 = @splat(0.0);

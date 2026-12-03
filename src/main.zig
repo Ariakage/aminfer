@@ -6171,19 +6171,27 @@ const ServeRunner = struct {
 
     const LoopCdMaskCtx = struct {
         runner: *ServeRunner,
-        gp: *const aminfer.grammar.GrammarProgram,
+        gp: ?*const aminfer.grammar.GrammarProgram,
         gstate: *aminfer.grammar.GrammarState,
+        logit_bias: []const aminfer.sampling.LogitBiasEntry = &.{},
 
         fn fillFn(ctx: *anyopaque, _: u32) ?[]const u32 {
             const self_c: *const LoopCdMaskCtx = @ptrCast(@alignCast(ctx));
-            const vi = &(self_c.runner.vocab_index orelse return null);
+            const v_len: usize = @max(@as(usize, self_c.runner.vocab_size), 1);
             const mask_len = @min(
                 self_c.runner.grammar_mask.len,
-                (@as(usize, self_c.runner.vocab_size) + 31) / 32,
+                (v_len + 31) / 32,
             );
             if (mask_len == 0) return null;
-            vi.fillAllowedTokenBitmask(self_c.gp, self_c.gstate, self_c.runner.grammar_mask[0..mask_len]);
-            return self_c.runner.grammar_mask[0..mask_len];
+            const mask = self_c.runner.grammar_mask[0..mask_len];
+            if (self_c.gp) |gp| {
+                const vi = &(self_c.runner.vocab_index orelse return null);
+                vi.fillAllowedTokenBitmask(gp, self_c.gstate, mask);
+            } else {
+                aminfer.grammar.allowAllTokens(mask, v_len);
+            }
+            aminfer.sampling.applyLogitBiasBansSliceToMask(self_c.logit_bias, v_len, mask);
+            return mask;
         }
     };
 
@@ -6395,6 +6403,8 @@ const ServeRunner = struct {
         next_tok: *u32,
         pos: *u32,
         stream: *aminfer.server.TokenStream,
+        job: *const aminfer.server.InferenceJob,
+        gstate_opt: ?*aminfer.grammar.GrammarState,
     ) bool {
         if (self.thinking_close_len == 0) return true;
         const close_ids = self.thinking_close_ids[0..self.thinking_close_len];
@@ -6438,6 +6448,20 @@ const ServeRunner = struct {
         next_tok.* = close_ids[close_ids.len - 1];
         if (self.target == .graph) {
             observeGraphLoopCdToken(self.target.graph, self.tok, next_tok.*);
+        }
+        for (close_ids) |cid| {
+            if (job.sampling.hasPenalties()) {
+                self.penalty_tracker.recordToken(cid);
+            }
+            if (gstate_opt) |gs| {
+                if (job.grammar_program) |gp| {
+                    if (self.vocab_index) |*vi| {
+                        _ = vi.advanceToken(gp, gs, self.tok, cid);
+                    } else if (self.tok.tokenBytes(cid)) |piece| {
+                        if (piece.len > 0) _ = gp.advanceBytes(gs, piece);
+                    } else |_| {}
+                }
+            }
         }
         return stream.emitControlBytes(self.chat_template.thinkingCloseInjection());
     }
@@ -6603,9 +6627,10 @@ const ServeRunner = struct {
         var pos: u32 = prompt_len_u32;
         var emitted: u32 = 1;
         var thinking_cutoff_injected = false;
+        const cutoff_gs: ?*aminfer.grammar.GrammarState = if (use_constrained and job.grammar_program != null) gstate else null;
         if (!thinking_cutoff_injected and emitted < max_gen and stream.thinkingBudgetExceeded()) {
             thinking_cutoff_injected = true;
-            if (!self.injectThinkingCutoffIntoKv(&next_tok, &pos, stream)) return;
+            if (!self.injectThinkingCutoffIntoKv(&next_tok, &pos, stream, job, cutoff_gs)) return;
         }
         while (emitted < max_gen and !stream.isCancelled()) {
             const greedy_tok = switch (self.target) {
@@ -6655,7 +6680,7 @@ const ServeRunner = struct {
             emitted += 1;
             if (!thinking_cutoff_injected and emitted < max_gen and stream.thinkingBudgetExceeded()) {
                 thinking_cutoff_injected = true;
-                if (!self.injectThinkingCutoffIntoKv(&next_tok, &pos, stream)) return;
+                if (!self.injectThinkingCutoffIntoKv(&next_tok, &pos, stream, job, cutoff_gs)) return;
             }
         }
         if (!stream.isCancelled()) {
@@ -6783,12 +6808,14 @@ const ServeRunner = struct {
         else
             aminfer.vision.NormParams.QWEN_VL_DEFAULT;
 
-        var lcd_mask_ctx: LoopCdMaskCtx = if (job.grammar_program) |gp| .{
+        const need_mm_lcd_mask = use_constrained and (job.grammar_program != null or job.sampling.hasLogitBiasBans()) and g.loop_cd.enabled;
+        var lcd_mask_ctx: LoopCdMaskCtx = if (need_mm_lcd_mask) .{
             .runner = self,
-            .gp = gp,
+            .gp = job.grammar_program,
             .gstate = &gstate,
+            .logit_bias = job.sampling.logit_bias,
         } else undefined;
-        const lcd_mask_cb: ?aminfer.loop_cd.AllowedMaskCallback = if (use_constrained and job.grammar_program != null and g.loop_cd.enabled)
+        const lcd_mask_cb: ?aminfer.loop_cd.AllowedMaskCallback = if (need_mm_lcd_mask)
             .{ .ctx = &lcd_mask_ctx, .fill_fn = LoopCdMaskCtx.fillFn }
         else
             null;
@@ -6997,41 +7024,66 @@ const ServeRunner = struct {
             var spec_cutoff_injected = false;
             var fallback_pos: u32 = eng.next_pos;
             var fallback_tok: u32 = eng.last_token;
+            var fallback_gstate: aminfer.grammar.GrammarState = eng.grammar_state;
+            const need_spec_fb_lcd_mask = (self.target == .graph and use_constrained and (job.grammar_program != null or job.sampling.hasLogitBiasBans()) and lcd_cfg.enabled);
+            var spec_fb_lcd_ctx: LoopCdMaskCtx = if (need_spec_fb_lcd_mask) .{
+                .runner = self,
+                .gp = job.grammar_program,
+                .gstate = &fallback_gstate,
+                .logit_bias = job.sampling.logit_bias,
+            } else undefined;
+            const spec_fb_lcd_cb: ?aminfer.loop_cd.AllowedMaskCallback = if (need_spec_fb_lcd_mask)
+                .{ .ctx = &spec_fb_lcd_ctx, .fill_fn = LoopCdMaskCtx.fillFn }
+            else
+                null;
+            defer if (self.target == .graph) {
+                self.target.graph.setLoopCdRowMaskOverride(null, null);
+            };
+            const fb_gs_ptr: ?*aminfer.grammar.GrammarState = if (use_constrained and job.grammar_program != null) &fallback_gstate else null;
             if (!spec_cutoff_injected and stream.thinkingBudgetExceeded()) {
                 spec_cutoff_injected = true;
                 if (eng.pearl_rt) |prt| prt.waitIdle();
-                if (!self.injectThinkingCutoffIntoKv(&fallback_tok, &fallback_pos, stream)) return;
+                fallback_gstate = eng.grammar_state;
+                self.penalty_tracker.* = eng.penalty_tracker.*;
+                if (self.target == .graph) {
+                    self.target.graph.loop_cd_think = eng.loop_cd_think;
+                    if (self.target.graph.m82) |rt| rt.loop_cd_think = eng.loop_cd_think;
+                    self.target.graph.setLoopCdRowMaskOverride(null, spec_fb_lcd_cb);
+                }
+                if (!self.injectThinkingCutoffIntoKv(&fallback_tok, &fallback_pos, stream, job, fb_gs_ptr)) return;
             }
             while (emitted < max_gen and !stream.isCancelled()) {
                 if (spec_cutoff_injected) {
-                    fallback_tok = switch (self.target) {
-                        .qwen3 => |m| blk: {
-                            const t = m.stepDecode(fallback_tok, fallback_pos) catch {
-                                stream.fail("decode step failed");
-                                return;
-                            };
-                            break :blk if (job.temperature > 0.0)
-                                m.sampleFromLastLogits(job.temperature, job.rng.random(), self.p_res) catch {
-                                    stream.fail("sampling failed");
-                                    return;
-                                }
-                            else
-                                t;
+                    const greedy_fb = switch (self.target) {
+                        .qwen3 => |m| m.stepDecode(fallback_tok, fallback_pos) catch {
+                            stream.fail("decode step failed");
+                            return;
                         },
-                        .graph => |g| blk: {
-                            const t = g.stepDecode(fallback_tok, fallback_pos) catch {
-                                stream.fail("graph decode step failed");
-                                return;
-                            };
-                            break :blk if (job.temperature > 0.0)
-                                g.sampleFromLastLogits(job.temperature, job.rng.random(), self.p_res) catch {
-                                    stream.fail("sampling failed");
-                                    return;
-                                }
-                            else
-                                t;
+                        .graph => |g| g.stepDecode(fallback_tok, fallback_pos) catch {
+                            stream.fail("graph decode step failed");
+                            return;
                         },
                     };
+                    fallback_tok = if (use_constrained) blk: {
+                        break :blk self.sampleConstrainedStep(job, &fallback_gstate) orelse {
+                            stream.fail("constrained sampling failed");
+                            return;
+                        };
+                    } else if (job.temperature > 0.0) blk: {
+                        break :blk switch (self.target) {
+                            .qwen3 => |m| m.sampleFromLastLogits(job.temperature, job.rng.random(), self.p_res) catch {
+                                stream.fail("sampling failed");
+                                return;
+                            },
+                            .graph => |g| g.sampleFromLastLogits(job.temperature, job.rng.random(), self.p_res) catch {
+                                stream.fail("sampling failed");
+                                return;
+                            },
+                        };
+                    } else greedy_fb;
+                    if (self.target == .graph) {
+                        observeGraphLoopCdToken(self.target.graph, self.tok, fallback_tok);
+                    }
                     self.recordSteadyStep();
                     fallback_pos += 1;
                     switch (self.emitTokenWithStop(stream, fallback_tok, job.ignore_eos, job.stop_config, &stop_hb)) {
@@ -7069,7 +7121,14 @@ const ServeRunner = struct {
                     if (eng.pearl_rt) |prt| prt.waitIdle();
                     fallback_pos = eng.next_pos;
                     fallback_tok = eng.last_token;
-                    if (!self.injectThinkingCutoffIntoKv(&fallback_tok, &fallback_pos, stream)) return;
+                    fallback_gstate = eng.grammar_state;
+                    self.penalty_tracker.* = eng.penalty_tracker.*;
+                    if (self.target == .graph) {
+                        self.target.graph.loop_cd_think = eng.loop_cd_think;
+                        if (self.target.graph.m82) |rt| rt.loop_cd_think = eng.loop_cd_think;
+                        self.target.graph.setLoopCdRowMaskOverride(null, spec_fb_lcd_cb);
+                    }
+                    if (!self.injectThinkingCutoffIntoKv(&fallback_tok, &fallback_pos, stream, job, fb_gs_ptr)) return;
                 }
             }
             if (!stream.isCancelled()) {
@@ -7086,12 +7145,14 @@ const ServeRunner = struct {
             job.grammar_program.?.initialState()
         else
             undefined;
-        var lcd_mask_ctx: LoopCdMaskCtx = if (self.target == .graph and job.grammar_program != null) .{
+        const need_std_lcd_mask = (self.target == .graph and use_constrained and (job.grammar_program != null or job.sampling.hasLogitBiasBans()) and lcd_cfg.enabled);
+        var lcd_mask_ctx: LoopCdMaskCtx = if (need_std_lcd_mask) .{
             .runner = self,
-            .gp = job.grammar_program.?,
+            .gp = job.grammar_program,
             .gstate = &gstate,
+            .logit_bias = job.sampling.logit_bias,
         } else undefined;
-        const lcd_mask_cb: ?aminfer.loop_cd.AllowedMaskCallback = if (self.target == .graph and use_constrained and job.grammar_program != null and lcd_cfg.enabled)
+        const lcd_mask_cb: ?aminfer.loop_cd.AllowedMaskCallback = if (need_std_lcd_mask)
             .{ .ctx = &lcd_mask_ctx, .fill_fn = LoopCdMaskCtx.fillFn }
         else
             null;
@@ -7433,13 +7494,20 @@ const BatchServeRunner = struct {
         if (sid >= self.slot_constraints.len) return null;
         var sc = &self.slot_constraints[sid];
         if (!sc.active) return null;
-        const gp = sc.grammar_program orelse return null;
-        const vi = &(self.vocab_index orelse return null);
+        const has_bans = sc.sampling.hasLogitBiasBans();
+        if (sc.grammar_program == null and !has_bans) return null;
         const v_len: usize = @max(@as(usize, self.vocab_size), 1);
         const mask_len = @min(self.grammar_mask.len, (v_len + 31) / 32);
         if (mask_len == 0) return null;
-        vi.fillAllowedTokenBitmask(gp, &sc.gstate, self.grammar_mask[0..mask_len]);
-        return self.grammar_mask[0..mask_len];
+        const mask = self.grammar_mask[0..mask_len];
+        if (sc.grammar_program) |gp| {
+            const vi = &(self.vocab_index orelse return null);
+            vi.fillAllowedTokenBitmask(gp, &sc.gstate, mask);
+        } else {
+            aminfer.grammar.allowAllTokens(mask, v_len);
+        }
+        if (has_bans) sc.sampling.applyLogitBiasBansToMask(v_len, mask);
+        return mask;
     }
 
     fn loopCdPrefillAllowedMaskCb(ctx: *anyopaque, _: u32) ?[]const u32 {
@@ -7811,14 +7879,15 @@ const BatchServeRunner = struct {
                 grt.model.loop_cd_think = tr.*;
                 if (grt.model.m82) |m82| m82.loop_cd_think = tr.*;
             }
-            const has_grammar = chunk.slot_id < self.slot_constraints.len and
+            const has_mask_constraint = chunk.slot_id < self.slot_constraints.len and
                 self.slot_constraints[chunk.slot_id].active and
-                self.slot_constraints[chunk.slot_id].grammar_program != null;
+                (self.slot_constraints[chunk.slot_id].grammar_program != null or
+                    self.slot_constraints[chunk.slot_id].sampling.hasLogitBiasBans());
             const lcd_applies = if (grt.slotThinkTracker(chunk.slot_id)) |tr|
                 tr.shouldApplyLoopCd(slot_cfg)
             else
                 slot_cfg.enabled;
-            if (chunk.is_final_chunk and has_grammar and lcd_applies) {
+            if (chunk.is_final_chunk and has_mask_constraint and lcd_applies) {
                 self.active_loop_cd_mask_slots[0] = chunk.slot_id;
                 self.active_loop_cd_mask_count = 1;
                 grt.model.setLoopCdRowMaskOverride(null, .{
@@ -8026,7 +8095,9 @@ const BatchServeRunner = struct {
                         row_cfgs[si].enabled = apply;
                         if (apply and si < 64) {
                             row_mask |= (@as(u64, 1) << @intCast(si));
-                            if (sid < self.slot_constraints.len and self.slot_constraints[sid].active and self.slot_constraints[sid].grammar_program != null) {
+                            if (sid < self.slot_constraints.len and self.slot_constraints[sid].active and
+                                (self.slot_constraints[sid].grammar_program != null or self.slot_constraints[sid].sampling.hasLogitBiasBans()))
+                            {
                                 any_grammar_and_lcd = true;
                             }
                         }
@@ -8105,8 +8176,19 @@ const BatchServeRunner = struct {
                                 sub_out[si] = self.thinking_close_ids[sc.next_idx];
                                 sc.next_idx += 1;
                                 forced_mask[si] = true;
-                                if (sid < self.slot_constraints.len and sid < self.slot_penalties.len and self.slot_constraints[sid].sampling.hasPenalties()) {
-                                    self.slot_penalties[sid].recordToken(sub_out[si]);
+                                if (sid < self.slot_constraints.len) {
+                                    if (sid < self.slot_penalties.len and self.slot_constraints[sid].sampling.hasPenalties()) {
+                                        self.slot_penalties[sid].recordToken(sub_out[si]);
+                                    }
+                                    if (self.slot_constraints[sid].active) {
+                                        if (self.slot_constraints[sid].grammar_program) |gp| {
+                                            if (self.vocab_index) |*vi| {
+                                                _ = vi.advanceToken(gp, &self.slot_constraints[sid].gstate, self.tok, sub_out[si]);
+                                            } else if (self.tok.tokenBytes(sub_out[si])) |piece| {
+                                                if (piece.len > 0) _ = gp.advanceBytes(&self.slot_constraints[sid].gstate, piece);
+                                            } else |_| {}
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -8573,8 +8655,24 @@ fn runServeGraph(
     defer tok.deinit(allocator);
 
     const use_spec = cli.draft_mode != null or cli.draft_amf_path != null or cli.draft_config_path != null or cli.ngram_nvme_path != null;
+    const ls_g = gcfg.axes.loop_schedule;
+    const unsupported_recurrent_batch = ls_g.isRecurrent() and (ls_g.adapter_kind != .none or
+        cli.m6.loop_adapter_amf_path != null or
+        ls_g.early_exit_gate != .none or
+        cli.m6.loop_early_exit or
+        gcfg.axes.hasGdn() or
+        gcfg.axes.hasQsa() or
+        gcfg.axes.hasSwa() or
+        gcfg.axes.hasMlaCsa2() or
+        gcfg.axes.residual_kind.usesMhcStreams());
+    const has_mla_csa2_batch = gcfg.axes.hasMlaCsa2() and !gcfg.axes.hasGdn() and !gcfg.axes.hasQsa() and !gcfg.axes.hasSwa();
     const unsupported_batch_arch = gcfg.axes.hasKda() or gcfg.axes.hasMlaDsa() or gcfg.is_qwen4_exp or
-        gcfg.axes.backbone_kind == .causal_enc_dec or
+        (gcfg.axes.backbone_kind == .causal_enc_dec and !has_mla_csa2_batch) or
+        gcfg.ple_num_rows > 0 or
+        (!has_mla_csa2_batch and (gcfg.axes.memory_lookup_kind != .none or
+            gcfg.engram_num_heads > 0 or
+            cli.m6.ple_amf_count > 0 or
+            unsupported_recurrent_batch)) or
         (gcfg.axes.hasGdn() and gcfg.axes.hasQsa() and gcfg.axes.residual_kind == .gated_4branch);
     const use_continuous = try resolveServeGraphUseContinuous(
         cli.batch_mode,
@@ -10185,32 +10283,12 @@ const ChatEngineRunner = struct {
     }
 
     fn loadAttachmentCallback(
-        ctx: *anyopaque,
-        kind: aminfer.chat_repl.AttachmentKind,
-        path: []const u8,
+        _: *anyopaque,
+        _: aminfer.chat_repl.AttachmentKind,
+        _: []const u8,
     ) aminfer.chat_repl.Error!?*anyopaque {
-        const self: *ChatEngineRunner = @ptrCast(@alignCast(ctx));
-        if (path.len == 0 or path.len >= std.fs.max_path_bytes) return error.BackendFailed;
-        var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
-        @memcpy(path_z_buf[0..path.len], path);
-        path_z_buf[path.len] = 0;
-        const path_z: [:0]const u8 = path_z_buf[0..path.len :0];
-
-        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return error.BackendFailed;
-        defer _ = std.c.close(fd);
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0 or st.size <= 0) return error.BackendFailed;
-
-        // If `kind == .image` and ImageIO can decode it into a 16 KiB-aligned G14 IOSurface
-        // VisionFrame, verify zero-copy ingress and release the temporary surface cleanly.
-        if (kind == .image) {
-            if (aminfer.metal.VisionFrame.loadImage(self.model.device, path_z)) |vf_val| {
-                var vf = vf_val;
-                vf.close();
-            } else |_| {}
-        }
-        return @ptrFromInt(1);
+        // M4: Text-only `Qwen3Model` `aminfer chat` has no vision tower; fail closed instead of ignoring `/image` or `/video`.
+        return error.BackendFailed;
     }
 
     fn runTurnCallback(
@@ -10219,6 +10297,7 @@ const ChatEngineRunner = struct {
         stream: *aminfer.chat_repl.TurnStream,
     ) aminfer.chat_repl.Error!aminfer.chat_repl.TurnStats {
         const self: *ChatEngineRunner = @ptrCast(@alignCast(ctx));
+        if (req.attachments.len > 0 or req.session_attachments.len > 0) return error.BackendFailed;
         self.model.setActiveLoraSlot(self.active_lora_slot);
         self.batch_rt.setSlotLora(0, self.active_lora_slot) catch return error.BackendFailed;
         const t0 = try aminfer.vmstat.nowNs();
@@ -10545,27 +10624,95 @@ const GraphChatEngineRunner = struct {
         self.model.resetKvCache();
     }
 
+    const MAX_CHAT_MEDIA_FILE_BYTES: usize = 64 * 1024 * 1024;
+
+    fn stripLeadingContiguousVisionTags(
+        suffix_in: []const u8,
+        tpl: *const aminfer.chat_template.ChatTemplate,
+    ) []const u8 {
+        const tags = [_][]const u8{
+            tpl.multimodal.image_tag.slice(),
+            tpl.multimodal.video_tag.slice(),
+            "<|vision_start|><|image_pad|><|vision_end|>",
+            "<|vision_start|><|video_pad|><|vision_end|>",
+            "<|content_image|><|unused_200054|><|end_message|>",
+            "<\xef\xbd\x9chy_image\xe2\x96\x81start:opensource\xef\xbd\x9c><\xef\xbd\x9chy_image\xe2\x96\x81pad:opensource\xef\xbd\x9c><\xef\xbd\x9chy_image\xe2\x96\x81end:opensource\xef\xbd\x9c>",
+            "<\xef\xbd\x9chy_video\xe2\x96\x81start:opensource\xef\xbd\x9c><\xef\xbd\x9chy_video\xe2\x96\x81pad:opensource\xef\xbd\x9c><\xef\xbd\x9chy_video\xe2\x96\x81end:opensource\xef\xbd\x9c>",
+        };
+        var cur = suffix_in;
+        for ([_][]const u8{ "<|vision_end|>", "<|end_message|>", "<\xef\xbd\x9chy_image\xe2\x96\x81end:opensource\xef\xbd\x9c>", "<\xef\xbd\x9chy_video\xe2\x96\x81end:opensource\xef\xbd\x9c>" }) |close_rem| {
+            if (std.mem.startsWith(u8, cur, close_rem)) {
+                cur = cur[close_rem.len..];
+                break;
+            }
+        }
+        while (true) {
+            var trimmed = cur;
+            while (trimmed.len > 0 and (trimmed[0] == '\n' or trimmed[0] == '\r' or trimmed[0] == ' ')) {
+                trimmed = trimmed[1..];
+            }
+            if (std.mem.startsWith(u8, trimmed, "<|message_user|>")) {
+                const after_u = trimmed["<|message_user|>".len..];
+                if (std.mem.startsWith(u8, after_u, "<|content_image|>")) {
+                    trimmed = after_u;
+                }
+            }
+            var matched = false;
+            for (tags) |tg| {
+                if (tg.len > 0 and std.mem.startsWith(u8, trimmed, tg)) {
+                    cur = trimmed[tg.len..];
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) break;
+        }
+        return cur;
+    }
+
+    fn hasVisionPlaceholder(s: []const u8, tpl: *const aminfer.chat_template.ChatTemplate) bool {
+        const needles = [_][]const u8{
+            "<|unused_200054|>",
+            "<|image_pad|>",
+            "<|video_pad|>",
+            "<\xef\xbd\x9chy_image\xe2\x96\x81pad:opensource\xef\xbd\x9c>",
+            "<\xef\xbd\x9chy_video\xe2\x96\x81pad:opensource\xef\xbd\x9c>",
+            tpl.multimodal.image_tag.slice(),
+            tpl.multimodal.video_tag.slice(),
+        };
+        for (needles) |nd| {
+            if (nd.len > 0 and std.mem.indexOf(u8, s, nd) != null) return true;
+        }
+        return false;
+    }
+
     fn loadAttachmentCallback(
         ctx: *anyopaque,
         kind: aminfer.chat_repl.AttachmentKind,
         path: []const u8,
     ) aminfer.chat_repl.Error!?*anyopaque {
         const self: *GraphChatEngineRunner = @ptrCast(@alignCast(ctx));
+        // M4: Fail closed when the loaded model lacks a vision tower or video placeholder support.
+        if (!self.model.hasVisionTower()) return error.BackendFailed;
+        if (kind == .video and self.chat_template.multimodal.video_tag.isEmpty()) return error.BackendFailed;
         if (path.len == 0 or path.len >= std.fs.max_path_bytes) return error.BackendFailed;
         var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
         @memcpy(path_z_buf[0..path.len], path);
         path_z_buf[path.len] = 0;
         const path_z: [:0]const u8 = path_z_buf[0..path.len :0];
 
-        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return error.BackendFailed;
-        defer _ = std.c.close(fd);
-        var st: std.c.Stat = undefined;
-        if (std.c.fstat(fd, &st) != 0 or st.size <= 0) return error.BackendFailed;
-
-        if (kind == .image) {
-            const vf = aminfer.metal.VisionFrame.loadImage(self.model.device, path_z) catch return error.BackendFailed;
-            vf.close();
+        switch (kind) {
+            .image => {
+                const vf = aminfer.metal.VisionFrame.loadImage(self.model.device, path_z) catch return error.BackendFailed;
+                vf.close();
+            },
+            .video => {
+                const v_bytes = readFileAllocPosix(self.allocator, path_z, MAX_CHAT_MEDIA_FILE_BYTES) catch return error.BackendFailed;
+                defer self.allocator.free(v_bytes);
+                var probe_frames: [1]aminfer.metal.VisionFrame = undefined;
+                const decoded = aminfer.vision_bridge.decodeVideoBytesInto(self.model.device, v_bytes, &probe_frames) catch return error.BackendFailed;
+                for (decoded) |f| f.close();
+            },
         }
         return @ptrFromInt(1);
     }
@@ -10609,7 +10756,11 @@ const GraphChatEngineRunner = struct {
         var emitted: u32 = 0;
         var prompt_len_u32: u32 = 0;
 
-        const has_vision_attachments = (req.attachments.len > 0 and self.model.hasVisionTower());
+        const active_atts = if (req.session_attachments.len > 0) req.session_attachments else req.attachments;
+        if (active_atts.len > 0 and !self.model.hasVisionTower()) {
+            return error.BackendFailed;
+        }
+        const has_vision_attachments = (active_atts.len > 0);
         if (has_vision_attachments) {
             var frames_buf: [MAX_SERVE_VISION_FRAMES]aminfer.metal.VisionFrame = undefined;
             var frame_count: usize = 0;
@@ -10617,20 +10768,41 @@ const GraphChatEngineRunner = struct {
             defer self.model.compute.waitIdleBestEffort();
 
             var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
-            for (req.attachments) |att| {
-                if (att.kind != .image) continue;
+            for (active_atts) |att| {
                 if (frame_count >= frames_buf.len) return error.BackendFailed;
                 if (att.path.len == 0 or att.path.len >= path_z_buf.len) return error.BackendFailed;
                 @memcpy(path_z_buf[0..att.path.len], att.path);
                 path_z_buf[att.path.len] = 0;
                 const path_z: [:0]const u8 = path_z_buf[0..att.path.len :0];
-                frames_buf[frame_count] = aminfer.metal.VisionFrame.loadImage(self.model.device, path_z) catch return error.BackendFailed;
-                frame_count += 1;
+                switch (att.kind) {
+                    .image => {
+                        frames_buf[frame_count] = aminfer.metal.VisionFrame.loadImage(self.model.device, path_z) catch return error.BackendFailed;
+                        frame_count += 1;
+                    },
+                    .video => {
+                        if (self.chat_template.multimodal.video_tag.isEmpty()) return error.BackendFailed;
+                        const v_bytes = readFileAllocPosix(self.allocator, path_z, MAX_CHAT_MEDIA_FILE_BYTES) catch return error.BackendFailed;
+                        defer self.allocator.free(v_bytes);
+                        const rem = frames_buf.len - frame_count;
+                        const take = @min(rem, @as(usize, 8));
+                        const decoded = aminfer.vision_bridge.decodeVideoBytesInto(
+                            self.model.device,
+                            v_bytes,
+                            frames_buf[frame_count .. frame_count + take],
+                        ) catch return error.BackendFailed;
+                        frame_count += decoded.len;
+                    },
+                }
             }
             if (frame_count == 0) return error.BackendFailed;
 
             const split = ServeRunner.splitVisionPrompt(req.chatml_prompt, &self.chat_template);
-            const suffix_start = req.chatml_prompt.len - split.suffix.len;
+            const clean_suffix = stripLeadingContiguousVisionTags(split.suffix, &self.chat_template);
+            // Reject discontiguous multi-turn media spans that cannot map onto a single `(prefix, frames, suffix)` prefill.
+            if (hasVisionPlaceholder(clean_suffix, &self.chat_template)) {
+                return error.BackendFailed;
+            }
+            const suffix_start = req.chatml_prompt.len - clean_suffix.len;
             var prefix_ids = aminfer.chat_template.encodePromptSpansRangeWithScratch(
                 self.tok,
                 &self.encode_scratch,
@@ -10745,7 +10917,17 @@ const GraphChatEngineRunner = struct {
             if (self.spec_eng) |eng| {
                 eng.reset();
                 eng.setLoopCdConfig(lcd_cfg) catch return error.BackendFailed;
-                if (lcd_cfg.enabled) {
+                if (use_constrained) {
+                    var samp_p = sampling_params;
+                    samp_p.temperature = req.temperature;
+                    eng.setConstraints(.{
+                        .token_bytes_fn = tokenBytesForSpecLoopCd,
+                        .token_bytes_ctx = self.tok,
+                        .eos_token_ids = self.stop_tokens[0..self.stop_token_count],
+                        .sampling = samp_p,
+                        .prompt_history = prompt_ids,
+                    });
+                } else if (lcd_cfg.enabled) {
                     eng.setConstraints(.{
                         .token_bytes_fn = tokenBytesForSpecLoopCd,
                         .token_bytes_ctx = self.tok,
@@ -10757,7 +10939,7 @@ const GraphChatEngineRunner = struct {
                 defer eng.clearConstraints();
                 eng.seedLoopCdStartInThink(req.starts_in_think);
                 eng.config.temperature = req.temperature;
-                const rng_opt: ?std.Random = if (req.temperature > 0.0) req_rng.random() else null;
+                const rng_opt: ?std.Random = if (use_constrained or req.temperature > 0.0) req_rng.random() else null;
                 const first_tok = eng.prefill(prompt_ids, rng_opt) catch return error.BackendFailed;
                 if (max_gen > 0 and !self.isStopToken(first_tok)) {
                     const p0 = self.tok.tokenBytes(first_tok) catch "";
@@ -14090,5 +14272,158 @@ test "H3 & M5 BatchServeRunner isolates per-slot LoopCD, splits incompatible max
         try std.testing.expectEqual(fail_gstate_before.stack_count, br.slot_constraints[0].gstate.stack_count);
         try std.testing.expectEqual(fail_gstate_before.can_accept_eof, br.slot_constraints[0].gstate.can_accept_eof);
         try std.testing.expectEqualSlices(u64, &fail_gstate_before.allowed_bytes.words, &br.slot_constraints[0].gstate.allowed_bytes.words);
+    }
+}
+
+test "H1, H4 & M4 Batch LoopSchedule/LoopCD bit-exact parity, admission guards, DeepSeek ToolCallParser, and fail-closed chat attachments" {
+    const alloc = std.testing.allocator;
+
+    // 1. H4: `GraphBatchRuntime` admission guards + bit-exact `Prelude -> Core x R -> Coda` & `LoopCD` parity vs `GraphModel`.
+    {
+        var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+            .vocab_size = 264,
+            .mode = .native_recurrent,
+            .max_loops = 3,
+        });
+        defer bundle.deinit(alloc);
+
+        var gm_ref = try aminfer.graph.GraphModel.loadFromBytes(alloc, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+        });
+        defer gm_ref.deinit(alloc);
+
+        var gm_bat = try aminfer.graph.GraphModel.loadFromBytes(alloc, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+        });
+        defer gm_bat.deinit(alloc);
+
+        // Admission guards must reject PLE, Engram, and early-exit recurrent models.
+        gm_bat.has_qwen4_ple = true;
+        try std.testing.expectError(error.UnsupportedArchitecture, aminfer.graph.GraphBatchRuntime.init(alloc, &gm_bat, .{ .max_slots = 2 }));
+        gm_bat.has_qwen4_ple = false;
+
+        gm_bat.has_ds_engram = true;
+        try std.testing.expectError(error.UnsupportedArchitecture, aminfer.graph.GraphBatchRuntime.init(alloc, &gm_bat, .{ .max_slots = 2 }));
+        gm_bat.has_ds_engram = false;
+
+        gm_bat.config.axes.loop_schedule.early_exit_gate = .sigmoid_linear;
+        try std.testing.expectError(error.UnsupportedArchitecture, aminfer.graph.GraphBatchRuntime.init(alloc, &gm_bat, .{ .max_slots = 2 }));
+        gm_bat.config.axes.loop_schedule.early_exit_gate = .none;
+
+        var grt = try aminfer.graph.GraphBatchRuntime.init(alloc, &gm_bat, .{
+            .max_slots = 2,
+            .prefix_cache_chunks = 0,
+        });
+        defer grt.deinit(alloc);
+
+        const lcd_cfg: aminfer.loop_cd.LoopCdConfig = .{
+            .enabled = true,
+            .max_alpha = 0.75,
+            .beta = 0.1,
+            .exclude_thinking = false,
+        };
+        try gm_ref.setLoopCdConfig(lcd_cfg);
+        gm_ref.effective_max_loops = 3;
+        gm_ref.resetKvCache();
+
+        const prompt = [_]u32{ 65, 66, 67 };
+        const ref_t0 = try gm_ref.prefillChunk(&prompt, 0, true);
+        const ref_t1 = try gm_ref.stepDecode(ref_t0, @intCast(prompt.len));
+
+        var rng_b = try aminfer.rng.RequestRng.init(42);
+        try gm_bat.setLoopCdConfig(lcd_cfg);
+        gm_bat.effective_max_loops = 3;
+        gm_bat.loop_cd_row_mask_override = 0b1;
+        defer {
+            gm_bat.loop_cd_row_mask_override = null;
+        }
+        const pr_bat = try grt.prefillSlot(&.{
+            .slot_id = 0,
+            .request_id = 1,
+            .user_tag = 0,
+            .tokens = &prompt,
+            .start_pos = 0,
+            .total_prompt_len = @intCast(prompt.len),
+            .is_final_chunk = true,
+            .prefix_handle = 0,
+            .temperature = 0.0,
+            .rng = &rng_b,
+            .ngram_domain = "",
+        });
+        defer grt.batchBackend().releaseSlot(0, 0);
+        try std.testing.expectEqual(ref_t0, pr_bat.first_token);
+
+        const s_ids = [_]u16{0};
+        const r_ids = [_]u64{1};
+        const u_tags = [_]u64{0};
+        const in_toks = [_]u32{pr_bat.first_token};
+        const s_pos = [_]u32{@intCast(prompt.len)};
+        const temps = [_]f32{0.0};
+        const rngs = [_]*aminfer.rng.RequestRng{&rng_b};
+        const doms = [_][]const u8{""};
+        const phs = [_]u64{0};
+        var s_errs = [_]?aminfer.batch_scheduler.BackendError{null};
+        var out_toks = [_]u32{0};
+        try grt.stepDecodeBatch(&.{
+            .slot_ids = &s_ids,
+            .request_ids = &r_ids,
+            .user_tags = &u_tags,
+            .input_tokens = &in_toks,
+            .seq_positions = &s_pos,
+            .temperatures = &temps,
+            .rngs = &rngs,
+            .ngram_domains = &doms,
+            .prefix_handles = &phs,
+            .slot_errors = &s_errs,
+        }, &out_toks);
+        try std.testing.expect(s_errs[0] == null);
+        try std.testing.expectEqual(ref_t1, out_toks[0]);
+    }
+
+    // 2. H1: DeepSeek `ToolCallParser` extracts tool name and JSON arguments even when args contain `"name"` / `"input"`.
+    {
+        const CollectCtx = struct {
+            name: [64]u8 = undefined,
+            name_len: usize = 0,
+            args: [256]u8 = undefined,
+            args_len: usize = 0,
+            ended: usize = 0,
+
+            fn emit(self: *@This(), ev: aminfer.server.ToolCallStreamEvent) !void {
+                switch (ev) {
+                    .text => {},
+                    .tool_start => |ts| {
+                        @memcpy(self.name[0..ts.name.len], ts.name);
+                        self.name_len = ts.name.len;
+                    },
+                    .tool_args_delta => |ad| {
+                        @memcpy(self.args[self.args_len..][0..ad.delta.len], ad.delta);
+                        self.args_len += ad.delta.len;
+                    },
+                    .tool_end => self.ended += 1,
+                }
+            }
+        };
+        var parser: aminfer.server.ToolCallParser = .{};
+        parser.resetForDialect(1, .deepseek);
+        var cctx: CollectCtx = .{};
+        const ds_payload =
+            "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81begin\xef\xbd\x9c>" ++
+            "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81begin\xef\xbd\x9c>function<\xef\xbd\x9ctool\xe2\x96\x81sep\xef\xbd\x9c>create_user\n```json\n{\"name\":\"Alice\",\"input\":\"hi\"}\n```<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81end\xef\xbd\x9c>" ++
+            "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81end\xef\xbd\x9c>";
+        try parser.feed(ds_payload, &cctx, CollectCtx.emit);
+        try parser.flush(&cctx, CollectCtx.emit);
+        try std.testing.expectEqualStrings("create_user", cctx.name[0..cctx.name_len]);
+        try std.testing.expectEqualStrings("{\"name\":\"Alice\",\"input\":\"hi\"}", cctx.args[0..cctx.args_len]);
+        try std.testing.expectEqual(@as(usize, 1), cctx.ended);
+    }
+
+    // 3. M4: `ChatEngineRunner` fails closed on `/image` and `/video` attachments.
+    {
+        var dummy: u8 = 0;
+        try std.testing.expectError(error.BackendFailed, ChatEngineRunner.loadAttachmentCallback(&dummy, .image, "test.png"));
+        try std.testing.expectError(error.BackendFailed, ChatEngineRunner.loadAttachmentCallback(&dummy, .video, "test.mp4"));
     }
 }

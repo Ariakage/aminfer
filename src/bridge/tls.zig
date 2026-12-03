@@ -340,13 +340,19 @@ fn readExactOrEofFd(fd: std.c.fd_t, out: []u8) !usize {
     return off;
 }
 
-fn popAcceptedWithWait(lst: TlsListener, timeout_ms: i32) !std.c.fd_t {
-    if (try lst.popAcceptedFd()) |fd| return fd;
+fn popAcceptedPeerWithWait(lst: TlsListener, timeout_ms: i32) !AcceptedPeer {
     const nfd = lst.notifyFd();
-    var pfd = [1]std.c.pollfd{.{ .fd = nfd, .events = std.c.POLL.IN, .revents = 0 }};
-    const prc = std.c.poll(&pfd, 1, timeout_ms);
-    if (prc <= 0) return error.AcceptTimeout;
-    return (try lst.popAcceptedFd()) orelse error.AcceptEmpty;
+    while (true) {
+        if (try lst.popAccepted()) |ap| return ap;
+        var pfd = [1]std.c.pollfd{.{ .fd = nfd, .events = std.c.POLL.IN, .revents = 0 }};
+        const prc = std.c.poll(&pfd, 1, timeout_ms);
+        if (prc < 0 and std.c.errno(prc) == .INTR) continue;
+        if (prc <= 0) return error.AcceptTimeout;
+    }
+}
+
+fn popAcceptedWithWait(lst: TlsListener, timeout_ms: i32) !std.c.fd_t {
+    return (try popAcceptedPeerWithWait(lst, timeout_ms)).fd;
 }
 
 fn sleepMs(ms: u64) void {
@@ -1043,12 +1049,7 @@ test "M3 TlsListener reports peer_ipv4, bounds pending_conns with handshake time
     {
         const cc = try clientConnectSocketpair(.{ 127, 0, 0, 1 }, port, TLS_VERSION_1_3, TLS_VERSION_1_3);
         defer _ = std.c.close(cc.fd);
-        const nfd = lst.notifyFd();
-        var pfd = [1]std.c.pollfd{.{ .fd = nfd, .events = std.c.POLL.IN, .revents = 0 }};
-        if ((try lst.popAccepted()) == null) {
-            try std.testing.expect(std.c.poll(&pfd, 1, 3000) > 0);
-        }
-        const ap = (try lst.popAccepted()) orelse return error.ExpectedAcceptedFd;
+        const ap = try popAcceptedPeerWithWait(lst, 3000);
         defer _ = std.c.close(ap.fd);
         try std.testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), ap.peer_ipv4);
     }
@@ -1066,12 +1067,7 @@ test "M3 TlsListener reports peer_ipv4, bounds pending_conns with handshake time
     {
         const cc2 = try clientConnectSocketpair(.{ 127, 0, 0, 1 }, port, TLS_VERSION_1_3, TLS_VERSION_1_3);
         defer _ = std.c.close(cc2.fd);
-        const nfd = lst.notifyFd();
-        var pfd = [1]std.c.pollfd{.{ .fd = nfd, .events = std.c.POLL.IN, .revents = 0 }};
-        if ((try lst.popAccepted()) == null) {
-            try std.testing.expect(std.c.poll(&pfd, 1, 3000) > 0);
-        }
-        const ap2 = (try lst.popAccepted()) orelse return error.ExpectedAcceptedFd;
+        const ap2 = try popAcceptedPeerWithWait(lst, 3000);
         defer _ = std.c.close(ap2.fd);
         try std.testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), ap2.peer_ipv4);
     }

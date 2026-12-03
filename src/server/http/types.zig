@@ -985,6 +985,7 @@ pub const ConnectionSlot = struct {
     is_network_tcp: bool,
     peer_ipv4: ?[4]u8,
     sent_continue: bool,
+    rx_eof_seen: bool,
     /// Server-thread-only flag guaranteeing `active_requests` is decremented
     /// at most once per admitted request across all completion/abort races.
     request_counted: bool,
@@ -1143,6 +1144,7 @@ pub const ConnectionSlot = struct {
         self.is_network_tcp = is_network_tcp;
         self.peer_ipv4 = peer_ipv4;
         self.sent_continue = false;
+        self.rx_eof_seen = false;
         self.request_counted = false;
         self.keep_alive = false;
         self.has_completed_request = false;

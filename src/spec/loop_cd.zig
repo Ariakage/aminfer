@@ -405,28 +405,25 @@ pub fn applyLoopCdContrastRow(
             }
         }
         if (!head_has_allowed) {
-            if (any_allowed) {
-                for (0..n) |v| {
-                    const s = strong_logits[v];
-                    if (isBitAllowed(mask, v) and std.math.isFinite(s) and s > -1.0e29) {
-                        out_logits[v] = s;
-                    } else {
-                        out_logits[v] = MASKED_LOGIT;
-                    }
+            for (0..n) |v| {
+                const s = strong_logits[v];
+                if (any_allowed and isBitAllowed(mask, v) and std.math.isFinite(s) and s > -1.0e29) {
+                    out_logits[v] = s;
+                } else {
+                    out_logits[v] = MASKED_LOGIT;
                 }
-            } else if (out_logits.ptr != strong_logits.ptr) {
-                @memcpy(out_logits[0..n], strong_logits[0..n]);
             }
             return;
         }
     }
 
-    // 4. Contrast inside `V_head`, mask tokens outside `V_head` to `MASKED_LOGIT`.
+    // 4. Contrast inside `V_head`, mask tokens outside `V_head` (or disallowed by `allowed_bitmask`) to `MASKED_LOGIT`.
     const one_plus_alpha: f32 = 1.0 + alpha_t;
     for (0..n) |v| {
         const s = strong_logits[v];
         const finite_s = std.math.isFinite(s) and s > -1.0e29;
-        if (finite_s and (v == argmax_strong or s >= threshold)) {
+        const is_allowed = if (allowed_bitmask) |mask| isBitAllowed(mask, v) else true;
+        if (is_allowed and finite_s and (v == argmax_strong or s >= threshold)) {
             const w_raw = weak_logits[v];
             const w = if (std.math.isFinite(w_raw) and w_raw > -1.0e29) w_raw else s;
             out_logits[v] = one_plus_alpha * s - alpha_t * w;
@@ -764,4 +761,35 @@ test "M5 LoopCdThinkTracker keeps thinking active across <tool_call> and seeds s
         "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜><think>user tag<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>",
     );
     try std.testing.expect(!tr.inThinking());
+}
+
+test "M2 applyLoopCdContrastRowF16 masks logit_bias-banned tokens even without a grammar" {
+    const sampling = @import("sampling.zig");
+    const bias_entries = [_]sampling.LogitBiasEntry{
+        .{ .token_id = 1, .bias = -100.0 },
+        .{ .token_id = 3, .bias = -std.math.inf(f32) },
+    };
+    const sp: sampling.SamplingParams = .{
+        .temperature = 0.0,
+        .logit_bias = &bias_entries,
+    };
+    try std.testing.expect(sp.hasLogitBiasBans());
+
+    var mask_words: [1]u32 = .{0xFFFFFFFF};
+    sp.applyLogitBiasBansToMask(4, &mask_words);
+    try std.testing.expectEqual(@as(u32, 0b0101), mask_words[0] & 0xF);
+
+    // Strong puts 100% probability mass on banned token 1 (`25.0`), so without `mask_words`
+    // LoopCD would set tokens 0, 2, 3 to `-Inf` (`f16`) and force banned token 1 to be sampled!
+    var strong_f16 = [_]f16{ 1.0, 25.0, 4.0, 20.0 };
+    const weak_f16 = [_]f16{ 2.0, 24.0, 1.0, 19.0 };
+    var strong_scr: [4]f32 = undefined;
+    var weak_scr: [4]f32 = undefined;
+    const cfg: LoopCdConfig = .{ .enabled = true, .max_alpha = 0.5, .beta = 0.1 };
+
+    const argmax_id = applyLoopCdContrastRowF16(&strong_f16, &weak_f16, &strong_scr, &weak_scr, cfg, &mask_words);
+    try std.testing.expectEqual(@as(u32, 2), argmax_id);
+    try std.testing.expect(!std.math.isFinite(@as(f32, @floatCast(strong_f16[1]))));
+    try std.testing.expect(!std.math.isFinite(@as(f32, @floatCast(strong_f16[3]))));
+    try std.testing.expect(std.math.isFinite(@as(f32, @floatCast(strong_f16[2]))));
 }

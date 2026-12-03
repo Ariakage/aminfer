@@ -2760,6 +2760,10 @@ pub fn parseInferenceRequestFullWithDefaults(
         b
     else if (resolved_effort_opt) |e|
         e.isThinkingEnabled()
+    else if (thinking_budget_tokens != null)
+        true
+    else if (response_format != .text)
+        false
     else
         true;
     const resolved_effort: ?ReasoningEffort = if (resolved_effort_opt) |e|

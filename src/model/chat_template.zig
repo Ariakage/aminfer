@@ -1026,7 +1026,11 @@ pub const ChatTemplate = struct {
             .chatml, .deepseek, .custom => std.mem.eql(u8, trimmed, "<think>") or
                 std.mem.eql(u8, trimmed, "</think>") or
                 std.mem.eql(u8, trimmed, "<tool_call>") or
-                std.mem.eql(u8, trimmed, "</tool_call>"),
+                std.mem.eql(u8, trimmed, "</tool_call>") or
+                std.mem.eql(u8, trimmed, "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81begin\xef\xbd\x9c>") or
+                std.mem.eql(u8, trimmed, "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81end\xef\xbd\x9c>") or
+                std.mem.eql(u8, trimmed, "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81begin\xef\xbd\x9c>") or
+                std.mem.eql(u8, trimmed, "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81end\xef\xbd\x9c>"),
         };
     }
 

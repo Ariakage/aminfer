@@ -3618,3 +3618,138 @@ test "L2 Expect: 100-continue checks Content-Length and Transfer-Encoding before
         try std.testing.expect(std.mem.startsWith(u8, r_ok, "HTTP/1.1 200 OK\r\n"));
     }
 }
+
+test "M3 Expect: 100-continue + Transfer-Encoding: chunked EAGAIN does not double-decode rx_buf" {
+    const gpa = std.testing.allocator;
+
+    const srv = try Server.init(gpa, .{
+        .port = 0,
+        .max_request_bytes = 4096,
+        .max_conns = 2,
+        .max_active_requests = 2,
+        .apply_qos = false,
+    });
+    defer srv.deinit(gpa);
+
+    // 1. Complete pipelined chunked request hitting EAGAIN on 100 Continue must decode once after TX drains.
+    {
+        var sv: [2]std.c.fd_t = .{ -1, -1 };
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+        defer {
+            if (sv[0] >= 0) _ = std.c.close(sv[0]);
+            if (sv[1] >= 0) _ = std.c.close(sv[1]);
+        }
+        try framing.setNonBlocking(sv[0]);
+        var sndbuf: c_int = 4096;
+        _ = std.c.setsockopt(sv[0], std.c.SOL.SOCKET, std.c.SO.SNDBUF, &sndbuf, @sizeOf(c_int));
+
+        var filler_sent: usize = 0;
+        var filler: [1024]u8 = @splat('X');
+        while (true) {
+            const n = std.c.send(sv[0], &filler, filler.len, 0);
+            if (n > 0) {
+                filler_sent += @intCast(n);
+                continue;
+            }
+            try std.testing.expectEqual(std.c.E.AGAIN, std.c.errno(n));
+            break;
+        }
+        try std.testing.expect(filler_sent > 0);
+
+        const slot = &srv.slots[0];
+        _ = srv.active_conns.fetchAdd(1, .acq_rel);
+        slot.resetForConnection(sv[0], false, null);
+
+        const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"chunked-eagain\"}],\"stream\":false}";
+        var req_buf: [512]u8 = undefined;
+        const req = try std.fmt.bufPrint(
+            &req_buf,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{x}\r\n{s}\r\n0\r\n\r\n",
+            .{ body.len, body },
+        );
+        try testSendAll(sv[1], req);
+
+        // Server reads headers + pipelined chunked body, hits EAGAIN sending 100 Continue, and defers body decode.
+        srv.handleReadable(slot, 0);
+        try std.testing.expect(slot.sent_continue);
+        try std.testing.expect(slot.pendingTxLen() > 0);
+        try std.testing.expectEqual(types.SlotState.reading_request, slot.state);
+
+        // Drain filler bytes on client so socket becomes writable, then flush 100 Continue and dispatch.
+        var drain_buf: [1024]u8 = undefined;
+        var drained: usize = 0;
+        while (drained < filler_sent) {
+            const want = @min(drain_buf.len, filler_sent - drained);
+            const r = std.c.recv(sv[1], &drain_buf, want, 0);
+            try std.testing.expect(r > 0);
+            drained += @intCast(r);
+        }
+        srv.handleWritable(slot, 0);
+        try std.testing.expectEqual(@as(usize, 0), slot.pendingTxLen());
+        try std.testing.expectEqual(types.SlotState.streaming_active, slot.state);
+
+        var cont_buf: [64]u8 = undefined;
+        const c_n = std.c.recv(sv[1], &cont_buf, cont_buf.len, 0);
+        try std.testing.expect(c_n > 0);
+        try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", cont_buf[0..@intCast(c_n)]);
+
+        const job = srv.job_ring.tryPop() orelse return error.ExpectedEnqueuedJob;
+        try std.testing.expect(std.mem.indexOf(u8, job.prompt, "chunked-eagain") != null);
+        srv.closeSlotSocketAndRelease(slot, false);
+        sv[0] = -1;
+    }
+
+    // 2. Truncated chunked body + client EOF hitting EAGAIN on 100 Continue preserves rx_eof_seen and returns 400.
+    {
+        var sv: [2]std.c.fd_t = .{ -1, -1 };
+        try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sv));
+        defer {
+            if (sv[0] >= 0) _ = std.c.close(sv[0]);
+            if (sv[1] >= 0) _ = std.c.close(sv[1]);
+        }
+        try framing.setNonBlocking(sv[0]);
+        var sndbuf: c_int = 4096;
+        _ = std.c.setsockopt(sv[0], std.c.SOL.SOCKET, std.c.SO.SNDBUF, &sndbuf, @sizeOf(c_int));
+
+        var filler_sent: usize = 0;
+        var filler: [1024]u8 = @splat('Y');
+        while (true) {
+            const n = std.c.send(sv[0], &filler, filler.len, 0);
+            if (n > 0) {
+                filler_sent += @intCast(n);
+                continue;
+            }
+            try std.testing.expectEqual(std.c.E.AGAIN, std.c.errno(n));
+            break;
+        }
+
+        const slot = &srv.slots[0];
+        _ = srv.active_conns.fetchAdd(1, .acq_rel);
+        slot.resetForConnection(sv[0], false, null);
+
+        try testSendAll(
+            sv[1],
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhi",
+        );
+        _ = std.c.shutdown(sv[1], std.c.SHUT.WR);
+
+        srv.handleReadable(slot, 0);
+        try std.testing.expect(slot.rx_eof_seen);
+        try std.testing.expect(slot.pendingTxLen() > 0);
+
+        var drain_buf: [1024]u8 = undefined;
+        var drained: usize = 0;
+        while (drained < filler_sent) {
+            const want = @min(drain_buf.len, filler_sent - drained);
+            const r = std.c.recv(sv[1], &drain_buf, want, 0);
+            try std.testing.expect(r > 0);
+            drained += @intCast(r);
+        }
+        srv.handleWritable(slot, 0);
+        sv[0] = -1;
+
+        const all_rx = try testRecvAll(sv[1], &drain_buf);
+        try std.testing.expect(std.mem.indexOf(u8, all_rx, "HTTP/1.1 100 Continue\r\n\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, all_rx, "HTTP/1.1 400 Bad Request\r\n") != null);
+    }
+}

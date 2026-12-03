@@ -2448,8 +2448,13 @@ pub const SpecEngine = struct {
 
     fn loopCdPrefillAllowedMaskCb(ctx: *anyopaque, _: u32) ?[]const u32 {
         const self: *SpecEngine = @ptrCast(@alignCast(ctx));
-        if (self.grammar_program == null) return null;
-        return self.fillBitmaskForState(&self.grammar_state);
+        const has_bans = self.sampling_params.hasLogitBiasBans();
+        if (self.grammar_program == null and !has_bans) return null;
+        const v: usize = self.target.vocabSize();
+        const words = grammar_mod.bitmaskWordCount(v);
+        _ = self.fillBitmaskForState(&self.grammar_state);
+        if (has_bans) self.sampling_params.applyLogitBiasBansToMask(v, self.grammar_mask[0..words]);
+        return self.grammar_mask[0..words];
     }
 
     fn syncLoopCdThinkToTarget(self: *SpecEngine) void {
@@ -2474,9 +2479,22 @@ pub const SpecEngine = struct {
 
     fn loopCdAllowedMaskCb(ctx: *anyopaque, row_idx: u32) ?[]const u32 {
         const self: *SpecEngine = @ptrCast(@alignCast(ctx));
-        if (self.grammar_program == null) return null;
+        const has_bans = self.sampling_params.hasLogitBiasBans();
+        if (self.grammar_program == null) {
+            if (!has_bans) return null;
+            const v: usize = self.target.vocabSize();
+            const words = grammar_mod.bitmaskWordCount(v);
+            const mask_out = self.grammar_mask[0..words];
+            grammar_mod.allowAllTokens(mask_out, v);
+            self.sampling_params.applyLogitBiasBansToMask(v, mask_out);
+            return mask_out;
+        }
         if (row_idx >= MAX_TREE_NODES or !self.node_grammar_valid[row_idx]) return null;
-        return self.fillBitmaskForState(&self.node_grammar_states[row_idx]);
+        const v: usize = self.target.vocabSize();
+        const words = grammar_mod.bitmaskWordCount(v);
+        _ = self.fillBitmaskForState(&self.node_grammar_states[row_idx]);
+        if (has_bans) self.sampling_params.applyLogitBiasBansToMask(v, self.grammar_mask[0..words]);
+        return self.grammar_mask[0..words];
     }
 
     fn advanceGrammarOnState(self: *const SpecEngine, st: *grammar_mod.GrammarState, token_id: u32) bool {
@@ -2802,7 +2820,7 @@ pub const SpecEngine = struct {
             last_chunk_len = @intCast(take);
 
             const greedy_tok = blk_pre: {
-                const use_prefill_lcd_mask = is_last and self.grammar_program != null and self.config.loop_cd.enabled and self.target == .graph;
+                const use_prefill_lcd_mask = is_last and (self.grammar_program != null or self.sampling_params.hasLogitBiasBans()) and self.config.loop_cd.enabled and self.target == .graph;
                 if (use_prefill_lcd_mask) {
                     const prefill_mask_cb: loop_cd_mod.AllowedMaskCallback = .{
                         .ctx = self,
@@ -3605,7 +3623,7 @@ pub const SpecEngine = struct {
                     }
                 }
             }
-            const mask_cb: ?loop_cd_mod.AllowedMaskCallback = if (grammar_active) .{
+            const mask_cb: ?loop_cd_mod.AllowedMaskCallback = if (grammar_active or self.sampling_params.hasLogitBiasBans()) .{
                 .ctx = self,
                 .fill_fn = loopCdAllowedMaskCb,
             } else null;

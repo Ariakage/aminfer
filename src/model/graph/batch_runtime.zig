@@ -282,6 +282,28 @@ pub const GraphBatchRuntime = struct {
                 .kda, .mla_dsa, .ds_v41_mla => return error.UnsupportedArchitecture,
             }
         }
+        // H4: Reject M82 (`Inkling 2` / `Hy4`) unconditionally, and on the non-MLA multi-slot
+        // batch path (`num_mla_csa2_layers == 0`), reject PLE, Engram, Step-LoRA, and non-GQA
+        // recurrent backbones that lack multi-slot recurrent state isolation.
+        // (`num_mla_csa2_layers > 0` swaps per-slot MLA/CSA2/SWA/CED state onto `self.model`
+        // and executes `GraphModel`'s full CED + Mega-mHC + Engram loop schedule per slot.)
+        const ls_init = model.config.axes.loop_schedule;
+        if (model.m82 != null or model.has_qwen4_ple or model.adapter_rt != null) {
+            return error.UnsupportedArchitecture;
+        }
+        if (num_mla_csa2_layers == 0) {
+            if (model.ple_rt != null or model.has_ds_engram) {
+                return error.UnsupportedArchitecture;
+            }
+            if (ls_init.isRecurrent() and (ls_init.adapter_kind != .none or
+                ls_init.early_exit_gate != .none or
+                model.mhc_arena != null or
+                model.has_qwen4_hc or
+                num_gqa_layers != @as(u32, @intCast(n_layers))))
+            {
+                return error.UnsupportedArchitecture;
+            }
+        }
         // Reject `.causal_enc_dec` backbones that lack per-slot MLA+CED arenas (`H4`),
         // and reject mixed `mla_csa2` + non-MLA layer stacks that lack unified per-slot isolation.
         if (model.config.isCausalEncDec() and num_mla_csa2_layers == 0) {
@@ -2772,7 +2794,184 @@ pub const GraphBatchRuntime = struct {
             }, true);
         }
 
-        for (model.layers, 0..) |*layer, l| {
+        const ls = model.config.axes.loop_schedule;
+        const R: u32 = if (ls.isRecurrent())
+            @min(model.configured_max_loops, model.loop_cd.effectiveMaxLoops(model.effective_max_loops))
+        else
+            1;
+        const n_layers_u32: u32 = @intCast(model.layers.len);
+        const core_start: u32 = if (R > 1) @min(ls.start_layer, n_layers_u32) else 0;
+        const core_end: u32 = if (R > 1)
+            @min(@max(if (ls.end_layer > ls.start_layer) ls.end_layer else n_layers_u32, core_start), n_layers_u32)
+        else
+            n_layers_u32;
+        const prefill_lcd_mask = self.computeBatchLoopCdRowMask(1, R, compute_logits);
+        const run_loop_cd = (prefill_lcd_mask != 0);
+
+        for (0..core_start) |l| {
+            try self.encodeSlotPrefillLayer(&frame, slot_id, l, m, base_pos, acc_nodes[0..m], 0, true);
+        }
+        if (R > 1 and ls.inject_x_init) {
+            if (model.gr_arena) |*gr| {
+                try model.hybrid_pipes.encodeGrCollapse(&frame, .{
+                    .stream = gr.binding(model.scratch_buf),
+                    .out = model.x_init_bind,
+                    .mode = .stream0,
+                    .m = m,
+                    .hidden_dim = h,
+                    .branch_token_stride = model.max_tree_nodes,
+                }, true);
+            } else {
+                try model.moe_pipes.encodeCopyStrided(&frame, .{
+                    .src = model.x_bind,
+                    .dst = model.x_init_bind,
+                    .num_rows = m,
+                    .copy_cols = h,
+                    .src_stride = h,
+                    .dst_stride = h,
+                }, true);
+            }
+        }
+        var r_step: u32 = 0;
+        while (r_step < R) : (r_step += 1) {
+            model.loop_stats.total_loop_steps += 1;
+            if (r_step >= 1 and ls.inject_x_init) {
+                try model.hybrid_pipes.encodeBlendF16(&frame, .{
+                    .dst = if (model.gr_arena) |*gr| gr.binding(model.scratch_buf) else model.x_bind,
+                    .src = model.x_init_bind,
+                    .count = m * h,
+                    .a = 0.5,
+                    .b = 0.5,
+                }, true);
+            }
+            const is_final_pass = (r_step == R - 1);
+            for (core_start..core_end) |l| {
+                try self.encodeSlotPrefillLayer(&frame, slot_id, l, m, base_pos, acc_nodes[0..m], r_step, is_final_pass);
+            }
+            if (r_step == 0 and run_loop_cd) {
+                if (model.gr_arena) |*gr| {
+                    try model.hybrid_pipes.encodeGrCollapse(&frame, .{
+                        .stream = gr.binding(model.scratch_buf),
+                        .out = model.loop_cd_pass0_x_bind,
+                        .mode = .mean,
+                        .m = m,
+                        .hidden_dim = h,
+                        .branch_token_stride = model.max_tree_nodes,
+                    }, true);
+                } else {
+                    try model.moe_pipes.encodeCopyStrided(&frame, .{
+                        .src = model.x_bind,
+                        .dst = model.loop_cd_pass0_x_bind,
+                        .num_rows = m,
+                        .copy_cols = h,
+                        .src_stride = h,
+                        .dst_stride = h,
+                    }, true);
+                }
+                if (core_end < n_layers_u32 and model.gr_arena == null) {
+                    for (core_end..n_layers_u32) |l| {
+                        try self.encodeSlotPrefillLayer(&frame, slot_id, l, m, base_pos, acc_nodes[0..m], 0, false);
+                    }
+                }
+                const weak_src = if (core_end < n_layers_u32 and model.gr_arena == null)
+                    model.x_bind
+                else
+                    model.loop_cd_pass0_x_bind;
+                const weak_last: metal.BufferBinding = .{
+                    .buffer = weak_src.buffer,
+                    .offset = weak_src.offset + @as(u64, m - 1) * h * @sizeOf(f16),
+                };
+                try model.attn_pipes.encodeRmsNorm(&frame, .{
+                    .x = weak_last,
+                    .w = model.final_norm.binding,
+                    .y = model.x_norm_bind,
+                    .num_rows = 1,
+                    .hidden_dim = h,
+                    .eps = model.config.rms_norm_eps,
+                    .w_dtype = model.final_norm.dtype,
+                    .unit_offset = model.config.rmsnorm_unit_offset,
+                }, true);
+                try model.encodeLinearBatched(&frame, model.lm_head, model.x_norm_bind, model.loop_cd_weak_logits_bind, 1, true);
+                if (core_end < n_layers_u32 and model.gr_arena == null) {
+                    try model.moe_pipes.encodeCopyStrided(&frame, .{
+                        .src = model.loop_cd_pass0_x_bind,
+                        .dst = model.x_bind,
+                        .num_rows = m,
+                        .copy_cols = h,
+                        .src_stride = h,
+                        .dst_stride = h,
+                    }, true);
+                }
+            }
+        }
+        for (core_end..n_layers_u32) |l| {
+            try self.encodeSlotPrefillLayer(&frame, slot_id, l, m, base_pos, acc_nodes[0..m], 0, true);
+        }
+
+        if (model.gr_arena) |*gr| {
+            try model.hybrid_pipes.encodeGrCollapse(&frame, .{
+                .stream = gr.binding(model.scratch_buf),
+                .out = model.x_bind,
+                .mode = .mean,
+                .m = m,
+                .hidden_dim = h,
+                .branch_token_stride = model.max_tree_nodes,
+            }, true);
+        }
+
+        if (compute_logits) {
+            const last_x_bind: metal.BufferBinding = .{
+                .buffer = model.scratch_buf,
+                .offset = model.x_bind.offset + @as(u64, m - 1) * h * @sizeOf(f16),
+            };
+            try model.attn_pipes.encodeRmsNorm(&frame, .{
+                .x = last_x_bind,
+                .w = model.final_norm.binding,
+                .y = model.x_norm_bind,
+                .num_rows = 1,
+                .hidden_dim = h,
+                .eps = model.config.rms_norm_eps,
+                .w_dtype = model.final_norm.dtype,
+                .unit_offset = model.config.rmsnorm_unit_offset,
+            }, true);
+            try model.encodeLinearBatched(&frame, model.lm_head, model.x_norm_bind, model.logits_bind, 1, true);
+            try model.moe_pipes.encodeArgmaxRows(&frame, .{
+                .logits = model.logits_bind,
+                .out_token_ids = model.out_token_id_bind,
+                .num_rows = 1,
+                .vocab_size = model.config.vocab_size,
+                .logits_dtype = .f16,
+            }, true);
+        }
+
+        const sig = try frame.commit();
+        try model.compute.wait(sig, model.timeout_ms);
+        if (compute_logits and run_loop_cd) {
+            model.contrastLoopCdLogits(1, prefill_lcd_mask);
+        }
+        slot.seq_len = base_pos + m;
+        if (compute_logits) model.last_logits_row = 0;
+        return if (compute_logits) model.out_token_ids_host[0] else 0;
+    }
+
+    fn encodeSlotPrefillLayer(
+        self: *GraphBatchRuntime,
+        frame_ptr: *metal.Compute.Frame,
+        slot_id: u32,
+        l: usize,
+        m: u32,
+        base_pos: u32,
+        acc_nodes: []const u16,
+        loop_step: u32,
+        commit_kv: bool,
+    ) GraphStepError!void {
+        const model = self.model;
+        const slot = &self.slots[slot_id];
+        const h = model.config.hidden_size;
+        var frame = frame_ptr.*;
+        defer frame_ptr.* = frame;
+        const layer = &model.layers[l];
+        {
             // Optional 4-branch GR read gate
             if (model.gr_arena) |*gr| {
                 const grw = layer.gr.?;
@@ -3022,12 +3221,16 @@ pub const GraphBatchRuntime = struct {
                         gqa.k_head_dim != gqa.v_head_dim or gqa.rotary_dim != gqa.k_head_dim or gqa.k_head_dim > 128;
                     const eff_mrope = hybrid.MropeSection.text1d(gqa.rotary_dim);
                     try model.encodeLinearBatched(&frame, gqa.q_proj, model.x_norm_bind, model.q_bind, m, true);
-                    try model.encodeLinearBatched(&frame, gqa.k_proj, model.x_norm_bind, model.k_bind, m, false);
-                    try model.encodeLinearBatched(&frame, gqa.v_proj, model.x_norm_bind, model.v_bind, m, false);
+                    if (loop_step == 0) {
+                        try model.encodeLinearBatched(&frame, gqa.k_proj, model.x_norm_bind, model.k_bind, m, false);
+                        try model.encodeLinearBatched(&frame, gqa.v_proj, model.x_norm_bind, model.v_bind, m, false);
+                    }
                     if (model.hasActiveLora()) {
                         _ = try model.encodeLoraSingle(&frame, l, .q_proj, model.x_norm_bind, model.q_bind, m, gqa.q_proj.k, gqa.q_proj.n, true);
-                        _ = try model.encodeLoraSingle(&frame, l, .k_proj, model.x_norm_bind, model.k_bind, m, gqa.k_proj.k, gqa.k_proj.n, true);
-                        _ = try model.encodeLoraSingle(&frame, l, .v_proj, model.x_norm_bind, model.v_bind, m, gqa.v_proj.k, gqa.v_proj.n, true);
+                        if (loop_step == 0) {
+                            _ = try model.encodeLoraSingle(&frame, l, .k_proj, model.x_norm_bind, model.k_bind, m, gqa.k_proj.k, gqa.k_proj.n, true);
+                            _ = try model.encodeLoraSingle(&frame, l, .v_proj, model.x_norm_bind, model.v_bind, m, gqa.v_proj.k, gqa.v_proj.n, true);
+                        }
                     }
                     if (use_g26) {
                         try model.hybrid_pipes.encodeG26QkNormRopeKv(&frame, .{
@@ -3038,8 +3241,8 @@ pub const GraphBatchRuntime = struct {
                             .k_norm = gqa.k_norm,
                             .norm_dtype = gqa.qk_norm_dtype,
                             .positions_3d = model.pos3d_bind,
-                            .k_out = tree_k,
-                            .v_out = tree_v,
+                            .k_out = if (loop_step == 0) tree_k else model.k_bind,
+                            .v_out = if (loop_step == 0) tree_v else model.v_bind,
                             .num_tokens = m,
                             .num_q_heads = model.config.num_attention_heads,
                             .num_kv_heads = model.config.num_key_value_heads,
@@ -3076,18 +3279,20 @@ pub const GraphBatchRuntime = struct {
                             .base_pos = base_pos,
                             .chunk_tokens = self.kv_chunk_tokens,
                         }, true);
-                        try model.hybrid_pipes.encodeG26KvCommit(&frame, .{
-                            .k_src = tree_k,
-                            .v_src = tree_v,
-                            .kv_tiles = self.slotKvTilesBinding(kv_idx, slot_id),
-                            .num_kv_heads = model.config.num_key_value_heads,
-                            .k_head_dim = gqa.k_head_dim,
-                            .v_head_dim = gqa.v_head_dim,
-                            .start_pos = base_pos,
-                            .accepted_nodes = acc_nodes[0..m],
-                            .chunk_tokens = self.kv_chunk_tokens,
-                            .ring_capacity = 0,
-                        }, true);
+                        if (commit_kv) {
+                            try model.hybrid_pipes.encodeG26KvCommit(&frame, .{
+                                .k_src = tree_k,
+                                .v_src = tree_v,
+                                .kv_tiles = self.slotKvTilesBinding(kv_idx, slot_id),
+                                .num_kv_heads = model.config.num_key_value_heads,
+                                .k_head_dim = gqa.k_head_dim,
+                                .v_head_dim = gqa.v_head_dim,
+                                .start_pos = base_pos,
+                                .accepted_nodes = acc_nodes[0..m],
+                                .chunk_tokens = self.kv_chunk_tokens,
+                                .ring_capacity = 0,
+                            }, true);
+                        }
                     } else {
                         try model.attn_pipes.encodeTreeQkNormRope(&frame, .{
                             .q = model.q_bind,
@@ -3096,8 +3301,8 @@ pub const GraphBatchRuntime = struct {
                             .q_norm = gqa.q_norm,
                             .k_norm = gqa.k_norm,
                             .positions = model.positions_bind,
-                            .k_tree_out = tree_k,
-                            .v_tree_out = tree_v,
+                            .k_tree_out = if (loop_step == 0) tree_k else model.k_bind,
+                            .v_tree_out = if (loop_step == 0) tree_v else model.v_bind,
                             .num_nodes = m,
                             .num_q_heads = model.config.num_attention_heads,
                             .num_kv_heads = model.config.num_key_value_heads,
@@ -3123,24 +3328,26 @@ pub const GraphBatchRuntime = struct {
                             .chunk_tokens = self.kv_chunk_tokens,
                         }, true);
 
-                        const c0: u32 = base_pos / self.kv_chunk_tokens;
-                        const c1: u32 = (base_pos + m - 1) / self.kv_chunk_tokens;
-                        const p0 = self.poolTilePair(slot.chunk_group_ids[c0], kv_idx);
-                        const p1 = if (c1 != c0) self.poolTilePair(slot.chunk_group_ids[c1], kv_idx) else null;
-                        try model.attn_pipes.encodeKvTreeCommit(&frame, .{
-                            .k_tree = tree_k,
-                            .v_tree = tree_v,
-                            .accepted_nodes = .{ .inline_u16 = acc_nodes[0..m] },
-                            .accepted_count = m,
-                            .k_tile0 = p0.k,
-                            .v_tile0 = p0.v,
-                            .k_tile1 = if (p1) |pp| pp.k else null,
-                            .v_tile1 = if (p1) |pp| pp.v else null,
-                            .num_kv_heads = model.config.num_key_value_heads,
-                            .head_dim = model.config.head_dim,
-                            .base_pos = base_pos,
-                            .chunk_tokens = self.kv_chunk_tokens,
-                        }, true);
+                        if (commit_kv) {
+                            const c0: u32 = base_pos / self.kv_chunk_tokens;
+                            const c1: u32 = (base_pos + m - 1) / self.kv_chunk_tokens;
+                            const p0 = self.poolTilePair(slot.chunk_group_ids[c0], kv_idx);
+                            const p1 = if (c1 != c0) self.poolTilePair(slot.chunk_group_ids[c1], kv_idx) else null;
+                            try model.attn_pipes.encodeKvTreeCommit(&frame, .{
+                                .k_tree = tree_k,
+                                .v_tree = tree_v,
+                                .accepted_nodes = .{ .inline_u16 = acc_nodes[0..m] },
+                                .accepted_count = m,
+                                .k_tile0 = p0.k,
+                                .v_tile0 = p0.v,
+                                .k_tile1 = if (p1) |pp| pp.k else null,
+                                .v_tile1 = if (p1) |pp| pp.v else null,
+                                .num_kv_heads = model.config.num_key_value_heads,
+                                .head_dim = model.config.head_dim,
+                                .base_pos = base_pos,
+                                .chunk_tokens = self.kv_chunk_tokens,
+                            }, true);
+                        }
                     }
                     if (gqa.q_gate_proj) |qgp| {
                         try model.encodeLinearBatched(&frame, qgp, model.x_norm_bind, model.gdn_z_bind, m, true);
@@ -3296,48 +3503,6 @@ pub const GraphBatchRuntime = struct {
 
             try self.encodeLayerFfnBatched(&frame, l, layer, m, null);
         }
-
-        if (model.gr_arena) |*gr| {
-            try model.hybrid_pipes.encodeGrCollapse(&frame, .{
-                .stream = gr.binding(model.scratch_buf),
-                .out = model.x_bind,
-                .mode = .mean,
-                .m = m,
-                .hidden_dim = h,
-                .branch_token_stride = model.max_tree_nodes,
-            }, true);
-        }
-
-        if (compute_logits) {
-            const last_x_bind: metal.BufferBinding = .{
-                .buffer = model.scratch_buf,
-                .offset = model.x_bind.offset + @as(u64, m - 1) * h * @sizeOf(f16),
-            };
-            try model.attn_pipes.encodeRmsNorm(&frame, .{
-                .x = last_x_bind,
-                .w = model.final_norm.binding,
-                .y = model.x_norm_bind,
-                .num_rows = 1,
-                .hidden_dim = h,
-                .eps = model.config.rms_norm_eps,
-                .w_dtype = model.final_norm.dtype,
-                .unit_offset = model.config.rmsnorm_unit_offset,
-            }, true);
-            try model.encodeLinearBatched(&frame, model.lm_head, model.x_norm_bind, model.logits_bind, 1, true);
-            try model.moe_pipes.encodeArgmaxRows(&frame, .{
-                .logits = model.logits_bind,
-                .out_token_ids = model.out_token_id_bind,
-                .num_rows = 1,
-                .vocab_size = model.config.vocab_size,
-                .logits_dtype = .f16,
-            }, true);
-        }
-
-        const sig = try frame.commit();
-        try model.compute.wait(sig, model.timeout_ms);
-        slot.seq_len = base_pos + m;
-        if (compute_logits) model.last_logits_row = 0;
-        return if (compute_logits) model.out_token_ids_host[0] else 0;
     }
 
     fn encodeLayerFfnBatched(
@@ -3604,6 +3769,9 @@ pub const GraphBatchRuntime = struct {
             const saved_enc = model.ced_encoder_prefix_len;
             const saved_seq = model.seq_len;
             const saved_mrope = model.mrope_next_pos;
+            const saved_lcd_cfgs = model.loop_cd_row_configs_override;
+            const saved_lcd_mask = model.loop_cd_row_mask_override;
+            const saved_lcd_cb = model.loop_cd_allowed_mask_cb;
             defer {
                 model.mla_kv_buf = saved_buf;
                 model.mla_kv_arena = saved_kv;
@@ -3612,7 +3780,19 @@ pub const GraphBatchRuntime = struct {
                 model.ced_encoder_prefix_len = saved_enc;
                 model.seq_len = saved_seq;
                 model.mrope_next_pos = saved_mrope;
+                model.loop_cd_row_configs_override = saved_lcd_cfgs;
+                model.loop_cd_row_mask_override = saved_lcd_mask;
+                model.loop_cd_allowed_mask_cb = saved_lcd_cb;
             }
+            const MlaRowOffsetMaskCtx = struct {
+                orig: loop_cd_mod.AllowedMaskCallback,
+                bi: u32,
+
+                fn fillFn(ctx: *anyopaque, _: u32) ?[]const u32 {
+                    const c_self: *const @This() = @ptrCast(@alignCast(ctx));
+                    return c_self.orig.getRowMask(c_self.bi);
+                }
+            };
             for (0..b_usize) |bi| {
                 const sid: u32 = view.slot_ids[bi];
                 const tok = view.input_tokens[bi];
@@ -3632,6 +3812,22 @@ pub const GraphBatchRuntime = struct {
                 model.ced_encoder_prefix_len = slot.ced_encoder_prefix_len;
                 model.seq_len = pos;
                 model.mrope_next_pos = pos;
+                model.loop_cd_row_configs_override = if (saved_lcd_cfgs) |cfgs|
+                    (if (bi < cfgs.len) cfgs[bi .. bi + 1] else &.{})
+                else
+                    null;
+                model.loop_cd_row_mask_override = if (saved_lcd_mask) |ov|
+                    (if (bi < 64) ((ov >> @intCast(bi)) & 1) else 0)
+                else
+                    null;
+                var row_cb_ctx: MlaRowOffsetMaskCtx = if (saved_lcd_cb) |orig_cb| .{
+                    .orig = orig_cb,
+                    .bi = @intCast(bi),
+                } else undefined;
+                model.loop_cd_allowed_mask_cb = if (saved_lcd_cb != null)
+                    .{ .ctx = &row_cb_ctx, .fill_fn = MlaRowOffsetMaskCtx.fillFn }
+                else
+                    null;
                 if (pos > 0) {
                     @memcpy(model.token_history[0..pos], slot.prompt_tokens[0..pos]);
                 }
@@ -3743,7 +3939,231 @@ pub const GraphBatchRuntime = struct {
         else
             0;
 
-        for (model.layers, 0..) |*layer, l| {
+        const ls = model.config.axes.loop_schedule;
+        const R: u32 = if (ls.isRecurrent())
+            @min(model.configured_max_loops, model.loop_cd.effectiveMaxLoops(model.effective_max_loops))
+        else
+            1;
+        const n_layers_u32: u32 = @intCast(model.layers.len);
+        const core_start: u32 = if (R > 1) @min(ls.start_layer, n_layers_u32) else 0;
+        const core_end: u32 = if (R > 1)
+            @min(@max(if (ls.end_layer > ls.start_layer) ls.end_layer else n_layers_u32, core_start), n_layers_u32)
+        else
+            n_layers_u32;
+        const decode_lcd_mask = self.computeBatchLoopCdRowMask(b_u32, R, true);
+        const run_loop_cd = (decode_lcd_mask != 0);
+
+        for (0..core_start) |l| {
+            try self.encodeDecodeBatchLayer(&frame, view, row_lora_slots, any_batch_lora, max_seq, gdn_slot_ids_bind, gdn_slot_stride_f32, l, 0);
+        }
+        if (R > 1 and ls.inject_x_init) {
+            if (model.gr_arena) |*gr| {
+                model.hybrid_pipes.encodeGrCollapse(&frame, .{
+                    .stream = gr.binding(model.scratch_buf),
+                    .out = model.x_init_bind,
+                    .mode = .stream0,
+                    .m = b_u32,
+                    .hidden_dim = h,
+                    .branch_token_stride = model.max_tree_nodes,
+                }, true) catch return error.DecodeFailed;
+            } else {
+                model.moe_pipes.encodeCopyStrided(&frame, .{
+                    .src = model.x_bind,
+                    .dst = model.x_init_bind,
+                    .num_rows = b_u32,
+                    .copy_cols = h,
+                    .src_stride = h,
+                    .dst_stride = h,
+                }, true) catch return error.DecodeFailed;
+            }
+        }
+        var r_step: u32 = 0;
+        while (r_step < R) : (r_step += 1) {
+            model.loop_stats.total_loop_steps += 1;
+            if (r_step >= 1 and ls.inject_x_init) {
+                model.hybrid_pipes.encodeBlendF16(&frame, .{
+                    .dst = if (model.gr_arena) |*gr| gr.binding(model.scratch_buf) else model.x_bind,
+                    .src = model.x_init_bind,
+                    .count = b_u32 * h,
+                    .a = 0.5,
+                    .b = 0.5,
+                }, true) catch return error.DecodeFailed;
+            }
+            for (core_start..core_end) |l| {
+                try self.encodeDecodeBatchLayer(&frame, view, row_lora_slots, any_batch_lora, max_seq, gdn_slot_ids_bind, gdn_slot_stride_f32, l, r_step);
+            }
+            if (r_step == 0 and run_loop_cd) {
+                if (model.gr_arena) |*gr| {
+                    model.hybrid_pipes.encodeGrCollapse(&frame, .{
+                        .stream = gr.binding(model.scratch_buf),
+                        .out = model.loop_cd_pass0_x_bind,
+                        .mode = .mean,
+                        .m = b_u32,
+                        .hidden_dim = h,
+                        .branch_token_stride = model.max_tree_nodes,
+                    }, true) catch return error.DecodeFailed;
+                } else {
+                    model.moe_pipes.encodeCopyStrided(&frame, .{
+                        .src = model.x_bind,
+                        .dst = model.loop_cd_pass0_x_bind,
+                        .num_rows = b_u32,
+                        .copy_cols = h,
+                        .src_stride = h,
+                        .dst_stride = h,
+                    }, true) catch return error.DecodeFailed;
+                }
+                if (core_end < n_layers_u32 and model.gr_arena == null) {
+                    for (core_end..n_layers_u32) |l| {
+                        try self.encodeDecodeBatchLayer(&frame, view, row_lora_slots, any_batch_lora, max_seq, gdn_slot_ids_bind, gdn_slot_stride_f32, l, 0);
+                    }
+                }
+                const weak_src = if (core_end < n_layers_u32 and model.gr_arena == null)
+                    model.x_bind
+                else
+                    model.loop_cd_pass0_x_bind;
+                model.attn_pipes.encodeRmsNorm(&frame, .{
+                    .x = weak_src,
+                    .w = model.final_norm.binding,
+                    .y = model.x_norm_bind,
+                    .num_rows = b_u32,
+                    .hidden_dim = h,
+                    .eps = model.config.rms_norm_eps,
+                    .w_dtype = model.final_norm.dtype,
+                    .unit_offset = model.config.rmsnorm_unit_offset,
+                }, true) catch return error.DecodeFailed;
+                model.encodeLinearBatched(&frame, model.lm_head, model.x_norm_bind, model.loop_cd_weak_logits_bind, b_u32, true) catch return error.DecodeFailed;
+                if (core_end < n_layers_u32 and model.gr_arena == null) {
+                    model.moe_pipes.encodeCopyStrided(&frame, .{
+                        .src = model.loop_cd_pass0_x_bind,
+                        .dst = model.x_bind,
+                        .num_rows = b_u32,
+                        .copy_cols = h,
+                        .src_stride = h,
+                        .dst_stride = h,
+                    }, true) catch return error.DecodeFailed;
+                }
+            }
+        }
+        for (core_end..n_layers_u32) |l| {
+            try self.encodeDecodeBatchLayer(&frame, view, row_lora_slots, any_batch_lora, max_seq, gdn_slot_ids_bind, gdn_slot_stride_f32, l, 0);
+        }
+
+        if (model.gr_arena) |*gr| {
+            model.hybrid_pipes.encodeGrCollapse(&frame, .{
+                .stream = gr.binding(model.scratch_buf),
+                .out = model.x_bind,
+                .mode = .mean,
+                .m = b_u32,
+                .hidden_dim = h,
+                .branch_token_stride = model.max_tree_nodes,
+            }, true) catch return error.DecodeFailed;
+        }
+
+        model.attn_pipes.encodeRmsNorm(&frame, .{
+            .x = model.x_bind,
+            .w = model.final_norm.binding,
+            .y = model.x_norm_bind,
+            .num_rows = b_u32,
+            .hidden_dim = h,
+            .eps = model.config.rms_norm_eps,
+            .w_dtype = model.final_norm.dtype,
+            .unit_offset = model.config.rmsnorm_unit_offset,
+        }, true) catch return error.DecodeFailed;
+        model.encodeLinearBatched(&frame, model.lm_head, model.x_norm_bind, model.logits_bind, b_u32, true) catch return error.DecodeFailed;
+        model.moe_pipes.encodeArgmaxRows(&frame, .{
+            .logits = model.logits_bind,
+            .out_token_ids = model.out_token_id_bind,
+            .num_rows = b_u32,
+            .vocab_size = model.config.vocab_size,
+            .logits_dtype = .f16,
+        }, true) catch return error.DecodeFailed;
+
+        const sig = frame.commit() catch return error.DecodeFailed;
+        model.compute.wait(sig, model.timeout_ms) catch return error.DecodeFailed;
+        if (run_loop_cd) {
+            model.contrastLoopCdLogits(b_u32, decode_lcd_mask);
+        }
+
+        for (0..b_usize) |bi| {
+            const sid: u32 = view.slot_ids[bi];
+            const temp = view.temperatures[bi];
+            if (temp > 0.0) {
+                const row = model.logits_host[bi * v_size .. (bi + 1) * v_size];
+                accept_mod.softmaxRow(f16, row, temp, self.p_res) catch return error.DecodeFailed;
+                out_next_tokens[bi] = accept_mod.sampleCategorical(self.p_res[0..v_size], view.rngs[bi].random());
+            } else {
+                out_next_tokens[bi] = model.out_token_ids_host[bi];
+            }
+            self.slots[sid].seq_len = view.seq_positions[bi] + 1;
+            self.slots[sid].swa_logical_cursor = view.seq_positions[bi] + 1;
+            self.slots[sid].sconv_pos = view.seq_positions[bi] + 1;
+        }
+
+        self.decode_batch_steps += 1;
+        self.decode_batch_tokens += b_usize;
+    }
+
+    fn computeBatchLoopCdRowMask(self: *GraphBatchRuntime, m: u32, R: u32, compute_logits: bool) u64 {
+        const model = self.model;
+        const ls = model.config.axes.loop_schedule;
+        var has_row_cfg_enabled = false;
+        if (model.loop_cd_row_configs_override) |cfgs| {
+            const limit: usize = @min(@as(usize, m), @min(cfgs.len, @as(usize, 64)));
+            for (0..limit) |ri| {
+                if (cfgs[ri].enabled) {
+                    has_row_cfg_enabled = true;
+                    break;
+                }
+            }
+        }
+        const can_loop_cd = ls.isRecurrent() and R >= 2 and compute_logits and
+            (model.loop_cd.enabled or has_row_cfg_enabled) and model.loop_cd_max_m > 0 and m <= model.loop_cd_max_m and
+            model.loop_cd_weak_logits_host.len >= @as(usize, m) * model.config.vocab_size;
+        if (!can_loop_cd) return 0;
+        const mask_m = loop_cd_mod.lowBitsMask(m);
+        const mask: u64 = if (model.loop_cd_row_configs_override) |cfgs| blk: {
+            var cfg_mask: u64 = 0;
+            const limit: usize = @min(@as(usize, m), @as(usize, 64));
+            for (0..limit) |ri| {
+                const rcfg = if (ri < cfgs.len) cfgs[ri] else model.loop_cd;
+                if (rcfg.enabled) cfg_mask |= (@as(u64, 1) << @intCast(ri));
+            }
+            break :blk if (model.loop_cd_row_mask_override) |ov|
+                (ov & cfg_mask & mask_m)
+            else
+                (cfg_mask & mask_m);
+        } else if (model.loop_cd_row_mask_override) |ov|
+            (ov & mask_m)
+        else if (model.loop_cd_think.shouldApplyLoopCd(model.loop_cd))
+            mask_m
+        else
+            0;
+        const active_rows: u32 = @popCount(mask);
+        model.loop_cd_active_steps += active_rows;
+        model.loop_cd_skipped_thinking_steps += m - active_rows;
+        return mask;
+    }
+
+    fn encodeDecodeBatchLayer(
+        self: *GraphBatchRuntime,
+        frame_ptr: *metal.Compute.Frame,
+        view: *const batch_sched.BatchStepView,
+        row_lora_slots: []const u32,
+        any_batch_lora: bool,
+        max_seq: u32,
+        gdn_slot_ids_bind: metal.BufferBinding,
+        gdn_slot_stride_f32: u32,
+        l: usize,
+        loop_step: u32,
+    ) batch_sched.BackendError!void {
+        const model = self.model;
+        const b_usize = view.batchSize();
+        const b_u32: u32 = @intCast(b_usize);
+        const h = model.config.hidden_size;
+        var frame = frame_ptr.*;
+        defer frame_ptr.* = frame;
+        const layer = &model.layers[l];
+        {
             if (model.gr_arena) |*gr| {
                 const grw = layer.gr.?;
                 model.hybrid_pipes.encodeGrComputeGates(&frame, .{
@@ -3981,11 +4401,18 @@ pub const GraphBatchRuntime = struct {
                     const kv_idx = self.layer_to_kv_idx[l];
                     const use_g26 = model.config.usesG26GlobalGqa() or gqa.sink_bias != null or
                         gqa.k_head_dim != gqa.v_head_dim or gqa.rotary_dim != gqa.k_head_dim or gqa.k_head_dim > 128;
-                    model.encodeQkvProj(&frame, gqa.q_proj, gqa.k_proj, gqa.v_proj, model.x_norm_bind, model.q_bind, model.k_bind, model.v_bind, b_u32, .batched_gemv, true) catch return error.DecodeFailed;
-                    if (any_batch_lora) {
-                        _ = model.encodeLoraBatch(&frame, row_lora_slots, l, .q_proj, model.x_norm_bind, model.q_bind, b_u32, gqa.q_proj.k, gqa.q_proj.n, true) catch return error.DecodeFailed;
-                        _ = model.encodeLoraBatch(&frame, row_lora_slots, l, .k_proj, model.x_norm_bind, model.k_bind, b_u32, gqa.k_proj.k, gqa.k_proj.n, true) catch return error.DecodeFailed;
-                        _ = model.encodeLoraBatch(&frame, row_lora_slots, l, .v_proj, model.x_norm_bind, model.v_bind, b_u32, gqa.v_proj.k, gqa.v_proj.n, true) catch return error.DecodeFailed;
+                    if (loop_step == 0) {
+                        model.encodeQkvProj(&frame, gqa.q_proj, gqa.k_proj, gqa.v_proj, model.x_norm_bind, model.q_bind, model.k_bind, model.v_bind, b_u32, .batched_gemv, true) catch return error.DecodeFailed;
+                        if (any_batch_lora) {
+                            _ = model.encodeLoraBatch(&frame, row_lora_slots, l, .q_proj, model.x_norm_bind, model.q_bind, b_u32, gqa.q_proj.k, gqa.q_proj.n, true) catch return error.DecodeFailed;
+                            _ = model.encodeLoraBatch(&frame, row_lora_slots, l, .k_proj, model.x_norm_bind, model.k_bind, b_u32, gqa.k_proj.k, gqa.k_proj.n, true) catch return error.DecodeFailed;
+                            _ = model.encodeLoraBatch(&frame, row_lora_slots, l, .v_proj, model.x_norm_bind, model.v_bind, b_u32, gqa.v_proj.k, gqa.v_proj.n, true) catch return error.DecodeFailed;
+                        }
+                    } else {
+                        model.encodeLinearBatched(&frame, gqa.q_proj, model.x_norm_bind, model.q_bind, b_u32, true) catch return error.DecodeFailed;
+                        if (any_batch_lora) {
+                            _ = model.encodeLoraBatch(&frame, row_lora_slots, l, .q_proj, model.x_norm_bind, model.q_bind, b_u32, gqa.q_proj.k, gqa.q_proj.n, true) catch return error.DecodeFailed;
+                        }
                     }
 
                     if (use_g26) {
@@ -4001,6 +4428,7 @@ pub const GraphBatchRuntime = struct {
                             const k_row = metal.BufferBinding{ .buffer = model.k_bind.buffer, .offset = model.k_bind.offset + @as(u64, bi) * k_d * 2 };
                             const v_row = metal.BufferBinding{ .buffer = model.v_bind.buffer, .offset = model.v_bind.offset + @as(u64, bi) * v_d * 2 };
                             const o_row = metal.BufferBinding{ .buffer = model.attn_out_bind.buffer, .offset = model.attn_out_bind.offset + @as(u64, bi) * o_d * 2 };
+                            const pos3d_row = metal.BufferBinding{ .buffer = model.pos3d_bind.buffer, .offset = model.pos3d_bind.offset + @as(u64, bi) * @sizeOf(hybrid.Pos3D) };
                             const slot_kv_bind = self.slotKvTilesBinding(kv_idx, sid);
                             model.hybrid_pipes.encodeG26QkNormRopeKv(&frame, .{
                                 .q = q_row,
@@ -4009,7 +4437,10 @@ pub const GraphBatchRuntime = struct {
                                 .q_norm = gqa.q_norm,
                                 .k_norm = gqa.k_norm,
                                 .norm_dtype = gqa.qk_norm_dtype,
-                                .kv_tiles = slot_kv_bind,
+                                .positions_3d = if (loop_step == 0) null else pos3d_row,
+                                .k_out = if (loop_step == 0) null else k_row,
+                                .v_out = if (loop_step == 0) null else v_row,
+                                .kv_tiles = if (loop_step == 0) slot_kv_bind else null,
                                 .num_tokens = 1,
                                 .num_q_heads = model.config.num_attention_heads,
                                 .num_kv_heads = model.config.num_key_value_heads,
@@ -4021,7 +4452,7 @@ pub const GraphBatchRuntime = struct {
                                 .yarn = model.config.yarn,
                                 .chunk_tokens = self.kv_chunk_tokens,
                                 .kv_only = false,
-                                .write_to_tiles = true,
+                                .write_to_tiles = (loop_step == 0),
                                 .qk_norm_unit_offset = model.config.rmsnorm_unit_offset,
                                 .rms_eps = model.config.rms_norm_eps,
                                 .rope_theta = model.config.rope_theta,
@@ -4045,22 +4476,42 @@ pub const GraphBatchRuntime = struct {
                             }, true) catch return error.DecodeFailed;
                         }
                     } else {
-                        model.attn_pipes.encodeBatchQkNormRopeKvWrite(&frame, .{
-                            .q = model.q_bind,
-                            .k = model.k_bind,
-                            .v = model.v_bind,
-                            .q_norm = gqa.q_norm,
-                            .k_norm = gqa.k_norm,
-                            .slots = self.gqaWriteSlotsBinding(gqa.gqa_idx),
-                            .batch_size = b_u32,
-                            .num_q_heads = model.config.num_attention_heads,
-                            .num_kv_heads = model.config.num_key_value_heads,
-                            .head_dim = model.config.head_dim,
-                            .chunk_tokens = self.kv_chunk_tokens,
-                            .rms_eps = model.config.rms_norm_eps,
-                            .rope_theta = model.config.rope_theta,
-                            .norm_dtype = gqa.qk_norm_dtype,
-                        }, true) catch return error.DecodeFailed;
+                        if (loop_step == 0) {
+                            model.attn_pipes.encodeBatchQkNormRopeKvWrite(&frame, .{
+                                .q = model.q_bind,
+                                .k = model.k_bind,
+                                .v = model.v_bind,
+                                .q_norm = gqa.q_norm,
+                                .k_norm = gqa.k_norm,
+                                .slots = self.gqaWriteSlotsBinding(gqa.gqa_idx),
+                                .batch_size = b_u32,
+                                .num_q_heads = model.config.num_attention_heads,
+                                .num_kv_heads = model.config.num_key_value_heads,
+                                .head_dim = model.config.head_dim,
+                                .chunk_tokens = self.kv_chunk_tokens,
+                                .rms_eps = model.config.rms_norm_eps,
+                                .rope_theta = model.config.rope_theta,
+                                .norm_dtype = gqa.qk_norm_dtype,
+                            }, true) catch return error.DecodeFailed;
+                        } else {
+                            model.attn_pipes.encodeTreeQkNormRope(&frame, .{
+                                .q = model.q_bind,
+                                .k = model.k_bind,
+                                .v = model.v_bind,
+                                .q_norm = gqa.q_norm,
+                                .k_norm = gqa.k_norm,
+                                .positions = model.positions_bind,
+                                .k_tree_out = model.k_bind,
+                                .v_tree_out = model.v_bind,
+                                .num_nodes = b_u32,
+                                .num_q_heads = model.config.num_attention_heads,
+                                .num_kv_heads = model.config.num_key_value_heads,
+                                .head_dim = model.config.head_dim,
+                                .rms_eps = model.config.rms_norm_eps,
+                                .rope_theta = model.config.rope_theta,
+                                .norm_dtype = gqa.qk_norm_dtype,
+                            }, true) catch return error.DecodeFailed;
+                        }
 
                         model.attn_pipes.encodeBatchGqaDecodeAttn(&frame, .{
                             .q = model.q_bind,
@@ -4216,57 +4667,6 @@ pub const GraphBatchRuntime = struct {
 
             self.encodeLayerFfnBatched(&frame, l, layer, b_u32, row_lora_slots) catch return error.DecodeFailed;
         }
-
-        if (model.gr_arena) |*gr| {
-            model.hybrid_pipes.encodeGrCollapse(&frame, .{
-                .stream = gr.binding(model.scratch_buf),
-                .out = model.x_bind,
-                .mode = .mean,
-                .m = b_u32,
-                .hidden_dim = h,
-                .branch_token_stride = model.max_tree_nodes,
-            }, true) catch return error.DecodeFailed;
-        }
-
-        model.attn_pipes.encodeRmsNorm(&frame, .{
-            .x = model.x_bind,
-            .w = model.final_norm.binding,
-            .y = model.x_norm_bind,
-            .num_rows = b_u32,
-            .hidden_dim = h,
-            .eps = model.config.rms_norm_eps,
-            .w_dtype = model.final_norm.dtype,
-            .unit_offset = model.config.rmsnorm_unit_offset,
-        }, true) catch return error.DecodeFailed;
-        model.encodeLinearBatched(&frame, model.lm_head, model.x_norm_bind, model.logits_bind, b_u32, true) catch return error.DecodeFailed;
-        model.moe_pipes.encodeArgmaxRows(&frame, .{
-            .logits = model.logits_bind,
-            .out_token_ids = model.out_token_id_bind,
-            .num_rows = b_u32,
-            .vocab_size = model.config.vocab_size,
-            .logits_dtype = .f16,
-        }, true) catch return error.DecodeFailed;
-
-        const sig = frame.commit() catch return error.DecodeFailed;
-        model.compute.wait(sig, model.timeout_ms) catch return error.DecodeFailed;
-
-        for (0..b_usize) |bi| {
-            const sid: u32 = view.slot_ids[bi];
-            const temp = view.temperatures[bi];
-            if (temp > 0.0) {
-                const row = model.logits_host[bi * v_size .. (bi + 1) * v_size];
-                accept_mod.softmaxRow(f16, row, temp, self.p_res) catch return error.DecodeFailed;
-                out_next_tokens[bi] = accept_mod.sampleCategorical(self.p_res[0..v_size], view.rngs[bi].random());
-            } else {
-                out_next_tokens[bi] = model.out_token_ids_host[bi];
-            }
-            self.slots[sid].seq_len = view.seq_positions[bi] + 1;
-            self.slots[sid].swa_logical_cursor = view.seq_positions[bi] + 1;
-            self.slots[sid].sconv_pos = view.seq_positions[bi] + 1;
-        }
-
-        self.decode_batch_steps += 1;
-        self.decode_batch_tokens += b_usize;
     }
 
     pub fn slotThinkTracker(self: *const GraphBatchRuntime, slot_id: u32) ?*const loop_cd_mod.LoopCdThinkTracker {

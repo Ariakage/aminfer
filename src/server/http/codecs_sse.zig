@@ -2211,9 +2211,35 @@ pub fn admitInferenceRequest(self: *Server, slot: *ConnectionSlot, endpoint: End
     // Strictly bypassed (`grammar_program = null`) when unconstrained!
     slot.has_grammar = false;
     const gprog = &self.grammar_programs[slot.grammar_slot_index];
+    const tpl_ref = &self.config.chat_template;
+    const think_env_mode: grammar_mod.ThinkingEnvelopeMode = if (parsed.starts_in_think)
+        .already_in_think
+    else if (parsed.enable_thinking and tpl_ref.thinking.supported)
+        .optional_block
+    else
+        .none;
+    const think_open_str: []const u8 = if (tpl_ref.dialect == .inkling2)
+        "<|message_model|><|content_thinking|>"
+    else
+        tpl_ref.thinking.open_tag.slice();
+    const think_close_str: []const u8 = tpl_ref.thinking.close_tag.slice();
+    const json_env: grammar_mod.StructuredEnvelopeOpts = .{
+        .thinking_mode = think_env_mode,
+        .think_open = think_open_str,
+        .think_close = think_close_str,
+        .content_prefix = if (tpl_ref.dialect == .inkling2) "<|message_model|><|content_text|>" else "",
+        .content_suffix = if (tpl_ref.dialect == .inkling2) "<|end_message|>" else "",
+    };
+    const tool_fmt: grammar_mod.ToolCallDialectFormat = switch (tpl_ref.tool_calling.format) {
+        .qwen_xml_json, .custom => .qwen_xml_json,
+        .deepseek => .deepseek,
+        .inkling2_xml_json => .inkling2_xml_json,
+        .hy4_xml_arg => .hy4_xml_arg,
+    };
+
     switch (parsed.response_format) {
         .text => {
-            // Forced tool call (`required` or `named`) with tools -> compile strict `<tool_call>` grammar!
+            // Forced tool call (`required` or `named`) with tools -> compile strict dialect tool-call grammar!
             if (parsed.tool_count > 0 and (parsed.tool_choice == .required or parsed.tool_choice == .named)) {
                 var specs: [MAX_TOOLS_PER_REQUEST]grammar_mod.ToolSchemaSpec = undefined;
                 var spec_count: usize = 0;
@@ -2233,11 +2259,16 @@ pub fn admitInferenceRequest(self: *Server, slot: *ConnectionSlot, endpoint: End
                     return;
                 }
                 if (spec_count > 0) {
-                    grammar_mod.compileStrictToolCalls(
+                    grammar_mod.compileStrictToolCallsWithOpts(
                         gprog,
                         specs[0..spec_count],
                         parsed.parallel_tool_calls,
-                        parsed.enable_thinking,
+                        .{
+                            .format = tool_fmt,
+                            .thinking_mode = think_env_mode,
+                            .think_open = think_open_str,
+                            .think_close = think_close_str,
+                        },
                     ) catch {
                         sendErrorResponse(self, slot, 400, "Bad Request", null, "failed to compile tool JSON schema", "invalid_request_error", "invalid_schema");
                         return;
@@ -2247,14 +2278,14 @@ pub fn admitInferenceRequest(self: *Server, slot: *ConnectionSlot, endpoint: End
             }
         },
         .json_object => {
-            grammar_mod.compileJsonObject(gprog) catch {
+            grammar_mod.compileJsonObjectWithEnvelope(gprog, json_env) catch {
                 sendErrorResponse(self, slot, 400, "Bad Request", null, "failed to compile json_object grammar", "invalid_request_error", "invalid_schema");
                 return;
             };
             slot.has_grammar = true;
         },
         .json_schema => {
-            grammar_mod.compileJsonSchema(gprog, parsed.response_format_schema_json) catch {
+            grammar_mod.compileJsonSchemaWithEnvelope(gprog, parsed.response_format_schema_json, json_env) catch {
                 sendErrorResponse(self, slot, 400, "Bad Request", null, "invalid json_schema in response_format/text.format", "invalid_request_error", "invalid_schema");
                 return;
             };
@@ -2272,7 +2303,7 @@ pub fn admitInferenceRequest(self: *Server, slot: *ConnectionSlot, endpoint: End
                 };
                 gbnf_text = gw.written();
             }
-            grammar_mod.compileGbnf(gprog, gbnf_text) catch {
+            grammar_mod.compileGbnfWithEnvelope(gprog, gbnf_text, json_env) catch {
                 sendErrorResponse(self, slot, 400, "Bad Request", null, "invalid GBNF grammar syntax", "invalid_request_error", "invalid_grammar");
                 return;
             };

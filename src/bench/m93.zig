@@ -534,6 +534,14 @@ fn fillDeterministicF32Bytes(allocator: std.mem.Allocator, seed: u64, count: usi
     return out;
 }
 
+fn readF16Le(bytes: []const u8, idx: usize) f16 {
+    return @bitCast(std.mem.readInt(u16, bytes[idx * 2 ..][0..2], .little));
+}
+
+fn readF32Le(bytes: []const u8, idx: usize) f32 {
+    return @bitCast(std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little));
+}
+
 fn sigmoidF32(x: f32) f32 {
     return 1.0 / (1.0 + @exp(-x));
 }
@@ -1287,19 +1295,13 @@ const BailingCpuState = struct {
         cpuMatvecQ3(b.l0_f, b.l0_f_poff, &xn, &f_raw, 128, 128);
         cpuMatvecQ3(b.l0_g, b.l0_g_poff, &xn, &z_raw, 128, 128);
 
-        const qc: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.l0_qc[0 .. 128 * 4 * 4]));
-        const kc: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.l0_kc[0 .. 128 * 4 * 4]));
-        const vc: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.l0_vc[0 .. 128 * 4 * 4]));
-        const alog: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.l0_alog[0 .. 4 * 4]));
-        const dt: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.l0_dt[0 .. 128 * 4]));
-
         var q_eff: [128]f32 = undefined;
         var k_eff: [128]f32 = undefined;
         var v_eff: [128]f32 = undefined;
         for (0..128) |c| {
-            const aq = self.conv_q[0 * 128 + c] * qc[c * 4 + 0] + self.conv_q[1 * 128 + c] * qc[c * 4 + 1] + self.conv_q[2 * 128 + c] * qc[c * 4 + 2] + q_raw[c] * qc[c * 4 + 3];
-            const ak = self.conv_k[0 * 128 + c] * kc[c * 4 + 0] + self.conv_k[1 * 128 + c] * kc[c * 4 + 1] + self.conv_k[2 * 128 + c] * kc[c * 4 + 2] + k_raw[c] * kc[c * 4 + 3];
-            const av = self.conv_v[0 * 128 + c] * vc[c * 4 + 0] + self.conv_v[1 * 128 + c] * vc[c * 4 + 1] + self.conv_v[2 * 128 + c] * vc[c * 4 + 2] + v_raw[c] * vc[c * 4 + 3];
+            const aq = self.conv_q[0 * 128 + c] * readF32Le(b.l0_qc, c * 4 + 0) + self.conv_q[1 * 128 + c] * readF32Le(b.l0_qc, c * 4 + 1) + self.conv_q[2 * 128 + c] * readF32Le(b.l0_qc, c * 4 + 2) + q_raw[c] * readF32Le(b.l0_qc, c * 4 + 3);
+            const ak = self.conv_k[0 * 128 + c] * readF32Le(b.l0_kc, c * 4 + 0) + self.conv_k[1 * 128 + c] * readF32Le(b.l0_kc, c * 4 + 1) + self.conv_k[2 * 128 + c] * readF32Le(b.l0_kc, c * 4 + 2) + k_raw[c] * readF32Le(b.l0_kc, c * 4 + 3);
+            const av = self.conv_v[0 * 128 + c] * readF32Le(b.l0_vc, c * 4 + 0) + self.conv_v[1 * 128 + c] * readF32Le(b.l0_vc, c * 4 + 1) + self.conv_v[2 * 128 + c] * readF32Le(b.l0_vc, c * 4 + 2) + v_raw[c] * readF32Le(b.l0_vc, c * 4 + 3);
             q_eff[c] = aq * sigmoidF32(aq);
             k_eff[c] = ak * sigmoidF32(ak);
             v_eff[c] = av * sigmoidF32(av);
@@ -1317,7 +1319,7 @@ const BailingCpuState = struct {
         var kda_out: [128]f32 = undefined;
         for (0..4) |hd| {
             const beta_h = sigmoidF32(b_raw[hd]);
-            const exp_a = @exp(alog[hd]);
+            const exp_a = @exp(readF32Le(b.l0_alog, hd));
             var q_sq: f32 = 0.0;
             var k_sq: f32 = 0.0;
             for (0..32) |dk| {
@@ -1332,7 +1334,7 @@ const BailingCpuState = struct {
             for (0..32) |dk| {
                 qh[dk] = q_eff[hd * 32 + dk] * q_fac;
                 kh[dk] = k_eff[hd * 32 + dk] * k_fac;
-                const g_val = -5.0 * sigmoidF32(exp_a * (f_raw[hd * 32 + dk] + dt[hd * 32 + dk]));
+                const g_val = -5.0 * sigmoidF32(exp_a * (f_raw[hd * 32 + dk] + readF32Le(b.l0_dt, hd * 32 + dk)));
                 alph[dk] = @exp(g_val);
             }
             var oh: [32]f32 = undefined;
@@ -1394,15 +1396,14 @@ const BailingCpuState = struct {
         var mla_gate: [4]f32 = undefined;
         cpuMatvecF16(b.l1_gproj, &xn, &mla_gate, 4, 128);
 
-        const kvb_h: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, b.l1_kvb[0 .. 4 * 64 * 64 * 2]));
         const mla_scale = 1.0 / @sqrt(@as(f32, 32.0 + 32.0));
         var attn_v: [4 * 32]f32 = undefined;
         for (0..4) |hd| {
             var q_abs: [64]f32 = @splat(0.0);
             for (0..32) |dn| {
                 const qv = qb_v[hd * 64 + dn];
-                const kb_row = kvb_h[(hd * 64 + dn) * 64 ..][0..64];
-                for (0..64) |r| q_abs[r] += qv * @as(f32, @floatCast(kb_row[r]));
+                const kb_base = (hd * 64 + dn) * 64;
+                for (0..64) |r| q_abs[r] += qv * @as(f32, @floatCast(readF16Le(b.l1_kvb, kb_base + r)));
             }
             var scores: [32]f32 = undefined;
             var mx: f32 = -std.math.inf(f32);
@@ -1426,8 +1427,8 @@ const BailingCpuState = struct {
             const g_hw = sigmoidF32(mla_gate[hd]);
             for (0..32) |dv| {
                 var acc: f32 = 0.0;
-                const vb_row = kvb_h[(hd * 64 + 32 + dv) * 64 ..][0..64];
-                for (0..64) |r| acc += @as(f32, @floatCast(vb_row[r])) * ctx_lat[r];
+                const vb_base = (hd * 64 + 32 + dv) * 64;
+                for (0..64) |r| acc += @as(f32, @floatCast(readF16Le(b.l1_kvb, vb_base + r))) * ctx_lat[r];
                 attn_v[hd * 32 + dv] = acc * g_hw;
             }
         }
@@ -1437,15 +1438,13 @@ const BailingCpuState = struct {
 
         // Layer 1: 16E group_limited_topk (`n_group=4, topk_group=2, top-2 sum`) + shared expert (`swiglu_limit=10.0`)
         cpuRmsNormBf16(&x, b.l1_post_norm, &xn, 1e-6);
-        const rw: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.l1_rw[0 .. 16 * 128 * 4]));
-        const rb: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.l1_rb[0 .. 16 * 4]));
         var sigs: [16]f32 = undefined;
         var choices: [16]f32 = undefined;
         for (0..16) |e| {
             var lg: f32 = 0.0;
-            for (0..128) |c| lg += rw[e * 128 + c] * xn[c];
+            for (0..128) |c| lg += readF32Le(b.l1_rw, e * 128 + c) * xn[c];
             sigs[e] = sigmoidF32(lg);
-            choices[e] = sigs[e] + rb[e];
+            choices[e] = sigs[e] + readF32Le(b.l1_rb, e);
         }
         var g_sc: [4]f32 = undefined;
         for (0..4) |g| {
@@ -2210,7 +2209,16 @@ fn runD15Ling3MtpAnd512ED7Bench(
         const q_raw = q3_blob.bytes[0..@intCast(q3_blob.data_bytes)];
         const p_off: usize = @intCast(q3_blob.params_offset);
         const p_bytes: usize = @intCast(q3_blob.params_bytes);
-        const sb: []const quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, q3_blob.bytes[p_off .. p_off + p_bytes]));
+        const sb_count = p_bytes / @sizeOf(quant.ScaleBias);
+        const sb = try allocator.alloc(quant.ScaleBias, sb_count);
+        defer allocator.free(sb);
+        for (0..sb_count) |sbi| {
+            const sb_off = p_off + sbi * 4;
+            sb[sbi] = .{
+                .scale = @bitCast(std.mem.readInt(u16, q3_blob.bytes[sb_off..][0..2], .little)),
+                .bias = @bitCast(std.mem.readInt(u16, q3_blob.bytes[sb_off + 2 ..][0..2], .little)),
+            };
+        }
 
         const caps = try sme.SmeCaps.probe();
         if (!caps.supportsSme2()) return error.UnsupportedCpuFeature;
@@ -2242,7 +2250,11 @@ fn runD15Ling3MtpAnd512ED7Bench(
 
         const x_u16_raw = try fillDeterministicF16(allocator, 93302, k, 0.5);
         defer allocator.free(x_u16_raw);
-        const x_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, x_u16_raw));
+        const x_u16 = try allocator.alloc(u16, k);
+        defer allocator.free(x_u16);
+        for (0..k) |xi| {
+            x_u16[xi] = std.mem.readInt(u16, x_u16_raw[xi * 2 ..][0..2], .little);
+        }
         const out_sme2 = try allocator.alignedAlloc(u8, .fromByteUnits(64), n * 4);
         defer allocator.free(out_sme2);
         const out_sme2_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, out_sme2));

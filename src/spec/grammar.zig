@@ -1241,14 +1241,99 @@ fn buildJsonBaseRules(prog: *GrammarProgram) CompileError!JsonBaseRules {
 // 1. `json_object` Compiler
 // ---------------------------------------------------------------------------
 
+pub const ThinkingEnvelopeMode = enum(u8) {
+    none = 0,
+    optional_block = 1,
+    already_in_think = 2,
+};
+
+pub const StructuredEnvelopeOpts = struct {
+    thinking_mode: ThinkingEnvelopeMode = .none,
+    think_open: []const u8 = "<think>",
+    think_close: []const u8 = "</think>",
+    content_prefix: []const u8 = "",
+    content_suffix: []const u8 = "",
+};
+
+pub const ToolCallDialectFormat = enum(u8) {
+    qwen_xml_json = 0,
+    deepseek = 1,
+    inkling2_xml_json = 2,
+    hy4_xml_arg = 3,
+};
+
+pub const ToolEnvelopeOpts = struct {
+    format: ToolCallDialectFormat = .qwen_xml_json,
+    thinking_mode: ThinkingEnvelopeMode = .none,
+    think_open: []const u8 = "<think>",
+    think_close: []const u8 = "</think>",
+};
+
+fn emitThinkingPrefixChain(
+    prog: *GrammarProgram,
+    ws_rule: ?u16,
+    mode: ThinkingEnvelopeMode,
+    think_open: []const u8,
+    think_close: []const u8,
+    after_think_pc: u16,
+) CompileError!u16 {
+    if (mode == .none or think_close.len == 0) return after_think_pc;
+    var non_lt = ByteSet.all;
+    non_lt.remove('<');
+    const cs_non_lt = try prog.internCharset(non_lt);
+
+    const post_close = if (ws_rule) |ws|
+        try prog.emitInst(.{ .kind = .rule_ref, .arg = ws, .next = after_think_pc })
+    else
+        after_think_pc;
+    const close_pc = try emitLiteral(prog, think_close, post_close);
+    const think_loop = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = close_pc });
+    const think_ch = try prog.emitInst(.{ .kind = .charset, .arg = cs_non_lt, .next = think_loop });
+    prog.insts[think_loop].arg = think_ch;
+
+    return switch (mode) {
+        .none => after_think_pc,
+        .already_in_think => think_loop,
+        .optional_block => blk: {
+            if (think_open.len == 0) break :blk after_think_pc;
+            const open_pc = try emitLiteral(prog, think_open, think_loop);
+            break :blk try prog.emitInst(.{ .kind = .branch, .arg = open_pc, .next = after_think_pc });
+        },
+    };
+}
+
 pub fn compileJsonObject(prog: *GrammarProgram) CompileError!void {
+    return compileJsonObjectWithEnvelope(prog, .{});
+}
+
+pub fn compileJsonObjectWithEnvelope(prog: *GrammarProgram, env: StructuredEnvelopeOpts) CompileError!void {
     prog.reset();
     const base = try buildJsonBaseRules(prog);
     const r_root = try prog.allocRule();
     const end_pc = try prog.emitInst(.{ .kind = .end });
-    const obj_call = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.any_object, .next = end_pc });
-    const lead_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = obj_call });
-    prog.rule_entries[r_root] = lead_ws;
+    const after_obj = if (env.content_suffix.len > 0) blk: {
+        const sfx = try emitLiteral(prog, env.content_suffix, end_pc);
+        break :blk try prog.emitInst(.{ .kind = .branch, .arg = sfx, .next = end_pc });
+    } else end_pc;
+    const obj_call = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.any_object, .next = after_obj });
+    const json_entry = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = obj_call });
+    const with_pfx = if (env.content_prefix.len > 0) blk: {
+        const pfx = try emitLiteral(prog, env.content_prefix, json_entry);
+        break :blk try prog.emitInst(.{ .kind = .branch, .arg = pfx, .next = json_entry });
+    } else json_entry;
+    const with_think = try emitThinkingPrefixChain(
+        prog,
+        base.ws,
+        env.thinking_mode,
+        env.think_open,
+        env.think_close,
+        with_pfx,
+    );
+    const root_entry = if (env.thinking_mode == .already_in_think)
+        with_think
+    else
+        try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = with_think });
+    prog.rule_entries[r_root] = root_entry;
     prog.root_rule = r_root;
     prog.finalizeSelfLoops();
 }
@@ -2263,6 +2348,14 @@ fn emitCanonicalJsonValueLiteral(prog: *GrammarProgram, raw_json_lit: []const u8
 /// Compiles a JSON Schema (`strict: true` structured output or tool argument schema)
 /// into `prog` with zero heap allocation.
 pub fn compileJsonSchema(prog: *GrammarProgram, schema_json: []const u8) CompileError!void {
+    return compileJsonSchemaWithEnvelope(prog, schema_json, .{});
+}
+
+pub fn compileJsonSchemaWithEnvelope(
+    prog: *GrammarProgram,
+    schema_json: []const u8,
+    env: StructuredEnvelopeOpts,
+) CompileError!void {
     const trimmed = std.mem.trim(u8, schema_json, " \t\r\n");
     if (trimmed.len == 0) return error.EmptyGrammar;
 
@@ -2282,9 +2375,29 @@ pub fn compileJsonSchema(prog: *GrammarProgram, schema_json: []const u8) Compile
 
     const r_root = try prog.allocRule();
     const end_pc = try prog.emitInst(.{ .kind = .end });
-    const body_call = try prog.emitInst(.{ .kind = .rule_ref, .arg = val_rule, .next = end_pc });
-    const lead_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = body_call });
-    prog.rule_entries[r_root] = lead_ws;
+    const after_val = if (env.content_suffix.len > 0) blk: {
+        const sfx = try emitLiteral(prog, env.content_suffix, end_pc);
+        break :blk try prog.emitInst(.{ .kind = .branch, .arg = sfx, .next = end_pc });
+    } else end_pc;
+    const body_call = try prog.emitInst(.{ .kind = .rule_ref, .arg = val_rule, .next = after_val });
+    const json_entry = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = body_call });
+    const with_pfx = if (env.content_prefix.len > 0) blk: {
+        const pfx = try emitLiteral(prog, env.content_prefix, json_entry);
+        break :blk try prog.emitInst(.{ .kind = .branch, .arg = pfx, .next = json_entry });
+    } else json_entry;
+    const with_think = try emitThinkingPrefixChain(
+        prog,
+        base.ws,
+        env.thinking_mode,
+        env.think_open,
+        env.think_close,
+        with_pfx,
+    );
+    const root_entry = if (env.thinking_mode == .already_in_think)
+        with_think
+    else
+        try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = with_think });
+    prog.rule_entries[r_root] = root_entry;
     prog.root_rule = r_root;
     prog.finalizeSelfLoops();
 }
@@ -2296,6 +2409,155 @@ pub const ToolSchemaSpec = struct {
     parameters_json: []const u8 = "{\"type\":\"object\"}",
 };
 
+fn compileHy4XmlToolArgs(
+    compiler: *SchemaCompiler,
+    p_json: []const u8,
+    cs_non_lt: u16,
+    after_pc: u16,
+) CompileError!u16 {
+    var scan = SchemaJsonScanner{ .src = p_json };
+    if (scan.peek() != '{') return after_pc;
+    scan.pos += 1;
+    var props_slice: ?[]const u8 = null;
+    var required_slice: ?[]const u8 = null;
+    if (scan.peek() != '}') {
+        while (true) {
+            const k_quoted = try scan.captureQuotedString();
+            try scan.expect(':');
+            const v_slice = try scan.captureValue(1);
+            var kub: [128]u8 = undefined;
+            const k_plain = try unescapeJsonToken(k_quoted, &kub);
+            if (std.mem.eql(u8, k_plain, "properties")) {
+                props_slice = v_slice;
+            } else if (std.mem.eql(u8, k_plain, "required")) {
+                required_slice = v_slice;
+            }
+            const sep = scan.peek() orelse return error.InvalidJsonSchema;
+            if (sep == ',') {
+                scan.pos += 1;
+            } else if (sep == '}') {
+                scan.pos += 1;
+                break;
+            } else return error.InvalidJsonSchema;
+        }
+    }
+
+    var req_names: [MAX_OBJECT_PROPS][]const u8 = undefined;
+    var req_count: usize = 0;
+    if (required_slice) |rs| {
+        var rscan = SchemaJsonScanner{ .src = rs };
+        try rscan.expect('[');
+        if (rscan.peek() != ']') {
+            while (true) {
+                if (req_count >= MAX_OBJECT_PROPS) return error.TooManyProperties;
+                req_names[req_count] = try rscan.captureQuotedString();
+                req_count += 1;
+                const sep = rscan.peek() orelse return error.InvalidJsonSchema;
+                if (sep == ',') {
+                    rscan.pos += 1;
+                } else if (sep == ']') {
+                    rscan.pos += 1;
+                    break;
+                } else return error.InvalidJsonSchema;
+            }
+        }
+    }
+
+    const Hy4Prop = struct {
+        key_quoted: []const u8,
+        v_schema: []const u8,
+        val_rule: u16,
+        allow_raw_str: bool,
+        required: bool,
+    };
+    var props: [MAX_OBJECT_PROPS]Hy4Prop = undefined;
+    var prop_count: usize = 0;
+    if (props_slice) |ps| {
+        var pscan = SchemaJsonScanner{ .src = ps };
+        try pscan.expect('{');
+        if (pscan.peek() != '}') {
+            while (true) {
+                if (prop_count >= MAX_OBJECT_PROPS) return error.TooManyProperties;
+                const kq = try pscan.captureQuotedString();
+                try pscan.expect(':');
+                const vs = try pscan.captureValue(2);
+                const vr = try compiler.compileSchemaNode(vs, 1);
+                var kub: [128]u8 = undefined;
+                const kp = try unescapeJsonToken(kq, &kub);
+                var is_req = false;
+                for (req_names[0..req_count]) |rq| {
+                    var rub: [128]u8 = undefined;
+                    const rp = try unescapeJsonToken(rq, &rub);
+                    if (std.mem.eql(u8, kp, rp)) {
+                        is_req = true;
+                        break;
+                    }
+                }
+                const allow_raw_str = (std.mem.indexOf(u8, vs, "\"string\"") != null and std.mem.indexOf(u8, vs, "\"enum\"") == null);
+                props[prop_count] = .{
+                    .key_quoted = kq,
+                    .v_schema = vs,
+                    .val_rule = vr,
+                    .allow_raw_str = allow_raw_str,
+                    .required = is_req,
+                };
+                prop_count += 1;
+                const sep = pscan.peek() orelse return error.InvalidJsonSchema;
+                if (sep == ',') {
+                    pscan.pos += 1;
+                } else if (sep == '}') {
+                    pscan.pos += 1;
+                    break;
+                } else return error.InvalidJsonSchema;
+            }
+        }
+    }
+
+    // If schema has no fixed properties, allow zero or more generic `<arg_key:opensource>...<arg_value:opensource>...` pairs.
+    if (prop_count == 0) {
+        const loop_br = try compiler.prog.emitInst(.{ .kind = .branch, .arg = 0, .next = after_pc });
+        const v_close = try emitLiteral(compiler.prog, "</arg_value:opensource>", loop_br);
+        const v_loop = try compiler.prog.emitInst(.{ .kind = .branch, .arg = 0, .next = v_close });
+        const v_ch = try compiler.prog.emitInst(.{ .kind = .charset, .arg = cs_non_lt, .next = v_loop });
+        compiler.prog.insts[v_loop].arg = v_ch;
+        const v_open = try emitLiteral(compiler.prog, "<arg_value:opensource>", v_loop);
+        const k_close = try emitLiteral(compiler.prog, "</arg_key:opensource>", v_open);
+        const k_loop = try compiler.prog.emitInst(.{ .kind = .branch, .arg = 0, .next = k_close });
+        const k_ch = try compiler.prog.emitInst(.{ .kind = .charset, .arg = cs_non_lt, .next = k_loop });
+        compiler.prog.insts[k_loop].arg = k_ch;
+        const k_ch1 = try compiler.prog.emitInst(.{ .kind = .charset, .arg = cs_non_lt, .next = k_loop });
+        const k_open = try emitLiteral(compiler.prog, "<arg_key:opensource>", k_ch1);
+        compiler.prog.insts[loop_br].arg = k_open;
+        return loop_br;
+    }
+
+    var cur_chain = after_pc;
+    var idx = prop_count;
+    while (idx > 0) {
+        idx -= 1;
+        const p = props[idx];
+        var kub: [128]u8 = undefined;
+        const k_plain = try unescapeJsonToken(p.key_quoted, &kub);
+        const val_close = try emitLiteral(compiler.prog, "</arg_value:opensource>", cur_chain);
+        var val_entry = try compiler.prog.emitInst(.{ .kind = .rule_ref, .arg = p.val_rule, .next = val_close });
+        if (p.allow_raw_str) {
+            const raw_loop = try compiler.prog.emitInst(.{ .kind = .branch, .arg = 0, .next = val_close });
+            const raw_ch = try compiler.prog.emitInst(.{ .kind = .charset, .arg = cs_non_lt, .next = raw_loop });
+            compiler.prog.insts[raw_loop].arg = raw_ch;
+            val_entry = try compiler.prog.emitInst(.{ .kind = .branch, .arg = raw_loop, .next = val_entry });
+        }
+        const val_open = try emitLiteral(compiler.prog, "<arg_value:opensource>", val_entry);
+        const key_close = try emitLiteral(compiler.prog, "</arg_key:opensource>", val_open);
+        const key_lit = try emitLiteral(compiler.prog, k_plain, key_close);
+        const key_open = try emitLiteral(compiler.prog, "<arg_key:opensource>", key_lit);
+        cur_chain = if (p.required)
+            key_open
+        else
+            try compiler.prog.emitInst(.{ .kind = .branch, .arg = key_open, .next = cur_chain });
+    }
+    return cur_chain;
+}
+
 /// Compiles one or more strict tool specifications into a Qwen3 `<tool_call>` envelope grammar:
 /// `ws ("<think>" [^<]* "</think>" ws)? "<tool_call>" ws '{"name":' ws '"<tool>"' ws ',"arguments":' ws <schema> '}' ws "</tool_call>" (ws "<tool_call>" ...)* ws`
 pub fn compileStrictToolCalls(
@@ -2303,6 +2565,18 @@ pub fn compileStrictToolCalls(
     tools: []const ToolSchemaSpec,
     parallel_tool_calls: bool,
     allow_thinking_prefix: bool,
+) CompileError!void {
+    return compileStrictToolCallsWithOpts(prog, tools, parallel_tool_calls, .{
+        .format = .qwen_xml_json,
+        .thinking_mode = if (allow_thinking_prefix) .optional_block else .none,
+    });
+}
+
+pub fn compileStrictToolCallsWithOpts(
+    prog: *GrammarProgram,
+    tools: []const ToolSchemaSpec,
+    parallel_tool_calls: bool,
+    opts: ToolEnvelopeOpts,
 ) CompileError!void {
     if (tools.len == 0) return error.EmptyGrammar;
 
@@ -2313,35 +2587,119 @@ pub fn compileStrictToolCalls(
         .base = base,
     };
 
+    var non_lt = ByteSet.all;
+    non_lt.remove('<');
+    const cs_non_lt = try prog.internCharset(non_lt);
+
     const r_single_call = try prog.allocRule();
     const call_end = try prog.emitInst(.{ .kind = .end });
     const close_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = call_end });
-    const close_tag = try emitLiteral(prog, "</tool_call>", close_ws);
-    const close_obj_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = close_tag });
-    const close_obj = try prog.emitInst(.{ .kind = .byte, .arg = '}', .next = close_obj_ws });
+
+    const single_close_lit: []const u8 = switch (opts.format) {
+        .qwen_xml_json => "</tool_call>",
+        .deepseek => "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81end\xef\xbd\x9c>",
+        .inkling2_xml_json => "<|end_message|>",
+        .hy4_xml_arg => "</tool_call:opensource>",
+    };
+    const close_tag = try emitLiteral(prog, single_close_lit, close_ws);
 
     var tool_alts: [32]u16 = undefined;
     if (tools.len > tool_alts.len) return error.RuleCapacityExceeded;
 
-    for (tools, 0..) |tspec, idx| {
-        if (tspec.name.len == 0) return error.InvalidJsonSchema;
-        compiler.def_count = 0;
-        const p_json = if (tspec.parameters_json.len > 0) tspec.parameters_json else "{\"type\":\"object\"}";
-        try compiler.collectRootDefs(p_json);
-        const args_rule = try compiler.compileSchemaNode(p_json, 0);
+    if (opts.format == .hy4_xml_arg) {
+        for (tools, 0..) |tspec, idx| {
+            if (tspec.name.len == 0) return error.InvalidJsonSchema;
+            compiler.def_count = 0;
+            const p_json = if (tspec.parameters_json.len > 0) tspec.parameters_json else "{\"type\":\"object\"}";
+            try compiler.collectRootDefs(p_json);
+            _ = try compiler.compileSchemaNode(p_json, 0);
+            var chk = SchemaJsonScanner{ .src = std.mem.trim(u8, p_json, " \t\r\n") };
+            _ = try chk.captureValue(0);
+            if (chk.peek() != null) return error.InvalidJsonSchema;
 
-        const args_call = try prog.emitInst(.{ .kind = .rule_ref, .arg = args_rule, .next = close_obj });
-        const args_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = args_call });
-        const args_key = try emitLiteral(prog, "\"arguments\":", args_ws);
-        const comma_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = args_key });
-        const comma = try prog.emitInst(.{ .kind = .byte, .arg = ',', .next = comma_ws });
-        const name_end_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = comma });
-        const name_q2 = try prog.emitInst(.{ .kind = .byte, .arg = '"', .next = name_end_ws });
-        const name_bytes = try emitLiteral(prog, tspec.name, name_q2);
-        const name_q1 = try prog.emitInst(.{ .kind = .byte, .arg = '"', .next = name_bytes });
-        const name_colon_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = name_q1 });
-        const name_key = try emitLiteral(prog, "\"name\":", name_colon_ws);
-        tool_alts[idx] = name_key;
+            const args_chain = try compileHy4XmlToolArgs(&compiler, p_json, cs_non_lt, close_tag);
+            const name_pc = try emitLiteral(prog, tspec.name, args_chain);
+            tool_alts[idx] = try emitLiteral(prog, "<tool_call:opensource>", name_pc);
+        }
+    } else if (opts.format == .inkling2_xml_json) {
+        const close_obj_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = close_tag });
+        const close_obj = try prog.emitInst(.{ .kind = .byte, .arg = '}', .next = close_obj_ws });
+        for (tools, 0..) |tspec, idx| {
+            if (tspec.name.len == 0) return error.InvalidJsonSchema;
+            compiler.def_count = 0;
+            const p_json = if (tspec.parameters_json.len > 0) tspec.parameters_json else "{\"type\":\"object\"}";
+            try compiler.collectRootDefs(p_json);
+            const args_rule = try compiler.compileSchemaNode(p_json, 0);
+
+            const args_call = try prog.emitInst(.{ .kind = .rule_ref, .arg = args_rule, .next = close_obj });
+            const args_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = args_call });
+            const key_args = try emitLiteral(prog, "\"args\":", args_ws);
+            const key_arguments = try emitLiteral(prog, "\"arguments\":", args_ws);
+            const key_either = try prog.emitInst(.{ .kind = .branch, .arg = key_args, .next = key_arguments });
+            const comma_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = key_either });
+            const comma = try prog.emitInst(.{ .kind = .byte, .arg = ',', .next = comma_ws });
+            const name_end_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = comma });
+            const name_q2 = try prog.emitInst(.{ .kind = .byte, .arg = '"', .next = name_end_ws });
+            const name_bytes = try emitLiteral(prog, tspec.name, name_q2);
+            const name_q1 = try prog.emitInst(.{ .kind = .byte, .arg = '"', .next = name_bytes });
+            const name_colon_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = name_q1 });
+            const name_key = try emitLiteral(prog, "\"name\":", name_colon_ws);
+            const wrapped_obj_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = name_key });
+            const wrapped_obj = try prog.emitInst(.{ .kind = .byte, .arg = '{', .next = wrapped_obj_ws });
+            const raw_args = try prog.emitInst(.{ .kind = .rule_ref, .arg = args_rule, .next = close_tag });
+            const payload_either = try prog.emitInst(.{ .kind = .branch, .arg = wrapped_obj, .next = raw_args });
+            const inv_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = payload_either });
+            const inv_tag = try emitLiteral(prog, "<|content_invoke_tool_json|>", inv_ws);
+            const hdr_name = try emitLiteral(prog, tspec.name, inv_tag);
+            const with_hdr_name = try prog.emitInst(.{ .kind = .branch, .arg = hdr_name, .next = inv_tag });
+            const msg_model = try emitLiteral(prog, "<|message_model|>", with_hdr_name);
+            // Also tolerate `<|content_text|><|end_message|><|message_model|>` after forced thinking budget cutoff!
+            const cutoff_reopen = try emitLiteral(prog, "<|content_text|><|end_message|><|message_model|>", with_hdr_name);
+            const after_opt_hdr = try prog.emitInst(.{ .kind = .branch, .arg = cutoff_reopen, .next = with_hdr_name });
+            tool_alts[idx] = try prog.emitInst(.{ .kind = .branch, .arg = msg_model, .next = after_opt_hdr });
+        }
+    } else if (opts.format == .deepseek) {
+        const pre_close_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = close_tag });
+        const fence_close = try emitLiteral(prog, "```", pre_close_ws);
+        for (tools, 0..) |tspec, idx| {
+            if (tspec.name.len == 0) return error.InvalidJsonSchema;
+            compiler.def_count = 0;
+            const p_json = if (tspec.parameters_json.len > 0) tspec.parameters_json else "{\"type\":\"object\"}";
+            try compiler.collectRootDefs(p_json);
+            const args_rule = try compiler.compileSchemaNode(p_json, 0);
+
+            const fenced_args = try prog.emitInst(.{ .kind = .rule_ref, .arg = args_rule, .next = fence_close });
+            const fence_open = try emitLiteral(prog, "\n```json\n", fenced_args);
+            const raw_args = try prog.emitInst(.{ .kind = .rule_ref, .arg = args_rule, .next = pre_close_ws });
+            const raw_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = raw_args });
+            const after_name = try prog.emitInst(.{ .kind = .branch, .arg = fence_open, .next = raw_ws });
+            const name_pc = try emitLiteral(prog, tspec.name, after_name);
+            tool_alts[idx] = try emitLiteral(prog, "function<\xef\xbd\x9ctool\xe2\x96\x81sep\xef\xbd\x9c>", name_pc);
+        }
+    } else {
+        const close_obj_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = close_tag });
+        const close_obj = try prog.emitInst(.{ .kind = .byte, .arg = '}', .next = close_obj_ws });
+
+        for (tools, 0..) |tspec, idx| {
+            if (tspec.name.len == 0) return error.InvalidJsonSchema;
+            compiler.def_count = 0;
+            const p_json = if (tspec.parameters_json.len > 0) tspec.parameters_json else "{\"type\":\"object\"}";
+            try compiler.collectRootDefs(p_json);
+            const args_rule = try compiler.compileSchemaNode(p_json, 0);
+
+            const args_call = try prog.emitInst(.{ .kind = .rule_ref, .arg = args_rule, .next = close_obj });
+            const args_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = args_call });
+            const args_key = try emitLiteral(prog, "\"arguments\":", args_ws);
+            const comma_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = args_key });
+            const comma = try prog.emitInst(.{ .kind = .byte, .arg = ',', .next = comma_ws });
+            const name_end_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = comma });
+            const name_q2 = try prog.emitInst(.{ .kind = .byte, .arg = '"', .next = name_end_ws });
+            const name_bytes = try emitLiteral(prog, tspec.name, name_q2);
+            const name_q1 = try prog.emitInst(.{ .kind = .byte, .arg = '"', .next = name_bytes });
+            const name_colon_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = name_q1 });
+            const name_key = try emitLiteral(prog, "\"name\":", name_colon_ws);
+            tool_alts[idx] = name_key;
+        }
     }
 
     var body_union = tool_alts[tools.len - 1];
@@ -2351,41 +2709,77 @@ pub fn compileStrictToolCalls(
         body_union = try prog.emitInst(.{ .kind = .branch, .arg = tool_alts[i], .next = body_union });
     }
 
-    const open_obj_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = body_union });
-    const open_obj = try prog.emitInst(.{ .kind = .byte, .arg = '{', .next = open_obj_ws });
-    const open_tag_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = open_obj });
-    const open_tag = try emitLiteral(prog, "<tool_call>", open_tag_ws);
-    prog.rule_entries[r_single_call] = open_tag;
+    switch (opts.format) {
+        .qwen_xml_json => {
+            const open_obj_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = body_union });
+            const open_obj = try prog.emitInst(.{ .kind = .byte, .arg = '{', .next = open_obj_ws });
+            const open_tag_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = open_obj });
+            prog.rule_entries[r_single_call] = try emitLiteral(prog, "<tool_call>", open_tag_ws);
+        },
+        .deepseek => {
+            const open_tag_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = body_union });
+            prog.rule_entries[r_single_call] = try emitLiteral(prog, "<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81begin\xef\xbd\x9c>", open_tag_ws);
+        },
+        .inkling2_xml_json, .hy4_xml_arg => {
+            prog.rule_entries[r_single_call] = body_union;
+        },
+    }
 
     const r_root = try prog.allocRule();
     const root_end = try prog.emitInst(.{ .kind = .end });
 
+    const after_calls_pc: u16 = switch (opts.format) {
+        .deepseek => blk: {
+            const end_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = root_end });
+            break :blk try emitLiteral(prog, "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81end\xef\xbd\x9c>", end_ws);
+        },
+        .hy4_xml_arg => blk: {
+            const end_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = root_end });
+            break :blk try emitLiteral(prog, "</tool_calls:opensource>", end_ws);
+        },
+        .inkling2_xml_json => blk: {
+            const eos_lit = try emitLiteral(prog, "<|content_model_end_sampling|>", root_end);
+            break :blk try prog.emitInst(.{ .kind = .branch, .arg = eos_lit, .next = root_end });
+        },
+        .qwen_xml_json => root_end,
+    };
+
     var calls_entry: u16 = undefined;
     if (parallel_tool_calls) {
-        const more_loop = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = root_end });
+        const more_loop = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = after_calls_pc });
         const next_call = try prog.emitInst(.{ .kind = .rule_ref, .arg = r_single_call, .next = more_loop });
         prog.insts[more_loop].arg = next_call;
         calls_entry = try prog.emitInst(.{ .kind = .rule_ref, .arg = r_single_call, .next = more_loop });
     } else {
-        calls_entry = try prog.emitInst(.{ .kind = .rule_ref, .arg = r_single_call, .next = root_end });
+        calls_entry = try prog.emitInst(.{ .kind = .rule_ref, .arg = r_single_call, .next = after_calls_pc });
     }
 
-    if (allow_thinking_prefix) {
-        var non_lt = ByteSet.all;
-        non_lt.remove('<');
-        const cs_non_lt = try prog.internCharset(non_lt);
-
-        const after_think_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = calls_entry });
-        const close_think = try emitLiteral(prog, "</think>", after_think_ws);
-        const think_loop = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = close_think });
-        const think_ch = try prog.emitInst(.{ .kind = .charset, .arg = cs_non_lt, .next = think_loop });
-        prog.insts[think_loop].arg = think_ch;
-        const open_think = try emitLiteral(prog, "<think>", think_loop);
-        calls_entry = try prog.emitInst(.{ .kind = .branch, .arg = open_think, .next = calls_entry });
+    switch (opts.format) {
+        .deepseek => {
+            const w_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = calls_entry });
+            calls_entry = try emitLiteral(prog, "<\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81begin\xef\xbd\x9c>", w_ws);
+        },
+        .hy4_xml_arg => {
+            const w_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = calls_entry });
+            calls_entry = try emitLiteral(prog, "<tool_calls:opensource>", w_ws);
+        },
+        .qwen_xml_json, .inkling2_xml_json => {},
     }
 
-    const root_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = calls_entry });
-    prog.rule_entries[r_root] = root_ws;
+    calls_entry = try emitThinkingPrefixChain(
+        prog,
+        base.ws,
+        opts.thinking_mode,
+        opts.think_open,
+        opts.think_close,
+        calls_entry,
+    );
+
+    const root_entry = if (opts.thinking_mode == .already_in_think)
+        calls_entry
+    else
+        try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = calls_entry });
+    prog.rule_entries[r_root] = root_entry;
     prog.root_rule = r_root;
     prog.finalizeSelfLoops();
 }
@@ -2954,6 +3348,14 @@ const GbnfCompiler = struct {
 
 /// Compiles a GBNF grammar string (`root ::= ...`) into `prog` with zero heap allocation.
 pub fn compileGbnf(prog: *GrammarProgram, gbnf_text: []const u8) CompileError!void {
+    return compileGbnfWithEnvelope(prog, gbnf_text, .{});
+}
+
+pub fn compileGbnfWithEnvelope(
+    prog: *GrammarProgram,
+    gbnf_text: []const u8,
+    env: StructuredEnvelopeOpts,
+) CompileError!void {
     prog.reset();
     var c = GbnfCompiler{
         .src = gbnf_text,
@@ -2993,7 +3395,46 @@ pub fn compileGbnf(prog: *GrammarProgram, gbnf_text: []const u8) CompileError!vo
             root_rule_id = slot.rule_id;
         }
     }
-    prog.root_rule = root_rule_id orelse return error.UnknownRuleReference;
+    const inner_root = root_rule_id orelse return error.UnknownRuleReference;
+    if (env.thinking_mode == .none and env.content_prefix.len == 0 and env.content_suffix.len == 0) {
+        prog.root_rule = inner_root;
+        prog.finalizeSelfLoops();
+        return;
+    }
+
+    var ws_set = ByteSet.empty;
+    ws_set.insert(' ');
+    ws_set.insert('\t');
+    ws_set.insert('\r');
+    ws_set.insert('\n');
+    const cs_ws = try prog.internCharset(ws_set);
+    const r_ws = try prog.allocRule();
+    const ws_end = try prog.emitInst(.{ .kind = .end });
+    const ws_loop = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = ws_end });
+    const ws_ch = try prog.emitInst(.{ .kind = .charset, .arg = cs_ws, .next = ws_loop });
+    prog.insts[ws_loop].arg = ws_ch;
+    prog.rule_entries[r_ws] = ws_loop;
+
+    const r_wrap = try prog.allocRule();
+    const wrap_end = try prog.emitInst(.{ .kind = .end });
+    const after_inner = if (env.content_suffix.len > 0) blk: {
+        const sfx = try emitLiteral(prog, env.content_suffix, wrap_end);
+        break :blk try prog.emitInst(.{ .kind = .branch, .arg = sfx, .next = wrap_end });
+    } else wrap_end;
+    const call_inner = try prog.emitInst(.{ .kind = .rule_ref, .arg = inner_root, .next = after_inner });
+    const with_pfx = if (env.content_prefix.len > 0) blk: {
+        const pfx = try emitLiteral(prog, env.content_prefix, call_inner);
+        break :blk try prog.emitInst(.{ .kind = .branch, .arg = pfx, .next = call_inner });
+    } else call_inner;
+    prog.rule_entries[r_wrap] = try emitThinkingPrefixChain(
+        prog,
+        r_ws,
+        env.thinking_mode,
+        env.think_open,
+        env.think_close,
+        with_pfx,
+    );
+    prog.root_rule = r_wrap;
     prog.finalizeSelfLoops();
 }
 
@@ -3309,4 +3750,96 @@ test "N3 GrammarState records dropped_stacks when ambiguous branches exceed MAX_
     const st = prog.initialState();
     try std.testing.expectEqual(@as(u8, MAX_ACTIVE_STACKS), st.stack_count);
     try std.testing.expect(st.dropped_stacks > 0);
+}
+
+test "H1 dialect-aware ThinkingEnvelopeMode JSON/schema/GBNF and DeepSeek/Inkling2/Hy4 strict tool-call grammars" {
+    // 1. `json_object` with `.already_in_think` (`starts_in_think = true`): requires closing `</think>` before `{...}`.
+    {
+        var prog: GrammarProgram = .{};
+        try compileJsonObjectWithEnvelope(&prog, .{
+            .thinking_mode = .already_in_think,
+            .think_open = "<think>",
+            .think_close = "</think>",
+        });
+        try std.testing.expect(prog.matchesComplete("reasoning with {braces} inside</think>\n{\"ok\":true}"));
+        try std.testing.expect(prog.matchesComplete("</think>{\"a\":1}"));
+        try std.testing.expect(!prog.matchesComplete("unclosed reasoning {\"ok\":true}"));
+    }
+
+    // 2. `json_schema` with Hy4 `<think:opensource>` .. `</think:opensource>` `.already_in_think`.
+    {
+        var prog: GrammarProgram = .{};
+        const schema =
+            \\{"type":"object","properties":{"ans":{"type":"integer"}},"required":["ans"],"additionalProperties":false}
+        ;
+        try compileJsonSchemaWithEnvelope(&prog, schema, .{
+            .thinking_mode = .already_in_think,
+            .think_open = "<think:opensource>",
+            .think_close = "</think:opensource>",
+        });
+        try std.testing.expect(prog.matchesComplete("step 1 step 2</think:opensource>\n{\"ans\":42}"));
+        try std.testing.expect(!prog.matchesComplete("{\"ans\":42}"));
+    }
+
+    // 3. `compileGbnfWithEnvelope` with `.optional_block` (`inkling2` `<|content_thinking|>` .. `<|end_message|>`).
+    {
+        var prog: GrammarProgram = .{};
+        try compileGbnfWithEnvelope(&prog, "root ::= \"YES\" | \"NO\"", .{
+            .thinking_mode = .optional_block,
+            .think_open = "<|content_thinking|>",
+            .think_close = "<|end_message|>",
+        });
+        try std.testing.expect(prog.matchesComplete("YES"));
+        try std.testing.expect(prog.matchesComplete("<|content_thinking|>deliberate<|end_message|>\nNO"));
+        try std.testing.expect(!prog.matchesComplete("<|content_thinking|>deliberate"));
+    }
+
+    const tool_specs = [_]ToolSchemaSpec{
+        .{
+            .name = "get_weather",
+            .parameters_json =
+            \\{"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false}
+            ,
+        },
+    };
+
+    // 4. DeepSeek strict tool-call envelope with `.already_in_think`.
+    {
+        var prog: GrammarProgram = .{};
+        try compileStrictToolCallsWithOpts(&prog, &tool_specs, true, .{
+            .format = .deepseek,
+            .thinking_mode = .already_in_think,
+            .think_open = "<think>",
+            .think_close = "</think>",
+        });
+        const ds_out = "check weather</think><\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81begin\xef\xbd\x9c><\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81begin\xef\xbd\x9c>function<\xef\xbd\x9ctool\xe2\x96\x81sep\xef\xbd\x9c>get_weather\n```json\n{\"city\":\"Tokyo\"}\n```<\xef\xbd\x9ctool\xe2\x96\x81call\xe2\x96\x81end\xef\xbd\x9c><\xef\xbd\x9ctool\xe2\x96\x81calls\xe2\x96\x81end\xef\xbd\x9c>";
+        try std.testing.expect(prog.matchesComplete(ds_out));
+        try std.testing.expect(!prog.matchesComplete("<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Tokyo\"}}</tool_call>"));
+    }
+
+    // 5. Inkling 2 strict tool-call envelope with `.optional_block`.
+    {
+        var prog: GrammarProgram = .{};
+        try compileStrictToolCallsWithOpts(&prog, &tool_specs, true, .{
+            .format = .inkling2_xml_json,
+            .thinking_mode = .optional_block,
+            .think_open = "<|content_thinking|>",
+            .think_close = "<|end_message|>",
+        });
+        const ink_out = "<|content_thinking|>plan<|end_message|><|content_invoke_tool_json|>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Seoul\"}}<|end_message|>";
+        try std.testing.expect(prog.matchesComplete(ink_out));
+    }
+
+    // 6. Hy4 strict XML-arg tool-call envelope with `.already_in_think`.
+    {
+        var prog: GrammarProgram = .{};
+        try compileStrictToolCallsWithOpts(&prog, &tool_specs, true, .{
+            .format = .hy4_xml_arg,
+            .thinking_mode = .already_in_think,
+            .think_open = "<think:opensource>",
+            .think_close = "</think:opensource>",
+        });
+        const hy_out = "plan</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>\"Osaka\"</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
+        try std.testing.expect(prog.matchesComplete(hy_out));
+    }
 }
