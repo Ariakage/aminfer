@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import functools
 import json
 import os
 import pathlib
@@ -1535,6 +1536,10 @@ _FORBIDDEN_AST_CALLS = frozenset(
         "vars",
         "breakpoint",
         "input",
+        "attrgetter",
+        "methodcaller",
+        "get_type_hints",
+        "make_dataclass",
     }
 )
 _FORBIDDEN_AST_NAME_LOADS = frozenset(
@@ -1544,6 +1549,8 @@ _FORBIDDEN_AST_NAME_LOADS = frozenset(
         "compile",
         "__import__",
         "__builtins__",
+        "open",
+        "input",
         "getattr",
         "setattr",
         "delattr",
@@ -1551,86 +1558,40 @@ _FORBIDDEN_AST_NAME_LOADS = frozenset(
         "locals",
         "vars",
         "breakpoint",
+        "attrgetter",
+        "methodcaller",
+        "get_type_hints",
+        "make_dataclass",
     }
 )
-_FORBIDDEN_PYTHON_MODULES = frozenset(
+_ALLOWED_PYTHON_MODULES = frozenset(
     {
-        "os",
-        "posix",
-        "nt",
-        "subprocess",
-        "sys",
-        "ctypes",
-        "_ctypes",
-        "socket",
-        "_socket",
-        "importlib",
-        "builtins",
-        "pty",
-        "shutil",
-        "pathlib",
-        "io",
-        "_io",
-        "tempfile",
-        "urllib",
-        "http",
-        "ftplib",
-        "smtplib",
-        "poplib",
-        "imaplib",
-        "ssl",
-        "socketserver",
-        "selectors",
-        "asyncio",
-        "multiprocessing",
-        "threading",
-        "concurrent",
-        "signal",
-        "resource",
-        "fcntl",
-        "mmap",
-        "marshal",
-        "pickle",
-        "_pickle",
-        "shelve",
-        "dbm",
-        "sqlite3",
-        "code",
-        "codeop",
-        "compileall",
-        "runpy",
-        "pkgutil",
-        "zipimport",
-        "inspect",
-        "gc",
-        "traceback",
-        "linecache",
-        "webbrowser",
-        "platform",
-        "glob",
-        "fnmatch",
-        "fileinput",
-        "tarfile",
-        "zipfile",
-        "gzip",
-        "bz2",
-        "lzma",
-        "codecs",
-        "types",
-        "weakref",
-        "pdb",
-        "bdb",
-        "venv",
-        "ensurepip",
-        "pip",
-        "tty",
-        "termios",
-        "syslog",
-        "grp",
-        "pwd",
-        "spwd",
-        "crypt",
-        "hmac",
+        "__future__",
+        "abc",
+        "array",
+        "bisect",
+        "cmath",
+        "collections",
+        "copy",
+        "dataclasses",
+        "decimal",
+        "enum",
+        "fractions",
+        "functools",
+        "graphlib",
+        "heapq",
+        "itertools",
+        "json",
+        "math",
+        "numbers",
+        "operator",
+        "queue",
+        "random",
+        "re",
+        "statistics",
+        "string",
+        "struct",
+        "typing",
     }
 )
 _FORBIDDEN_AST_ATTRS = frozenset(
@@ -1653,6 +1614,10 @@ _FORBIDDEN_AST_ATTRS = frozenset(
         "__reduce__",
         "__reduce_ex__",
         "__wrapped__",
+        "attrgetter",
+        "methodcaller",
+        "get_type_hints",
+        "make_dataclass",
     }
 )
 _FORBIDDEN_AST_ATTR_CALLS = frozenset(
@@ -1687,6 +1652,12 @@ _FORBIDDEN_AST_ATTR_CALLS = frozenset(
         "load_module",
         "exec_module",
         "create_dynamic",
+        "locate",
+        "resolve_name",
+        "attrgetter",
+        "methodcaller",
+        "get_type_hints",
+        "make_dataclass",
         "eval",
         "exec",
         "compile",
@@ -1713,6 +1684,20 @@ _FORBIDDEN_AST_ATTR_CALLS = frozenset(
 )
 
 
+def _is_allowed_python_module(mod_name: str) -> bool:
+    if not mod_name:
+        return False
+    parts = mod_name.split(".")
+    if any(not p or p.startswith("_") for p in parts if p != "__future__"):
+        return False
+    top = parts[0]
+    if top not in _ALLOWED_PYTHON_MODULES:
+        return False
+    if top == "collections":
+        return len(parts) == 1 or parts == ["collections", "abc"]
+    return len(parts) == 1
+
+
 def _verify_no_forbidden_python_calls(code: str) -> str | None:
     try:
         tree = ast.parse(code)
@@ -1721,18 +1706,22 @@ def _verify_no_forbidden_python_calls(code: str) -> str | None:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                top = alias.name.split(".", 1)[0]
-                if top in _FORBIDDEN_PYTHON_MODULES or top.startswith("_"):
+                if not _is_allowed_python_module(alias.name):
                     return f"forbidden import {alias.name!r} in solution"
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
                 return "forbidden relative import in solution"
             mod_name = node.module or ""
-            top = mod_name.split(".", 1)[0]
-            if top in _FORBIDDEN_PYTHON_MODULES or top.startswith("_"):
+            if not _is_allowed_python_module(mod_name):
                 return f"forbidden import from {mod_name!r} in solution"
             for alias in node.names:
-                if alias.name == "*" or alias.name in _FORBIDDEN_AST_CALLS or alias.name in _FORBIDDEN_AST_ATTR_CALLS:
+                if (
+                    alias.name == "*"
+                    or alias.name.startswith("_")
+                    or alias.name in _FORBIDDEN_AST_CALLS
+                    or alias.name in _FORBIDDEN_AST_ATTRS
+                    or alias.name in _FORBIDDEN_AST_ATTR_CALLS
+                ):
                     return f"forbidden imported symbol {alias.name!r} in solution"
         elif isinstance(node, ast.Attribute):
             if node.attr in _FORBIDDEN_AST_ATTRS:
@@ -1918,24 +1907,122 @@ def _scrubbed_eval_env(work: pathlib.Path) -> dict[str, str]:
     return env
 
 
-def _build_macos_sandbox_profile(work: pathlib.Path) -> str:
-    """Build a macOS Seatbelt profile denying network access and writes outside `work`."""
+def _is_safe_readonly_toolchain_dir(cand: pathlib.Path, work_res: pathlib.Path) -> bool:
+    """Reject broad user/temp/volume roots so toolchain grants never expose host secrets."""
+    try:
+        res = cand.resolve()
+    except OSError:
+        return False
+    if not res.is_dir():
+        return False
+    parts = res.parts
+    # Reject root and shallow user-home, mounted-volume, or system-temp parent directories.
+    if len(parts) <= 2:
+        return False
+    if parts[1] in ("Users", "Volumes") and len(parts) <= 3:
+        return False
+    if res in (
+        pathlib.Path("/private/tmp"),
+        pathlib.Path("/private/var"),
+        pathlib.Path("/private/var/folders"),
+    ):
+        return False
+    orig_home = os.environ.get("HOME")
+    if orig_home:
+        try:
+            if res == pathlib.Path(orig_home).resolve():
+                return False
+        except OSError:
+            pass
+    # Never grant read-all to a proper ancestor of `work_res` (e.g. a shared temp parent containing sibling secrets).
+    if res != work_res and res in work_res.parents:
+        return False
+    return True
+
+
+def _build_macos_sandbox_profile(
+    work: pathlib.Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Build a macOS Seatbelt profile isolating network, signals, writes, and host secret reads."""
     raw_p = str(work)
-    res_p = str(pathlib.Path(work).resolve())
+    work_res = pathlib.Path(work).resolve()
+    res_p = str(work_res)
 
     def _esc(val: str) -> str:
         return val.replace("\\", "\\\\").replace('"', '\\"')
 
-    write_roots = [raw_p] if raw_p == res_p else [raw_p, res_p]
-    subpaths = "\n".join(f'    (subpath "{_esc(p)}")' for p in write_roots)
+    write_roots: list[str] = [raw_p] if raw_p == res_p else [raw_p, res_p]
+
+    read_roots_set: set[str] = set(write_roots)
+    static_read_prefixes = (
+        "/System",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/Library",
+        "/AppleInternal",
+        "/dev",
+        "/etc",
+        "/private/etc",
+        "/var/db",
+        "/private/var/db",
+        "/var/select",
+        "/private/var/select",
+        "/var/run/com.apple.security.cryptexd",
+        "/private/var/run/com.apple.security.cryptexd",
+        "/Library/Apple",
+        "/Applications/Xcode.app",
+        "/Applications/Xcode-beta.app",
+        "/opt/homebrew",
+        "/usr/local",
+        "/opt/local",
+        "/nix",
+    )
+    read_roots_set.update(static_read_prefixes)
+
+    dyn_candidates: list[str] = [
+        sys.prefix,
+        sys.base_prefix,
+        sys.exec_prefix,
+        sys.base_exec_prefix,
+    ]
+    eff = env or {}
+    for key in ("RUSTUP_HOME", "CARGO_HOME", "BUN_INSTALL", "DEVELOPER_DIR", "SDKROOT"):
+        val = eff.get(key) or os.environ.get(key)
+        if val:
+            dyn_candidates.append(val)
+    orig_home = os.environ.get("HOME")
+    if orig_home:
+        hp = pathlib.Path(orig_home)
+        for rel in (".rustup", ".cargo", ".bun", ".local/share/uv"):
+            dyn_candidates.append(str(hp / rel))
+
+    for raw_cand in dyn_candidates:
+        cp = pathlib.Path(raw_cand)
+        if _is_safe_readonly_toolchain_dir(cp, work_res):
+            read_roots_set.add(str(cp))
+            read_roots_set.add(str(cp.resolve()))
+
+    write_subpaths = "\n".join(f'    (subpath "{_esc(p)}")' for p in write_roots)
+    read_subpaths = "\n".join(f'    (subpath "{_esc(p)}")' for p in sorted(read_roots_set))
     return "\n".join(
         [
             "(version 1)",
             "(allow default)",
             "(deny network*)",
+            "(deny signal (target others))",
+            "(allow signal (target same-sandbox))",
+            "(deny file-read*)",
+            "(allow file-read-metadata)",
+            "(allow file-read*",
+            '    (literal "/")',
+            read_subpaths,
+            ")",
             "(deny file-write*)",
             "(allow file-write*",
-            subpaths,
+            write_subpaths,
             '    (literal "/dev/null")',
             '    (literal "/dev/zero")',
             '    (literal "/dev/dtracehelper")',
@@ -1944,6 +2031,22 @@ def _build_macos_sandbox_profile(work: pathlib.Path) -> str:
             ")",
         ]
     )
+
+
+def _kill_and_reap_process_group(pgid: int) -> None:
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    # Wait briefly for reparented background children in `pgid` to be reaped by the kernel.
+    for _ in range(25):
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            return
+        time.sleep(0.002)
 
 
 def _run_subprocess(
@@ -1960,7 +2063,7 @@ def _run_subprocess(
     if sys.platform == "darwin":
         sb_bin = shutil.which("sandbox-exec") or ("/usr/bin/sandbox-exec" if os.path.exists("/usr/bin/sandbox-exec") else None)
         if sb_bin is not None:
-            profile = _build_macos_sandbox_profile(cwd_path)
+            profile = _build_macos_sandbox_profile(cwd_path, env=eff_env)
             exec_cmd = [sb_bin, "-p", profile, *exec_cmd]
 
     proc = subprocess.Popen(
@@ -1978,10 +2081,7 @@ def _run_subprocess(
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        _kill_and_reap_process_group(proc.pid)
         out_rem = ""
         err_rem = ""
         try:
@@ -2000,12 +2100,48 @@ def _run_subprocess(
             output=out_rem,
             stderr=err_rem,
         ) from exc
+    finally:
+        _kill_and_reap_process_group(proc.pid)
+        if proc.poll() is None:
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+            if proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+            if proc.stderr is not None and not proc.stderr.closed:
+                proc.stderr.close()
+            proc.wait()
     return subprocess.CompletedProcess(
         args=exec_cmd,
         returncode=int(proc.returncode),
         stdout=stdout,
         stderr=stderr,
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _resolve_metal_compiler_prefix() -> tuple[str, ...]:
+    if sys.platform == "darwin":
+        try:
+            metal_bin = subprocess.check_output(
+                ["xcrun", "-sdk", "macosx", "--find", "metal"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=10.0,
+            ).strip()
+            sdk_path = subprocess.check_output(
+                ["xcrun", "--sdk", "macosx", "--show-sdk-path"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=10.0,
+            ).strip()
+            if metal_bin and pathlib.Path(metal_bin).is_file():
+                prefix = [metal_bin]
+                if sdk_path and pathlib.Path(sdk_path).is_dir():
+                    prefix.extend(["-isysroot", sdk_path])
+                return tuple(prefix)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ("xcrun", "-sdk", "macosx", "metal")
 
 
 def _evaluate_extracted_task(
@@ -2271,12 +2407,12 @@ def _evaluate_extracted_task(
                 m_path = work / "kernel.metal"
                 m_path.write_text(code + "\n", encoding="utf-8")
                 air_path = work / "kernel.air"
+                mod_cache = work / ".eval_metal_modcache"
+                mod_cache.mkdir(parents=True, exist_ok=True)
                 proc = _run_subprocess(
                     [
-                        "xcrun",
-                        "-sdk",
-                        "macosx",
-                        "metal",
+                        *_resolve_metal_compiler_prefix(),
+                        f"-fmodules-cache-path={mod_cache}",
                         "-std=metal4.0",
                         "-mmacosx-version-min=26.0",
                         "-Wall",

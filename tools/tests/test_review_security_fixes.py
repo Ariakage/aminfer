@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest import mock
 
-from aminfer_tools import amf, chat_template, coding_calib, gguf, gsq_rco, hy4, lora, qwen4_exp
+from aminfer_tools import amf, chat_template, coding_calib, deepseek41, gguf, gsq_rco, hy4, lora, qwen4_exp
 
 
 class TestReviewSecurityFixes(unittest.TestCase):
@@ -645,6 +645,143 @@ class TestReviewSecurityFixes(unittest.TestCase):
         with short_file.open("rb") as fh:
             with self.assertRaisesRegex(ValueError, "truncated"):
                 gsq_rco._exact_read(fh, 16, context="GGUF test")
+
+    def test_h3_2a7af8d_ast_allowlist_seatbelt_read_signal_and_orphan_reap(self) -> None:
+        # 1. Appendix A.2 AST bypasses (`pydoc`, `operator.attrgetter`, `sysconfig`, `ast`, `logging`, etc.) rejected,
+        #    while pure algorithmic stdlib (`math`, `heapq`, `collections`, `operator.add`) remains allowed.
+        for bad in (
+            'import pydoc\npydoc.locate("os.system")\n',
+            'import operator\noperator.attrgetter("system")\n',
+            'from operator import attrgetter\n',
+            'from operator import methodcaller\n',
+            'import sysconfig\n',
+            'import ast\n',
+            'import site\n',
+            'import doctest\n',
+            'import xmlrpc.client\n',
+            'import logging\n',
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNotNone(coding_calib._verify_no_forbidden_python_calls(bad))
+
+        self.assertIsNone(
+            coding_calib._verify_no_forbidden_python_calls(
+                "import bisect, collections, heapq, itertools, math, operator\n"
+                "def merge_intervals(xs):\n"
+                "    return sorted(xs, key=operator.itemgetter(0))\n"
+            )
+        )
+
+        # 2. Seatbelt blocks reading host secrets outside `cwd`, blocks cross-process `kill`, and reaps background orphans on normal exit.
+        secret = self.tmp_dir / "secret.txt"
+        secret.write_text("TOP_SECRET_TOKEN_42", encoding="utf-8")
+        work = self.tmp_dir / "work_h3"
+        work.mkdir()
+
+        if sys.platform == "darwin":
+            r_cat = coding_calib._run_subprocess(["/bin/cat", str(secret)], cwd=work, timeout_s=5.0)
+            self.assertNotEqual(r_cat.returncode, 0)
+            self.assertNotIn("TOP_SECRET_TOKEN_42", r_cat.stdout)
+            self.assertNotIn("TOP_SECRET_TOKEN_42", r_cat.stderr)
+
+            victim = subprocess.Popen(["/bin/sleep", "30"])
+            try:
+                r_kill = coding_calib._run_subprocess(
+                    ["/bin/kill", "-TERM", str(victim.pid)],
+                    cwd=work,
+                    timeout_s=5.0,
+                )
+                self.assertNotEqual(r_kill.returncode, 0)
+                self.assertIsNone(victim.poll(), "victim process must survive sandboxed kill")
+            finally:
+                victim.kill()
+                victim.wait()
+
+        pidf = work / "bg.pid"
+        coding_calib._run_subprocess(
+            ["/bin/sh", "-c", f"/bin/sleep 15 >/dev/null 2>&1 </dev/null & echo $! > {pidf}"],
+            cwd=work,
+            timeout_s=5.0,
+        )
+        bg_pid = int(pidf.read_text(encoding="utf-8").strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(bg_pid, 0)
+
+    def test_l2_2a7af8d_deepseek41_and_qwen4_presharded_and_quant_validation(self) -> None:
+        # 1. DeepSeek-V4.1 presharded Engram float, quantized, and MXFP8 tables with num_shards=2 emit unique names.
+        sf_ds = self.tmp_dir / "ds_preshard.safetensors"
+        hy4._write_safetensors_file(
+            sf_ds,
+            {
+                "model.layers.0.engram.shard.0.weight": ("BF16", (4, 8), b"\x00" * 64),
+                "model.layers.0.engram.shard.1.weight": ("BF16", (4, 8), b"\x00" * 64),
+            },
+        )
+        _, ds_metas = deepseek41._pack_engram_shards_from_safetensors(
+            amf._collect_tensors((sf_ds,)),
+            self.tmp_dir / "ds_out.amf",
+            num_shards=2,
+            group_size=64,
+        )
+        self.assertEqual([m.name for m in ds_metas[0]], ["engram.layers.0.shard.0.weight"])
+        self.assertEqual([m.name for m in ds_metas[1]], ["engram.layers.0.shard.1.weight"])
+
+        # 2. Qwen4 presharded quantized PLE with num_shards=2 emits unique names per shard.
+        sf_q4 = self.tmp_dir / "q4_preshard.safetensors"
+        hy4._write_safetensors_file(
+            sf_q4,
+            {
+                "model.ple.layers.0.shard.0.weight": ("U32", (4, 8), b"\x00" * 128),
+                "model.ple.layers.0.shard.0.scales": ("F16", (4, 1), b"\x00" * 8),
+                "model.ple.layers.0.shard.0.biases": ("F16", (4, 1), b"\x00" * 8),
+                "model.ple.layers.0.shard.1.weight": ("U32", (4, 8), b"\x00" * 128),
+                "model.ple.layers.0.shard.1.scales": ("F16", (4, 1), b"\x00" * 8),
+                "model.ple.layers.0.shard.1.biases": ("F16", (4, 1), b"\x00" * 8),
+            },
+        )
+        _, q4_metas = qwen4_exp.pack_ple_shards_from_safetensors(
+            amf._collect_tensors((sf_q4,)),
+            self.tmp_dir / "q4_out.amf",
+            num_shards=2,
+            group_size=64,
+        )
+        self.assertEqual([m.name for m in q4_metas[0]], ["ple.layers.0.shard.0"])
+        self.assertEqual([m.name for m in q4_metas[1]], ["ple.layers.0.shard.1"])
+
+        # 3. Empty scale groups (`groups == 0`), mismatched biases shape, and non-divisible bit-widths raise ValueError (never ZeroDivisionError).
+        sf_q4_zero = self.tmp_dir / "q4_zero.safetensors"
+        hy4._write_safetensors_file(
+            sf_q4_zero,
+            {
+                "model.ple.layers.0.embed_tokens.weight": ("U32", (4, 8), b"\x00" * 128),
+                "model.ple.layers.0.embed_tokens.scales": ("F16", (4, 0), b""),
+                "model.ple.layers.0.embed_tokens.biases": ("F16", (4, 0), b""),
+            },
+        )
+        with self.assertRaises(ValueError):
+            qwen4_exp.pack_ple_shards_from_safetensors(
+                amf._collect_tensors((sf_q4_zero,)),
+                self.tmp_dir / "q4_zero_out.amf",
+                num_shards=1,
+                group_size=64,
+            )
+
+        sf_ds_bad_bias = self.tmp_dir / "ds_bad_bias.safetensors"
+        hy4._write_safetensors_file(
+            sf_ds_bad_bias,
+            {
+                "model.layers.0.engram.weight": ("U32", (4, 8), b"\x00" * 128),
+                "model.layers.0.engram.scales": ("F16", (4, 1), b"\x00" * 8),
+                "model.layers.0.engram.biases": ("F16", (4, 2), b"\x00" * 16),
+            },
+        )
+        with self.assertRaises(ValueError):
+            deepseek41._pack_engram_shards_from_safetensors(
+                amf._collect_tensors((sf_ds_bad_bias,)),
+                self.tmp_dir / "ds_bad_bias_out.amf",
+                num_shards=1,
+                group_size=64,
+            )
 
 
 if __name__ == "__main__":

@@ -529,26 +529,84 @@ def pack_ple_shards_from_safetensors(
     per_shard_entries: list[list[_PlannedEntry]] = [[] for _ in range(num_shards)]
     block_fp8_to_row: dict[tuple[int, int], tuple[_ShardTensor, _ShardTensor, int, int, int, int]] = {}
 
+    quant_preshard_ids: dict[int, set[int]] = {}
+    for prefix in quant_prefixes:
+        norm_qp = _strip_model_prefix(prefix)
+        sm_qp = _PLE_SHARD_RE.search(norm_qp)
+        if sm_qp is not None:
+            m_qp = _PLE_LAYER_RE.search(norm_qp)
+            lyr_qp = int(m_qp.group(1)) if m_qp else 0
+            quant_preshard_ids.setdefault(lyr_qp, set()).add(int(sm_qp.group(1)))
+
     for prefix in sorted(quant_prefixes):
         w = ple_tensors[f"{prefix}.weight"]
         s = ple_tensors[f"{prefix}.scales"]
         b = ple_tensors[f"{prefix}.biases"]
         consumed.update((w.name, s.name, b.name))
-        if len(w.shape) != 2 or len(s.shape) != 2 or w.shape[0] != s.shape[0]:
-            raise ValueError(f"PLE quantized tensor {prefix} must be 2D, got {w.shape} / {s.shape}")
+        if (
+            len(w.shape) != 2
+            or len(s.shape) != 2
+            or len(b.shape) != 2
+            or w.shape[0] <= 0
+            or w.shape[1] <= 0
+            or s.shape[0] != w.shape[0]
+            or b.shape != s.shape
+            or s.shape[1] <= 0
+        ):
+            raise ValueError(
+                f"PLE quantized tensor {prefix} must have positive 2D matching shapes, "
+                f"got weight={w.shape}, scales={s.shape}, biases={b.shape}"
+            )
         n_rows, packed_cols = w.shape
         groups = s.shape[1]
         k = groups * group_size
-        bits = (packed_cols * 32) // k
+        total_bits = packed_cols * 32
+        if total_bits % k != 0:
+            raise ValueError(
+                f"PLE quantized tensor {prefix} packed_cols={packed_cols} ({total_bits} bits) not divisible by k={k}"
+            )
+        bits = total_bits // k
         amf_dtype = {2: DType.Q2_AFFINE, 3: DType.Q3_AFFINE, 4: DType.Q4_AFFINE}.get(bits)
         if amf_dtype is None:
             raise ValueError(f"unsupported PLE quant bits {bits} for {prefix}")
-        m = _PLE_LAYER_RE.search(_strip_model_prefix(prefix))
+        norm_p = _strip_model_prefix(prefix)
+        m = _PLE_LAYER_RE.search(norm_p)
         layer = int(m.group(1)) if m else 0
-        ranges = _split_row_ranges(n_rows, num_shards)
-        for s_idx, (r0, r1) in enumerate(ranges):
+        sm_q = _PLE_SHARD_RE.search(norm_p)
+        if sm_q is not None:
+            orig_s = int(sm_q.group(1))
+            preshard_cnt = len(quant_preshard_ids.get(layer, ()))
+            if num_shards <= max(1, preshard_cnt):
+                s_idx = orig_s % num_shards if num_shards > 1 else 0
+                targets = [(s_idx, 0, n_rows, normalize_ple_name(prefix, shard_idx=orig_s, quantized=True))]
+            elif preshard_cnt > 0 and num_shards % preshard_cnt == 0:
+                sub_cnt = num_shards // preshard_cnt
+                targets = [
+                    (
+                        orig_s * sub_cnt + sub_i,
+                        r0,
+                        r1,
+                        normalize_ple_name(prefix, shard_idx=(orig_s * sub_cnt + sub_i), quantized=True),
+                    )
+                    for sub_i, (r0, r1) in enumerate(_split_row_ranges(n_rows, sub_cnt))
+                ]
+            else:
+                raise ValueError(
+                    f"num_shards ({num_shards}) is not a multiple of presharded quantized PLE shard count ({preshard_cnt}) for {prefix!r}"
+                )
+        else:
+            targets = [
+                (
+                    s_idx,
+                    r0,
+                    r1,
+                    normalize_ple_name(prefix, shard_idx=(s_idx if num_shards > 1 else None), quantized=True),
+                )
+                for s_idx, (r0, r1) in enumerate(_split_row_ranges(n_rows, num_shards))
+            ]
+
+        for s_idx, r0, r1, entry_name in targets:
             cnt = r1 - r0
-            entry_name = normalize_ple_name(prefix, shard_idx=(s_idx if num_shards > 1 else None), quantized=True)
             d_rng = _slice_row_byte_range(w, r0, r1)
             s_rng = _slice_row_byte_range(s, r0, r1)
             b_rng = _slice_row_byte_range(b, r0, r1)
@@ -827,6 +885,13 @@ def pack_ple_shards_from_safetensors(
     unused_scales = sorted(discovered_scale_names - used_scale_names)
     if unused_scales:
         raise ValueError(f"unmatched FP8 PLE scale tensor(s): {unused_scales}")
+
+    for s_idx, plan in enumerate(per_shard_entries):
+        seen_names: set[str] = set()
+        for e in plan:
+            if e.name in seen_names:
+                raise ValueError(f"duplicate PLE .amf entry name {e.name!r} in shard {s_idx}")
+            seen_names.add(e.name)
 
     readers = _ShardReaders()
     all_metas: list[list[PackedTensorMeta]] = []

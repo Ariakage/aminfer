@@ -1779,8 +1779,59 @@ def _pack_engram_shards_from_safetensors(
             if f"{prefix}.weight" in engram_tensors and engram_tensors[f"{prefix}.weight"].dtype == "F8_E4M3":
                 mxfp8_prefixes.add(prefix)
 
+    if group_size != 64:
+        raise ValueError(f"aminfer v0 supports group_size=64 only, got {group_size}")
+    if dtype_mode not in DTYPE_MODES:
+        raise ValueError(f"dtype_mode must be one of {DTYPE_MODES}, got {dtype_mode!r}")
+
     per_shard: list[list[_PlannedEntry]] = [[] for _ in range(num_shards)]
     consumed: set[str] = set()
+
+    def _plan_shard_targets(raw_or_prefix: str, n_rows: int, *, quantized: bool, layer_preshard_count: int) -> list[tuple[int, int, int, str]]:
+        norm = _strip_model_prefix(raw_or_prefix)
+        sm = _ENGRAM_SHARD_RE.search(norm)
+        if sm is not None:
+            orig_s = int(sm.group(1))
+            if num_shards <= max(1, layer_preshard_count):
+                s_idx = orig_s % num_shards if num_shards > 1 else 0
+                return [(s_idx, 0, n_rows, normalize_engram_name(raw_or_prefix, shard_idx=orig_s, quantized=quantized))]
+            if layer_preshard_count <= 0 or num_shards % layer_preshard_count != 0:
+                raise ValueError(
+                    f"num_shards ({num_shards}) is not a multiple of presharded Engram shard count ({layer_preshard_count}) for {raw_or_prefix!r}"
+                )
+            sub_cnt = num_shards // layer_preshard_count
+            out: list[tuple[int, int, int, str]] = []
+            for sub_i, (r0, r1) in enumerate(_split_row_ranges(n_rows, sub_cnt)):
+                out_s = orig_s * sub_cnt + sub_i
+                out.append((out_s, r0, r1, normalize_engram_name(raw_or_prefix, shard_idx=out_s, quantized=quantized)))
+            return out
+        return [
+            (
+                s_idx,
+                r0,
+                r1,
+                normalize_engram_name(raw_or_prefix, shard_idx=(s_idx if num_shards > 1 else None), quantized=quantized),
+            )
+            for s_idx, (r0, r1) in enumerate(_split_row_ranges(n_rows, num_shards))
+        ]
+
+    # Count presharded shards per layer across all three Engram formats.
+    layer_preshard_ids: dict[int, set[int]] = {}
+    all_logical_items = list(mxfp8_prefixes) + list(quant_prefixes) + [
+        nm
+        for nm in engram_tensors
+        if not (
+            any(nm == f"{p}.weight" or nm == f"{p}.scale" for p in mxfp8_prefixes)
+            or any(nm == f"{p}.weight" or nm == f"{p}.scales" or nm == f"{p}.biases" for p in quant_prefixes)
+        )
+    ]
+    for item in all_logical_items:
+        norm_i = _strip_model_prefix(item)
+        sm_i = _ENGRAM_SHARD_RE.search(norm_i)
+        if sm_i is not None:
+            m_i = _ENGRAM_LAYER_RE.search(norm_i)
+            lyr_i = int(m_i.group(1)) if m_i else 0
+            layer_preshard_ids.setdefault(lyr_i, set()).add(int(sm_i.group(1)))
 
     for prefix in sorted(mxfp8_prefixes):
         w = engram_tensors[f"{prefix}.weight"]
@@ -1788,15 +1839,14 @@ def _pack_engram_shards_from_safetensors(
         if s.dtype not in ("U8", "F8_E8M0") or len(w.shape) != 2 or len(s.shape) != 2:
             raise ValueError(f"Engram MXFP8 tensor {prefix} must be 2D F8_E4M3 + F8_E8M0/U8, got {w.dtype}{w.shape} / {s.dtype}{s.shape}")
         n_rows, dim = w.shape
-        if w.shape[0] != s.shape[0] or dim % 32 != 0 or s.shape[1] != dim // 32:
+        if n_rows <= 0 or dim <= 0 or w.shape[0] != s.shape[0] or dim % 32 != 0 or s.shape[1] != dim // 32:
             raise ValueError(f"Engram MXFP8 scale mismatch for {prefix}: weight={w.shape}, scale={s.shape}")
         consumed.update((w.name, s.name))
         m = _ENGRAM_LAYER_RE.search(_strip_model_prefix(prefix))
         layer = int(m.group(1)) if m else 0
-        ranges = _split_row_ranges(n_rows, num_shards)
-        for s_idx, (r0, r1) in enumerate(ranges):
+        preshard_cnt = len(layer_preshard_ids.get(layer, ()))
+        for s_idx, r0, r1, entry_name in _plan_shard_targets(prefix, n_rows, quantized=False, layer_preshard_count=preshard_cnt):
             cnt = r1 - r0
-            entry_name = normalize_engram_name(prefix, shard_idx=(s_idx if num_shards > 1 else None), quantized=False)
             d_rng = _slice_row_byte_range(w, r0, r1)
             s_rng = _slice_row_byte_range(s, r0, r1)
             data_bytes = d_rng.length
@@ -1831,21 +1881,37 @@ def _pack_engram_shards_from_safetensors(
         s = engram_tensors[f"{prefix}.scales"]
         b = engram_tensors[f"{prefix}.biases"]
         consumed.update((w.name, s.name, b.name))
-        if len(w.shape) != 2 or len(s.shape) != 2 or w.shape[0] != s.shape[0]:
-            raise ValueError(f"Engram quantized tensor {prefix} must be 2D, got {w.shape} / {s.shape}")
+        if (
+            len(w.shape) != 2
+            or len(s.shape) != 2
+            or len(b.shape) != 2
+            or w.shape[0] <= 0
+            or w.shape[1] <= 0
+            or s.shape[0] != w.shape[0]
+            or b.shape != s.shape
+            or s.shape[1] <= 0
+        ):
+            raise ValueError(
+                f"Engram quantized tensor {prefix} must have positive 2D matching shapes, "
+                f"got weight={w.shape}, scales={s.shape}, biases={b.shape}"
+            )
         n_rows, packed_cols = w.shape
         groups = s.shape[1]
         k = groups * group_size
-        bits = (packed_cols * 32) // k
+        total_bits = packed_cols * 32
+        if total_bits % k != 0:
+            raise ValueError(
+                f"Engram quantized tensor {prefix} packed_cols={packed_cols} ({total_bits} bits) not divisible by k={k}"
+            )
+        bits = total_bits // k
         amf_dtype = {2: DType.Q2_AFFINE, 3: DType.Q3_AFFINE, 4: DType.Q4_AFFINE}.get(bits)
         if amf_dtype is None:
             raise ValueError(f"unsupported Engram quant bits {bits} for {prefix}")
         m = _ENGRAM_LAYER_RE.search(_strip_model_prefix(prefix))
         layer = int(m.group(1)) if m else 0
-        ranges = _split_row_ranges(n_rows, num_shards)
-        for s_idx, (r0, r1) in enumerate(ranges):
+        preshard_cnt = len(layer_preshard_ids.get(layer, ()))
+        for s_idx, r0, r1, entry_name in _plan_shard_targets(prefix, n_rows, quantized=True, layer_preshard_count=preshard_cnt):
             cnt = r1 - r0
-            entry_name = normalize_engram_name(prefix, shard_idx=(s_idx if num_shards > 1 else None), quantized=True)
             d_rng = _slice_row_byte_range(w, r0, r1)
             s_rng = _slice_row_byte_range(s, r0, r1)
             b_rng = _slice_row_byte_range(b, r0, r1)
@@ -1878,8 +1944,8 @@ def _pack_engram_shards_from_safetensors(
         if raw_name in consumed:
             continue
         t = engram_tensors[raw_name]
-        if len(t.shape) != 2:
-            raise ValueError(f"Engram table {raw_name!r} must be 2D [num_rows, 2*D], got {t.shape}")
+        if len(t.shape) != 2 or t.shape[0] <= 0 or t.shape[1] <= 0:
+            raise ValueError(f"Engram table {raw_name!r} must be positive 2D [num_rows, 2*D], got {t.shape}")
         n_rows, dim = t.shape
         if t.dtype == "F16":
             amf_dt, conv = (DType.BF16, "f16_to_bf16") if dtype_mode == "bf16" else (DType.F16, None)
@@ -1887,12 +1953,13 @@ def _pack_engram_shards_from_safetensors(
             amf_dt, conv = (DType.F16, "bf16_to_f16") if dtype_mode == "f16" else (DType.BF16, None)
         else:
             raise ValueError(f"unsupported Engram tensor dtype {t.dtype!r} for {raw_name!r}")
+        if t.length != n_rows * dim * 2:
+            raise ValueError(f"Engram float table {raw_name!r} byte length {t.length} != {n_rows * dim * 2}")
         m = _ENGRAM_LAYER_RE.search(_strip_model_prefix(raw_name))
         layer = int(m.group(1)) if m else 0
-        ranges = _split_row_ranges(n_rows, num_shards)
-        for s_idx, (r0, r1) in enumerate(ranges):
+        preshard_cnt = len(layer_preshard_ids.get(layer, ()))
+        for s_idx, r0, r1, entry_name in _plan_shard_targets(raw_name, n_rows, quantized=False, layer_preshard_count=preshard_cnt):
             cnt = r1 - r0
-            entry_name = normalize_engram_name(raw_name, shard_idx=(s_idx if num_shards > 1 else None), quantized=False)
             d_rng = _slice_row_byte_range(t, r0, r1)
             data_bytes = cnt * dim * 2
             blob_bytes = _align_up(data_bytes, APPLE_PAGE_SIZE)
@@ -1916,6 +1983,13 @@ def _pack_engram_shards_from_safetensors(
                     blob_bytes=blob_bytes,
                 )
             )
+
+    for s_idx, entries in enumerate(per_shard):
+        seen_names: set[str] = set()
+        for e in entries:
+            if e.name in seen_names:
+                raise ValueError(f"duplicate Engram .amf entry name {e.name!r} in shard {s_idx}")
+            seen_names.add(e.name)
 
     readers = _ShardReaders()
     all_metas: list[list[PackedTensorMeta]] = []
