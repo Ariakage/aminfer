@@ -581,6 +581,9 @@ pub const WorkerStats = struct {
 
 const WorkerClientSlot = struct {
     active: bool = false,
+    handshake_done: bool = false,
+    has_last_seq_id: bool = false,
+    last_seq_id: u64 = 0,
     last_activity_ns: u64 = 0,
     chan: transport.FrameChannel = undefined,
 };
@@ -841,6 +844,9 @@ pub const PeerWorkerServer = struct {
                 continue;
             };
             self.slots[free_idx].active = true;
+            self.slots[free_idx].handshake_done = false;
+            self.slots[free_idx].has_last_seq_id = false;
+            self.slots[free_idx].last_seq_id = 0;
             self.slots[free_idx].last_activity_ns = vmstat.nowNs() catch 0;
             self.slots[free_idx].chan.fd = client_fd;
             self.slots[free_idx].chan.resetState();
@@ -857,8 +863,13 @@ pub const PeerWorkerServer = struct {
     fn closeSlot(self: *PeerWorkerServer, idx: usize) void {
         if (self.slots[idx].chan.fd >= 0) {
             self.slots[idx].chan.close();
+        } else {
+            self.slots[idx].chan.resetState();
         }
         self.slots[idx].active = false;
+        self.slots[idx].handshake_done = false;
+        self.slots[idx].has_last_seq_id = false;
+        self.slots[idx].last_seq_id = 0;
         self.slots[idx].last_activity_ns = 0;
     }
 
@@ -954,13 +965,43 @@ pub const PeerWorkerServer = struct {
 
     fn handleFrame(self: *PeerWorkerServer, idx: usize, frame: transport.ReceivedFrame) void {
         const slot = &self.slots[idx];
+        if (!slot.handshake_done) {
+            if (frame.header.msg_type != .hello_req) {
+                self.closeSlot(idx);
+                return;
+            }
+        } else if (frame.header.msg_type == .hello_req) {
+            self.closeSlot(idx);
+            return;
+        }
+
+        if (slot.has_last_seq_id and frame.header.seq_id <= slot.last_seq_id) {
+            self.closeSlot(idx);
+            return;
+        }
+        slot.has_last_seq_id = true;
+        slot.last_seq_id = frame.header.seq_id;
+
         switch (frame.header.msg_type) {
             .hello_req => {
+                const hello_req = transport.HelloPayload.decode(frame.payload) catch {
+                    self.closeSlot(idx);
+                    return;
+                };
+                if (self.config.psk != null and std.mem.allEqual(u8, &hello_req.client_nonce, 0)) {
+                    self.closeSlot(idx);
+                    return;
+                }
                 const range = self.config.plan.rankExpertRange(self.config.plan.local_rank) catch {
                     self.closeSlot(idx);
                     return;
                 };
                 const bitmap = self.config.plan.fillExpertBitmap(self.config.plan.local_rank) catch {
+                    self.closeSlot(idx);
+                    return;
+                };
+                var server_nonce: [16]u8 = undefined;
+                transport.fillRandomBytes(&server_nonce) catch {
                     self.closeSlot(idx);
                     return;
                 };
@@ -975,13 +1016,20 @@ pub const PeerWorkerServer = struct {
                     .expert_range_end = range.end,
                     .transport_kind = @backingInt(self.resolved_transport.kind),
                     .status = 0,
+                    .client_nonce = hello_req.client_nonce,
+                    .server_nonce = server_nonce,
                 };
                 const dst = slot.chan.preparePayload(transport.HelloPayload.WIRE_BYTES) catch {
                     self.closeSlot(idx);
                     return;
                 };
                 resp.encode(dst[0..transport.HelloPayload.WIRE_BYTES]);
+                // `.hello_resp` is authenticated under raw `psk` before switching to session keys.
                 _ = slot.chan.commitFrame(.hello_resp, 0, frame.header.seq_id, transport.HelloPayload.WIRE_BYTES);
+                if (self.config.psk != null) {
+                    slot.chan.installSessionKeys(false, hello_req.client_nonce, server_nonce);
+                }
+                slot.handshake_done = true;
             },
             .ping => {
                 if (frame.payload.len != 8) {
@@ -1359,6 +1407,8 @@ pub const ExpertParallelCoordinator = struct {
 
         const seq = next_seq.*;
         next_seq.* += 1;
+        var client_nonce: [16]u8 = undefined;
+        try transport.fillRandomBytes(&client_nonce);
         var hello_req: transport.HelloPayload = .{
             .expert_bitmap = local_bitmap,
             .hidden_size = config.hidden_size,
@@ -1370,6 +1420,7 @@ pub const ExpertParallelCoordinator = struct {
             .expert_range_end = local_range.end,
             .transport_kind = @backingInt(resolved_kind),
             .status = 0,
+            .client_nonce = client_nonce,
         };
         const dst = try peer.chan.preparePayload(transport.HelloPayload.WIRE_BYTES);
         hello_req.encode(dst[0..transport.HelloPayload.WIRE_BYTES]);
@@ -1383,6 +1434,13 @@ pub const ExpertParallelCoordinator = struct {
         if (resp_frame.header.seq_id != seq) return error.SequenceMismatch;
         const hello_resp = try transport.HelloPayload.decode(resp_frame.payload);
         if (hello_resp.status != 0) return error.HandshakeRejected;
+        if (config.psk != null) {
+            if (!std.crypto.timing_safe.eql([16]u8, hello_resp.client_nonce, client_nonce) or
+                std.mem.allEqual(u8, &hello_resp.server_nonce, 0))
+            {
+                return error.HandshakeRejected;
+            }
+        }
         if (hello_resp.rank != ep.rank or
             hello_resp.world_size != config.plan.world_size or
             hello_resp.num_layers != config.plan.num_layers or
@@ -1396,6 +1454,9 @@ pub const ExpertParallelCoordinator = struct {
             return error.ExpertOwnershipMismatch;
         }
         peer.remote_bitmap = hello_resp.expert_bitmap;
+        if (config.psk != null) {
+            peer.chan.installSessionKeys(true, client_nonce, hello_resp.server_nonce);
+        }
 
         // Register persistent level-triggered EVFILT_READ on `kq_fd`.
         try transport.kqueueSetFilter(
@@ -1606,6 +1667,12 @@ pub const ExpertParallelCoordinator = struct {
             rank_counts[owner] = idx + 1;
         }
 
+        for (0..self.peer_count) |p_idx| {
+            const peer = &self.peer_slots[p_idx];
+            if (rank_counts[peer.rank] == 0) continue;
+            try self.ensurePeerConnected(p_idx);
+        }
+
         const seq_id = self.next_seq_id;
         self.next_seq_id += 1;
 
@@ -1631,7 +1698,6 @@ pub const ExpertParallelCoordinator = struct {
             const count = rank_counts[peer.rank];
             if (count == 0) continue;
 
-            try self.ensurePeerConnected(p_idx);
             const peer_assignments = self.rank_buckets[peer.rank][0..count];
             const payload_len = try transport.evalReqPayloadBytes(
                 num_tokens,
@@ -2583,6 +2649,235 @@ test "L5 PeerWorkerServer and ExpertParallelCoordinator enforce optional PSK HMA
     const st = try coord.dispatchLayerExperts(0, 1, &hidden, &assigns, &out);
     try std.testing.expectEqual(@as(u32, 1), st.remote_assignments);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), out[0], 1e-4);
+}
+
+test "M2 PeerWorkerServer nonce-bound PSK handshake rejects cross-connection and intra-connection replay" {
+    const plan_srv = try ExpertPartitionPlan.init(2, 1, 1, 8, .contiguous_by_rank);
+    const plan_coord = try ExpertPartitionPlan.init(2, 0, 1, 8, .contiguous_by_rank);
+
+    var dummy_ctx: u8 = 0;
+    const dummy_backend: ExpertEvalBackend = .{
+        .ctx = &dummy_ctx,
+        .evalLocalSubsetFn = struct {
+            fn f(_: *anyopaque, _: u16, num_tokens: u16, hidden: []const f16, _: []const transport.Assignment, out: []f32) EvalError!u64 {
+                const n = @min(hidden.len, out.len);
+                _ = num_tokens;
+                for (0..n) |i| out[i] += @floatCast(hidden[i]);
+                return 10;
+            }
+        }.f,
+    };
+
+    const psk = "cluster-nonce-psk-2026";
+    var srv = try PeerWorkerServer.init(.{
+        .host = .{ 127, 0, 0, 1 },
+        .port = 0,
+        .plan = plan_srv,
+        .hidden_size = 16,
+        .backend = dummy_backend,
+        .psk = psk,
+        .max_clients = 4,
+    });
+    defer srv.deinit();
+    try srv.start();
+
+    const kq = try transport.kqueueCreate();
+    defer _ = std.c.close(kq);
+
+    var slab = try transport.WiredSlab.initOwned(4 * page.APPLE_PAGE_SIZE);
+    defer slab.deinit();
+    const tx_buf = try slab.carvePages(page.APPLE_PAGE_SIZE);
+    const rx_buf = try slab.carvePages(page.APPLE_PAGE_SIZE);
+
+    const Helpers = struct {
+        fn handshakeClient(
+            port: u16,
+            p_coord: ExpertPartitionPlan,
+            secret: []const u8,
+            kq_fd: std.c.fd_t,
+            t_buf: []align(page.APPLE_PAGE_SIZE) u8,
+            r_buf: []align(page.APPLE_PAGE_SIZE) u8,
+            seq: u64,
+        ) !transport.FrameChannel {
+            const fd = try transport.connectNonBlocking(.{ .host = .{ 127, 0, 0, 1 }, .port = port }, 2000);
+            var ch = try transport.FrameChannel.init(fd, t_buf, r_buf);
+            errdefer ch.close();
+            ch.setPsk(secret);
+
+            var c_nonce: [16]u8 = undefined;
+            try transport.fillRandomBytes(&c_nonce);
+            const bmp = try p_coord.fillExpertBitmap(0);
+            const rng = try p_coord.rankExpertRange(0);
+            var hreq: transport.HelloPayload = .{
+                .expert_bitmap = bmp,
+                .hidden_size = 16,
+                .rank = 0,
+                .world_size = 2,
+                .num_layers = 1,
+                .num_experts = 8,
+                .expert_range_start = rng.start,
+                .expert_range_end = rng.end,
+                .client_nonce = c_nonce,
+            };
+            const dst = try ch.preparePayload(transport.HelloPayload.WIRE_BYTES);
+            hreq.encode(dst[0..transport.HelloPayload.WIRE_BYTES]);
+            _ = try ch.commitFrameChecked(.hello_req, 0, seq, transport.HelloPayload.WIRE_BYTES);
+            _ = try ch.sendFrameSync(kq_fd, 2000);
+
+            const rf = try ch.recvFrameSync(kq_fd, 2000);
+            try std.testing.expectEqual(transport.MsgType.hello_resp, rf.header.msg_type);
+            const hresp = try transport.HelloPayload.decode(rf.payload);
+            try std.testing.expectEqualSlices(u8, &c_nonce, &hresp.client_nonce);
+            ch.resetRx();
+            ch.installSessionKeys(true, c_nonce, hresp.server_nonce);
+            return ch;
+        }
+
+        fn sendRawBytes(fd: std.c.fd_t, bytes: []const u8) !void {
+            var sent: usize = 0;
+            while (sent < bytes.len) {
+                const rc = std.c.send(fd, bytes.ptr + sent, bytes.len - sent, 0);
+                if (rc > 0) {
+                    sent += @intCast(rc);
+                } else if (rc < 0 and (std.c.errno(rc) == .INTR or std.c.errno(rc) == .AGAIN)) {
+                    var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
+                    _ = std.c.poll(&pfd, 1, 2000);
+                } else {
+                    return error.SendFailed;
+                }
+            }
+        }
+
+        fn expectClosedByServer(fd: std.c.fd_t) !void {
+            var pfd = [1]std.c.pollfd{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+            const prc = std.c.poll(&pfd, 1, 2000);
+            try std.testing.expect(prc > 0);
+            var tmp: [64]u8 = undefined;
+            const rc = std.c.recv(fd, &tmp, tmp.len, 0);
+            if (rc < 0) {
+                const err = std.c.errno(rc);
+                try std.testing.expect(err == .CONNRESET or err == .PIPE);
+            } else {
+                try std.testing.expectEqual(@as(isize, 0), rc);
+            }
+        }
+    };
+
+    // 1. Handshake Connection 1, capture authenticated `.eval_experts_req` and `.shutdown` frames.
+    const eval_len = try transport.evalReqPayloadBytes(1, 16, 1);
+    const eval_frame_len = transport.HEADER_BYTES + eval_len + transport.AUTH_TAG_BYTES;
+    var captured_eval: [256]u8 = undefined;
+    try std.testing.expect(eval_frame_len <= captured_eval.len);
+    var captured_shutdown: [transport.HEADER_BYTES + transport.AUTH_TAG_BYTES]u8 = undefined;
+
+    {
+        var ch1 = try Helpers.handshakeClient(srv.boundPort(), plan_coord, psk, kq, tx_buf, rx_buf, 1);
+        defer ch1.close();
+
+        const eval_buf = try ch1.preparePayload(eval_len);
+        const assigns = [_]transport.Assignment{.{ .token_idx = 0, .expert_id = 5, .weight = 1.0 }};
+        const hidden: [16]f16 = @splat(2.0);
+        _ = try transport.encodeEvalReqInto(eval_buf, 0, 1, 16, &assigns, &hidden);
+        _ = try ch1.commitFrameChecked(.eval_experts_req, 0, 2, eval_len);
+        @memcpy(captured_eval[0..eval_frame_len], ch1.tx_buf[0..eval_frame_len]);
+        _ = try ch1.sendFrameSync(kq, 2000);
+
+        const resp = try ch1.recvFrameSync(kq, 2000);
+        try std.testing.expectEqual(transport.MsgType.eval_experts_resp, resp.header.msg_type);
+        ch1.resetRx();
+
+        // Build and capture a valid Connection-1-signed `.shutdown` frame (seq=3) without sending it.
+        _ = try ch1.preparePayload(0);
+        _ = try ch1.commitFrameChecked(.shutdown, 0, 3, 0);
+        @memcpy(&captured_shutdown, ch1.tx_buf[0..captured_shutdown.len]);
+        ch1.resetState();
+    }
+    try std.testing.expectEqual(@as(u64, 1), srv.stats().requests_served);
+
+    // 2. Cross-connection replay of captured `.shutdown` before hello -> rejected, server stays alive.
+    {
+        const raw_fd = try transport.connectNonBlocking(.{ .host = .{ 127, 0, 0, 1 }, .port = srv.boundPort() }, 2000);
+        defer _ = std.c.close(raw_fd);
+        try Helpers.sendRawBytes(raw_fd, &captured_shutdown);
+        try Helpers.expectClosedByServer(raw_fd);
+        try std.testing.expect(!srv.stop_requested.load(.acquire));
+    }
+
+    // 3. Cross-connection replay of captured `.shutdown` AFTER a fresh handshake -> rejected, server stays alive.
+    {
+        var ch2 = try Helpers.handshakeClient(srv.boundPort(), plan_coord, psk, kq, tx_buf, rx_buf, 1);
+        defer ch2.close();
+        try Helpers.sendRawBytes(ch2.fd, &captured_shutdown);
+        try Helpers.expectClosedByServer(ch2.fd);
+        try std.testing.expect(!srv.stop_requested.load(.acquire));
+    }
+
+    // 4. Cross-connection replay of captured `.eval_experts_req` AFTER a fresh handshake -> rejected, requests_served unchanged.
+    {
+        var ch3 = try Helpers.handshakeClient(srv.boundPort(), plan_coord, psk, kq, tx_buf, rx_buf, 1);
+        defer ch3.close();
+        try Helpers.sendRawBytes(ch3.fd, captured_eval[0..eval_frame_len]);
+        try Helpers.expectClosedByServer(ch3.fd);
+        try std.testing.expectEqual(@as(u64, 1), srv.stats().requests_served);
+    }
+
+    // 5. Intra-connection replay (duplicate or decreasing `seq_id`) -> rejected by PeerWorkerServer.
+    {
+        var ch4 = try Helpers.handshakeClient(srv.boundPort(), plan_coord, psk, kq, tx_buf, rx_buf, 10);
+        defer ch4.close();
+
+        const p1 = try ch4.preparePayload(8);
+        std.mem.writeInt(u64, p1[0..8], 0xABCD, .little);
+        _ = try ch4.commitFrameChecked(.ping, 0, 11, 8);
+        _ = try ch4.sendFrameSync(kq, 2000);
+        const pong1 = try ch4.recvFrameSync(kq, 2000);
+        try std.testing.expectEqual(transport.MsgType.pong, pong1.header.msg_type);
+        ch4.resetRx();
+
+        // Duplicate seq_id = 11 -> closed.
+        const p2 = try ch4.preparePayload(8);
+        std.mem.writeInt(u64, p2[0..8], 0xABCD, .little);
+        _ = try ch4.commitFrameChecked(.ping, 0, 11, 8);
+        _ = try ch4.sendFrameSync(kq, 2000);
+        try Helpers.expectClosedByServer(ch4.fd);
+    }
+    {
+        var ch5 = try Helpers.handshakeClient(srv.boundPort(), plan_coord, psk, kq, tx_buf, rx_buf, 20);
+        defer ch5.close();
+
+        const p1 = try ch5.preparePayload(8);
+        std.mem.writeInt(u64, p1[0..8], 0x1234, .little);
+        _ = try ch5.commitFrameChecked(.ping, 0, 21, 8);
+        _ = try ch5.sendFrameSync(kq, 2000);
+        const pong1 = try ch5.recvFrameSync(kq, 2000);
+        try std.testing.expectEqual(transport.MsgType.pong, pong1.header.msg_type);
+        ch5.resetRx();
+
+        // Decreasing seq_id = 15 -> closed.
+        const p2 = try ch5.preparePayload(8);
+        std.mem.writeInt(u64, p2[0..8], 0x1234, .little);
+        _ = try ch5.commitFrameChecked(.ping, 0, 15, 8);
+        _ = try ch5.sendFrameSync(kq, 2000);
+        try Helpers.expectClosedByServer(ch5.fd);
+    }
+
+    // 6. Legitimate coordinator still connects and runs after all rejected replay attempts.
+    const peers = [_]PeerEndpoint{.{ .rank = 1, .host = .{ 127, 0, 0, 1 }, .port = srv.boundPort() }};
+    var coord = try ExpertParallelCoordinator.init(.{
+        .plan = plan_coord,
+        .hidden_size = 16,
+        .peers = &peers,
+        .local_backend = dummy_backend,
+        .psk = psk,
+    });
+    defer coord.deinit();
+
+    const hidden: [16]f16 = @splat(3.0);
+    const assigns = [_]transport.Assignment{.{ .token_idx = 0, .expert_id = 5, .weight = 1.0 }};
+    var out: [16]f32 = @splat(0.0);
+    const st = try coord.dispatchLayerExperts(0, 1, &hidden, &assigns, &out);
+    try std.testing.expectEqual(@as(u32, 1), st.remote_assignments);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), out[0], 1e-4);
 }
 
 test "F16.1-F16.4 Coordinator resets timed-out peers, drains idle EOF without livelock, and Worker evicts idle clients" {

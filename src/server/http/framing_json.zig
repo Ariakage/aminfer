@@ -1790,6 +1790,7 @@ pub const HttpParseError = error{
     Incomplete,
     BadRequest,
     PayloadTooLarge,
+    ExpectationFailed,
 };
 
 pub const StrictParseError = error{
@@ -1949,8 +1950,12 @@ pub fn parseHttpHeaders(buf: []const u8) HttpParseError!HttpHeadersResult {
                 connection_close = false;
             }
         } else if (std.ascii.eqlIgnoreCase(name, "expect")) {
-            if (std.ascii.eqlIgnoreCase(val, "100-continue")) {
-                expect_continue = true;
+            if (val.len > 0) {
+                if (std.ascii.eqlIgnoreCase(val, "100-continue")) {
+                    expect_continue = true;
+                } else {
+                    return error.ExpectationFailed;
+                }
             }
         } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
             if (val.len >= 7 and std.ascii.eqlIgnoreCase(val[0..7], "bearer ")) {

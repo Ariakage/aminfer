@@ -501,10 +501,14 @@ pub const Server = struct {
         var empty: [1]std.c.kevent64_s = .{std.mem.zeroes(std.c.kevent64_s)};
 
         if (config.tls) |tcfg| {
+            const max_pending_tls: u32 = @intCast(@min(@max(@as(usize, config.max_conns) * 2, 1), 4096));
+            const hs_timeout_ms: u32 = if (config.header_read_timeout_ms > 0) config.header_read_timeout_ms else 5_000;
             var tls_lis = try tls_mod.TlsListener.init(.{
                 .host_ipv4 = config.host,
                 .port = config.port,
                 .backlog = @intCast(@min(config.backlog, std.math.maxInt(u16))),
+                .max_pending_conns = max_pending_tls,
+                .handshake_timeout_ms = hs_timeout_ms,
                 .cert_bytes = tcfg.cert_bytes,
                 .key_bytes = tcfg.key_bytes,
                 .passphrase = tcfg.passphrase,
@@ -1575,11 +1579,11 @@ pub const Server = struct {
 
     fn acceptPendingTlsConnections(self: *Server, tl: *tls_mod.TlsListener) void {
         while (true) {
-            const client_fd = (tl.popAcceptedFd() catch return) orelse return;
+            const accepted = (tl.popAccepted() catch return) orelse return;
             // Accepted TLS bridge fd is already an AF_UNIX SOCK_STREAM socketpair with
             // FD_CLOEXEC, O_NONBLOCK, and SO_NOSIGPIPE configured by `apple_bridge.m`;
             // do NOT apply TCP_NODELAY to it. TLS clients arrive over TCP so Host validation applies.
-            self.admitAcceptedClientFd(client_fd, true, null);
+            self.admitAcceptedClientFd(accepted.fd, true, accepted.peer_ipv4);
         }
     }
 
@@ -1796,6 +1800,11 @@ pub const Server = struct {
                 self.sendErrorResponse(slot, 413, "Payload Too Large", null, "request exceeds preallocated slot buffer", "invalid_request_error", "payload_too_large");
                 return;
             },
+            error.ExpectationFailed => {
+                slot.keep_alive = false;
+                self.sendErrorResponse(slot, 417, "Expectation Failed", null, "unsupported Expect header value", "invalid_request_error", "expectation_failed");
+                return;
+            },
         };
 
         slot.headers_received = true;
@@ -1846,6 +1855,16 @@ pub const Server = struct {
             }
         }
 
+        // Reject oversized Content-Length BEFORE emitting `100 Continue` so clients are never invited to upload a body we will reject with 413.
+        const max_inline = slot.rx_buf.len - hdr.header_end;
+        if (hdr.content_length) |cl| {
+            if (cl > max_inline) {
+                slot.keep_alive = false;
+                self.sendErrorResponse(slot, 413, "Payload Too Large", null, "request body exceeds preallocated slot buffer", "invalid_request_error", "payload_too_large");
+                return;
+            }
+        }
+
         // Support curl's `Expect: 100-continue` immediately so large POST bodies never stall (`L3` checked send).
         if (hdr.expect_continue and !slot.sent_continue) {
             slot.sent_continue = true;
@@ -1878,8 +1897,7 @@ pub const Server = struct {
         var body: []const u8 = "";
         slot.rx_consumed_len = hdr.header_end;
         if (hdr.chunked) {
-            const max_body_bytes = slot.rx_buf.len - hdr.header_end;
-            const decoded = decodeChunkedInPlace(slot.rx_buf[hdr.header_end..slot.rx_len], max_body_bytes) catch |err| switch (err) {
+            const decoded = decodeChunkedInPlace(slot.rx_buf[hdr.header_end..slot.rx_len], max_inline) catch |err| switch (err) {
                 error.BadRequest => {
                     slot.keep_alive = false;
                     self.sendErrorResponse(slot, 400, "Bad Request", null, "malformed chunked request body", "invalid_request_error", "bad_request");
@@ -1908,16 +1926,7 @@ pub const Server = struct {
                 },
             }
         } else if (hdr.content_length) |cl| {
-            const total_needed = std.math.add(usize, hdr.header_end, cl) catch {
-                slot.keep_alive = false;
-                self.sendErrorResponse(slot, 413, "Payload Too Large", null, "content-length overflow", "invalid_request_error", "payload_too_large");
-                return;
-            };
-            if (total_needed > slot.rx_buf.len) {
-                slot.keep_alive = false;
-                self.sendErrorResponse(slot, 413, "Payload Too Large", null, "request body exceeds preallocated slot buffer", "invalid_request_error", "payload_too_large");
-                return;
-            }
+            const total_needed = hdr.header_end + cl;
             if (slot.rx_len < total_needed) {
                 if (eof_seen) {
                     slot.keep_alive = false;

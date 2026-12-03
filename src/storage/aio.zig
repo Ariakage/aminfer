@@ -295,7 +295,12 @@ pub const KqueueAioEngine = struct {
     free_stack: []u16,
     free_top: usize,
     events: []std.c.kevent64_s,
-    inflight: usize,
+    buffered: []Completion,
+    buf_head: usize = 0,
+    buf_tail: usize = 0,
+    buf_count: usize = 0,
+    active_ops: usize = 0,
+    slots_quarantined: bool = false,
     next_sync_tag: u64 = 0xA105_0000_0000_0001,
 
     pub fn init(allocator: std.mem.Allocator, max_inflight: usize) EngineError!KqueueAioEngine {
@@ -313,6 +318,9 @@ pub const KqueueAioEngine = struct {
 
         const events = try allocator.alloc(std.c.kevent64_s, max_inflight);
         errdefer allocator.free(events);
+
+        const buffered = try allocator.alloc(Completion, max_inflight);
+        errdefer allocator.free(buffered);
 
         for (slots, 0..) |*slot, i| {
             slot.* = .{
@@ -333,13 +341,15 @@ pub const KqueueAioEngine = struct {
             .free_stack = free_stack,
             .free_top = max_inflight,
             .events = events,
-            .inflight = 0,
+            .buffered = buffered,
         };
     }
 
-    /// Cancels and drains all in-flight kernel AIO requests until `inflight == 0`
+    /// Cancels and drains all in-flight kernel AIO requests until `active_ops == 0`
     /// so no kernel reference to `&slot.cb` or destination wired buffers outlives
-    /// the engine, then frees startup storage and closes the `kqueue` fd.
+    /// the engine, then frees startup storage (quarantining `slots` if XNU
+    /// `aio_cancel` returned `AIO_CANCELED` on a `SIGEV_KEVENT` block) and closes
+    /// the `kqueue` fd.
     pub fn deinit(self: *KqueueAioEngine, allocator: std.mem.Allocator) void {
         if (self.kq_fd >= 0) {
             var scratch: [MAX_INFLIGHT]Completion = undefined;
@@ -348,51 +358,67 @@ pub const KqueueAioEngine = struct {
             // `aio_cancel` on `SIGEV_KEVENT` entries that return `AIO_CANCELED` leaves them
             // permanently counted against `kern.aioprocmax` until process exit).
             const drain_deadline_ns = monotonicNowNs() +| (2_000 * std.time.ns_per_ms);
-            while (self.inflight > 0) {
+            while (self.active_ops > 0) {
                 const now = monotonicNowNs();
                 if (now >= drain_deadline_ns) break;
                 const rem_ms = @max(@as(u64, 1), (drain_deadline_ns - now) / std.time.ns_per_ms);
-                const count = self.wait(&scratch, rem_ms) catch |err| {
+                const count = self.reapRaw(&scratch, rem_ms) catch |err| {
                     std.debug.panic(
                         "KqueueAioEngine.deinit: wait failed while draining {d} inflight AIO ops: {}",
-                        .{ self.inflight, err },
+                        .{ self.active_ops, err },
                     );
                 };
                 if (count == 0) break;
             }
-            if (self.inflight > 0) {
-                for (self.slots, 0..) |*slot, i| {
+            if (self.active_ops > 0) {
+                for (self.slots) |*slot| {
                     if (slot.in_use) {
                         const rc = aio_cancel(slot.cb.aio_fildes, &slot.cb);
                         if (rc == AIO_CANCELED) {
+                            // XNU's SIGEV_KEVENT retains `&slot.cb` in `proc.p_aio_activeq`
+                            // until process exit; quarantine `self.slots` so those Aiocb
+                            // pointers are never freed or reused underneath the kernel.
+                            self.slots_quarantined = true;
                             slot.in_use = false;
-                            self.inflight -= 1;
-                            self.free_stack[self.free_top] = @intCast(i);
-                            self.free_top += 1;
+                            slot.generation +%= 1;
+                            if (slot.generation == 0) slot.generation = 1;
+                            self.active_ops -= 1;
                         }
                     }
                 }
-                while (self.inflight > 0) {
-                    const count = self.wait(&scratch, null) catch |err| {
+                while (self.active_ops > 0) {
+                    const count = self.reapRaw(&scratch, null) catch |err| {
                         std.debug.panic(
                             "KqueueAioEngine.deinit: wait failed while draining {d} inflight AIO ops: {}",
-                            .{ self.inflight, err },
+                            .{ self.active_ops, err },
                         );
                     };
-                    if (count == 0) break;
+                    if (count == 0) {
+                        std.debug.panic(
+                            "KqueueAioEngine.deinit: reapRaw returned 0 while {d} inflight AIO ops remained active",
+                            .{self.active_ops},
+                        );
+                    }
                 }
             }
             _ = std.c.close(self.kq_fd);
             self.kq_fd = -1;
         }
+        allocator.free(self.buffered);
         allocator.free(self.events);
         allocator.free(self.free_stack);
-        allocator.free(self.slots);
+        if (!self.slots_quarantined) {
+            allocator.free(self.slots);
+        }
+        self.buffered = &.{};
         self.events = &.{};
         self.free_stack = &.{};
         self.slots = &.{};
         self.free_top = 0;
-        self.inflight = 0;
+        self.buf_head = 0;
+        self.buf_tail = 0;
+        self.buf_count = 0;
+        self.active_ops = 0;
     }
 
     pub fn maxInflight(self: *const KqueueAioEngine) usize {
@@ -400,11 +426,13 @@ pub const KqueueAioEngine = struct {
     }
 
     pub fn inflightCount(self: *const KqueueAioEngine) usize {
-        return self.inflight;
+        return self.active_ops + self.buf_count;
     }
 
     pub fn availableSlots(self: *const KqueueAioEngine) usize {
-        return self.free_top;
+        const unreturned = self.active_ops + self.buf_count;
+        const budget_rem = self.slots.len -| unreturned;
+        return @min(self.free_top, budget_rem);
     }
 
     /// Submits one 16 KiB-aligned asynchronous read with zero heap allocation.
@@ -414,7 +442,7 @@ pub const KqueueAioEngine = struct {
 
     fn submitWithSlot(self: *KqueueAioEngine, req: ReadRequest) EngineError!struct { slot_idx: usize, gen: u32 } {
         try validateReadRequest(req);
-        if (self.free_top == 0) return error.QueueFull;
+        if (self.free_top == 0 or self.active_ops + self.buf_count >= self.slots.len) return error.QueueFull;
 
         const slot_idx: usize = self.free_stack[self.free_top - 1];
         const slot = &self.slots[slot_idx];
@@ -445,13 +473,13 @@ pub const KqueueAioEngine = struct {
         // Commit slot ownership before calling `aio_read` so `slot` is valid if
         // the kernel completes immediately.
         self.free_top -= 1;
-        self.inflight += 1;
+        self.active_ops += 1;
 
         const rc = aio_read(&slot.cb);
         if (rc != 0) {
             const err = std.c.errno(rc);
             slot.in_use = false;
-            self.inflight -= 1;
+            self.active_ops -= 1;
             self.free_stack[self.free_top] = @intCast(slot_idx);
             self.free_top += 1;
             return switch (err) {
@@ -463,22 +491,47 @@ pub const KqueueAioEngine = struct {
         return .{ .slot_idx = slot_idx, .gen = gen };
     }
 
+    fn pushBuffered(self: *KqueueAioEngine, c: Completion) void {
+        std.debug.assert(self.buf_count < self.buffered.len);
+        self.buffered[self.buf_tail] = c;
+        self.buf_tail = (self.buf_tail + 1) % self.buffered.len;
+        self.buf_count += 1;
+    }
+
+    fn popBuffered(self: *KqueueAioEngine, out: []Completion) usize {
+        var written: usize = 0;
+        while (written < out.len and self.buf_count > 0) {
+            out[written] = self.buffered[self.buf_head];
+            self.buf_head = (self.buf_head + 1) % self.buffered.len;
+            self.buf_count -= 1;
+            written += 1;
+        }
+        return written;
+    }
+
     /// Non-blocking completion reap (`timeout = 0`). Returns `0..out.len`.
     pub fn poll(self: *KqueueAioEngine, out: []Completion) EngineError!usize {
-        if (out.len == 0 or self.inflight == 0) return 0;
-        return self.reap(out, 0);
+        if (out.len == 0) return 0;
+        var written = self.popBuffered(out);
+        if (written < out.len and self.active_ops > 0) {
+            written += try self.reapRaw(out[written..], 0);
+        }
+        return written;
     }
 
     /// Waits for at least one completion (or `timeout_ms` elapsed; `null` waits
-    /// indefinitely). Returns `0` on timeout or if `inflight == 0`.
+    /// indefinitely). Returns `0` on timeout or if `inflightCount() == 0`.
     pub fn wait(self: *KqueueAioEngine, out: []Completion, timeout_ms: ?u64) EngineError!usize {
-        if (out.len == 0 or self.inflight == 0) return 0;
-        return self.reap(out, timeout_ms);
+        if (out.len == 0) return 0;
+        const fast = self.popBuffered(out);
+        if (fast > 0) return fast;
+        if (self.active_ops == 0) return 0;
+        return self.reapRaw(out, timeout_ms);
     }
 
-    /// Submits one read and waits until its matching completion arrives, draining
-    /// any stale completions and cancelling+draining on timeout before returning
-    /// `error.Timeout`.
+    /// Submits one read and waits until its matching completion arrives, buffering
+    /// any concurrent unmatched completions for subsequent `poll`/`wait` calls and
+    /// cancelling+draining on timeout before returning `error.Timeout`.
     pub fn readSync(self: *KqueueAioEngine, req: ReadRequest, timeout_ms: u64) EngineError!usize {
         const sync_tag = self.next_sync_tag;
         self.next_sync_tag +%= 1;
@@ -487,54 +540,95 @@ pub const KqueueAioEngine = struct {
         var tagged_req = req;
         tagged_req.user_data = sync_tag;
         const handle = try self.submitWithSlot(tagged_req);
+        var drained = false;
+        errdefer if (!drained) {
+            self.cancelAndDrainSlot(handle.slot_idx, handle.gen, sync_tag);
+        };
+
         const start_ns = monotonicNowNs();
         const deadline_ns = start_ns +| (timeout_ms *| std.time.ns_per_ms);
         var comps: [MAX_INFLIGHT]Completion = undefined;
         while (true) {
             const now = monotonicNowNs();
             if (now >= deadline_ns) {
-                // One non-blocking poll before cancelling in case it just finished at deadline.
-                if (self.poll(&comps)) |n| {
+                // One non-blocking reap before cancelling in case it just finished at deadline.
+                if (self.reapRaw(&comps, 0)) |n| {
+                    var matched: ?Completion = null;
                     for (comps[0..n]) |c| {
-                        if (c.user_data == sync_tag) return try c.check();
+                        if (matched == null and c.user_data == sync_tag) {
+                            matched = c;
+                        } else {
+                            self.pushBuffered(c);
+                        }
+                    }
+                    if (matched) |mc| {
+                        drained = true;
+                        return try mc.check();
                     }
                 } else |_| {}
-                self.cancelAndDrainSlot(handle.slot_idx, handle.gen);
+                self.cancelAndDrainSlot(handle.slot_idx, handle.gen, sync_tag);
+                drained = true;
                 return error.Timeout;
             }
             const rem_ms = @max(@as(u64, 1), (deadline_ns - now) / std.time.ns_per_ms);
-            const got = try self.wait(&comps, rem_ms);
+            const got = try self.reapRaw(&comps, rem_ms);
+            var matched: ?Completion = null;
             for (comps[0..got]) |c| {
-                if (c.user_data == sync_tag) {
-                    return try c.check();
+                if (matched == null and c.user_data == sync_tag) {
+                    matched = c;
+                } else {
+                    self.pushBuffered(c);
                 }
+            }
+            if (matched) |mc| {
+                drained = true;
+                return try mc.check();
             }
         }
     }
 
-    fn cancelAndDrainSlot(self: *KqueueAioEngine, slot_idx: usize, gen: u32) void {
+    fn cancelAndDrainSlot(self: *KqueueAioEngine, slot_idx: usize, gen: u32, sync_tag: u64) void {
         const slot = &self.slots[slot_idx];
         if (!slot.in_use or slot.generation != gen) return;
         const rc = aio_cancel(slot.cb.aio_fildes, &slot.cb);
         if (rc == AIO_CANCELED) {
             // XNU synchronously canceled the queued entry without posting an EVFILT_AIO kevent;
-            // leave this slot retired from free_stack because XNU retains canceled SIGEV_KEVENT
-            // aiocb pointers until exit.
+            // retire this slot from free_stack and quarantine `self.slots` because XNU retains
+            // canceled SIGEV_KEVENT aiocb pointers until exit.
+            self.slots_quarantined = true;
             slot.in_use = false;
             slot.generation +%= 1;
             if (slot.generation == 0) slot.generation = 1;
-            self.inflight -= 1;
+            self.active_ops -= 1;
             return;
         }
         var scratch: [MAX_INFLIGHT]Completion = undefined;
+        var skip_sync_match = true;
         while (slot.in_use and slot.generation == gen) {
-            const count = self.wait(&scratch, null) catch break;
-            if (count == 0) break;
+            const count = self.reapRaw(&scratch, null) catch |err| {
+                std.debug.panic(
+                    "KqueueAioEngine.cancelAndDrainSlot: wait failed while draining active AIO slot: {}",
+                    .{err},
+                );
+            };
+            if (count == 0) {
+                std.debug.panic(
+                    "KqueueAioEngine.cancelAndDrainSlot: reapRaw returned 0 while active AIO slot remained in use",
+                    .{},
+                );
+            }
+            for (scratch[0..count]) |c| {
+                if (skip_sync_match and c.user_data == sync_tag) {
+                    skip_sync_match = false;
+                } else {
+                    self.pushBuffered(c);
+                }
+            }
         }
     }
 
-    fn reap(self: *KqueueAioEngine, out: []Completion, timeout_ms: ?u64) EngineError!usize {
-        const cap = @min(out.len, @min(self.events.len, self.inflight));
+    fn reapRaw(self: *KqueueAioEngine, out: []Completion, timeout_ms: ?u64) EngineError!usize {
+        const cap = @min(out.len, @min(self.events.len, self.active_ops));
         if (cap == 0) return 0;
 
         var empty_changes: [1]std.c.kevent64_s = .{std.mem.zeroes(std.c.kevent64_s)};
@@ -610,11 +704,12 @@ pub const KqueueAioEngine = struct {
                 slot.in_use = false;
                 slot.generation +%= 1;
                 if (slot.generation == 0) slot.generation = 1;
-                self.inflight -= 1;
+                self.active_ops -= 1;
                 self.free_stack[self.free_top] = @intCast(slot_idx);
                 self.free_top += 1;
             }
-            return written;
+            if (written > 0) return written;
+            if (timeout_ms != null and timeout_ms.? == 0) return 0;
         }
     }
 };
@@ -766,7 +861,11 @@ pub const EcorePreadPool = struct {
     threads: [MAX_WORKERS]std.Thread,
     spawned: usize,
     max_inflight: usize,
-    inflight: usize,
+    active_ops: usize,
+    buffered: []Completion,
+    buf_head: usize = 0,
+    buf_tail: usize = 0,
+    buf_count: usize = 0,
     next_sync_tag: u64 = 0xEC04_0000_0000_0001,
 
     pub fn init(allocator: std.mem.Allocator, config: EcorePoolConfig) EcorePoolError!EcorePreadPool {
@@ -787,6 +886,9 @@ pub const EcorePreadPool = struct {
 
         const comp_slots = try allocator.alloc(CompRing.Slot, ring_cap);
         errdefer allocator.free(comp_slots);
+
+        const buffered = try allocator.alloc(Completion, config.max_inflight);
+        errdefer allocator.free(buffered);
 
         state.* = .{
             .req_ring = try ReqRing.init(req_slots),
@@ -816,7 +918,8 @@ pub const EcorePreadPool = struct {
             .threads = undefined,
             .spawned = 0,
             .max_inflight = config.max_inflight,
-            .inflight = 0,
+            .active_ops = 0,
+            .buffered = buffered,
         };
         errdefer pool.deinit(allocator);
 
@@ -852,7 +955,10 @@ pub const EcorePreadPool = struct {
             self.threads[i].join();
         }
         self.spawned = 0;
-        self.inflight = 0;
+        self.active_ops = 0;
+        self.buf_head = 0;
+        self.buf_tail = 0;
+        self.buf_count = 0;
 
         _ = std.c.pthread_cond_destroy(&state.init_cond);
         _ = std.c.pthread_mutex_destroy(&state.init_mutex);
@@ -861,6 +967,8 @@ pub const EcorePreadPool = struct {
         _ = std.c.pthread_cond_destroy(&state.work_cond);
         _ = std.c.pthread_mutex_destroy(&state.work_mutex);
 
+        allocator.free(self.buffered);
+        self.buffered = &.{};
         allocator.free(state.comp_slots);
         allocator.free(state.req_slots);
         allocator.destroy(state);
@@ -871,11 +979,11 @@ pub const EcorePreadPool = struct {
     }
 
     pub fn inflightCount(self: *const EcorePreadPool) usize {
-        return self.inflight;
+        return self.active_ops + self.buf_count;
     }
 
     pub fn availableSlots(self: *const EcorePreadPool) usize {
-        return self.max_inflight - self.inflight;
+        return self.max_inflight - (self.active_ops + self.buf_count);
     }
 
     pub fn workerCount(self: *const EcorePreadPool) usize {
@@ -889,7 +997,7 @@ pub const EcorePreadPool = struct {
 
     fn submitInternal(self: *EcorePreadPool, req: ReadRequest, cancel_flag: ?*std.atomic.Value(bool)) EngineError!void {
         try validateReadRequest(req);
-        if (self.inflight >= self.max_inflight) return error.QueueFull;
+        if (self.active_ops + self.buf_count >= self.max_inflight) return error.QueueFull;
 
         const item: WorkItem = .{
             .req = req,
@@ -899,7 +1007,7 @@ pub const EcorePreadPool = struct {
         const state = self.state;
         if (!state.req_ring.tryPush(item)) return error.QueueFull;
 
-        self.inflight += 1;
+        self.active_ops += 1;
         _ = state.pending_reqs.fetchAdd(1, .seq_cst);
 
         if (state.sleeping_workers.load(.seq_cst) > 0) {
@@ -909,9 +1017,26 @@ pub const EcorePreadPool = struct {
         }
     }
 
-    /// Lock-free, non-blocking reap of available completions.
-    pub fn poll(self: *EcorePreadPool, out: []Completion) EngineError!usize {
-        if (out.len == 0 or self.inflight == 0) return 0;
+    fn pushBuffered(self: *EcorePreadPool, c: Completion) void {
+        std.debug.assert(self.buf_count < self.buffered.len);
+        self.buffered[self.buf_tail] = c;
+        self.buf_tail = (self.buf_tail + 1) % self.buffered.len;
+        self.buf_count += 1;
+    }
+
+    fn popBuffered(self: *EcorePreadPool, out: []Completion) usize {
+        var written: usize = 0;
+        while (written < out.len and self.buf_count > 0) {
+            out[written] = self.buffered[self.buf_head];
+            self.buf_head = (self.buf_head + 1) % self.buffered.len;
+            self.buf_count -= 1;
+            written += 1;
+        }
+        return written;
+    }
+
+    fn pollRaw(self: *EcorePreadPool, out: []Completion) usize {
+        if (out.len == 0 or self.active_ops == 0) return 0;
         const state = self.state;
         var count: usize = 0;
         while (count < out.len) {
@@ -919,15 +1044,14 @@ pub const EcorePreadPool = struct {
             out[count] = comp;
             count += 1;
             _ = state.pending_comps.fetchSub(1, .acq_rel);
-            self.inflight -= 1;
+            self.active_ops -= 1;
         }
         return count;
     }
 
-    /// Waits for at least one completion (or until `timeout_ms` elapses).
-    pub fn wait(self: *EcorePreadPool, out: []Completion, timeout_ms: ?u64) EngineError!usize {
-        if (out.len == 0 or self.inflight == 0) return 0;
-        const fast = try self.poll(out);
+    fn waitRaw(self: *EcorePreadPool, out: []Completion, timeout_ms: ?u64) EngineError!usize {
+        if (out.len == 0 or self.active_ops == 0) return 0;
+        const fast = self.pollRaw(out);
         if (fast > 0) return fast;
         if (timeout_ms != null and timeout_ms.? == 0) return 0;
 
@@ -943,14 +1067,14 @@ pub const EcorePreadPool = struct {
                     if (now >= dl) {
                         _ = state.comp_waiters.fetchSub(1, .seq_cst);
                         _ = std.c.pthread_mutex_unlock(&state.comp_mutex);
-                        return try self.poll(out);
+                        return self.pollRaw(out);
                     }
                     var rel = nsToTimespec(dl - now);
                     const rc = pthread_cond_timedwait_relative_np(&state.comp_cond, &state.comp_mutex, &rel);
                     if (rc == .TIMEDOUT) {
                         _ = state.comp_waiters.fetchSub(1, .seq_cst);
                         _ = std.c.pthread_mutex_unlock(&state.comp_mutex);
-                        return try self.poll(out);
+                        return self.pollRaw(out);
                     }
                 } else {
                     _ = std.c.pthread_cond_wait(&state.comp_cond, &state.comp_mutex);
@@ -959,7 +1083,7 @@ pub const EcorePreadPool = struct {
             _ = state.comp_waiters.fetchSub(1, .seq_cst);
             _ = std.c.pthread_mutex_unlock(&state.comp_mutex);
 
-            const got = try self.poll(out);
+            const got = self.pollRaw(out);
             if (got > 0) return got;
             // A producer incremented `pending_comps` just after `tryPush`, or
             // `tryPop` briefly observed a transient slot publish lag: retry.
@@ -967,8 +1091,55 @@ pub const EcorePreadPool = struct {
         }
     }
 
-    /// Submits one read and waits for its matching completion, draining stale
-    /// completions and cancelling+draining on timeout before returning `error.Timeout`.
+    /// Lock-free, non-blocking reap of available completions.
+    pub fn poll(self: *EcorePreadPool, out: []Completion) EngineError!usize {
+        if (out.len == 0) return 0;
+        var written = self.popBuffered(out);
+        if (written < out.len and self.active_ops > 0) {
+            written += self.pollRaw(out[written..]);
+        }
+        return written;
+    }
+
+    /// Waits for at least one completion (or until `timeout_ms` elapses).
+    pub fn wait(self: *EcorePreadPool, out: []Completion, timeout_ms: ?u64) EngineError!usize {
+        if (out.len == 0) return 0;
+        const fast = self.popBuffered(out);
+        if (fast > 0) return fast;
+        return self.waitRaw(out, timeout_ms);
+    }
+
+    fn drainSyncTagBlocking(self: *EcorePreadPool, sync_tag: u64, cancel_flag: *std.atomic.Value(bool)) void {
+        cancel_flag.store(true, .release);
+        var comps: [MAX_INFLIGHT]Completion = undefined;
+        while (true) {
+            const n = self.waitRaw(&comps, null) catch |err| {
+                std.debug.panic(
+                    "EcorePreadPool.readSync: wait failed while draining active pread request: {}",
+                    .{err},
+                );
+            };
+            if (n == 0) {
+                std.debug.panic(
+                    "EcorePreadPool.readSync: waitRaw returned 0 while active pread request not drained",
+                    .{},
+                );
+            }
+            var found = false;
+            for (comps[0..n]) |c| {
+                if (!found and c.user_data == sync_tag) {
+                    found = true;
+                } else {
+                    self.pushBuffered(c);
+                }
+            }
+            if (found) break;
+        }
+    }
+
+    /// Submits one read and waits for its matching completion, buffering
+    /// concurrent unmatched completions for subsequent `poll`/`wait` calls and
+    /// cancelling+draining on timeout before returning `error.Timeout`.
     pub fn readSync(self: *EcorePreadPool, req: ReadRequest, timeout_ms: u64) EngineError!usize {
         const sync_tag = self.next_sync_tag;
         self.next_sync_tag +%= 1;
@@ -978,6 +1149,10 @@ pub const EcorePreadPool = struct {
         tagged_req.user_data = sync_tag;
         var cancel_flag: std.atomic.Value(bool) = .init(false);
         try self.submitInternal(tagged_req, &cancel_flag);
+        var drained = false;
+        errdefer if (!drained) {
+            self.drainSyncTagBlocking(sync_tag, &cancel_flag);
+        };
 
         const start_ns = monotonicNowNs();
         const deadline_ns = start_ns +| (timeout_ms *| std.time.ns_per_ms);
@@ -985,29 +1160,36 @@ pub const EcorePreadPool = struct {
         while (true) {
             const now = monotonicNowNs();
             if (now >= deadline_ns) {
-                if (self.poll(&comps)) |n| {
-                    for (comps[0..n]) |c| {
-                        if (c.user_data == sync_tag) return try c.check();
+                const n = self.pollRaw(&comps);
+                var matched: ?Completion = null;
+                for (comps[0..n]) |c| {
+                    if (matched == null and c.user_data == sync_tag) {
+                        matched = c;
+                    } else {
+                        self.pushBuffered(c);
                     }
-                } else |_| {}
-                cancel_flag.store(true, .release);
-                while (true) {
-                    const n = self.wait(&comps, null) catch break;
-                    if (n == 0) break;
-                    var found = false;
-                    for (comps[0..n]) |c| {
-                        if (c.user_data == sync_tag) found = true;
-                    }
-                    if (found) break;
                 }
+                if (matched) |mc| {
+                    drained = true;
+                    return try mc.check();
+                }
+                self.drainSyncTagBlocking(sync_tag, &cancel_flag);
+                drained = true;
                 return error.Timeout;
             }
             const rem_ms = @max(@as(u64, 1), (deadline_ns - now) / std.time.ns_per_ms);
-            const got = try self.wait(&comps, rem_ms);
+            const got = try self.waitRaw(&comps, rem_ms);
+            var matched: ?Completion = null;
             for (comps[0..got]) |c| {
-                if (c.user_data == sync_tag) {
-                    return try c.check();
+                if (matched == null and c.user_data == sync_tag) {
+                    matched = c;
+                } else {
+                    self.pushBuffered(c);
                 }
+            }
+            if (matched) |mc| {
+                drained = true;
+                return try mc.check();
             }
         }
     }
@@ -2125,7 +2307,7 @@ test "runSpikeS3 executes compact end-to-end sweep in TMPDIR with zero swapouts"
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "spike_s3.recommended_backend") != null);
 }
 
-test "F15.1 readSync matches user_data tag (draining stale completions) and cancels+drains on timeout and deinit" {
+test "F15.1 readSync preserves concurrent completions for subsequent poll/wait and cancels+drains on timeout and deinit" {
     const gpa = std.testing.allocator;
     const blob_bytes: usize = 64 * 1024;
     const file_bytes: usize = 4 * blob_bytes;
@@ -2138,20 +2320,30 @@ test "F15.1 readSync matches user_data tag (draining stale completions) and canc
 
     const stale_dst = try page.WiredRegion.init(blob_bytes);
     defer stale_dst.deinit();
+    const stale_dst2 = try page.WiredRegion.init(blob_bytes);
+    defer stale_dst2.deinit();
     const target_dst = try page.WiredRegion.init(blob_bytes);
     defer target_dst.deinit();
 
-    // 1. KqueueAioEngine: stale unpolled read + tagged readSync, then timeout_ms=0 cancel+drain, then deinit with inflight read.
+    // 1. KqueueAioEngine: concurrent unpolled reads + tagged readSync preserve unmatched completions,
+    //    then timeout_ms=0 cancel+drain, then deinit with inflight read.
     {
         var eng = try KqueueAioEngine.init(gpa, 8);
         defer eng.deinit(gpa);
 
-        // Stale read from offset 0 (different pattern and tag) left unreaped in kqueue.
+        @memset(stale_dst.bytes, 0);
+        @memset(stale_dst2.bytes, 0);
         try eng.submit(.{
             .fd = dfile.fd,
             .offset = 0,
             .dst = stale_dst.bytes,
             .user_data = 0xDEAD,
+        });
+        try eng.submit(.{
+            .fd = dfile.fd,
+            .offset = blob_bytes,
+            .dst = stale_dst2.bytes,
+            .user_data = 0xD00D,
         });
         var settle_ts: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
         _ = std.c.nanosleep(&settle_ts, null);
@@ -2165,9 +2357,27 @@ test "F15.1 readSync matches user_data tag (draining stale completions) and canc
         }, 5_000);
         try std.testing.expectEqual(blob_bytes, got);
         try verifyExactPattern(target_dst.bytes, 2 * blob_bytes);
+        try std.testing.expectEqual(@as(usize, 2), eng.inflightCount());
+
+        // Subsequent poll/wait must return the preserved concurrent completions without dropping them.
+        var reaped: [4]Completion = undefined;
+        var got_dead = false;
+        var got_d00d = false;
+        while (eng.inflightCount() > 0) {
+            const n = try eng.wait(&reaped, 1_000);
+            try std.testing.expect(n > 0);
+            for (reaped[0..n]) |c| {
+                try std.testing.expectEqual(blob_bytes, try c.check());
+                if (c.user_data == 0xDEAD) got_dead = true;
+                if (c.user_data == 0xD00D) got_d00d = true;
+            }
+        }
+        try std.testing.expect(got_dead and got_d00d);
+        try verifyExactPattern(stale_dst.bytes, 0);
+        try verifyExactPattern(stale_dst2.bytes, blob_bytes);
         try std.testing.expectEqual(@as(usize, 0), eng.inflightCount());
 
-        // Timeout cancel+drain leaves inflight == 0 (if timeout hit before instant completion).
+        // Timeout cancel+drain leaves active_ops == 0 (if timeout hit before instant completion).
         if (eng.readSync(.{
             .fd = dfile.fd,
             .offset = blob_bytes,
@@ -2188,7 +2398,8 @@ test "F15.1 readSync matches user_data tag (draining stale completions) and canc
         });
     }
 
-    // 2. EcorePreadPool: stale unpolled read + tagged readSync, plus timeout_ms=0 cancel+drain.
+    // 2. EcorePreadPool: concurrent unpolled reads + tagged readSync preserve unmatched completions,
+    //    plus timeout_ms=0 cancel+drain.
     {
         var pool = try EcorePreadPool.init(gpa, .{
             .max_inflight = 8,
@@ -2196,11 +2407,19 @@ test "F15.1 readSync matches user_data tag (draining stale completions) and canc
         });
         defer pool.deinit(gpa);
 
+        @memset(stale_dst.bytes, 0);
+        @memset(stale_dst2.bytes, 0);
         try pool.submit(.{
             .fd = dfile.fd,
             .offset = 0,
             .dst = stale_dst.bytes,
             .user_data = 0xBEEF,
+        });
+        try pool.submit(.{
+            .fd = dfile.fd,
+            .offset = blob_bytes,
+            .dst = stale_dst2.bytes,
+            .user_data = 0xF00D,
         });
         var pool_settle_ts: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
         _ = std.c.nanosleep(&pool_settle_ts, null);
@@ -2214,6 +2433,23 @@ test "F15.1 readSync matches user_data tag (draining stale completions) and canc
         }, 5_000);
         try std.testing.expectEqual(blob_bytes, got);
         try verifyExactPattern(target_dst.bytes, 3 * blob_bytes);
+        try std.testing.expectEqual(@as(usize, 2), pool.inflightCount());
+
+        var reaped: [4]Completion = undefined;
+        var got_beef = false;
+        var got_f00d = false;
+        while (pool.inflightCount() > 0) {
+            const n = try pool.wait(&reaped, 1_000);
+            try std.testing.expect(n > 0);
+            for (reaped[0..n]) |c| {
+                try std.testing.expectEqual(blob_bytes, try c.check());
+                if (c.user_data == 0xBEEF) got_beef = true;
+                if (c.user_data == 0xF00D) got_f00d = true;
+            }
+        }
+        try std.testing.expect(got_beef and got_f00d);
+        try verifyExactPattern(stale_dst.bytes, 0);
+        try verifyExactPattern(stale_dst2.bytes, blob_bytes);
         try std.testing.expectEqual(@as(usize, 0), pool.inflightCount());
 
         if (pool.readSync(.{

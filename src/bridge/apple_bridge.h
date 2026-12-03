@@ -806,6 +806,8 @@ typedef struct ami_tls_config {
     uint8_t host_ipv4[4];
     uint16_t port;                   /* 0 = ephemeral port */
     uint16_t backlog;                /* max queued accepted fds; 0 defaults to 128 */
+    uint32_t max_pending_conns;      /* max concurrent handshaking conns; 0 defaults to 2 * backlog */
+    uint32_t handshake_timeout_ms;   /* TLS handshake deadline in ms; 0 defaults to 5000 */
     const uint8_t *cert_bytes;       /* PEM cert/fullchain OR PKCS#12 (.p12/.pfx) DER */
     size_t cert_len;
     const uint8_t *key_bytes;        /* NULL/0 for .p12; PEM private key otherwise */
@@ -821,6 +823,10 @@ uint16_t ami_tls_listener_bound_port(const ami_tls_listener *listener);
 int32_t ami_tls_listener_notify_fd(const ami_tls_listener *listener);
 ami_status ami_tls_listener_pop_accepted_fd(ami_tls_listener *listener,
                                             int32_t *out_fd);
+ami_status ami_tls_listener_pop_accepted_fd_with_peer(ami_tls_listener *listener,
+                                                      int32_t *out_fd,
+                                                      uint8_t out_peer_ipv4[4],
+                                                      uint8_t *out_has_peer_ipv4);
 
 /*
  * WARNING: INSECURE LOOPBACK TEST HELPER ONLY.

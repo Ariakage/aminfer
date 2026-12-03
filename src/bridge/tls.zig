@@ -23,9 +23,16 @@ pub const TlsConfig = struct {
     host_ipv4: [4]u8 = .{ 127, 0, 0, 1 },
     port: u16 = 0,
     backlog: u16 = 128,
+    max_pending_conns: u32 = 0,
+    handshake_timeout_ms: u32 = 0,
     cert_bytes: []const u8,
     key_bytes: ?[]const u8 = null,
     passphrase: ?[]const u8 = null,
+};
+
+pub const AcceptedPeer = struct {
+    fd: std.c.fd_t,
+    peer_ipv4: ?[4]u8,
 };
 
 pub const LoadedFiles = struct {
@@ -129,6 +136,8 @@ pub const TlsListener = struct {
             .host_ipv4 = cfg.host_ipv4,
             .port = cfg.port,
             .backlog = cfg.backlog,
+            .max_pending_conns = cfg.max_pending_conns,
+            .handshake_timeout_ms = cfg.handshake_timeout_ms,
             .cert_bytes = if (cfg.cert_bytes.len > 0) cfg.cert_bytes.ptr else null,
             .cert_len = cfg.cert_bytes.len,
             .key_bytes = if (cfg.key_bytes) |kb| (if (kb.len > 0) kb.ptr else null) else null,
@@ -179,6 +188,23 @@ pub const TlsListener = struct {
         try check(c.ami_tls_listener_pop_accepted_fd(self.handle, &fd));
         if (fd < 0) return null;
         return fd;
+    }
+
+    pub fn popAccepted(self: TlsListener) TlsError!?AcceptedPeer {
+        var fd: i32 = -1;
+        var peer_ipv4: [4]u8 = @splat(0);
+        var has_peer: u8 = 0;
+        try check(c.ami_tls_listener_pop_accepted_fd_with_peer(
+            self.handle,
+            &fd,
+            &peer_ipv4,
+            &has_peer,
+        ));
+        if (fd < 0) return null;
+        return .{
+            .fd = fd,
+            .peer_ipv4 = if (has_peer != 0) peer_ipv4 else null,
+        };
     }
 };
 
@@ -956,4 +982,105 @@ test "bridge.tls: L2 clientConnectSocketpairInsecureLoopback and clientConnectSo
         try std.testing.expectEqual(@as(usize, 8), try readExactOrEofFd(sfd, &rx));
         try std.testing.expectEqualStrings("verified", &rx);
     }
+}
+
+test "M3 TlsListener reports peer_ipv4, bounds pending_conns with handshake timeout, and destroys safely while timers unwind" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var threaded_io: std.Io.Threaded = .init(gpa, .{});
+    defer threaded_io.deinit();
+    const io = threaded_io.io();
+
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer gpa.free(dir);
+    const key_path = try std.fmt.allocPrint(gpa, "{s}/m3.key.pem", .{dir});
+    defer gpa.free(key_path);
+    const cert_path = try std.fmt.allocPrint(gpa, "{s}/m3.cert.pem", .{dir});
+    defer gpa.free(cert_path);
+
+    try runCmdChecked(gpa, io, &.{
+        "/usr/bin/openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key_path,
+    });
+    try runCmdChecked(gpa, io, &.{
+        "/usr/bin/openssl", "req", "-x509", "-new", "-key", key_path, "-subj", "/CN=127.0.0.1", "-days", "1", "-out", cert_path,
+    });
+
+    var files = try loadFiles(gpa, cert_path, key_path);
+    defer files.deinit(gpa);
+
+    const openRawTcp = struct {
+        fn go(port: u16) !std.c.fd_t {
+            const fd = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+            if (fd < 0) return error.SocketFailed;
+            errdefer _ = std.c.close(fd);
+            var addr: std.c.sockaddr.in = .{
+                .port = std.mem.nativeToBig(u16, port),
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            if (std.c.connect(fd, @ptrCast(&addr), @sizeOf(std.c.sockaddr.in)) != 0) {
+                return error.ConnectFailed;
+            }
+            return fd;
+        }
+    }.go;
+
+    const lst = try TlsListener.init(.{
+        .host_ipv4 = .{ 127, 0, 0, 1 },
+        .port = 0,
+        .backlog = 16,
+        .max_pending_conns = 2,
+        .handshake_timeout_ms = 80,
+        .cert_bytes = files.cert_bytes,
+        .key_bytes = files.key_bytes,
+    });
+    const port = lst.boundPort();
+    var lst_active = true;
+    defer if (lst_active) lst.deinit();
+
+    // 1. Real TLS handshake returns peer_ipv4 = 127.0.0.1 via popAccepted().
+    {
+        const cc = try clientConnectSocketpair(.{ 127, 0, 0, 1 }, port, TLS_VERSION_1_3, TLS_VERSION_1_3);
+        defer _ = std.c.close(cc.fd);
+        const nfd = lst.notifyFd();
+        var pfd = [1]std.c.pollfd{.{ .fd = nfd, .events = std.c.POLL.IN, .revents = 0 }};
+        if ((try lst.popAccepted()) == null) {
+            try std.testing.expect(std.c.poll(&pfd, 1, 3000) > 0);
+        }
+        const ap = (try lst.popAccepted()) orelse return error.ExpectedAcceptedFd;
+        defer _ = std.c.close(ap.fd);
+        try std.testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), ap.peer_ipv4);
+    }
+
+    // 2. Flood 4 idle TCP sockets without sending ClientHello; cap (2) and 80ms timeout
+    //    must reject/evict them so a subsequent real TLS client still succeeds.
+    var idle_fds: [4]std.c.fd_t = .{ -1, -1, -1, -1 };
+    defer for (idle_fds) |fd| {
+        if (fd >= 0) _ = std.c.close(fd);
+    };
+    for (&idle_fds) |*fd| {
+        fd.* = try openRawTcp(port);
+    }
+    sleepMs(200);
+    {
+        const cc2 = try clientConnectSocketpair(.{ 127, 0, 0, 1 }, port, TLS_VERSION_1_3, TLS_VERSION_1_3);
+        defer _ = std.c.close(cc2.fd);
+        const nfd = lst.notifyFd();
+        var pfd = [1]std.c.pollfd{.{ .fd = nfd, .events = std.c.POLL.IN, .revents = 0 }};
+        if ((try lst.popAccepted()) == null) {
+            try std.testing.expect(std.c.poll(&pfd, 1, 3000) > 0);
+        }
+        const ap2 = (try lst.popAccepted()) orelse return error.ExpectedAcceptedFd;
+        defer _ = std.c.close(ap2.fd);
+        try std.testing.expectEqual(@as(?[4]u8, .{ 127, 0, 0, 1 }), ap2.peer_ipv4);
+    }
+
+    // 3. Destroy listener immediately while idle TCP connections and dispatch_after timers are pending;
+    //    wait past 80ms so delayed GCD blocks fire after destroy() returns without UAF.
+    const late_fd = try openRawTcp(port);
+    defer _ = std.c.close(late_fd);
+    lst.deinit();
+    lst_active = false;
+    sleepMs(150);
 }

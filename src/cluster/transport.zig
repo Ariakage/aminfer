@@ -72,7 +72,22 @@ pub const TransportError = error{
     ClockFailed,
     BufferTooSmall,
     Overflow,
+    EntropyUnavailable,
 };
+
+extern "c" fn getentropy(buffer: [*]u8, size: usize) c_int;
+
+/// Fills `out` with cryptographic random bytes from macOS `getentropy(2)`.
+pub fn fillRandomBytes(out: []u8) error{EntropyUnavailable}!void {
+    var off: usize = 0;
+    while (off < out.len) {
+        const chunk = @min(out.len - off, 256);
+        if (getentropy(out.ptr + off, chunk) != 0) {
+            return error.EntropyUnavailable;
+        }
+        off += chunk;
+    }
+}
 
 pub const ProtocolError = error{
     ShortFrame,
@@ -318,8 +333,10 @@ pub const HelloPayload = extern struct {
     status: u8 = 0,
     reserved0: u16 = 0,
     reserved1: u32 = 0,
+    client_nonce: [16]u8 = @splat(0),
+    server_nonce: [16]u8 = @splat(0),
 
-    pub const WIRE_BYTES: usize = 152;
+    pub const WIRE_BYTES: usize = 184;
 
     pub fn setExpert(self: *HelloPayload, expert_id: u16) void {
         if (expert_id >= MAX_EXPERTS_BITMAP_BITS) return;
@@ -350,6 +367,8 @@ pub const HelloPayload = extern struct {
         out[145] = self.status;
         std.mem.writeInt(u16, out[146..148], self.reserved0, .little);
         std.mem.writeInt(u32, out[148..152], self.reserved1, .little);
+        @memcpy(out[152..168], &self.client_nonce);
+        @memcpy(out[168..184], &self.server_nonce);
     }
 
     pub fn decode(raw: []const u8) ProtocolError!HelloPayload {
@@ -369,6 +388,8 @@ pub const HelloPayload = extern struct {
         p.status = raw[145];
         p.reserved0 = std.mem.readInt(u16, raw[146..148], .little);
         p.reserved1 = std.mem.readInt(u32, raw[148..152], .little);
+        @memcpy(&p.client_nonce, raw[152..168]);
+        @memcpy(&p.server_nonce, raw[168..184]);
         return p;
     }
 };
@@ -456,7 +477,7 @@ pub const EvalExpertsRespHeader = extern struct {
 
 comptime {
     if (@sizeOf(FrameHeader) != HEADER_BYTES) @compileError("FrameHeader must be 32 bytes");
-    if (@sizeOf(HelloPayload) != HelloPayload.WIRE_BYTES) @compileError("HelloPayload must be 152 bytes");
+    if (@sizeOf(HelloPayload) != HelloPayload.WIRE_BYTES) @compileError("HelloPayload must be 184 bytes");
     if (@sizeOf(Assignment) != 8) @compileError("Assignment must be 8 bytes");
     if (@sizeOf(EvalExpertsReqHeader) != EvalExpertsReqHeader.WIRE_BYTES) @compileError("EvalExpertsReqHeader must be 16 bytes");
     if (@sizeOf(EvalExpertsRespHeader) != EvalExpertsRespHeader.WIRE_BYTES) @compileError("EvalExpertsRespHeader must be 24 bytes");
@@ -956,6 +977,9 @@ pub const FrameChannel = struct {
     rx_header: ?FrameHeader = null,
     write_armed: bool = false,
     psk: ?[]const u8 = null,
+    session_tx_key: [AUTH_TAG_BYTES]u8 = @splat(0),
+    session_rx_key: [AUTH_TAG_BYTES]u8 = @splat(0),
+    has_session_keys: bool = false,
 
     pub fn init(
         fd: std.c.fd_t,
@@ -973,6 +997,50 @@ pub const FrameChannel = struct {
 
     pub fn setPsk(self: *FrameChannel, psk: ?[]const u8) void {
         self.psk = psk;
+        if (psk == null) self.clearSessionKeys();
+    }
+
+    fn deriveDirectionKey(
+        psk: []const u8,
+        client_nonce: [16]u8,
+        server_nonce: [16]u8,
+        direction: []const u8,
+    ) [AUTH_TAG_BYTES]u8 {
+        var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(psk);
+        mac.update(&client_nonce);
+        mac.update(&server_nonce);
+        mac.update(direction);
+        var out: [AUTH_TAG_BYTES]u8 = undefined;
+        mac.final(&out);
+        return out;
+    }
+
+    /// Derives per-connection, direction-bound HMAC-SHA256 session keys from
+    /// `psk`, `client_nonce`, and `server_nonce`, binding post-hello frames to
+    /// this connection's handshake.
+    pub fn installSessionKeys(
+        self: *FrameChannel,
+        is_client: bool,
+        client_nonce: [16]u8,
+        server_nonce: [16]u8,
+    ) void {
+        const psk = self.psk orelse return;
+        const c2s_key = deriveDirectionKey(psk, client_nonce, server_nonce, "c2s");
+        const s2c_key = deriveDirectionKey(psk, client_nonce, server_nonce, "s2c");
+        if (is_client) {
+            self.session_tx_key = c2s_key;
+            self.session_rx_key = s2c_key;
+        } else {
+            self.session_tx_key = s2c_key;
+            self.session_rx_key = c2s_key;
+        }
+        self.has_session_keys = true;
+    }
+
+    pub fn clearSessionKeys(self: *FrameChannel) void {
+        std.crypto.secureZero(u8, &self.session_tx_key);
+        std.crypto.secureZero(u8, &self.session_rx_key);
+        self.has_session_keys = false;
     }
 
     pub fn resetState(self: *FrameChannel) void {
@@ -982,6 +1050,7 @@ pub const FrameChannel = struct {
         self.rx_expected = 0;
         self.rx_header = null;
         self.write_armed = false;
+        self.clearSessionKeys();
     }
 
     pub fn resetRx(self: *FrameChannel) void {
@@ -1039,7 +1108,8 @@ pub const FrameChannel = struct {
         const payload_len_u32 = std.math.cast(u32, wire_payload_len) orelse return error.PayloadTooLarge;
         const eff_flags: u8 = if (self.psk != null) (flags | FLAG_AUTHENTICATED) else flags;
 
-        if (self.psk) |key| {
+        if (self.psk) |psk| {
+            const key: []const u8 = if (self.has_session_keys) &self.session_tx_key else psk;
             var prefix_buf: [HEADER_BYTES]u8 = undefined;
             const prefix_hdr: FrameHeader = .{
                 .msg_type = msg_type,
@@ -1182,10 +1252,11 @@ pub const FrameChannel = struct {
             if (std.hash.Crc32.hash(wire_payload) != hdr.payload_crc32) {
                 return error.PayloadCrcMismatch;
             }
-            const app_payload: []align(8) const u8 = if (self.psk) |key| blk: {
+            const app_payload: []align(8) const u8 = if (self.psk) |psk| blk: {
                 if ((hdr.flags & FLAG_AUTHENTICATED) == 0 or wire_payload.len < AUTH_TAG_BYTES) {
                     return error.AuthenticationFailed;
                 }
+                const key: []const u8 = if (self.has_session_keys) &self.session_rx_key else psk;
                 const body_len = wire_payload.len - AUTH_TAG_BYTES;
                 var mac = std.crypto.auth.hmac.sha2.HmacSha256.init(key);
                 mac.update(self.rx_buf[0..20]);
@@ -1393,6 +1464,8 @@ test "AMI7 FrameHeader and HelloPayload encode, decode, and catch CRC corruption
         .expert_range_end = 512,
         .transport_kind = @backingInt(TransportKind.tb4_tcp),
         .status = 0,
+        .client_nonce = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 },
+        .server_nonce = .{ 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1 },
     };
     hello.setExpert(0);
     hello.setExpert(511);
@@ -1406,6 +1479,8 @@ test "AMI7 FrameHeader and HelloPayload encode, decode, and catch CRC corruption
     try std.testing.expect(hello_dec.hasExpert(511));
     try std.testing.expect(hello_dec.hasExpert(1023));
     try std.testing.expect(!hello_dec.hasExpert(128));
+    try std.testing.expectEqualSlices(u8, &hello.client_nonce, &hello_dec.client_nonce);
+    try std.testing.expectEqualSlices(u8, &hello.server_nonce, &hello_dec.server_nonce);
 }
 
 test "parseIpv4 parses Thunderbolt Bridge and loopback addresses without allocation" {
@@ -1612,5 +1687,44 @@ test "L5 FrameChannel HMAC-SHA256 PSK authentication accepts matching PSK and re
         _ = try p.c.commitFrameChecked(.ping, 0, 13, 8);
         _ = try p.c.sendFrameSync(kq_c, 2000);
         try std.testing.expectError(error.AuthenticationFailed, p.s.recvFrameSync(kq_s, 2000));
+    }
+
+    // 4. Session keys bind direction ("c2s" vs "s2c") and handshake nonces against cross-connection replay.
+    {
+        var p1 = try openPair(&listener, c_tx, c_rx, s_tx, s_rx);
+        defer p1.c.close();
+        defer p1.s.close();
+        p1.c.setPsk("tb5-cluster-secret");
+        p1.s.setPsk("tb5-cluster-secret");
+        const c_nonce1: [16]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        const s_nonce1: [16]u8 = .{ 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36 };
+        p1.c.installSessionKeys(true, c_nonce1, s_nonce1);
+        p1.s.installSessionKeys(false, c_nonce1, s_nonce1);
+
+        const out = try p1.c.preparePayload(8);
+        std.mem.writeInt(u64, out[0..8], 0x1122_3344_5566_7788, .little);
+        _ = try p1.c.commitFrameChecked(.ping, 0, 1, 8);
+        var captured: [HEADER_BYTES + 8 + AUTH_TAG_BYTES]u8 = undefined;
+        @memcpy(&captured, p1.c.tx_buf[0..captured.len]);
+        _ = try p1.c.sendFrameSync(kq_c, 2000);
+
+        const rec = try p1.s.recvFrameSync(kq_s, 2000);
+        try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), std.mem.readInt(u64, rec.payload[0..8], .little));
+        p1.s.resetRx();
+
+        // Reflecting a client-signed frame back into client rx (s2c) must fail due to direction binding.
+        var p2 = try openPair(&listener, c_tx, c_rx, s_tx, s_rx);
+        defer p2.c.close();
+        defer p2.s.close();
+        p2.c.setPsk("tb5-cluster-secret");
+        p2.s.setPsk("tb5-cluster-secret");
+        const s_nonce2: [16]u8 = .{ 99, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36 };
+        p2.s.installSessionKeys(false, c_nonce1, s_nonce2);
+        // Replay p1's client frame onto p2 (different server nonce) -> AuthenticationFailed!
+        @memcpy(p2.c.tx_buf[0..captured.len], &captured);
+        p2.c.tx_len = captured.len;
+        p2.c.tx_sent = 0;
+        _ = try p2.c.sendFrameSync(kq_c, 2000);
+        try std.testing.expectError(error.AuthenticationFailed, p2.s.recvFrameSync(kq_s, 2000));
     }
 }

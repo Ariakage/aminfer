@@ -1763,6 +1763,7 @@ pub const DiskPrefixCache = struct {
         ) catch |err| {
             _ = std.c.pthread_mutex_lock(&st.mutex);
             st.slots[slot_idx].in_queue = false;
+            _ = std.c.pthread_cond_broadcast(&st.done_cond);
             _ = std.c.pthread_mutex_unlock(&st.mutex);
             return err;
         };
@@ -1784,17 +1785,40 @@ pub const DiskPrefixCache = struct {
     /// decode-critical cold-expert reads between chunks.
     pub fn spillSync(self: *DiskPrefixCache, payload: DiskSpillPayload) DiskPrefixError!void {
         try self.validatePayload(payload);
-        self.flush();
 
         const st = self.state;
+        _ = std.c.pthread_mutex_lock(&st.mutex);
+        var reserved: ?usize = null;
+        while (reserved == null) {
+            for (st.slots, 0..) |slot, i| {
+                if (!slot.in_queue) {
+                    reserved = i;
+                    break;
+                }
+            }
+            if (reserved == null) {
+                _ = std.c.pthread_cond_wait(&st.done_cond, &st.mutex);
+            }
+        }
+        const slot_idx = reserved.?;
+        st.slots[slot_idx].in_queue = true;
+        _ = std.c.pthread_mutex_unlock(&st.mutex);
+
+        defer {
+            _ = std.c.pthread_mutex_lock(&st.mutex);
+            st.slots[slot_idx].in_queue = false;
+            _ = std.c.pthread_cond_broadcast(&st.done_cond);
+            _ = std.c.pthread_mutex_unlock(&st.mutex);
+        }
+
         const total_bytes = try packArtifactIntoBuffer(
             st.amf_header_crc32,
             st.amf_dir_crc32,
             payload,
-            st.slots[0].buf,
+            st.slots[slot_idx].buf,
         );
         _ = st.spills_enqueued.fetchAdd(1, .monotonic);
-        writeArtifactAtomic(st, payload.prefix_hash, st.slots[0].buf[0..total_bytes]) catch |err| {
+        writeArtifactAtomic(st, payload.prefix_hash, st.slots[slot_idx].buf[0..total_bytes]) catch |err| {
             _ = st.spills_failed.fetchAdd(1, .monotonic);
             return err;
         };
@@ -2230,9 +2254,7 @@ pub const DiskPrefixCache = struct {
             _ = std.c.pthread_mutex_lock(&st.mutex);
             st.slots[slot_idx].in_queue = false;
             st.in_flight_writes -= 1;
-            if (st.q_count == 0 and st.in_flight_writes == 0) {
-                _ = std.c.pthread_cond_broadcast(&st.done_cond);
-            }
+            _ = std.c.pthread_cond_broadcast(&st.done_cond);
             _ = std.c.pthread_mutex_unlock(&st.mutex);
         }
     }
@@ -3489,4 +3511,174 @@ test "F19.4 DiskPrefixCache.reload rejects u64-overflowing header offsets cleanl
         error.CorruptHeader,
         disk.reload(p_hash, &tokens, .retired_q8, 1, &kv_out, null),
     );
+}
+
+test "M6 DiskPrefixCache.spillSync safely reserves staging slot under concurrent spillAsync contention" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/m6_race", .{tmp.sub_path});
+
+    const num_layers: u16 = 2;
+    const kv_per_layer: usize = 8192;
+    const kv_total: usize = num_layers * kv_per_layer;
+    const amf_hdr_crc: u32 = 0xAA11_2233;
+    const amf_dir_crc: u32 = 0xBB44_5566;
+
+    // 1. Single staging slot: spillAsync occupies slot 0 while cold read stalls worker,
+    //    forcing spillSync to wait on done_cond until worker frees slot 0 (no slot clobber).
+    {
+        var disk = try DiskPrefixCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = amf_hdr_crc,
+            .amf_dir_crc32 = amf_dir_crc,
+            .max_tokens_per_artifact = 16,
+            .max_kv_bytes_per_artifact = kv_total,
+            .max_pending_spills = 1,
+            .write_chunk_bytes = page.APPLE_PAGE_SIZE,
+            .enable_async_worker = true,
+        });
+        defer disk.deinit(gpa);
+
+        const kv_async = try gpa.alloc(u8, kv_total);
+        defer gpa.free(kv_async);
+        @memset(kv_async, 0x3A);
+        const kv_sync = try gpa.alloc(u8, kv_total);
+        defer gpa.free(kv_sync);
+        @memset(kv_sync, 0x7C);
+
+        const toks_async = [_]u32{ 101, 102, 103, 104 };
+        const hash_async = hashPrefix(&toks_async, 4);
+        const toks_sync = [_]u32{ 201, 202, 203, 204 };
+        const hash_sync = hashPrefix(&toks_sync, 4);
+
+        disk.enterDecodeCriticalRead();
+        try std.testing.expect(try disk.spillAsync(.{
+            .prefix_hash = hash_async,
+            .tokens = &toks_async,
+            .num_kv_layers = num_layers,
+            .kv_format = .retired_q8,
+            .quant_profile_tag = 0x0840,
+            .kv_bytes_per_layer = kv_per_layer,
+            .kv_bytes = kv_async,
+        }));
+
+        const Releaser = struct {
+            d: *DiskPrefixCache,
+            fn run(self: *@This()) void {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 15 * std.time.ns_per_ms };
+                _ = std.c.nanosleep(&ts, null);
+                self.d.exitDecodeCriticalRead();
+            }
+        };
+        var rel = Releaser{ .d = &disk };
+        const rel_th = try std.Thread.spawn(.{}, Releaser.run, .{&rel});
+        defer rel_th.join();
+
+        try disk.spillSync(.{
+            .prefix_hash = hash_sync,
+            .tokens = &toks_sync,
+            .num_kv_layers = num_layers,
+            .kv_format = .retired_q8,
+            .quant_profile_tag = 0x0840,
+            .kv_bytes_per_layer = kv_per_layer,
+            .kv_bytes = kv_sync,
+        });
+        disk.flush();
+
+        const kv_out = try gpa.alloc(u8, kv_total);
+        defer gpa.free(kv_out);
+        const hit_a = (try disk.reload(hash_async, &toks_async, .retired_q8, 0x0840, kv_out, null)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(kv_total, hit_a.kv_bytes_loaded);
+        try std.testing.expect(std.mem.allEqual(u8, kv_out, 0x3A));
+
+        const hit_s = (try disk.reload(hash_sync, &toks_sync, .retired_q8, 0x0840, kv_out, null)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(kv_total, hit_s.kv_bytes_loaded);
+        try std.testing.expect(std.mem.allEqual(u8, kv_out, 0x7C));
+    }
+
+    // 2. Concurrent hammer: async thread + sync thread sharing 2 staging slots over 20 rounds.
+    {
+        var disk = try DiskPrefixCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = amf_hdr_crc,
+            .amf_dir_crc32 = amf_dir_crc,
+            .max_tokens_per_artifact = 16,
+            .max_kv_bytes_per_artifact = kv_total,
+            .max_pending_spills = 2,
+            .write_chunk_bytes = page.APPLE_PAGE_SIZE,
+            .enable_async_worker = true,
+        });
+        defer disk.deinit(gpa);
+
+        const rounds: usize = 20;
+        const SyncWorker = struct {
+            d: *DiskPrefixCache,
+            kv_len: usize,
+            err: ?anyerror = null,
+            fn run(self: *@This()) void {
+                var buf: [kv_total]u8 = undefined;
+                for (0..rounds) |r| {
+                    const byte: u8 = @intCast((r * 7 + 3) & 0xFF);
+                    @memset(&buf, byte);
+                    const toks = [_]u32{ 1000 + @as(u32, @intCast(r)), 1, 2, 3 };
+                    const h = hashPrefix(&toks, 4);
+                    self.d.spillSync(.{
+                        .prefix_hash = h,
+                        .tokens = &toks,
+                        .num_kv_layers = 2,
+                        .kv_format = .retired_q8,
+                        .quant_profile_tag = 0x0840,
+                        .kv_bytes_per_layer = kv_per_layer,
+                        .kv_bytes = buf[0..self.kv_len],
+                    }) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                }
+            }
+        };
+        var sw = SyncWorker{ .d = &disk, .kv_len = kv_total };
+        const sw_th = try std.Thread.spawn(.{}, SyncWorker.run, .{&sw});
+
+        var async_accepted: [rounds]bool = @splat(false);
+        var abuf: [kv_total]u8 = undefined;
+        for (0..rounds) |r| {
+            const byte: u8 = @intCast((r * 13 + 5) & 0xFF);
+            @memset(&abuf, byte);
+            const toks = [_]u32{ 2000 + @as(u32, @intCast(r)), 4, 5, 6 };
+            const h = hashPrefix(&toks, 4);
+            async_accepted[r] = try disk.spillAsync(.{
+                .prefix_hash = h,
+                .tokens = &toks,
+                .num_kv_layers = 2,
+                .kv_format = .retired_q8,
+                .quant_profile_tag = 0x0840,
+                .kv_bytes_per_layer = kv_per_layer,
+                .kv_bytes = &abuf,
+            });
+        }
+        sw_th.join();
+        if (sw.err) |e| return e;
+        disk.flush();
+
+        var kv_out: [kv_total]u8 = undefined;
+        for (0..rounds) |r| {
+            const sync_toks = [_]u32{ 1000 + @as(u32, @intCast(r)), 1, 2, 3 };
+            const sync_h = hashPrefix(&sync_toks, 4);
+            const hit_s = (try disk.reload(sync_h, &sync_toks, .retired_q8, 0x0840, &kv_out, null)) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(kv_total, hit_s.kv_bytes_loaded);
+            try std.testing.expect(std.mem.allEqual(u8, &kv_out, @intCast((r * 7 + 3) & 0xFF)));
+
+            if (async_accepted[r]) {
+                const async_toks = [_]u32{ 2000 + @as(u32, @intCast(r)), 4, 5, 6 };
+                const async_h = hashPrefix(&async_toks, 4);
+                const hit_a = (try disk.reload(async_h, &async_toks, .retired_q8, 0x0840, &kv_out, null)) orelse return error.TestUnexpectedResult;
+                try std.testing.expectEqual(kv_total, hit_a.kv_bytes_loaded);
+                try std.testing.expect(std.mem.allEqual(u8, &kv_out, @intCast((r * 13 + 5) & 0xFF)));
+            }
+        }
+    }
 }

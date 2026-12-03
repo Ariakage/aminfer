@@ -3524,3 +3524,96 @@ test "M9.8 C30 LoopCD JSON parsing, defaults, object/flat forms, and 400 validat
         .loop_cd_defaults = .{ .beta = 0.0 },
     }));
 }
+
+test "L2 Expect: 100-continue checks Content-Length and Transfer-Encoding before 100 Continue, and unknown Expect returns 417" {
+    const gpa = std.testing.allocator;
+
+    // 1. Parser checks for Expect header values.
+    const h_ok = try parseHttpHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-Continue\r\nContent-Length: 2\r\n\r\n");
+    try std.testing.expect(h_ok.expect_continue);
+    const h_empty = try parseHttpHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect:   \r\nContent-Length: 2\r\n\r\n");
+    try std.testing.expect(!h_empty.expect_continue);
+    try std.testing.expectError(
+        error.ExpectationFailed,
+        parseHttpHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: something-else\r\n\r\n"),
+    );
+    try std.testing.expectError(
+        error.ExpectationFailed,
+        parseHttpHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nExpect: unsupported\r\n\r\n"),
+    );
+
+    // 2. Live HTTP server checks.
+    const Mock = struct {
+        fn generate(_: *anyopaque, _: *const InferenceJob, stream: *TokenStream) void {
+            _ = stream.setPromptTokens(1);
+            _ = stream.emitTokenBytes("ok");
+            stream.finish(.stop, 1);
+        }
+    };
+    var dummy: u8 = 0;
+    const srv = try Server.init(gpa, .{
+        .port = 0,
+        .max_request_bytes = 2048,
+        .max_conns = 4,
+        .max_active_requests = 2,
+        .apply_qos = false,
+    });
+    defer srv.deinit(gpa);
+    try srv.start(.{ .ctx = &dummy, .generateFn = Mock.generate });
+    defer srv.stop();
+
+    const port = srv.boundPort();
+    var resp_buf: [4096]u8 = undefined;
+
+    // Oversized Content-Length + Expect: 100-continue -> 413 without emitting 100 Continue.
+    {
+        const fd = try testConnectLoopback(port);
+        defer _ = std.c.close(fd);
+        try testSendAll(
+            fd,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 32768\r\n\r\n",
+        );
+        const r_413 = try testRecvAll(fd, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_413, "HTTP/1.1 413 Payload Too Large\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r_413, "100 Continue") == null);
+    }
+
+    // Unsupported Transfer-Encoding + Expect: 100-continue -> 400 without emitting 100 Continue.
+    {
+        const fd = try testConnectLoopback(port);
+        defer _ = std.c.close(fd);
+        try testSendAll(
+            fd,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nTransfer-Encoding: gzip\r\n\r\n",
+        );
+        const r_400 = try testRecvAll(fd, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_400, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r_400, "100 Continue") == null);
+    }
+
+    // Unrecognized non-empty Expect: -> 417 Expectation Failed without emitting 100 Continue.
+    {
+        const fd = try testConnectLoopback(port);
+        defer _ = std.c.close(fd);
+        try testSendAll(
+            fd,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: custom-token\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        const r_417 = try testRecvAll(fd, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_417, "HTTP/1.1 417 Expectation Failed\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r_417, "100 Continue") == null);
+    }
+
+    // Empty Expect: value is ignored and valid request succeeds with 200 OK.
+    {
+        var req_buf: [512]u8 = undefined;
+        const body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":false}";
+        const req = try std.fmt.bufPrint(
+            &req_buf,
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: \r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        const r_ok = try testHttpExchange(port, req, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_ok, "HTTP/1.1 200 OK\r\n"));
+    }
+}

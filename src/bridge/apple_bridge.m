@@ -38,6 +38,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <termios.h>
 #include <unistd.h>
 
@@ -7157,7 +7158,14 @@ static bool ami_configure_fd_nonblock_cloexec(int32_t fd, bool is_socket) {
 
 typedef struct ami_tls_pump ami_tls_pump;
 
+typedef struct ami_tls_accept_entry {
+    int32_t fd;
+    uint8_t peer_ipv4[4];
+    bool has_peer_ipv4;
+} ami_tls_accept_entry;
+
 struct ami_tls_listener {
+    atomic_int refcount;
     nw_listener_t listener;
     sec_identity_t identity;
     dispatch_queue_t queue;
@@ -7166,15 +7174,62 @@ struct ami_tls_listener {
     NSMutableSet<nw_connection_t> *pending_conns;
     pthread_mutex_t accept_lock;
     int32_t notify_pipe[2];
-    int32_t *accept_ring;
+    ami_tls_accept_entry *accept_ring;
     size_t accept_cap;
     size_t accept_head;
     size_t accept_tail;
     size_t accept_count;
+    size_t max_pending_conns;
+    uint32_t handshake_timeout_ms;
     uint16_t bound_port;
     bool notify_armed;
     bool shutting_down;
 };
+
+static ami_tls_listener *ami_tls_listener_retain(ami_tls_listener *lst) {
+    if (lst != NULL) {
+        atomic_fetch_add_explicit(&lst->refcount, 1, memory_order_relaxed);
+    }
+    return lst;
+}
+
+static void ami_tls_listener_release(ami_tls_listener *lst) {
+    if (lst != NULL && atomic_fetch_sub_explicit(&lst->refcount, 1, memory_order_acq_rel) == 1) {
+        if (lst->notify_pipe[0] >= 0) close(lst->notify_pipe[0]);
+        if (lst->notify_pipe[1] >= 0) close(lst->notify_pipe[1]);
+        pthread_mutex_destroy(&lst->accept_lock);
+        free(lst->accept_ring);
+        lst->listener = nil;
+        lst->identity = nil;
+        lst->active_pumps = nil;
+        lst->pending_conns = nil;
+        lst->pump_group = nil;
+        lst->queue = nil;
+        free(lst);
+    }
+}
+
+static bool ami_extract_peer_ipv4(nw_connection_t conn, uint8_t out_ipv4[4]) {
+    if (conn == nil || out_ipv4 == NULL) return false;
+    nw_endpoint_t ep = nw_connection_copy_endpoint(conn);
+    if (ep == nil) return false;
+    const struct sockaddr *sa = nw_endpoint_get_address(ep);
+    if (sa == NULL) return false;
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        memcpy(out_ipv4, &sin->sin_addr.s_addr, 4);
+        return true;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        static const uint8_t v4_mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        if (memcmp(sin6->sin6_addr.s6_addr, v4_mapped_prefix, 12) == 0) {
+            memcpy(out_ipv4, sin6->sin6_addr.s6_addr + 12, 4);
+            return true;
+        }
+    }
+    return false;
+}
 
 static pthread_mutex_t g_client_pumps_lock = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableSet<NSValue *> *g_client_pumps = nil;
@@ -7215,6 +7270,11 @@ static ami_tls_pump *ami_tls_pump_retain(ami_tls_pump *p) {
 
 static void ami_tls_pump_release(ami_tls_pump *p) {
     if (p != NULL && atomic_fetch_sub_explicit(&p->refcount, 1, memory_order_acq_rel) == 1) {
+        if (p->listener_owner != NULL) {
+            ami_tls_listener *owner = p->listener_owner;
+            p->listener_owner = NULL;
+            ami_tls_listener_release(owner);
+        }
         if (p->pending_write != NULL) CFRelease((CFTypeRef)p->pending_write);
         if (p->read_src != NULL) CFRelease((CFTypeRef)p->read_src);
         if (p->write_src != NULL) CFRelease((CFTypeRef)p->write_src);
@@ -7252,6 +7312,7 @@ static void ami_tls_pump_maybe_retire(ami_tls_pump *p) {
             p->listener_owner = NULL;
             [owner->active_pumps removeObject:key];
             dispatch_group_leave(owner->pump_group);
+            ami_tls_listener_release(owner);
         } else {
             pthread_mutex_lock(&g_client_pumps_lock);
             if (g_client_pumps != nil) {
@@ -7490,6 +7551,19 @@ static void ami_tls_pump_handle_read_ready(ami_tls_pump *p) {
             }
             ami_tls_pump_release(p);
         });
+        if (p->queue != NULL) {
+            ami_tls_pump_retain(p);
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC),
+                (__bridge dispatch_queue_t)p->queue,
+                ^{
+                    if (!p->conn_cancel_requested && !p->conn_cancelled && p->conn != NULL) {
+                        p->conn_cancel_requested = true;
+                        nw_connection_cancel((__bridge nw_connection_t)p->conn);
+                    }
+                    ami_tls_pump_release(p);
+                });
+        }
     } else {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
             return;
@@ -7508,7 +7582,7 @@ static ami_tls_pump *ami_tls_pump_create_and_start(nw_connection_t c, int32_t fd
     atomic_init(&p->refcount, 1);
     p->conn = (void *)CFBridgingRetain(c);
     p->queue = (void *)CFBridgingRetain(q);
-    p->listener_owner = owner;
+    p->listener_owner = ami_tls_listener_retain(owner);
     p->bridge_fd = fd;
     p->read_src_suspended = true;
     p->write_src_suspended = true;
@@ -7606,21 +7680,28 @@ ami_status ami_tls_listener_create(const ami_tls_config *cfg,
 
         size_t cap = cfg->backlog == 0 ? 128u : (size_t)cfg->backlog;
         if (cap > 4096u) cap = 4096u;
+        size_t max_pending = cfg->max_pending_conns == 0 ? (cap * 2u) : (size_t)cfg->max_pending_conns;
+        if (max_pending == 0) max_pending = 1u;
+        if (max_pending > 8192u) max_pending = 8192u;
+        uint32_t hs_timeout_ms = cfg->handshake_timeout_ms == 0 ? 5000u : cfg->handshake_timeout_ms;
 
         ami_tls_listener *lst = (ami_tls_listener *)calloc(1, sizeof(ami_tls_listener));
         if (lst == NULL) {
             return AMI_ERR_OUT_OF_MEMORY;
         }
+        atomic_init(&lst->refcount, 1);
         lst->notify_pipe[0] = -1;
         lst->notify_pipe[1] = -1;
         lst->accept_cap = cap;
-        lst->accept_ring = (int32_t *)calloc(cap, sizeof(int32_t));
+        lst->max_pending_conns = max_pending;
+        lst->handshake_timeout_ms = hs_timeout_ms;
+        lst->accept_ring = (ami_tls_accept_entry *)calloc(cap, sizeof(ami_tls_accept_entry));
         if (lst->accept_ring == NULL) {
             free(lst);
             return AMI_ERR_OUT_OF_MEMORY;
         }
         for (size_t i = 0; i < cap; i++) {
-            lst->accept_ring[i] = -1;
+            lst->accept_ring[i].fd = -1;
         }
 
         if (pipe(lst->notify_pipe) != 0 ||
@@ -7708,17 +7789,31 @@ ami_status ami_tls_listener_create(const ami_tls_config *cfg,
             }
         });
 
+        ami_tls_listener_retain(lst); // held by nw_listener lifecycle until nw_listener_state_cancelled
         nw_listener_set_new_connection_handler(nw_lst, ^(nw_connection_t conn) {
             pthread_mutex_lock(&lst->accept_lock);
             bool down = lst->shutting_down;
             pthread_mutex_unlock(&lst->accept_lock);
-            if (down) {
+            if (down || [lst->pending_conns count] >= lst->max_pending_conns) {
                 nw_connection_cancel(conn);
                 return;
             }
             [lst->pending_conns addObject:conn];
             dispatch_group_enter(lst->pump_group);
+            ami_tls_listener_retain(lst); // held by pending connection until ready/cancelled
             nw_connection_set_queue(conn, lst->queue);
+
+            // Bound handshake stall so idle TCP connections cannot pin pending_conns.
+            ami_tls_listener_retain(lst);
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, (int64_t)lst->handshake_timeout_ms * (int64_t)NSEC_PER_MSEC),
+                lst->queue,
+                ^{
+                    if ([lst->pending_conns containsObject:conn]) {
+                        nw_connection_cancel(conn);
+                    }
+                    ami_tls_listener_release(lst);
+                });
 
             __block ami_tls_pump *pump = NULL;
             __block bool pending_retired = false;
@@ -7735,7 +7830,9 @@ ami_status ami_tls_listener_create(const ami_tls_config *cfg,
                     int fds[2] = {-1, -1};
                     if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
                         nw_connection_cancel(conn);
+                        nw_connection_set_state_changed_handler(conn, NULL);
                         dispatch_group_leave(lst->pump_group);
+                        ami_tls_listener_release(lst);
                         return;
                     }
                     if (!ami_configure_fd_nonblock_cloexec(fds[0], true) ||
@@ -7743,14 +7840,22 @@ ami_status ami_tls_listener_create(const ami_tls_config *cfg,
                         close(fds[0]);
                         close(fds[1]);
                         nw_connection_cancel(conn);
+                        nw_connection_set_state_changed_handler(conn, NULL);
                         dispatch_group_leave(lst->pump_group);
+                        ami_tls_listener_release(lst);
                         return;
                     }
+
+                    uint8_t peer_ipv4[4] = {0, 0, 0, 0};
+                    bool has_peer_ipv4 = ami_extract_peer_ipv4(conn, peer_ipv4);
 
                     pthread_mutex_lock(&lst->accept_lock);
                     bool accept_ok = !lst->shutting_down && (lst->accept_count < lst->accept_cap);
                     if (accept_ok) {
-                        lst->accept_ring[lst->accept_tail] = fds[1];
+                        ami_tls_accept_entry *ent = &lst->accept_ring[lst->accept_tail];
+                        ent->fd = fds[1];
+                        memcpy(ent->peer_ipv4, peer_ipv4, 4);
+                        ent->has_peer_ipv4 = has_peer_ipv4;
                         lst->accept_tail = (lst->accept_tail + 1u) % lst->accept_cap;
                         lst->accept_count++;
                         if (!lst->notify_armed) {
@@ -7767,7 +7872,9 @@ ami_status ami_tls_listener_create(const ami_tls_config *cfg,
                         close(fds[0]);
                         close(fds[1]);
                         nw_connection_cancel(conn);
+                        nw_connection_set_state_changed_handler(conn, NULL);
                         dispatch_group_leave(lst->pump_group);
+                        ami_tls_listener_release(lst);
                         return;
                     }
 
@@ -7775,9 +7882,12 @@ ami_status ami_tls_listener_create(const ami_tls_config *cfg,
                     if (pump == NULL) {
                         close(fds[0]);
                         nw_connection_cancel(conn);
+                        nw_connection_set_state_changed_handler(conn, NULL);
                         dispatch_group_leave(lst->pump_group);
+                        ami_tls_listener_release(lst);
                         return;
                     }
+                    ami_tls_listener_release(lst);
                 } else if (state == nw_connection_state_failed) {
                     nw_connection_cancel(conn);
                 } else if (state == nw_connection_state_cancelled) {
@@ -7786,6 +7896,7 @@ ami_status ami_tls_listener_create(const ami_tls_config *cfg,
                         [lst->pending_conns removeObject:conn];
                         nw_connection_set_state_changed_handler(conn, NULL);
                         dispatch_group_leave(lst->pump_group);
+                        ami_tls_listener_release(lst);
                     }
                 }
             });
@@ -7812,8 +7923,8 @@ void ami_tls_listener_destroy(ami_tls_listener *listener) {
         pthread_mutex_lock(&listener->accept_lock);
         listener->shutting_down = true;
         while (listener->accept_count > 0) {
-            int32_t fd = listener->accept_ring[listener->accept_head];
-            listener->accept_ring[listener->accept_head] = -1;
+            int32_t fd = listener->accept_ring[listener->accept_head].fd;
+            listener->accept_ring[listener->accept_head].fd = -1;
             listener->accept_head = (listener->accept_head + 1u) % listener->accept_cap;
             listener->accept_count--;
             if (fd >= 0) close(fd);
@@ -7822,15 +7933,22 @@ void ami_tls_listener_destroy(ami_tls_listener *listener) {
 
         if (listener->listener != nil && listener->queue != nil) {
             dispatch_semaphore_t cancel_sem = dispatch_semaphore_create(0);
+            nw_listener_t nw_lst_ref = listener->listener;
             dispatch_sync(listener->queue, ^{
-                nw_listener_set_new_connection_handler(listener->listener, NULL);
-                nw_listener_set_state_changed_handler(listener->listener, ^(nw_listener_state_t st, nw_error_t err) {
+                nw_listener_set_new_connection_handler(nw_lst_ref, NULL);
+                __block bool listener_handler_released = false;
+                nw_listener_set_state_changed_handler(nw_lst_ref, ^(nw_listener_state_t st, nw_error_t err) {
                     (void)err;
                     if (st == nw_listener_state_cancelled || st == nw_listener_state_failed) {
                         dispatch_semaphore_signal(cancel_sem);
                     }
+                    if (st == nw_listener_state_cancelled && !listener_handler_released) {
+                        listener_handler_released = true;
+                        nw_listener_set_state_changed_handler(nw_lst_ref, NULL);
+                        ami_tls_listener_release(listener);
+                    }
                 });
-                nw_listener_cancel(listener->listener);
+                nw_listener_cancel(nw_lst_ref);
                 for (nw_connection_t pconn in [listener->pending_conns allObjects]) {
                     nw_connection_cancel(pconn);
                 }
@@ -7848,25 +7966,9 @@ void ami_tls_listener_destroy(ami_tls_listener *listener) {
             (void)dispatch_group_wait(listener->pump_group, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
         }
 
-        if (listener->queue != nil) {
-            dispatch_sync(listener->queue, ^{
-                if (listener->listener != nil) {
-                    nw_listener_set_state_changed_handler(listener->listener, NULL);
-                }
-            });
-        }
-
-        if (listener->notify_pipe[0] >= 0) close(listener->notify_pipe[0]);
-        if (listener->notify_pipe[1] >= 0) close(listener->notify_pipe[1]);
-        pthread_mutex_destroy(&listener->accept_lock);
-        free(listener->accept_ring);
-        listener->listener = nil;
-        listener->identity = nil;
-        listener->active_pumps = nil;
-        listener->pending_conns = nil;
-        listener->pump_group = nil;
-        listener->queue = nil;
-        free(listener);
+        // Release caller's reference; if any GCD timers/pumps are still unwinding,
+        // `listener` and `accept_lock` remain alive until the final ref releases.
+        ami_tls_listener_release(listener);
     }
 }
 
@@ -7880,20 +7982,37 @@ int32_t ami_tls_listener_notify_fd(const ami_tls_listener *listener) {
     return listener->notify_pipe[0];
 }
 
-ami_status ami_tls_listener_pop_accepted_fd(ami_tls_listener *listener, int32_t *out_fd) {
+ami_status ami_tls_listener_pop_accepted_fd_with_peer(ami_tls_listener *listener,
+                                                      int32_t *out_fd,
+                                                      uint8_t out_peer_ipv4[4],
+                                                      uint8_t *out_has_peer_ipv4) {
     if (out_fd != NULL) {
         *out_fd = -1;
+    }
+    if (out_peer_ipv4 != NULL) {
+        memset(out_peer_ipv4, 0, 4);
+    }
+    if (out_has_peer_ipv4 != NULL) {
+        *out_has_peer_ipv4 = 0;
     }
     if (listener == NULL || out_fd == NULL) {
         return AMI_ERR_INVALID_ARGUMENT;
     }
     pthread_mutex_lock(&listener->accept_lock);
     if (listener->accept_count > 0) {
-        int32_t fd = listener->accept_ring[listener->accept_head];
-        listener->accept_ring[listener->accept_head] = -1;
+        ami_tls_accept_entry ent = listener->accept_ring[listener->accept_head];
+        listener->accept_ring[listener->accept_head].fd = -1;
+        listener->accept_ring[listener->accept_head].has_peer_ipv4 = false;
+        memset(listener->accept_ring[listener->accept_head].peer_ipv4, 0, 4);
         listener->accept_head = (listener->accept_head + 1u) % listener->accept_cap;
         listener->accept_count--;
-        *out_fd = fd;
+        *out_fd = ent.fd;
+        if (out_peer_ipv4 != NULL && ent.has_peer_ipv4) {
+            memcpy(out_peer_ipv4, ent.peer_ipv4, 4);
+        }
+        if (out_has_peer_ipv4 != NULL) {
+            *out_has_peer_ipv4 = ent.has_peer_ipv4 ? 1u : 0u;
+        }
         if (listener->accept_count == 0) {
             ami_drain_notify_pipe_locked(listener);
         }
@@ -7903,6 +8022,10 @@ ami_status ami_tls_listener_pop_accepted_fd(ami_tls_listener *listener, int32_t 
     }
     pthread_mutex_unlock(&listener->accept_lock);
     return AMI_OK;
+}
+
+ami_status ami_tls_listener_pop_accepted_fd(ami_tls_listener *listener, int32_t *out_fd) {
+    return ami_tls_listener_pop_accepted_fd_with_peer(listener, out_fd, NULL, NULL);
 }
 
 static ami_status ami_tls_client_connect_socketpair_impl(const uint8_t host_ipv4[4],
