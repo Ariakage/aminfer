@@ -10,7 +10,7 @@
 //!   O(1) hash lookup, O(1) intrusive LRU eviction, and async `KqueueAioEngine`
 //!   / `EcorePreadPool` batch prefetch (`prefetchBatch`).
 //! - Zero-allocation batched lookup + FP32 accumulation (`lookupAndAccumulate`)
-//!   across `M = 1..64` tokens or speculative tree nodes.
+//!   across `M = 1..256` tokens or speculative tree nodes.
 //! - Mandatory `ADR-0019` `r = 0` Single-Lookup Loop Isolation (`LoopPleScratch`
 //!   + `lookupForLoopStep`): fetches rows once on `loop_step == 0` into wired
 //!   RAM and serves `loop_step >= 1` strictly from `LoopPleScratch` with `0`
@@ -26,10 +26,10 @@ const quant = @import("../quant/spec.zig");
 const amf = @import("../format/amf.zig");
 const aio = @import("aio.zig");
 
-pub const MAX_BATCH_TOKENS: usize = 64;
+pub const MAX_BATCH_TOKENS: usize = 256;
 pub const MAX_LAYERS: usize = 512;
-pub const DEFAULT_CACHE_PAGES: usize = 128; // 2 MiB wired LRU page cache
-pub const DEFAULT_MAX_INFLIGHT: usize = 16;
+pub const DEFAULT_CACHE_PAGES: usize = 2048; // 32 MiB wired LRU page cache
+pub const DEFAULT_MAX_INFLIGHT: usize = aio.MAX_INFLIGHT;
 pub const DEFAULT_TIMEOUT_MS: u64 = 5_000;
 
 /// Multi-head Engram conditional memory bounds (M7, ADR-0015).
@@ -836,6 +836,17 @@ pub const PlePageCache = struct {
         return null;
     }
 
+    fn hasVictimCandidate(self: *const PlePageCache) bool {
+        if (self.free_top > 0) return true;
+        var cur = self.lru_tail;
+        while (cur != INVALID_LRU_NODE) {
+            const slot = &self.slots[cur];
+            if (slot.state == .ready and slot.pin_count == 0) return true;
+            cur = slot.prev;
+        }
+        return false;
+    }
+
     fn releaseEmptySlot(self: *PlePageCache, slot_idx: u32) void {
         std.debug.assert(self.slots[slot_idx].state == .empty);
         std.debug.assert(self.free_top < self.free_stack.len);
@@ -1626,6 +1637,21 @@ pub const PleStore = struct {
         for (requests) |req| {
             if (self.cache.async_reader.availableSlots() == 0) break;
             total += try self.prefetchRowPages(req.layer, req.row_index);
+        }
+        return total;
+    }
+
+    /// Submits non-blocking asynchronous `F_NOCACHE` 16 KiB page prefetches for
+    /// pre-hashed `row_ids` in `layer`, gracefully stopping when the AIO queue
+    /// or unpinned cache pages are exhausted. Returns newly queued NVMe reads.
+    pub fn prefetchRows(self: *PleStore, layer: u16, row_ids: []const u64) Error!usize {
+        _ = try self.layerTable(layer);
+        _ = try self.cache.reapPrefetches();
+        var total: usize = 0;
+        for (row_ids) |rid| {
+            if (self.cache.async_reader.availableSlots() == 0) break;
+            if (!self.cache.hasVictimCandidate()) break;
+            total += try self.prefetchRowPages(layer, rid);
         }
         return total;
     }
@@ -3624,4 +3650,96 @@ test "PleStore decodes fp8_e4m3_tensor multi-shard PLE tables with single-page c
     }
     // Only 2 code pages fetched across all 12 row lookups (scalar tensor_scale was pre-read at open)!
     try std.testing.expectEqual(@as(u64, 2), store.stats().nvme_reads);
+}
+
+test "P3.3 & P4.1 PleStore prefetchRows supports 256-token batches and stops gracefully when pinned/inflight" {
+    try std.testing.expectEqual(@as(usize, 256), MAX_BATCH_TOKENS);
+    try std.testing.expectEqual(@as(usize, 2048), DEFAULT_CACHE_PAGES);
+    try std.testing.expectEqual(aio.MAX_INFLIGHT, DEFAULT_MAX_INFLIGHT);
+
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const embed_dim: u32 = 128; // 256 B/row in f16 -> 64 rows per 16 KiB page
+    const num_rows: u32 = 512; // 8 pages
+    const ref_rows = try gpa.alloc(f32, num_rows * embed_dim);
+    defer gpa.free(ref_rows);
+
+    const specs = [_]SyntheticTableSpec{
+        .{ .name = "ple.layers.0.weight", .layer = 0, .dtype = .f16, .num_rows = num_rows, .embed_dim = embed_dim, .seed = 97 },
+    };
+    var refs = [_][]f32{ref_rows};
+    const img = try buildSyntheticPleAmf(gpa, &specs, &refs);
+    defer gpa.free(img);
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ple-prefetch-rows.amf", .data = img });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_raw = try std.fmt.bufPrint(path_buf[0 .. path_buf.len - 1], ".zig-cache/tmp/{s}/ple-prefetch-rows.amf", .{tmp.sub_path});
+    path_buf[path_raw.len] = 0;
+    const path_z = path_buf[0..path_raw.len :0];
+
+    // 1. 256-token batch prefetchRows across 4 pages -> drain -> 100% cache/prefetch hits.
+    {
+        var store = try PleStore.openSingle(gpa, path_z, .{
+            .cache = .{
+                .cache_pages = 16,
+                .max_inflight = 8,
+                .io_backend = .ecore_pread,
+                .worker_count = 2,
+                .budget_override = testBudget(32 * page.APPLE_PAGE_SIZE),
+            },
+        });
+        defer store.deinit(gpa);
+
+        var row_ids: [MAX_BATCH_TOKENS]u64 = undefined;
+        for (0..MAX_BATCH_TOKENS) |i| {
+            row_ids[i] = @intCast(i); // spans 4 pages
+        }
+        const submitted = try store.prefetchRows(0, &row_ids);
+        try std.testing.expect(submitted >= 1);
+        try store.cache.drainPrefetches();
+
+        const out = try gpa.alloc(f32, MAX_BATCH_TOKENS * embed_dim);
+        defer gpa.free(out);
+        @memset(out, 0.0);
+        try store.lookupAndAccumulate(0, &row_ids, 1.0, out);
+        try std.testing.expectEqual(@as(u64, 0), store.stats().cache_misses);
+        for (0..MAX_BATCH_TOKENS) |i| {
+            try std.testing.expectEqualSlices(
+                f32,
+                ref_rows[i * embed_dim ..][0..embed_dim],
+                out[i * embed_dim ..][0..embed_dim],
+            );
+        }
+    }
+
+    // 2. When all cache pages are pinned, prefetchRows stops gracefully with 0 submitted and no error.
+    {
+        var store = try PleStore.openSingle(gpa, path_z, .{
+            .cache = .{
+                .cache_pages = 2,
+                .max_inflight = 1,
+                .io_backend = .ecore_pread,
+                .worker_count = 1,
+                .budget_override = testBudget(4 * page.APPLE_PAGE_SIZE),
+            },
+        });
+        defer store.deinit(gpa);
+
+        // Populate both slots and pin them.
+        var out: [2 * embed_dim]f32 = undefined;
+        @memset(&out, 0.0);
+        try store.lookupAndAccumulate(0, &.{ 0, 64 }, 1.0, &out);
+        store.cache.slots[0].pin_count = 1;
+        store.cache.slots[1].pin_count = 1;
+        defer {
+            store.cache.slots[0].pin_count = 0;
+            store.cache.slots[1].pin_count = 0;
+        }
+
+        const extra_rows = [_]u64{ 128, 192, 256 };
+        const submitted = try store.prefetchRows(0, &extra_rows);
+        try std.testing.expectEqual(@as(usize, 0), submitted);
+    }
 }

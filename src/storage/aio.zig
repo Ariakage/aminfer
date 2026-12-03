@@ -1314,6 +1314,27 @@ pub const ReaderConfig = struct {
     auto_pread_threshold: ?usize = null,
 };
 
+/// Returns the default E-core `pread` worker count from `sysinfo.Facts.read()`
+/// clamped to `1..MAX_WORKERS` (falls back to `4` on error).
+pub fn defaultEcoreWorkers() u8 {
+    const facts = sysinfo.Facts.read() catch return 4;
+    const clamped = @max(@as(u64, 1), @min(facts.efficiency_cores, @as(u64, MAX_WORKERS)));
+    return @intCast(clamped);
+}
+
+/// Clamps requested `kqueue_aio` concurrency against `kern.aioprocmax` so
+/// explicit `--io-backend aio` with `max_inflight = 64` never triggers `EAGAIN`
+/// (`error.QueueFull`) on hosts with `kern.aioprocmax < 64`.
+pub fn clampKqueueAioInflight(requested: usize, limits: ?KernelAioLimits) usize {
+    if (requested == 0) return 0;
+    const capped = @min(requested, MAX_INFLIGHT);
+    if (limits) |lim| {
+        const proc_max: usize = @intCast(@min(lim.aio_proc_max, @as(u64, MAX_INFLIGHT)));
+        return @max(@as(usize, 1), @min(capped, proc_max));
+    }
+    return capped;
+}
+
 /// Selects between `kqueue_aio` and `ecore_pread` for `IoBackend.auto`.
 /// Calibrated by Spike S3 on Apple M4 (`kern.aiothreads = 4`):
 /// - For small queue depths (`<= kern.aiothreads`), `kqueue_aio` matches or
@@ -1343,10 +1364,14 @@ pub const AsyncExpertReader = union(enum) {
     ecore_pread: EcorePreadPool,
 
     pub fn init(allocator: std.mem.Allocator, config: ReaderConfig) EcorePoolError!AsyncExpertReader {
+        if (config.max_inflight == 0 or config.max_inflight > MAX_INFLIGHT) return error.InvalidArgument;
         const limits: ?KernelAioLimits = KernelAioLimits.query() catch null;
         const chosen = resolveAutoBackend(config, limits);
         return switch (chosen) {
-            .kqueue_aio => .{ .kqueue_aio = try KqueueAioEngine.init(allocator, config.max_inflight) },
+            .kqueue_aio => .{ .kqueue_aio = try KqueueAioEngine.init(
+                allocator,
+                clampKqueueAioInflight(config.max_inflight, limits),
+            ) },
             .ecore_pread => .{ .ecore_pread = try EcorePreadPool.init(allocator, .{
                 .max_inflight = config.max_inflight,
                 .worker_count = config.worker_count,
@@ -2463,4 +2488,41 @@ test "F15.1 readSync preserves concurrent completions for subsequent poll/wait a
         }
         try std.testing.expectEqual(@as(usize, 0), pool.inflightCount());
     }
+}
+
+test "P1.2 kqueue_aio clamps max_inflight to kern.aioprocmax while ecore_pread honors MAX_INFLIGHT and defaultEcoreWorkers is bounded" {
+    const gpa = std.testing.allocator;
+
+    // Synthetic limit checks.
+    const lim16: KernelAioLimits = .{ .aio_threads = 4, .aio_proc_max = 16 };
+    try std.testing.expectEqual(@as(usize, 16), clampKqueueAioInflight(MAX_INFLIGHT, lim16));
+    try std.testing.expectEqual(@as(usize, 8), clampKqueueAioInflight(8, lim16));
+    try std.testing.expectEqual(@as(usize, 1), clampKqueueAioInflight(64, .{ .aio_threads = 1, .aio_proc_max = 0 }));
+    try std.testing.expectEqual(@as(usize, 64), clampKqueueAioInflight(MAX_INFLIGHT, null));
+
+    const host_limits = try KernelAioLimits.query();
+    const expected_aio = clampKqueueAioInflight(MAX_INFLIGHT, host_limits);
+
+    var aio_reader = try AsyncExpertReader.init(gpa, .{
+        .backend = .kqueue_aio,
+        .max_inflight = MAX_INFLIGHT,
+    });
+    defer aio_reader.deinit(gpa);
+    try std.testing.expectEqual(IoBackend.kqueue_aio, aio_reader.activeBackend());
+    try std.testing.expectEqual(expected_aio, aio_reader.maxInflight());
+
+    const workers = defaultEcoreWorkers();
+    try std.testing.expect(workers >= 1 and workers <= MAX_WORKERS);
+    const facts = try sysinfo.Facts.read();
+    const expected_workers: u8 = @intCast(@max(@as(u64, 1), @min(facts.efficiency_cores, @as(u64, MAX_WORKERS))));
+    try std.testing.expectEqual(expected_workers, workers);
+
+    var pread_reader = try AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = MAX_INFLIGHT,
+        .worker_count = workers,
+    });
+    defer pread_reader.deinit(gpa);
+    try std.testing.expectEqual(IoBackend.ecore_pread, pread_reader.activeBackend());
+    try std.testing.expectEqual(MAX_INFLIGHT, pread_reader.maxInflight());
 }

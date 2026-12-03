@@ -41,6 +41,17 @@ pub const ExpertKey = struct {
     }
 };
 
+/// Physical layout of a cold expert whose `[gate, up, down]` projections sit
+/// contiguously in arbitrary permutation on one `.amf` file descriptor (`P1.1`).
+pub const ContiguousLayout = struct {
+    fd: std.posix.fd_t,
+    file_offset: u64,
+    total_bytes: usize,
+    gate_sub_off: u64,
+    up_sub_off: u64,
+    down_sub_off: u64,
+};
+
 /// A complete MoE expert's three projection blobs (`gate`, `up`, `down`) on NVMe.
 pub const ColdExpertTriple = struct {
     /// Open `F_NOCACHE` file descriptor backing the `.amf` pack.
@@ -55,6 +66,53 @@ pub const ColdExpertTriple = struct {
 
     pub fn totalBlobBytes(self: ColdExpertTriple) u64 {
         return self.gate.len + self.up.len + self.down.len;
+    }
+
+    /// Detects whether `(gate, up, down)` lie contiguously on the same `fd` in
+    /// any of the 6 permutations (including `.amf`'s alphabetical `[down|gate|up]`).
+    pub fn contiguousLayout(self: ColdExpertTriple) ?ContiguousLayout {
+        if (self.fd < 0) return null;
+        if (self.gate.file != self.up.file or self.up.file != self.down.file) return null;
+
+        const blobs = [3]struct { off: u64, len: u64 }{
+            .{ .off = self.gate.offset, .len = self.gate.len },
+            .{ .off = self.up.offset, .len = self.up.len },
+            .{ .off = self.down.offset, .len = self.down.len },
+        };
+        const perms = [6][3]u8{
+            .{ 0, 1, 2 },
+            .{ 0, 2, 1 },
+            .{ 1, 0, 2 },
+            .{ 1, 2, 0 },
+            .{ 2, 0, 1 },
+            .{ 2, 1, 0 },
+        };
+        for (perms) |p| {
+            const b0 = blobs[p[0]];
+            const b1 = blobs[p[1]];
+            const b2 = blobs[p[2]];
+            const end0 = std.math.add(u64, b0.off, b0.len) catch continue;
+            if (b1.off != end0) continue;
+            const end1 = std.math.add(u64, b1.off, b1.len) catch continue;
+            if (b2.off != end1) continue;
+            const sum01 = std.math.add(u64, b0.len, b1.len) catch continue;
+            const sum_all = std.math.add(u64, sum01, b2.len) catch continue;
+            const total_bytes = std.math.cast(usize, sum_all) orelse continue;
+
+            var sub_offs: [3]u64 = undefined;
+            sub_offs[p[0]] = 0;
+            sub_offs[p[1]] = b0.len;
+            sub_offs[p[2]] = sum01;
+            return .{
+                .fd = self.fd,
+                .file_offset = b0.off,
+                .total_bytes = total_bytes,
+                .gate_sub_off = sub_offs[0],
+                .up_sub_off = sub_offs[1],
+                .down_sub_off = sub_offs[2],
+            };
+        }
+        return null;
     }
 
     /// Constructs a validated `ColdExpertTriple` directly from `.amf` directory entries.
@@ -107,12 +165,61 @@ pub const ExpertPlacement = union(enum) {
 // ExpertSlotPool: 16 KiB-aligned wired slots over a single resident MTLBuffer
 // ---------------------------------------------------------------------------
 
+pub const MAX_SLOT_CLASSES: usize = 3;
+
 pub const PoolError = error{
     ZeroSlots,
     ZeroLength,
     MisalignedLength,
     Overflow,
+    InvalidConfig,
 } || arena_mod.WiredArena.AllocError;
+
+pub const SlotClassSpec = struct {
+    num_slots: u32,
+    /// 16 KiB-aligned byte capacity for each slot in this size class.
+    slot_bytes: usize,
+};
+
+pub const MultiClassPoolSpec = struct {
+    class_count: u8,
+    classes: [MAX_SLOT_CLASSES]SlotClassSpec = @splat(.{ .num_slots = 0, .slot_bytes = 0 }),
+
+    pub fn validate(self: MultiClassPoolSpec) PoolError!void {
+        if (self.class_count == 0 or self.class_count > MAX_SLOT_CLASSES) return error.InvalidConfig;
+        var prev_bytes: usize = 0;
+        var total_slots: u64 = 0;
+        for (0..self.class_count) |ci| {
+            const cls = self.classes[ci];
+            if (cls.num_slots == 0) return error.ZeroSlots;
+            if (cls.slot_bytes == 0) return error.ZeroLength;
+            if (cls.slot_bytes % page.APPLE_PAGE_SIZE != 0) return error.MisalignedLength;
+            if (ci > 0 and cls.slot_bytes <= prev_bytes) return error.InvalidConfig;
+            prev_bytes = cls.slot_bytes;
+            total_slots += cls.num_slots;
+        }
+        if (total_slots > std.math.maxInt(u32)) return error.Overflow;
+    }
+
+    pub fn numSlots(self: MultiClassPoolSpec) u32 {
+        var total: u32 = 0;
+        for (0..self.class_count) |ci| {
+            total += self.classes[ci].num_slots;
+        }
+        return total;
+    }
+
+    pub fn totalBytes(self: MultiClassPoolSpec) PoolError!usize {
+        try self.validate();
+        var total: usize = 0;
+        for (0..self.class_count) |ci| {
+            const cls = self.classes[ci];
+            const cls_bytes = std.math.mul(usize, cls.num_slots, cls.slot_bytes) catch return error.Overflow;
+            total = std.math.add(usize, total, cls_bytes) catch return error.Overflow;
+        }
+        return total;
+    }
+};
 
 pub const PoolSpec = struct {
     num_slots: u32,
@@ -161,17 +268,98 @@ pub const PoolSpec = struct {
 };
 
 /// Contiguous pool of `num_slots` 16 KiB-aligned cold-expert slots carved once
-/// at startup from a `WiredArena`. When paired with a `metal.Buffer`, all slots
-/// share that single resident buffer with zero `MTLResidencySet` churn.
+/// at startup from a `WiredArena`. Supports both uniform single-class (`PoolSpec`)
+/// and upward-spillover multi-size-class (`MultiClassPoolSpec`, `P2.1`) layouts.
+/// When paired with a `metal.Buffer`, all slots share that single resident
+/// buffer with zero `MTLResidencySet` churn.
 pub const ExpertSlotPool = struct {
     spec: PoolSpec,
     slot_bytes: usize,
+    is_multi_class: bool = false,
+    class_count: u8 = 1,
+    class_specs: [MAX_SLOT_CLASSES]SlotClassSpec = @splat(.{ .num_slots = 0, .slot_bytes = 0 }),
+    class_slot_starts: [MAX_SLOT_CLASSES + 1]u32 = @splat(0),
+    class_byte_starts: [MAX_SLOT_CLASSES]usize = @splat(0),
     owned_arena: ?arena_mod.WiredArena,
     owns_metal_buffer: bool,
     metal_buffer: ?metal.Buffer,
     backing: []align(page.APPLE_PAGE_SIZE) u8,
     /// Byte offset of `backing.ptr` inside the owning `WiredArena` / `metal_buffer`.
     arena_base_offset: u64,
+
+    fn initSingleCommon(
+        spec: PoolSpec,
+        slot_bytes: usize,
+        owned_arena: ?arena_mod.WiredArena,
+        owns_metal_buffer: bool,
+        metal_buffer: ?metal.Buffer,
+        backing: []align(page.APPLE_PAGE_SIZE) u8,
+        arena_base_offset: u64,
+    ) ExpertSlotPool {
+        return .{
+            .spec = spec,
+            .slot_bytes = slot_bytes,
+            .is_multi_class = false,
+            .class_count = 1,
+            .class_specs = .{
+                .{ .num_slots = spec.num_slots, .slot_bytes = slot_bytes },
+                .{ .num_slots = 0, .slot_bytes = 0 },
+                .{ .num_slots = 0, .slot_bytes = 0 },
+            },
+            .class_slot_starts = .{ 0, spec.num_slots, spec.num_slots, spec.num_slots },
+            .class_byte_starts = .{ 0, 0, 0 },
+            .owned_arena = owned_arena,
+            .owns_metal_buffer = owns_metal_buffer,
+            .metal_buffer = metal_buffer,
+            .backing = backing,
+            .arena_base_offset = arena_base_offset,
+        };
+    }
+
+    fn initMultiCommon(
+        multi_spec: MultiClassPoolSpec,
+        owned_arena: ?arena_mod.WiredArena,
+        owns_metal_buffer: bool,
+        metal_buffer: ?metal.Buffer,
+        backing: []align(page.APPLE_PAGE_SIZE) u8,
+        arena_base_offset: u64,
+    ) ExpertSlotPool {
+        var class_slot_starts: [MAX_SLOT_CLASSES + 1]u32 = @splat(0);
+        var class_byte_starts: [MAX_SLOT_CLASSES]usize = @splat(0);
+        var slot_cursor: u32 = 0;
+        var byte_cursor: usize = 0;
+        for (0..multi_spec.class_count) |ci| {
+            class_slot_starts[ci] = slot_cursor;
+            class_byte_starts[ci] = byte_cursor;
+            const cls = multi_spec.classes[ci];
+            slot_cursor += cls.num_slots;
+            byte_cursor += @as(usize, cls.num_slots) * cls.slot_bytes;
+        }
+        var ci_rem: usize = multi_spec.class_count;
+        while (ci_rem <= MAX_SLOT_CLASSES) : (ci_rem += 1) {
+            class_slot_starts[ci_rem] = slot_cursor;
+        }
+        const max_sb = multi_spec.classes[multi_spec.class_count - 1].slot_bytes;
+        return .{
+            .spec = .{
+                .num_slots = slot_cursor,
+                .gate_blob_bytes = page.APPLE_PAGE_SIZE,
+                .up_blob_bytes = page.APPLE_PAGE_SIZE,
+                .down_blob_bytes = page.APPLE_PAGE_SIZE,
+            },
+            .slot_bytes = max_sb,
+            .is_multi_class = true,
+            .class_count = multi_spec.class_count,
+            .class_specs = multi_spec.classes,
+            .class_slot_starts = class_slot_starts,
+            .class_byte_starts = class_byte_starts,
+            .owned_arena = owned_arena,
+            .owns_metal_buffer = owns_metal_buffer,
+            .metal_buffer = metal_buffer,
+            .backing = backing,
+            .arena_base_offset = arena_base_offset,
+        };
+    }
 
     /// Carves `spec.num_slots` contiguous 16 KiB-aligned slots from an existing
     /// `WiredArena` (e.g. a model weight shard so hot experts and cold slots can
@@ -185,15 +373,19 @@ pub const ExpertSlotPool = struct {
         const sb = try spec.slotBytes();
         const total = try spec.totalBytes();
         const backing = try arena.allocPages(total);
-        return .{
-            .spec = spec,
-            .slot_bytes = sb,
-            .owned_arena = null,
-            .owns_metal_buffer = false,
-            .metal_buffer = metal_buffer,
-            .backing = backing,
-            .arena_base_offset = arena.offsetOf(backing.ptr),
-        };
+        return initSingleCommon(spec, sb, null, false, metal_buffer, backing, arena.offsetOf(backing.ptr));
+    }
+
+    /// Carves `multi_spec` ascending size classes of contiguous 16 KiB-aligned
+    /// slots from an existing `WiredArena` (`P2.1`).
+    pub fn initMultiClassFromArena(
+        arena: *arena_mod.WiredArena,
+        metal_buffer: ?metal.Buffer,
+        multi_spec: MultiClassPoolSpec,
+    ) PoolError!ExpertSlotPool {
+        const total = try multi_spec.totalBytes();
+        const backing = try arena.allocPages(total);
+        return initMultiCommon(multi_spec, null, false, metal_buffer, backing, arena.offsetOf(backing.ptr));
     }
 
     /// Allocates a dedicated `Budget`-checked `WiredArena` for the cold-expert
@@ -216,15 +408,28 @@ pub const ExpertSlotPool = struct {
         else
             null;
 
-        return .{
-            .spec = spec,
-            .slot_bytes = sb,
-            .owned_arena = arena,
-            .owns_metal_buffer = metal_buf != null,
-            .metal_buffer = metal_buf,
-            .backing = backing,
-            .arena_base_offset = 0,
-        };
+        return initSingleCommon(spec, sb, arena, metal_buf != null, metal_buf, backing, 0);
+    }
+
+    /// Allocates a dedicated `Budget`-checked `WiredArena` for a multi-class
+    /// cold-expert slot pool (`P2.1`).
+    pub fn initMultiClassOwned(
+        budget: budget_mod.Budget,
+        device: ?metal.Device,
+        multi_spec: MultiClassPoolSpec,
+    ) (PoolError || arena_mod.WiredArena.InitError || metal.WrapError)!ExpertSlotPool {
+        const total = try multi_spec.totalBytes();
+
+        var arena = try arena_mod.WiredArena.init(total, budget);
+        errdefer arena.deinit();
+
+        const backing = try arena.allocPages(total);
+        const metal_buf: ?metal.Buffer = if (device) |dev|
+            try metal.Buffer.wrap(dev, arena.bytes())
+        else
+            null;
+
+        return initMultiCommon(multi_spec, arena, metal_buf != null, metal_buf, backing, 0);
     }
 
     pub fn deinit(self: *ExpertSlotPool) void {
@@ -241,42 +446,76 @@ pub const ExpertSlotPool = struct {
     }
 
     pub fn numSlots(self: *const ExpertSlotPool) u32 {
-        return self.spec.num_slots;
+        return self.class_slot_starts[self.class_count];
     }
 
     pub fn totalBytes(self: *const ExpertSlotPool) usize {
         return self.backing.len;
     }
 
+    /// Returns the size-class index (`0..class_count-1`) owning `slot_idx`.
+    pub fn classOfSlot(self: *const ExpertSlotPool, slot_idx: u32) u8 {
+        std.debug.assert(slot_idx < self.numSlots());
+        var ci: u8 = 0;
+        while (ci + 1 < self.class_count) : (ci += 1) {
+            if (slot_idx < self.class_slot_starts[ci + 1]) break;
+        }
+        return ci;
+    }
+
+    /// Returns the minimum class index (`0..class_count-1`) whose `slot_bytes >= needed_bytes`,
+    /// or `null` if no class in this pool can hold `needed_bytes`.
+    pub fn classForBytes(self: *const ExpertSlotPool, needed_bytes: usize) ?u8 {
+        for (0..self.class_count) |ci| {
+            if (self.class_specs[ci].slot_bytes >= needed_bytes) return @intCast(ci);
+        }
+        return null;
+    }
+
+    /// Exact byte capacity of `slot_idx`.
+    pub fn slotBytesFor(self: *const ExpertSlotPool, slot_idx: u32) usize {
+        const ci = self.classOfSlot(slot_idx);
+        return self.class_specs[ci].slot_bytes;
+    }
+
+    /// Full 16 KiB-aligned byte slice for slot `slot_idx` (single-class or multi-class).
+    pub fn slotSliceFor(self: *const ExpertSlotPool, slot_idx: u32) []align(page.APPLE_PAGE_SIZE) u8 {
+        const ci = self.classOfSlot(slot_idx);
+        const local_idx: usize = slot_idx - self.class_slot_starts[ci];
+        const sb = self.class_specs[ci].slot_bytes;
+        const start = self.class_byte_starts[ci] + local_idx * sb;
+        return @alignCast(self.backing[start .. start + sb]);
+    }
+
     /// Full 16 KiB-aligned byte slice for slot `slot_idx`.
     pub fn slotSlice(self: *const ExpertSlotPool, slot_idx: u32) []align(page.APPLE_PAGE_SIZE) u8 {
-        std.debug.assert(slot_idx < self.spec.num_slots);
-        const start = @as(usize, slot_idx) * self.slot_bytes;
-        return @alignCast(self.backing[start .. start + self.slot_bytes]);
+        return self.slotSliceFor(slot_idx);
     }
 
     pub fn gateSlice(self: *const ExpertSlotPool, slot_idx: u32) []align(page.APPLE_PAGE_SIZE) u8 {
-        const s = self.slotSlice(slot_idx);
+        const s = self.slotSliceFor(slot_idx);
         const off = self.spec.gateSubOffset();
         return @alignCast(s[off .. off + self.spec.gate_blob_bytes]);
     }
 
     pub fn upSlice(self: *const ExpertSlotPool, slot_idx: u32) []align(page.APPLE_PAGE_SIZE) u8 {
-        const s = self.slotSlice(slot_idx);
+        const s = self.slotSliceFor(slot_idx);
         const off = self.spec.upSubOffset();
         return @alignCast(s[off .. off + self.spec.up_blob_bytes]);
     }
 
     pub fn downSlice(self: *const ExpertSlotPool, slot_idx: u32) []align(page.APPLE_PAGE_SIZE) u8 {
-        const s = self.slotSlice(slot_idx);
+        const s = self.slotSliceFor(slot_idx);
         const off = self.spec.downSubOffset();
         return @alignCast(s[off .. off + self.spec.down_blob_bytes]);
     }
 
     /// Byte offset of `slot_idx` inside the owning `WiredArena` / `metal_buffer`.
     pub fn slotArenaOffset(self: *const ExpertSlotPool, slot_idx: u32) u64 {
-        std.debug.assert(slot_idx < self.spec.num_slots);
-        return self.arena_base_offset + @as(u64, slot_idx) * @as(u64, self.slot_bytes);
+        const ci = self.classOfSlot(slot_idx);
+        const local_idx: u64 = slot_idx - self.class_slot_starts[ci];
+        const sb: u64 = self.class_specs[ci].slot_bytes;
+        return self.arena_base_offset + @as(u64, self.class_byte_starts[ci]) + local_idx * sb;
     }
 
     /// Computes ready-to-bind 64-bit `moe.ExpertWeights` offsets into the pool's
@@ -495,6 +734,8 @@ pub const ExpertCache = struct {
     io_timeout_ms: u64,
     working_set_cap: u32,
     working_set_count: u32,
+    class_ws_cap: [MAX_SLOT_CLASSES]u32,
+    class_ws_count: [MAX_SLOT_CLASSES]u32,
 
     pool: *ExpertSlotPool,
     reader: *aio.AsyncExpertReader,
@@ -522,7 +763,18 @@ pub const ExpertCache = struct {
 
         const total_experts = std.math.mul(usize, config.num_layers, config.num_experts) catch return error.InvalidDimensions;
         const num_slots: usize = pool.numSlots();
-        const ws_cap = computeWorkingSetCap(@intCast(num_slots), config.working_set_ratio_pct, config.min_probation_slots);
+
+        var class_ws_cap: [MAX_SLOT_CLASSES]u32 = @splat(0);
+        var total_ws_cap: u32 = 0;
+        for (0..pool.class_count) |ci| {
+            const c_cap = computeWorkingSetCap(
+                pool.class_specs[ci].num_slots,
+                config.working_set_ratio_pct,
+                config.min_probation_slots,
+            );
+            class_ws_cap[ci] = c_cap;
+            total_ws_cap += c_cap;
+        }
 
         const records = try allocator.alloc(ExpertRecord, total_experts);
         errdefer allocator.free(records);
@@ -541,8 +793,10 @@ pub const ExpertCache = struct {
             .decay_interval = config.decay_interval,
             .lfu_increment = config.lfu_increment,
             .io_timeout_ms = config.io_timeout_ms,
-            .working_set_cap = ws_cap,
+            .working_set_cap = total_ws_cap,
             .working_set_count = 0,
+            .class_ws_cap = class_ws_cap,
+            .class_ws_count = @splat(0),
             .pool = pool,
             .reader = reader,
             .records = records,
@@ -577,15 +831,20 @@ pub const ExpertCache = struct {
     }
 
     /// Registers a cold expert (`local_nvme_ssd`) at startup, validating its
-    /// three blob sizes fit inside the `ExpertSlotPool` sub-regions.
+    /// three blob sizes fit inside the `ExpertSlotPool` sub-regions / classes.
     pub fn registerCold(self: *ExpertCache, layer: u16, expert_idx: u16, cold: ColdExpertTriple) CacheError!void {
         const idx = try self.flatIndex(layer, expert_idx);
         if (cold.fd < 0) return error.InvalidArgument;
-        if (cold.gate.len > self.pool.spec.gate_blob_bytes or
-            cold.up.len > self.pool.spec.up_blob_bytes or
-            cold.down.len > self.pool.spec.down_blob_bytes)
-        {
-            return error.BlobExceedsSlotCapacity;
+        if (self.pool.is_multi_class) {
+            const total_bytes = std.math.cast(usize, cold.totalBlobBytes()) orelse return error.BlobExceedsSlotCapacity;
+            if (self.pool.classForBytes(total_bytes) == null) return error.BlobExceedsSlotCapacity;
+        } else {
+            if (cold.gate.len > self.pool.spec.gate_blob_bytes or
+                cold.up.len > self.pool.spec.up_blob_bytes or
+                cold.down.len > self.pool.spec.down_blob_bytes)
+            {
+                return error.BlobExceedsSlotCapacity;
+            }
         }
         if ((cold.gate_params_offset != 0 and cold.gate_params_offset >= cold.gate.len) or
             (cold.up_params_offset != 0 and cold.up_params_offset >= cold.up.len) or
@@ -955,8 +1214,9 @@ pub const ExpertCache = struct {
     /// - Hot experts return `.already_hot` immediately.
     /// - Already resident cold experts update LFU + recency and return `.already_resident`.
     /// - Already in-flight cold experts coalesce without duplicate I/O (`.coalesced_inflight`).
-    /// - Missing cold experts evict the lowest-score unpinned `.ready` slot and
-    ///   submit 3 async reads (`gate`, `up`, `down`) with zero heap allocation.
+    /// - Missing cold experts evict the lowest-score unpinned `.ready` slot of
+    ///   compatible size class (with upward spillover) and submit either 1 single-extent
+    ///   contiguous read (`P1.1`) or 3 fallback reads with zero heap allocation.
     pub fn prefetch(self: *ExpertCache, layer: u16, expert_idx: u16) CacheError!PrefetchOutcome {
         const idx = try self.flatIndex(layer, expert_idx);
         _ = try self.pollCompletions();
@@ -987,12 +1247,14 @@ pub const ExpertCache = struct {
             }
         }
 
+        const needed_io_blobs = requiredIoBlobs(cold);
         // Check I/O queue headroom before evicting any resident victim slot.
-        if (self.reader.availableSlots() < BLOBS_PER_EXPERT) {
+        if (self.reader.availableSlots() < needed_io_blobs) {
             return error.QueueFull;
         }
 
-        const victim_idx = self.selectEvictionVictim() orelse return error.NoEvictableSlot;
+        const needed_bytes: usize = @intCast(cold.totalBlobBytes());
+        const victim_idx = self.selectEvictionVictimForBytes(needed_bytes) orelse return error.NoEvictableSlot;
         self.evictIfReady(victim_idx);
 
         try self.startSlotLoad(victim_idx, .{ .layer = layer, .expert = expert_idx }, idx, cold, true, false);
@@ -1006,8 +1268,9 @@ pub const ExpertCache = struct {
     /// - Hot experts increment `hot_hits` with zero slot consumption.
     /// - Ready cold slots record `prefetch_hits` (first use after prefetch) or `cache_hits`.
     /// - In-flight cold slots wait only for that slot's completion (`prefetch_wait_ns`).
-    /// - Missing cold slots evict an unpinned victim (or return `error.NoEvictableSlot`
-    ///   if all slots are pinned) and issue a high-priority synchronous read (`sync_misses`).
+    /// - Missing cold slots evict an unpinned victim of compatible size class
+    ///   (or return `error.NoEvictableSlot` if all eligible slots are pinned) and
+    ///   issue a synchronous read (`sync_misses`).
     pub fn acquirePinned(self: *ExpertCache, layer: u16, expert_idx: u16) CacheError!PinnedSlot {
         const idx = try self.flatIndex(layer, expert_idx);
         _ = try self.pollCompletions();
@@ -1090,28 +1353,31 @@ pub const ExpertCache = struct {
                     }
                 }
 
-                // Cold miss: if every slot is actively pinned or quarantined, refuse eviction immediately.
-                if (self.pinned_slot_count + self.quarantinedSlotCount() >= self.slots.len) {
+                const needed_bytes: usize = @intCast(cold.totalBlobBytes());
+                const needed_io_blobs = requiredIoBlobs(cold);
+
+                // Cold miss: if every slot of compatible class is actively pinned or quarantined, refuse immediately.
+                if (self.countUnpinnedEligibleSlots(needed_bytes) == 0) {
                     return error.NoEvictableSlot;
                 }
 
                 const miss_t0 = monotonicNowNs();
 
-                // Acquire an empty or unpinned ready slot; if all unpinned slots are
-                // currently in-flight prefetches, wait cleanly for one DMA to finish.
-                var victim_idx: ?u32 = self.selectEvictionVictim();
+                // Acquire an empty or unpinned ready slot of compatible class; if all eligible
+                // unpinned slots are currently in-flight prefetches, wait cleanly for one DMA to finish.
+                var victim_idx: ?u32 = self.selectEvictionVictimForBytes(needed_bytes);
                 while (victim_idx == null) {
-                    if (self.pinned_slot_count + self.quarantinedSlotCount() >= self.slots.len) return error.NoEvictableSlot;
+                    if (self.countUnpinnedEligibleSlots(needed_bytes) == 0) return error.NoEvictableSlot;
                     if (self.reader.inflightCount() == 0) return error.NoEvictableSlot;
                     const got = try self.waitCompletions(self.io_timeout_ms);
                     if (got == 0) return error.Timeout;
-                    victim_idx = self.selectEvictionVictim();
+                    victim_idx = self.selectEvictionVictimForBytes(needed_bytes);
                 }
 
-                // Ensure I/O engine has room for all 3 sub-blobs before evicting victim.
-                while (self.reader.availableSlots() < BLOBS_PER_EXPERT) {
+                // Ensure I/O engine has room for `needed_io_blobs` (1 contiguous or 3 fallback) before evicting victim.
+                while (self.reader.availableSlots() < needed_io_blobs) {
                     const got = try self.waitCompletions(self.io_timeout_ms);
-                    if (got == 0 and self.reader.availableSlots() < BLOBS_PER_EXPERT) {
+                    if (got == 0 and self.reader.availableSlots() < needed_io_blobs) {
                         return error.Timeout;
                     }
                 }
@@ -1142,6 +1408,384 @@ pub const ExpertCache = struct {
                 return self.buildColdPinnedSlot(key, s, cold);
             },
         }
+    }
+
+    /// Bumps `(layer, expert)` session frequency by `@min(@max(count, 1), 4)`
+    /// (`P2.2` CSR multiplicity promotion).
+    pub fn bumpSessionFreqBy(self: *ExpertCache, flat_idx: usize, count: u32) void {
+        if (flat_idx >= self.records.len) return;
+        const inc: u32 = @min(@max(count, 1), 4);
+        const cur = self.records[flat_idx].session_freq;
+        self.records[flat_idx].session_freq = @min(cur +| inc, MAX_LFU_SCORE);
+    }
+
+    /// Counts unpinned, non-quarantined slots whose byte capacity is `>= needed_bytes`
+    /// (for Wave 2 wide-prefill sub-windowing).
+    pub fn countUnpinnedEligibleSlots(self: *const ExpertCache, needed_bytes: usize) u32 {
+        const c0 = self.pool.classForBytes(needed_bytes) orelse return 0;
+        return self.countUnpinnedEligibleAtOrAboveClass(c0);
+    }
+
+    fn countUnpinnedEligibleAtOrAboveClass(self: *const ExpertCache, min_class: u8) u32 {
+        if (min_class >= self.pool.class_count) return 0;
+        const start_slot = self.pool.class_slot_starts[min_class];
+        const end_slot = self.pool.class_slot_starts[self.pool.class_count];
+        var count: u32 = 0;
+        for (self.slots[start_slot..end_slot]) |slot| {
+            if (slot.pin_count == 0 and slot.state != .quarantined) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Zero-allocation LBA-sorted layer batch acquire with CSR multiplicity promotion
+    /// (`P1.3`, `P2.2`).
+    ///
+    /// Pass 1 immediately handles `.local_wired_ram` (`hot_hits += 1`) and
+    /// already-`.ready`/`.inflight` cold slots, pinning them FIRST so Pass 2
+    /// cannot evict a same-layer hit, and bumping `session_freq` from `csr_offsets`.
+    /// Pass 2 collects remaining cold misses on the stack (`<= 512`), insertion-sorts
+    /// by ascending `file_offset`, pumps async loads up to
+    /// `min(remaining, unpinned_eligible, reader.availableSlots())`, and waits/pins
+    /// completions until every `eid` in `unique_experts` is pinned and `out_weights[eid]`
+    /// is populated.
+    pub fn acquireLayerBatchPinned(
+        self: *ExpertCache,
+        layer: u16,
+        unique_experts: []const u32,
+        csr_offsets: ?[]const u32,
+        out_weights: []moe.ExpertWeights,
+    ) CacheError!void {
+        if (layer >= self.num_layers) return error.ExpertOutOfRange;
+        if (unique_experts.len == 0) return;
+        if (csr_offsets) |offs| {
+            if (offs.len < unique_experts.len + 1) return error.InvalidArgument;
+        }
+        for (unique_experts) |eid_u32| {
+            if (eid_u32 >= self.num_experts) return error.ExpertOutOfRange;
+            if (eid_u32 >= out_weights.len) return error.InvalidArgument;
+            const idx = @as(usize, layer) * @as(usize, self.num_experts) + @as(usize, eid_u32);
+            const placement = self.records[idx].placement orelse return error.ExpertNotRegistered;
+            if (placement == .thunderbolt_peer) return error.TransportUnavailable;
+        }
+
+        _ = try self.pollCompletions();
+
+        const MAX_STACK_MISSES: usize = 512;
+        const InflightHit = struct {
+            eid: u16,
+            rec_idx: usize,
+            slot_idx: u32,
+            mult: u32,
+            t0: u64,
+            done: bool = false,
+        };
+        const BatchMiss = struct {
+            eid: u16,
+            rec_idx: usize,
+            file_offset: u64,
+            total_bytes: usize,
+            mult: u32,
+            needed_io_blobs: u8,
+            slot_idx: u32 = INVALID_SLOT,
+            submit_ns: u64 = 0,
+            done: bool = false,
+        };
+
+        var call_pins: [moe.MAX_EXPERTS]u32 = undefined;
+        var call_pins_len: usize = 0;
+        var rollback_active = true;
+        errdefer if (rollback_active) {
+            var ri: usize = call_pins_len;
+            while (ri > 0) {
+                ri -= 1;
+                self.unpinSlot(call_pins[ri]);
+            }
+        };
+
+        var inflight_hits: [MAX_STACK_MISSES]InflightHit = undefined;
+        var inflight_count: usize = 0;
+
+        var misses: [MAX_STACK_MISSES]BatchMiss = undefined;
+        var miss_count: usize = 0;
+        var seen_miss: [moe.MAX_EXPERTS]bool = @splat(false);
+
+        const recordPin = struct {
+            fn push(pins: *[moe.MAX_EXPERTS]u32, len: *usize, slot_idx: u32) void {
+                if (len.* < pins.len) {
+                    pins.*[len.*] = slot_idx;
+                    len.* += 1;
+                }
+            }
+            fn removeOne(pins: *[moe.MAX_EXPERTS]u32, len: *usize, slot_idx: u32) void {
+                var i: usize = len.*;
+                while (i > 0) {
+                    i -= 1;
+                    if (pins.*[i] == slot_idx) {
+                        len.* -= 1;
+                        pins.*[i] = pins.*[len.*];
+                        return;
+                    }
+                }
+            }
+        };
+
+        // Pass 1: resolve hot experts and pin already-ready / inflight cold hits first.
+        for (unique_experts, 0..) |eid_u32, u| {
+            const eid: u16 = @intCast(eid_u32);
+            const idx = @as(usize, layer) * @as(usize, self.num_experts) + @as(usize, eid);
+            const rec = &self.records[idx];
+            const mult: u32 = if (csr_offsets) |offs| @min(@max(offs[u + 1] -| offs[u], 1), 4) else 1;
+            switch (rec.placement.?) {
+                .local_wired_ram => |hot| {
+                    self.stats.hot_hits += 1;
+                    out_weights[eid_u32] = hot.weights;
+                },
+                .thunderbolt_peer => return error.TransportUnavailable,
+                .local_nvme_ssd => |cold| {
+                    if (rec.slot != INVALID_SLOT) {
+                        const s = rec.slot;
+                        const slot = &self.slots[s];
+                        switch (slot.state) {
+                            .ready => {
+                                self.pinSlot(s);
+                                recordPin.push(&call_pins, &call_pins_len, s);
+                                const was_promoted = (slot.tier == .lfu_working_set);
+                                self.touchSlot(s);
+                                self.bumpSessionFreqBy(idx, mult);
+                                if (slot.prefetched_unused) {
+                                    slot.prefetched_unused = false;
+                                    self.stats.prefetch_hits += 1;
+                                } else {
+                                    self.stats.cache_hits += 1;
+                                }
+                                if (was_promoted) {
+                                    self.stats.promoted_hits += 1;
+                                } else {
+                                    self.maybePromoteSlot(s, idx);
+                                }
+                                out_weights[eid_u32] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = eid }, s, cold).weights;
+                                continue;
+                            },
+                            .inflight => {
+                                self.pinSlot(s);
+                                recordPin.push(&call_pins, &call_pins_len, s);
+                                if (inflight_count == inflight_hits.len) {
+                                    // Flush overflow inflight hits safely while keeping all pinned.
+                                    for (inflight_hits[0..inflight_count]) |*ih| {
+                                        self.waitSlotDone(ih.slot_idx) catch |err| {
+                                            recordPin.removeOne(&call_pins, &call_pins_len, ih.slot_idx);
+                                            self.unpinSlot(ih.slot_idx);
+                                            return err;
+                                        };
+                                        self.stats.prefetch_wait_ns += (monotonicNowNs() -| ih.t0);
+                                        const ih_slot = &self.slots[ih.slot_idx];
+                                        if (ih_slot.state == .failed) {
+                                            const err = mapSlotFailure(ih_slot);
+                                            recordPin.removeOne(&call_pins, &call_pins_len, ih.slot_idx);
+                                            self.clearFailedPinnedSlot(ih.slot_idx, ih.rec_idx);
+                                            return err;
+                                        }
+                                        self.touchSlot(ih.slot_idx);
+                                        self.bumpSessionFreqBy(ih.rec_idx, ih.mult);
+                                        if (ih_slot.prefetched_unused) {
+                                            ih_slot.prefetched_unused = false;
+                                            self.stats.prefetch_hits += 1;
+                                        } else {
+                                            self.stats.cache_hits += 1;
+                                        }
+                                        self.maybePromoteSlot(ih.slot_idx, ih.rec_idx);
+                                        const ih_cold = self.records[ih.rec_idx].placement.?.local_nvme_ssd;
+                                        out_weights[ih.eid] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = ih.eid }, ih.slot_idx, ih_cold).weights;
+                                    }
+                                    inflight_count = 0;
+                                }
+                                inflight_hits[inflight_count] = .{
+                                    .eid = eid,
+                                    .rec_idx = idx,
+                                    .slot_idx = s,
+                                    .mult = mult,
+                                    .t0 = monotonicNowNs(),
+                                };
+                                inflight_count += 1;
+                                continue;
+                            },
+                            .failed => {
+                                self.clearFailedUnpinnedSlot(s, idx);
+                            },
+                            .empty, .quarantined => {
+                                rec.slot = INVALID_SLOT;
+                            },
+                        }
+                    }
+
+                    if (eid < seen_miss.len) {
+                        if (seen_miss[eid]) continue;
+                        seen_miss[eid] = true;
+                    }
+                    if (miss_count == misses.len) return error.InvalidConfig;
+                    const total_bytes: usize = @intCast(cold.totalBlobBytes());
+                    const cl_opt = cold.contiguousLayout();
+                    const file_off: u64 = if (cl_opt) |cl|
+                        cl.file_offset
+                    else
+                        @min(cold.gate.offset, @min(cold.up.offset, cold.down.offset));
+                    const io_blobs: u8 = if (cl_opt != null) 1 else BLOBS_PER_EXPERT;
+                    misses[miss_count] = .{
+                        .eid = eid,
+                        .rec_idx = idx,
+                        .file_offset = file_off,
+                        .total_bytes = total_bytes,
+                        .mult = mult,
+                        .needed_io_blobs = io_blobs,
+                    };
+                    miss_count += 1;
+                },
+            }
+        }
+
+        // Pass 2: insertion-sort misses by ascending `file_offset` (monotonic LBA sweep).
+        if (miss_count > 1) {
+            for (1..miss_count) |i| {
+                const key_item = misses[i];
+                var j: usize = i;
+                while (j > 0 and (misses[j - 1].file_offset > key_item.file_offset or
+                    (misses[j - 1].file_offset == key_item.file_offset and misses[j - 1].eid > key_item.eid)))
+                {
+                    misses[j] = misses[j - 1];
+                    j -= 1;
+                }
+                misses[j] = key_item;
+            }
+        }
+
+        // Fast pigeonhole check across ascending size classes before issuing any I/O.
+        for (0..self.pool.class_count) |ci| {
+            const c_u8: u8 = @intCast(ci);
+            const c_bytes = self.pool.class_specs[ci].slot_bytes;
+            var need_ge: u32 = 0;
+            for (misses[0..miss_count]) |m| {
+                const mc = self.pool.classForBytes(m.total_bytes) orelse return error.BlobExceedsSlotCapacity;
+                if (mc >= c_u8) need_ge += 1;
+            }
+            if (need_ge > self.countUnpinnedEligibleSlots(c_bytes)) {
+                return error.NoEvictableSlot;
+            }
+        }
+
+        const deadline_ns = monotonicNowNs() +| (self.io_timeout_ms *| std.time.ns_per_ms);
+        var next_to_submit: usize = 0;
+        var inflight_finalized: usize = 0;
+        var misses_finalized: usize = 0;
+
+        while (inflight_finalized < inflight_count or misses_finalized < miss_count) {
+            // Pump async loads up to `min(remaining, unpinned_eligible, reader.availableSlots())`.
+            while (next_to_submit < miss_count) {
+                const m = &misses[next_to_submit];
+                const eligible = self.countUnpinnedEligibleSlots(m.total_bytes);
+                if (eligible == 0) return error.NoEvictableSlot;
+                const remaining = miss_count - next_to_submit;
+                const avail_io = self.reader.availableSlots();
+                const pump_budget = @min(remaining, @min(@as(usize, eligible), avail_io));
+                if (pump_budget == 0 or avail_io < m.needed_io_blobs) break;
+
+                const victim_idx = self.selectBatchVictim(
+                    m.total_bytes,
+                    misses[next_to_submit + 1 .. miss_count],
+                ) orelse break;
+
+                self.evictIfReady(victim_idx);
+                m.submit_ns = monotonicNowNs();
+                const cold = self.records[m.rec_idx].placement.?.local_nvme_ssd;
+                try self.startSlotLoad(
+                    victim_idx,
+                    .{ .layer = layer, .expert = m.eid },
+                    m.rec_idx,
+                    cold,
+                    false,
+                    true,
+                );
+                m.slot_idx = victim_idx;
+                recordPin.push(&call_pins, &call_pins_len, victim_idx);
+                next_to_submit += 1;
+            }
+
+            if (self.reader.inflightCount() > 0) {
+                _ = try self.pollCompletions();
+            }
+
+            // Finalize completed Pass 1 inflight hits.
+            for (inflight_hits[0..inflight_count]) |*ih| {
+                if (ih.done) continue;
+                const slot = &self.slots[ih.slot_idx];
+                if (slot.state == .inflight) continue;
+                if (slot.state == .failed) {
+                    const err = mapSlotFailure(slot);
+                    recordPin.removeOne(&call_pins, &call_pins_len, ih.slot_idx);
+                    self.clearFailedPinnedSlot(ih.slot_idx, ih.rec_idx);
+                    return err;
+                }
+                self.stats.prefetch_wait_ns += (monotonicNowNs() -| ih.t0);
+                self.touchSlot(ih.slot_idx);
+                self.bumpSessionFreqBy(ih.rec_idx, ih.mult);
+                if (slot.prefetched_unused) {
+                    slot.prefetched_unused = false;
+                    self.stats.prefetch_hits += 1;
+                } else {
+                    self.stats.cache_hits += 1;
+                }
+                self.maybePromoteSlot(ih.slot_idx, ih.rec_idx);
+                const cold = self.records[ih.rec_idx].placement.?.local_nvme_ssd;
+                out_weights[ih.eid] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = ih.eid }, ih.slot_idx, cold).weights;
+                ih.done = true;
+                inflight_finalized += 1;
+            }
+
+            // Finalize completed Pass 2 misses.
+            for (misses[0..next_to_submit]) |*m| {
+                if (m.done) continue;
+                const slot = &self.slots[m.slot_idx];
+                if (slot.state == .inflight) continue;
+                if (slot.state == .failed) {
+                    const err = mapSlotFailure(slot);
+                    recordPin.removeOne(&call_pins, &call_pins_len, m.slot_idx);
+                    self.clearFailedPinnedSlot(m.slot_idx, m.rec_idx);
+                    return err;
+                }
+                self.stats.sync_miss_wait_ns += (monotonicNowNs() -| m.submit_ns);
+                self.touchSlot(m.slot_idx);
+                self.bumpSessionFreqBy(m.rec_idx, m.mult);
+                self.stats.sync_misses += 1;
+                self.maybePromoteSlot(m.slot_idx, m.rec_idx);
+                const cold = self.records[m.rec_idx].placement.?.local_nvme_ssd;
+                out_weights[m.eid] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = m.eid }, m.slot_idx, cold).weights;
+                m.done = true;
+                misses_finalized += 1;
+            }
+
+            if (inflight_finalized == inflight_count and misses_finalized == miss_count) break;
+
+            if (next_to_submit < miss_count) {
+                const nm = misses[next_to_submit];
+                if (self.reader.availableSlots() >= nm.needed_io_blobs and
+                    self.selectEvictionVictimForBytes(nm.total_bytes) != null)
+                {
+                    continue;
+                }
+            }
+
+            if (self.reader.inflightCount() == 0) return error.NoEvictableSlot;
+            const now = monotonicNowNs();
+            if (now >= deadline_ns) return error.Timeout;
+            const rem_ms = @max(@as(u64, 1), (deadline_ns - now) / std.time.ns_per_ms);
+            const got = try self.waitCompletions(rem_ms);
+            if (got == 0 and self.reader.inflightCount() > 0) return error.Timeout;
+        }
+
+        // If caller passed duplicate IDs in `unique_experts`, ensure `out_weights[eid]`
+        // is populated for every entry (all distinct IDs are already written above).
+        rollback_active = false;
     }
 
     /// Releases all active verification-pass pins (`pin_count = 0`). Zero heap allocation.
@@ -1185,34 +1829,45 @@ pub const ExpertCache = struct {
     }
 
     fn bumpSessionFreq(self: *ExpertCache, rec_idx: usize) void {
-        const cur = self.records[rec_idx].session_freq;
-        self.records[rec_idx].session_freq = @min(cur +| 1, MAX_LFU_SCORE);
+        self.bumpSessionFreqBy(rec_idx, 1);
+    }
+
+    fn requiredIoBlobs(cold: ColdExpertTriple) usize {
+        return if (cold.contiguousLayout() != null) 1 else BLOBS_PER_EXPERT;
     }
 
     /// O(1) metadata-only promotion (`0` `memcpy` of `16 KiB` pages!) from
     /// `.probation` into `.lfu_working_set` whenever an expert reaches `>= 2`
-    /// session hits with free working-set capacity, or exceeds the coldest
-    /// working-set resident's session frequency (swapping tier tags only).
+    /// session hits with free per-class working-set capacity, or exceeds the
+    /// coldest working-set resident's session frequency in the same size class.
     fn maybePromoteSlot(self: *ExpertCache, slot_idx: u32, rec_idx: usize) void {
-        if (self.working_set_cap == 0) return;
+        const c = self.pool.classOfSlot(slot_idx);
+        const cap = self.class_ws_cap[c];
+        if (cap == 0) return;
         const slot = &self.slots[slot_idx];
         if (slot.tier == .lfu_working_set) return;
         const freq = self.records[rec_idx].session_freq;
         if (freq < 2) return;
 
-        if (self.working_set_count < self.working_set_cap) {
+        if (self.class_ws_count[c] < cap) {
             slot.tier = .lfu_working_set;
+            self.class_ws_count[c] += 1;
             self.working_set_count += 1;
             self.stats.session_promotions += 1;
             return;
         }
 
-        // Working-set full: find lowest-frequency unpinned `.ready` working-set member.
+        // Working-set of class `c` is full: find lowest-frequency unpinned `.ready`
+        // working-set member within class `c`.
+        const c_start = self.pool.class_slot_starts[c];
+        const c_end = self.pool.class_slot_starts[c + 1];
         var min_idx: ?u32 = null;
         var min_freq: u32 = std.math.maxInt(u32);
         var min_lfu: u32 = std.math.maxInt(u32);
         var min_tick: u64 = std.math.maxInt(u64);
-        for (self.slots, 0..) |cand, ci| {
+        var ci: u32 = c_start;
+        while (ci < c_end) : (ci += 1) {
+            const cand = self.slots[ci];
             if (cand.state != .ready or cand.tier != .lfu_working_set or cand.pin_count > 0) continue;
             const c_rec = @as(usize, cand.key.layer) * @as(usize, self.num_experts) + @as(usize, cand.key.expert);
             const c_freq = self.records[c_rec].session_freq;
@@ -1221,7 +1876,7 @@ pub const ExpertCache = struct {
                 (c_freq == min_freq and cand.lfu_score < min_lfu) or
                 (c_freq == min_freq and cand.lfu_score == min_lfu and cand.last_access_tick < min_tick))
             {
-                min_idx = @intCast(ci);
+                min_idx = ci;
                 min_freq = c_freq;
                 min_lfu = cand.lfu_score;
                 min_tick = cand.last_access_tick;
@@ -1261,71 +1916,136 @@ pub const ExpertCache = struct {
         }
     }
 
-    fn selectEvictionVictim(self: *const ExpertCache) ?u32 {
-        // 1. Always prefer an empty slot first.
-        for (self.slots, 0..) |slot, i| {
-            if (slot.state == .empty) return @intCast(i);
+    fn findEmptyOrProbationInClass(self: *const ExpertCache, c: u8) ?u32 {
+        const c_start = self.pool.class_slot_starts[c];
+        const c_end = self.pool.class_slot_starts[c + 1];
+
+        var i: u32 = c_start;
+        while (i < c_end) : (i += 1) {
+            const slot = self.slots[i];
+            if (slot.state == .empty or (slot.state == .failed and slot.pin_count == 0)) return i;
         }
 
-        if (self.working_set_cap > 0) {
-            // 2. Scan-resistant Streaming Probation / LRU Tier first so single-hit
-            //    cold tail misses never thrash the promoted Session LFU Working-Set!
+        if (self.class_ws_cap[c] > 0) {
             var prob_best: ?u32 = null;
             var prob_tick: u64 = std.math.maxInt(u64);
             var prob_score: u32 = std.math.maxInt(u32);
-            for (self.slots, 0..) |slot, i| {
+            i = c_start;
+            while (i < c_end) : (i += 1) {
+                const slot = self.slots[i];
                 if (slot.state != .ready or slot.pin_count > 0 or slot.tier != .probation) continue;
                 if (prob_best == null or
                     slot.last_access_tick < prob_tick or
                     (slot.last_access_tick == prob_tick and slot.lfu_score < prob_score))
                 {
-                    prob_best = @intCast(i);
+                    prob_best = i;
                     prob_tick = slot.last_access_tick;
                     prob_score = slot.lfu_score;
                 }
             }
-            if (prob_best != null) return prob_best;
-
-            // 3. Fallback (only if every probation slot is currently pinned/inflight):
-            //    evict lowest session frequency in working-set tier.
-            var ws_best: ?u32 = null;
-            var ws_freq: u32 = std.math.maxInt(u32);
-            var ws_score: u32 = std.math.maxInt(u32);
-            var ws_tick: u64 = std.math.maxInt(u64);
-            for (self.slots, 0..) |slot, i| {
-                if (slot.state != .ready or slot.pin_count > 0) continue;
-                const rec_idx = @as(usize, slot.key.layer) * @as(usize, self.num_experts) + @as(usize, slot.key.expert);
-                const freq = self.records[rec_idx].session_freq;
-                if (ws_best == null or
-                    freq < ws_freq or
-                    (freq == ws_freq and slot.lfu_score < ws_score) or
-                    (freq == ws_freq and slot.lfu_score == ws_score and slot.last_access_tick < ws_tick))
-                {
-                    ws_best = @intCast(i);
-                    ws_freq = freq;
-                    ws_score = slot.lfu_score;
-                    ws_tick = slot.last_access_tick;
-                }
-            }
-            return ws_best;
+            return prob_best;
         }
 
         var best: ?u32 = null;
         var best_score: u32 = std.math.maxInt(u32);
         var best_tick: u64 = std.math.maxInt(u64);
-
-        for (self.slots, 0..) |slot, i| {
+        i = c_start;
+        while (i < c_end) : (i += 1) {
+            const slot = self.slots[i];
             if (slot.state != .ready or slot.pin_count > 0) continue;
             if (best == null or
                 slot.lfu_score < best_score or
                 (slot.lfu_score == best_score and slot.last_access_tick < best_tick))
             {
-                best = @intCast(i);
+                best = i;
                 best_score = slot.lfu_score;
                 best_tick = slot.last_access_tick;
             }
         }
         return best;
+    }
+
+    fn findWorkingSetVictimInClass(self: *const ExpertCache, c: u8) ?u32 {
+        if (self.class_ws_cap[c] == 0) return null;
+        const c_start = self.pool.class_slot_starts[c];
+        const c_end = self.pool.class_slot_starts[c + 1];
+        var ws_best: ?u32 = null;
+        var ws_freq: u32 = std.math.maxInt(u32);
+        var ws_score: u32 = std.math.maxInt(u32);
+        var ws_tick: u64 = std.math.maxInt(u64);
+        var i: u32 = c_start;
+        while (i < c_end) : (i += 1) {
+            const slot = self.slots[i];
+            if (slot.state != .ready or slot.pin_count > 0) continue;
+            const rec_idx = @as(usize, slot.key.layer) * @as(usize, self.num_experts) + @as(usize, slot.key.expert);
+            const freq = self.records[rec_idx].session_freq;
+            if (ws_best == null or
+                freq < ws_freq or
+                (freq == ws_freq and slot.lfu_score < ws_score) or
+                (freq == ws_freq and slot.lfu_score == ws_score and slot.last_access_tick < ws_tick))
+            {
+                ws_best = i;
+                ws_freq = freq;
+                ws_score = slot.lfu_score;
+                ws_tick = slot.last_access_tick;
+            }
+        }
+        return ws_best;
+    }
+
+    fn selectEvictionVictimForBytes(self: *const ExpertCache, needed_bytes: usize) ?u32 {
+        const c0 = self.pool.classForBytes(needed_bytes) orelse return null;
+
+        // 1. Prefer empty / unpinned probation victim in `c0`, then spill upward across
+        //    `c0 + 1 .. class_count - 1` so promoted working-set slots are protected.
+        var c: u8 = c0;
+        while (c < self.pool.class_count) : (c += 1) {
+            if (self.findEmptyOrProbationInClass(c)) |v| return v;
+        }
+
+        // 2. Fallback: evict lowest session-frequency working-set slot starting from `c0`.
+        c = c0;
+        while (c < self.pool.class_count) : (c += 1) {
+            if (self.findWorkingSetVictimInClass(c)) |v| return v;
+        }
+        return null;
+    }
+
+    fn selectBatchVictim(
+        self: *const ExpertCache,
+        needed_bytes: usize,
+        remaining_misses: anytype,
+    ) ?u32 {
+        const c0 = self.pool.classForBytes(needed_bytes) orelse return null;
+        if (self.findEmptyOrProbationInClass(c0)) |v| return v;
+
+        // Check upward spillover classes, guarding slots needed by larger remaining misses.
+        var c: u8 = c0 + 1;
+        while (c < self.pool.class_count) : (c += 1) {
+            if (self.findEmptyOrProbationInClass(c)) |v| {
+                var rem_ge: u32 = 0;
+                for (remaining_misses) |rm| {
+                    const mc = self.pool.classForBytes(rm.total_bytes) orelse continue;
+                    if (mc >= c) rem_ge += 1;
+                }
+                if (self.countUnpinnedEligibleAtOrAboveClass(c) > rem_ge) {
+                    return v;
+                }
+                // Larger remaining misses need this higher class; evict `c0` working set first if available.
+                if (self.findWorkingSetVictimInClass(c0)) |ws_v| return ws_v;
+                return v;
+            }
+        }
+
+        c = c0;
+        while (c < self.pool.class_count) : (c += 1) {
+            if (self.findWorkingSetVictimInClass(c)) |v| return v;
+        }
+        return null;
+    }
+
+    fn selectEvictionVictim(self: *const ExpertCache) ?u32 {
+        return self.selectEvictionVictimForBytes(0);
     }
 
     fn evictIfReady(self: *ExpertCache, slot_idx: u32) void {
@@ -1336,7 +2056,9 @@ pub const ExpertCache = struct {
             if (self.records[old_idx].slot == slot_idx) {
                 self.records[old_idx].slot = INVALID_SLOT;
             }
+            const c = self.pool.classOfSlot(slot_idx);
             if (slot.tier == .lfu_working_set) {
+                self.class_ws_count[c] -|= 1;
                 self.working_set_count -|= 1;
             } else {
                 self.stats.probation_evictions += 1;
@@ -1348,6 +2070,9 @@ pub const ExpertCache = struct {
             slot.state = .empty;
             slot.tier = .probation;
             slot.prefetched_unused = false;
+        } else if (slot.state == .failed) {
+            const old_idx = @as(usize, slot.key.layer) * @as(usize, self.num_experts) + @as(usize, slot.key.expert);
+            self.clearFailedUnpinnedSlot(slot_idx, old_idx);
         }
     }
 
@@ -1390,6 +2115,42 @@ pub const ExpertCache = struct {
         }
     }
 
+    const SlotSubOffsets = struct {
+        g: usize,
+        u: usize,
+        d: usize,
+        contiguous: ?ContiguousLayout,
+    };
+
+    fn resolveSlotSubOffsets(self: *const ExpertCache, slot_idx: u32, cold: ColdExpertTriple) SlotSubOffsets {
+        if (cold.contiguousLayout()) |cl| {
+            if (cl.total_bytes <= self.pool.slotBytesFor(slot_idx)) {
+                return .{
+                    .g = @intCast(cl.gate_sub_off),
+                    .u = @intCast(cl.up_sub_off),
+                    .d = @intCast(cl.down_sub_off),
+                    .contiguous = cl,
+                };
+            }
+        }
+        if (!self.pool.is_multi_class) {
+            return .{
+                .g = self.pool.spec.gateSubOffset(),
+                .u = self.pool.spec.upSubOffset(),
+                .d = self.pool.spec.downSubOffset(),
+                .contiguous = null,
+            };
+        }
+        const gate_len: usize = @intCast(cold.gate.len);
+        const up_len: usize = @intCast(cold.up.len);
+        return .{
+            .g = 0,
+            .u = gate_len,
+            .d = gate_len + up_len,
+            .contiguous = null,
+        };
+    }
+
     fn startSlotLoad(
         self: *ExpertCache,
         slot_idx: u32,
@@ -1402,6 +2163,9 @@ pub const ExpertCache = struct {
         const slot = &self.slots[slot_idx];
         std.debug.assert(slot.state == .empty and slot.pin_count == 0);
 
+        const sub = self.resolveSlotSubOffsets(slot_idx, cold);
+        const slot_slice = self.pool.slotSliceFor(slot_idx);
+
         slot.generation +%= 1;
         if (slot.generation == 0) slot.generation = 1;
         const gen = slot.generation;
@@ -1409,7 +2173,7 @@ pub const ExpertCache = struct {
         slot.state = .inflight;
         slot.tier = .probation;
         slot.key = key;
-        slot.pending_blobs = BLOBS_PER_EXPERT;
+        slot.pending_blobs = if (sub.contiguous != null) 1 else BLOBS_PER_EXPERT;
         slot.io_err_code = 0;
         slot.io_short_read = false;
         slot.prefetched_unused = from_prefetch;
@@ -1421,6 +2185,20 @@ pub const ExpertCache = struct {
         }
         self.records[record_idx].slot = slot_idx;
 
+        if (sub.contiguous) |cl| {
+            const req: aio.ReadRequest = .{
+                .fd = cl.fd,
+                .offset = cl.file_offset,
+                .dst = @alignCast(slot_slice[0..cl.total_bytes]),
+                .user_data = packTag(gen, slot_idx, 0),
+            };
+            self.reader.submit(req) catch |err| {
+                self.finalizePartialSubmitRollback(slot_idx, record_idx, 0, pin_immediately);
+                return err;
+            };
+            return;
+        }
+
         const gate_len: usize = @intCast(cold.gate.len);
         const up_len: usize = @intCast(cold.up.len);
         const down_len: usize = @intCast(cold.down.len);
@@ -1429,19 +2207,19 @@ pub const ExpertCache = struct {
             .{
                 .fd = cold.fd,
                 .offset = cold.gate.offset,
-                .dst = @alignCast(self.pool.gateSlice(slot_idx)[0..gate_len]),
+                .dst = @alignCast(slot_slice[sub.g .. sub.g + gate_len]),
                 .user_data = packTag(gen, slot_idx, 0),
             },
             .{
                 .fd = cold.fd,
                 .offset = cold.up.offset,
-                .dst = @alignCast(self.pool.upSlice(slot_idx)[0..up_len]),
+                .dst = @alignCast(slot_slice[sub.u .. sub.u + up_len]),
                 .user_data = packTag(gen, slot_idx, 1),
             },
             .{
                 .fd = cold.fd,
                 .offset = cold.down.offset,
-                .dst = @alignCast(self.pool.downSlice(slot_idx)[0..down_len]),
+                .dst = @alignCast(slot_slice[sub.d .. sub.d + down_len]),
                 .user_data = packTag(gen, slot_idx, 2),
             },
         };
@@ -1560,22 +2338,30 @@ pub const ExpertCache = struct {
         slot_idx: u32,
         cold: ColdExpertTriple,
     ) PinnedSlot {
+        const sub = self.resolveSlotSubOffsets(slot_idx, cold);
+        const base = self.pool.slotArenaOffset(slot_idx);
+        const slot_buf = self.pool.slotSliceFor(slot_idx);
         const gate_len: usize = @intCast(cold.gate.len);
         const up_len: usize = @intCast(cold.up.len);
         const down_len: usize = @intCast(cold.down.len);
+        const g_off = base + @as(u64, sub.g);
+        const u_off = base + @as(u64, sub.u);
+        const d_off = base + @as(u64, sub.d);
         return .{
             .key = key,
             .slot_index = slot_idx,
-            .weights = self.pool.slotExpertWeights(
-                slot_idx,
-                cold.gate_params_offset,
-                cold.up_params_offset,
-                cold.down_params_offset,
-            ),
+            .weights = .{
+                .gate_qweight_offset = g_off,
+                .gate_sb_offset = if (cold.gate_params_offset == 0) 0 else g_off + cold.gate_params_offset,
+                .up_qweight_offset = u_off,
+                .up_sb_offset = if (cold.up_params_offset == 0) 0 else u_off + cold.up_params_offset,
+                .down_qweight_offset = d_off,
+                .down_sb_offset = if (cold.down_params_offset == 0) 0 else d_off + cold.down_params_offset,
+            },
             .metal_buffer = self.pool.metal_buffer,
-            .gate_bytes = @alignCast(self.pool.gateSlice(slot_idx)[0..gate_len]),
-            .up_bytes = @alignCast(self.pool.upSlice(slot_idx)[0..up_len]),
-            .down_bytes = @alignCast(self.pool.downSlice(slot_idx)[0..down_len]),
+            .gate_bytes = @alignCast(slot_buf[sub.g .. sub.g + gate_len]),
+            .up_bytes = @alignCast(slot_buf[sub.u .. sub.u + up_len]),
+            .down_bytes = @alignCast(slot_buf[sub.d .. sub.d + down_len]),
             .is_hot = false,
         };
     }
@@ -2407,8 +3193,16 @@ test "F15.2 ExpertCache quarantines slot when partial submit fails and undrained
     });
     defer cache.deinit(gpa);
 
-    const cold0 = try pack.tripleFor(0, 0);
+    // Register a non-contiguous cold0 (with gaps) so 3-blob fallback hits partial
+    // submit failure on blob 2 when only 2 of 4 I/O slots remain available.
+    const cold0_base = try pack.tripleFor(0, 0);
     const cold1 = try pack.tripleFor(0, 1);
+    const cold0: ColdExpertTriple = .{
+        .fd = cold0_base.fd,
+        .gate = cold0_base.gate,
+        .up = cold0_base.down,
+        .down = cold1.down,
+    };
     try cache.registerCold(0, 0, cold0);
     try cache.registerCold(0, 1, cold1);
 
@@ -2463,4 +3257,333 @@ test "F15.2 ExpertCache quarantines slot when partial submit fails and undrained
     try std.testing.expectEqual(@as(u8, 0), cache.slots[0].pending_blobs);
     try std.testing.expectEqual(SlotState.quarantined, cache.slots[0].state);
     try std.testing.expect(cache.selectEvictionVictim() == null);
+}
+
+test "P1.1 single-extent [down|gate|up] direct read binds exact Q3 sub-offsets inside Q4 slot with 1 I/O slot" {
+    const gpa = std.testing.allocator;
+    const ps = page.APPLE_PAGE_SIZE;
+    // File stores 2 contiguous Q3 triples in alphabetical [down | gate | up] order:
+    // down = 2 pages, gate = 1 page, up = 1 page (total Q3 = 4 pages) inside Q4 slots (7 pages)!
+    const down_len: usize = 2 * ps;
+    const gate_len: usize = 1 * ps;
+    const up_len: usize = 1 * ps;
+    const q3_total: usize = down_len + gate_len + up_len;
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const pid = std.c.getpid();
+    const stamp = monotonicNowNs();
+    const path_z = try paths.tmpPathFmtZ(&path_buf, "aminfer_p11_dgu_{d}_{d}.bin", .{ pid, stamp });
+    defer _ = std.c.unlink(path_z.ptr);
+
+    {
+        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = std.c.close(fd);
+        try aio.enableNoCache(fd);
+
+        const region = try page.WiredRegion.init(2 * q3_total);
+        defer region.deinit();
+        for (0..2) |e| {
+            const base = e * q3_total;
+            @memset(region.bytes[base .. base + down_len], @intCast(0x20 + e)); // down
+            @memset(region.bytes[base + down_len .. base + down_len + gate_len], @intCast(0x40 + e)); // gate
+            @memset(region.bytes[base + down_len + gate_len .. base + q3_total], @intCast(0x60 + e)); // up
+        }
+        var off: usize = 0;
+        while (off < region.bytes.len) {
+            const rc = std.c.pwrite(fd, region.bytes.ptr + off, region.bytes.len - off, @intCast(off));
+            if (rc <= 0) return error.ReadFailed;
+            off += @intCast(rc);
+        }
+    }
+
+    var dfile = try aio.DirectFile.openReadOnly(path_z);
+    defer dfile.close();
+
+    // Q4 slot pool: gate=2p, up=2p, down=3p (7p total per slot) so Q3 (4p) sits inside Q4 slot!
+    const q4_spec: PoolSpec = .{
+        .num_slots = 2,
+        .gate_blob_bytes = 2 * ps,
+        .up_blob_bytes = 2 * ps,
+        .down_blob_bytes = 3 * ps,
+    };
+    const prefix_bytes = ps;
+    const total_arena = prefix_bytes + try q4_spec.totalBytes();
+    var arena = try arena_mod.WiredArena.init(total_arena, testBudget(total_arena));
+    defer arena.deinit();
+    _ = try arena.allocPages(prefix_bytes);
+
+    var pool = try ExpertSlotPool.initFromArena(&arena, null, q4_spec);
+    defer pool.deinit();
+
+    // max_inflight = 3: occupy 2 slots so only 1 I/O slot remains; single-extent prefetch must succeed!
+    var reader = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = 3,
+        .worker_count = 1,
+    });
+    defer reader.deinit(gpa);
+
+    var cache = try ExpertCache.init(gpa, &pool, &reader, .{ .num_layers = 1, .num_experts = 2 });
+    defer cache.deinit(gpa);
+
+    const e0_triple: ColdExpertTriple = .{
+        .fd = dfile.fd,
+        .down = try expert.NvmeExpert.init(0, 0, down_len),
+        .gate = try expert.NvmeExpert.init(0, down_len, gate_len),
+        .up = try expert.NvmeExpert.init(0, down_len + gate_len, up_len),
+        .gate_params_offset = 512,
+        .up_params_offset = 768,
+        .down_params_offset = 1024,
+    };
+    const cl0 = e0_triple.contiguousLayout().?;
+    try std.testing.expectEqual(@as(u64, 0), cl0.file_offset);
+    try std.testing.expectEqual(q3_total, cl0.total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), cl0.down_sub_off);
+    try std.testing.expectEqual(@as(u64, down_len), cl0.gate_sub_off);
+    try std.testing.expectEqual(@as(u64, down_len + gate_len), cl0.up_sub_off);
+
+    // Non-contiguous e1 (gap between down and gate) falls back cleanly to 3-blob path.
+    const e1_noncontig: ColdExpertTriple = .{
+        .fd = dfile.fd,
+        .down = try expert.NvmeExpert.init(0, q3_total, down_len),
+        .gate = try expert.NvmeExpert.init(0, q3_total + down_len + gate_len, gate_len),
+        .up = try expert.NvmeExpert.init(0, 0, up_len),
+    };
+    try std.testing.expect(e1_noncontig.contiguousLayout() == null);
+
+    try cache.registerCold(0, 0, e0_triple);
+    try cache.registerCold(0, 1, e1_noncontig);
+
+    // Leave strictly 1 available I/O slot in `reader`: contiguous prefetch succeeds, non-contiguous returns QueueFull!
+    var scratch = try page.WiredRegion.init(ps);
+    defer scratch.deinit();
+    try reader.submit(.{ .fd = dfile.fd, .offset = 0, .dst = scratch.bytes, .user_data = ExpertCache.packTag(0, 0, 0) });
+    try reader.submit(.{ .fd = dfile.fd, .offset = ps, .dst = scratch.bytes, .user_data = ExpertCache.packTag(0, 0, 1) });
+    try std.testing.expectEqual(@as(usize, 1), reader.availableSlots());
+    try std.testing.expectError(error.QueueFull, cache.prefetch(0, 1));
+    try std.testing.expectEqual(PrefetchOutcome.submitted, try cache.prefetch(0, 0));
+
+    const pin0 = try cache.acquirePinned(0, 0);
+    defer cache.releasePins();
+
+    try std.testing.expectEqual(@as(u8, 0x20), pin0.down_bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0x40), pin0.gate_bytes[0]);
+    try std.testing.expectEqual(@as(u8, 0x60), pin0.up_bytes[0]);
+
+    const slot0_base = pool.slotArenaOffset(pin0.slot_index.?);
+    try std.testing.expectEqual(slot0_base + down_len, pin0.weights.gate_qweight_offset);
+    try std.testing.expectEqual(slot0_base + down_len + 512, pin0.weights.gate_sb_offset);
+    try std.testing.expectEqual(slot0_base + down_len + gate_len, pin0.weights.up_qweight_offset);
+    try std.testing.expectEqual(slot0_base + down_len + gate_len + 768, pin0.weights.up_sb_offset);
+    try std.testing.expectEqual(slot0_base, pin0.weights.down_qweight_offset);
+    try std.testing.expectEqual(slot0_base + 1024, pin0.weights.down_sb_offset);
+}
+
+test "P2.1 upward-spillover 3-class ExpertSlotPool spills upward without NoEvictableSlot and never down-evicts" {
+    const gpa = std.testing.allocator;
+    const ps = page.APPLE_PAGE_SIZE;
+    // 3 ascending classes: C0=3p (Q3), C1=6p (Q4), C2=9p (Q6), 1 slot each.
+    const c0_blob = 1 * ps; // triple = 3p
+    const c1_blob = 2 * ps; // triple = 6p
+    const c2_blob = 3 * ps; // triple = 9p
+
+    var pack_q3 = try SyntheticColdPack.create("p21_q3", 1, 4, c0_blob);
+    defer pack_q3.deinit();
+    var pack_q4 = try SyntheticColdPack.create("p21_q4", 1, 2, c1_blob);
+    defer pack_q4.deinit();
+    var pack_q6 = try SyntheticColdPack.create("p21_q6", 1, 2, c2_blob);
+    defer pack_q6.deinit();
+
+    const multi_spec: MultiClassPoolSpec = .{
+        .class_count = 3,
+        .classes = .{
+            .{ .num_slots = 1, .slot_bytes = 3 * ps },
+            .{ .num_slots = 1, .slot_bytes = 6 * ps },
+            .{ .num_slots = 1, .slot_bytes = 9 * ps },
+        },
+    };
+    var pool = try ExpertSlotPool.initMultiClassOwned(testBudget(try multi_spec.totalBytes()), null, multi_spec);
+    defer pool.deinit();
+
+    try std.testing.expectEqual(@as(u32, 3), pool.numSlots());
+    try std.testing.expectEqual(@as(?u8, 0), pool.classForBytes(3 * ps));
+    try std.testing.expectEqual(@as(?u8, 1), pool.classForBytes(4 * ps));
+    try std.testing.expectEqual(@as(?u8, 2), pool.classForBytes(9 * ps));
+    try std.testing.expectEqual(@as(?u8, null), pool.classForBytes(10 * ps));
+    try std.testing.expectEqual(@as(usize, 3 * ps), pool.slotBytesFor(0));
+    try std.testing.expectEqual(@as(usize, 6 * ps), pool.slotBytesFor(1));
+    try std.testing.expectEqual(@as(usize, 9 * ps), pool.slotBytesFor(2));
+
+    var reader = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = 16,
+        .worker_count = 2,
+    });
+    defer reader.deinit(gpa);
+
+    var cache = try ExpertCache.init(gpa, &pool, &reader, .{ .num_layers = 1, .num_experts = 6 });
+    defer cache.deinit(gpa);
+
+    // Register 3 Q3 experts (e0..e2), 1 Q4 expert (e3), 1 Q6 expert (e4).
+    for (0..3) |e| {
+        try cache.registerCold(0, @intCast(e), try pack_q3.tripleFor(0, @intCast(e)));
+    }
+    try cache.registerCold(0, 3, try pack_q4.tripleFor(0, 0));
+    try cache.registerCold(0, 4, try pack_q6.tripleFor(0, 0));
+
+    // Pin 3 Q3 experts simultaneously: C0 -> C1 -> C2 upward spillover succeeds without NoEvictableSlot!
+    const p0 = try cache.acquirePinned(0, 0);
+    const p1 = try cache.acquirePinned(0, 1);
+    const p2 = try cache.acquirePinned(0, 2);
+    try std.testing.expectEqual(@as(?u32, 0), p0.slot_index);
+    try std.testing.expectEqual(@as(?u32, 1), p1.slot_index);
+    try std.testing.expectEqual(@as(?u32, 2), p2.slot_index);
+    try pack_q3.expectSlotMatches(p0);
+    try pack_q3.expectSlotMatches(p1);
+    try pack_q3.expectSlotMatches(p2);
+    cache.releasePins();
+
+    // Pin Q4 (e3 -> slot 1) and Q6 (e4 -> slot 2), leaving Q3 slot 0 UNPINNED!
+    // Requesting a larger Q4 expert when C1 and C2 are pinned MUST return NoEvictableSlot
+    // (never evicts smaller C0 slot 0!).
+    const pq4 = try cache.acquirePinned(0, 3);
+    const pq6 = try cache.acquirePinned(0, 4);
+    try std.testing.expectEqual(@as(?u32, 1), pq4.slot_index);
+    try std.testing.expectEqual(@as(?u32, 2), pq6.slot_index);
+    try std.testing.expectEqual(@as(u32, 1), cache.countUnpinnedEligibleSlots(3 * ps));
+    try std.testing.expectEqual(@as(u32, 0), cache.countUnpinnedEligibleSlots(6 * ps));
+
+    // Register another Q4 expert e5 and verify NoEvictableSlot (C0 is unpinned but too small!).
+    try cache.registerCold(0, 5, try pack_q4.tripleFor(0, 1));
+    const evictions_before = cache.telemetry().evictions;
+    try std.testing.expectError(error.NoEvictableSlot, cache.acquirePinned(0, 5));
+    try std.testing.expectEqual(evictions_before, cache.telemetry().evictions);
+    cache.releasePins();
+}
+
+test "P1.3 & P2.2 acquireLayerBatchPinned sorts LBAs, protects Pass 1 hits, and promotes by CSR multiplicity" {
+    const gpa = std.testing.allocator;
+    const blob_bytes = 2 * page.APPLE_PAGE_SIZE; // 6 pages per expert
+    const num_experts: u16 = 8;
+    var pack = try SyntheticColdPack.create("p13_batch", 1, num_experts, blob_bytes);
+    defer pack.deinit();
+
+    const spec: PoolSpec = .{
+        .num_slots = 6,
+        .gate_blob_bytes = blob_bytes,
+        .up_blob_bytes = blob_bytes,
+        .down_blob_bytes = blob_bytes,
+    };
+    var pool = try ExpertSlotPool.initOwned(testBudget(try spec.totalBytes()), null, spec);
+    defer pool.deinit();
+
+    var reader = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = 16,
+        .worker_count = 2,
+    });
+    defer reader.deinit(gpa);
+
+    var cache = try ExpertCache.init(gpa, &pool, &reader, .{
+        .num_layers = 1,
+        .num_experts = num_experts,
+        .working_set_ratio_pct = 65,
+        .min_probation_slots = 2,
+    });
+    defer cache.deinit(gpa);
+
+    // Expert 0 is hot, experts 1..7 are cold.
+    const hot_reg = try page.WiredRegion.init(3 * page.APPLE_PAGE_SIZE);
+    defer hot_reg.deinit();
+    const hot_weights: moe.ExpertWeights = .{
+        .gate_qweight_offset = 0,
+        .gate_sb_offset = 0,
+        .up_qweight_offset = page.APPLE_PAGE_SIZE,
+        .up_sb_offset = 0,
+        .down_qweight_offset = 2 * page.APPLE_PAGE_SIZE,
+        .down_sb_offset = 0,
+    };
+    try cache.registerHot(0, 0, .{
+        .gate = try expert.WiredExpert.init(hot_reg.bytes[0..page.APPLE_PAGE_SIZE]),
+        .up = try expert.WiredExpert.init(hot_reg.bytes[page.APPLE_PAGE_SIZE .. 2 * page.APPLE_PAGE_SIZE]),
+        .down = try expert.WiredExpert.init(hot_reg.bytes[2 * page.APPLE_PAGE_SIZE .. 3 * page.APPLE_PAGE_SIZE]),
+        .weights = hot_weights,
+    });
+    for (1..num_experts) |e| {
+        try cache.registerCold(0, @intCast(e), try pack.tripleFor(0, @intCast(e)));
+    }
+
+    // Fill all 6 slots with e1..e6, keeping e6 as oldest probation victim (e7 is uncached).
+    for (1..7) |e| {
+        _ = try cache.acquirePinned(0, @intCast(e));
+        cache.releasePins();
+    }
+
+    // Acquire unsorted layer batch {e5 (ready), e7 (cold miss), e2 (ready), e0 (hot)}:
+    // CSR counts: e5=1, e7=3 (>= 2 -> immediate working-set promotion!), e2=2, e0=1.
+    // Pass 1 must pin e5 & e2 FIRST so Pass 2 for e7 cannot evict e5 or e2!
+    const unique = [_]u32{ 5, 7, 2, 0 };
+    const csr = [_]u32{ 0, 1, 4, 6, 7 };
+    var out_w: [num_experts]moe.ExpertWeights = @splat(std.mem.zeroes(moe.ExpertWeights));
+
+    try cache.acquireLayerBatchPinned(0, &unique, &csr, &out_w);
+    defer cache.releasePins();
+
+    try std.testing.expectEqual(@as(usize, 3), cache.pinnedCount()); // e5, e2, e7 pinned; e0 hot
+    try std.testing.expectEqual(hot_weights, out_w[0]);
+    try std.testing.expect(cache.isResident(0, 5));
+    try std.testing.expect(cache.isResident(0, 2));
+    try std.testing.expect(cache.isResident(0, 7));
+
+    // Verify CSR multiplicity promoted e7 on its very first load (`count = 3 >= 2`)!
+    try std.testing.expectEqual(@as(u32, 3), cache.sessionFreq(0, 7));
+    try std.testing.expectEqual(@as(?SlotTier, .lfu_working_set), cache.slotTier(0, 7));
+
+    // Verify out_weights for e7 matches its actual slot arena offset!
+    const e7_slot = cache.records[7].slot;
+    try std.testing.expectEqual(pool.slotArenaOffset(e7_slot), out_w[7].gate_qweight_offset);
+    try std.testing.expectEqual(pool.slotArenaOffset(e7_slot) + blob_bytes, out_w[7].up_qweight_offset);
+    try std.testing.expectEqual(pool.slotArenaOffset(e7_slot) + 2 * blob_bytes, out_w[7].down_qweight_offset);
+    cache.releasePins();
+
+    // Multi-miss reverse-LBA batch with throttled I/O queue (max_inflight = 3, 4 contiguous misses).
+    var pool2 = try ExpertSlotPool.initOwned(testBudget(try spec.totalBytes()), null, spec);
+    defer pool2.deinit();
+    var reader2 = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = 3,
+        .worker_count = 1,
+    });
+    defer reader2.deinit(gpa);
+    var cache2 = try ExpertCache.init(gpa, &pool2, &reader2, .{
+        .num_layers = 1,
+        .num_experts = num_experts,
+        .working_set_ratio_pct = 65,
+        .min_probation_slots = 2,
+    });
+    defer cache2.deinit(gpa);
+    for (1..num_experts) |e| {
+        try cache2.registerCold(0, @intCast(e), try pack.tripleFor(0, @intCast(e)));
+    }
+    try std.testing.expectEqual(@as(u32, 6), cache2.countUnpinnedEligibleSlots(3 * blob_bytes));
+
+    // Prefetch e1 so Pass 1 exercises `.inflight`/`.ready`, while {7, 5, 3} are cold misses in reverse LBA order.
+    _ = try cache2.prefetch(0, 1);
+    const batch2 = [_]u32{ 7, 5, 3, 1 };
+    const csr2 = [_]u32{ 0, 5, 7, 8, 9 }; // e7=5->clamped 4, e5=2, e3=1, e1=1
+    var out_w2: [num_experts]moe.ExpertWeights = @splat(std.mem.zeroes(moe.ExpertWeights));
+    try cache2.acquireLayerBatchPinned(0, &batch2, &csr2, &out_w2);
+    defer cache2.releasePins();
+
+    try std.testing.expectEqual(@as(usize, 4), cache2.pinnedCount());
+    try std.testing.expectEqual(@as(u32, 2), cache2.countUnpinnedEligibleSlots(3 * blob_bytes));
+    try std.testing.expectEqual(@as(u32, 4), cache2.sessionFreq(0, 7)); // clamped at 4!
+    try std.testing.expectEqual(@as(u32, 2), cache2.sessionFreq(0, 5));
+    try std.testing.expectEqual(@as(?SlotTier, .lfu_working_set), cache2.slotTier(0, 7));
+    try std.testing.expectEqual(@as(?SlotTier, .lfu_working_set), cache2.slotTier(0, 5));
+    for (batch2) |eid| {
+        const s = cache2.records[eid].slot;
+        try std.testing.expectEqual(pool2.slotArenaOffset(s), out_w2[eid].gate_qweight_offset);
+    }
 }
