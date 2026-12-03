@@ -3521,34 +3521,90 @@ test "fromHuggingFaceJson rejects malformed JSON, missing vocab, and dangling me
     );
 }
 
-test "opportunistic Qwen3.5-0.8B tokenizer.json round-trips Chinese, code, and special tokens" {
-    const gpa = std.testing.allocator;
-    const snapshots_path = "/Users/ariakage/.cache/huggingface/hub/models--Qwen--Qwen3.5-0.8B/snapshots";
-    var snapshots_dir = std.Io.Dir.openDirAbsolute(std.testing.io, snapshots_path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return,
+fn readOptionalTokenizerFileAlloc(gpa: std.mem.Allocator, io: std.Io, abs_path: []const u8) !?[]u8 {
+    return std.Io.Dir.readFileAlloc(
+        std.Io.Dir.cwd(),
+        io,
+        abs_path,
+        gpa,
+        .limited(64 * 1024 * 1024),
+    ) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => null,
         else => return err,
     };
-    defer snapshots_dir.close(std.testing.io);
+}
 
-    var json_bytes: ?[]u8 = null;
-    defer if (json_bytes) |buf| gpa.free(buf);
+fn readOptionalHfSnapshotTokenizerAlloc(gpa: std.mem.Allocator, io: std.Io, snapshots_path: []const u8) !?[]u8 {
+    var snapshots_dir = std.Io.Dir.openDirAbsolute(io, snapshots_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    defer snapshots_dir.close(io);
 
     var it = snapshots_dir.iterate();
-    while (try it.next(std.testing.io)) |entry| {
+    while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
-        var snap_dir = snapshots_dir.openDir(std.testing.io, entry.name, .{}) catch |err| switch (err) {
+        var snap_dir = snapshots_dir.openDir(io, entry.name, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => continue,
             else => return err,
         };
-        defer snap_dir.close(std.testing.io);
-        json_bytes = snap_dir.readFileAlloc(std.testing.io, "tokenizer.json", gpa, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
+        defer snap_dir.close(io);
+        const bytes = snap_dir.readFileAlloc(io, "tokenizer.json", gpa, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
-        break;
+        return bytes;
+    }
+    return null;
+}
+
+fn findOptionalQwen35TokenizerJsonAlloc(gpa: std.mem.Allocator, io: std.Io) !?[]u8 {
+    const repo_rel = "hub/models--Qwen--Qwen3.5-0.8B/snapshots";
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    if (std.c.getenv("AMINFER_MODELS_DIR")) |raw| {
+        const models_dir = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+        if (models_dir.len > 0) {
+            for ([_][]const u8{
+                "Qwen3.5-0.8B/tokenizer.json",
+                "qwen3.5-0.8b/tokenizer.json",
+                "Qwen__Qwen3.5-0.8B/tokenizer.json",
+            }) |sub| {
+                if (models_dir.len + 1 + sub.len > path_buf.len) continue;
+                const candidate = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ models_dir, sub });
+                if (try readOptionalTokenizerFileAlloc(gpa, io, candidate)) |bytes| return bytes;
+            }
+            if (models_dir.len + 1 + repo_rel.len <= path_buf.len) {
+                const snap_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ models_dir, repo_rel });
+                if (try readOptionalHfSnapshotTokenizerAlloc(gpa, io, snap_path)) |bytes| return bytes;
+            }
+        }
     }
 
-    const bytes = json_bytes orelse return;
+    if (std.c.getenv("HF_HOME")) |raw| {
+        const hf_home = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+        if (hf_home.len > 0 and hf_home.len + 1 + repo_rel.len <= path_buf.len) {
+            const snap_path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ hf_home, repo_rel });
+            if (try readOptionalHfSnapshotTokenizerAlloc(gpa, io, snap_path)) |bytes| return bytes;
+        }
+    }
+
+    if (std.c.getenv("HOME")) |raw| {
+        const home = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+        const hf_suffix = "/.cache/huggingface/" ++ repo_rel;
+        if (home.len > 0 and home.len + hf_suffix.len <= path_buf.len) {
+            const snap_path = try std.fmt.bufPrint(&path_buf, "{s}{s}", .{ home, hf_suffix });
+            if (try readOptionalHfSnapshotTokenizerAlloc(gpa, io, snap_path)) |bytes| return bytes;
+        }
+    }
+
+    return null;
+}
+
+test "opportunistic Qwen3.5-0.8B tokenizer.json round-trips Chinese, code, and special tokens" {
+    const gpa = std.testing.allocator;
+    const bytes = (try findOptionalQwen35TokenizerJsonAlloc(gpa, std.testing.io)) orelse return;
+    defer gpa.free(bytes);
     var tok = try Tokenizer.fromHuggingFaceJson(gpa, bytes);
     defer tok.deinit(gpa);
 

@@ -41,6 +41,11 @@ pub const GraphBatchConfig = struct {
     live_safety_margin_bytes: u64 = budget_mod.DEFAULT_LIVE_SAFETY_MARGIN_BYTES,
     /// Optional synthetic live zero-swap RAM override for deterministic tests.
     live_reclaimable_override: ?u64 = null,
+    /// M9.8 / H5: Maximum speculative draft width per batch slot (`0..=63`).
+    /// When `> 0` on models with GDN or QSA layers, preallocates `max_spec_draft_width + 1`
+    /// per-step checkpoints (`0` = pre-draft base at `spec_base_pos`, `1..=max_spec_draft_width`
+    /// via `recordSpeculativeBatchStep`) in `batch_arena` for zero-alloc partial-acceptance rollback.
+    max_spec_draft_width: u32 = 0,
 };
 
 pub const GraphBatchStats = struct {
@@ -65,6 +70,7 @@ pub const GraphBatchStats = struct {
 
 pub const GraphBatchError = error{
     InvalidConfig,
+    UnsupportedArchitecture,
     TreeNotEnabled,
     BudgetExceeded,
     OutOfMemory,
@@ -81,6 +87,7 @@ const GraphBatchSlotState = struct {
     sconv_pos: u32 = 0,
     spec_base_pos: u32 = 0,
     spec_draft_width: u32 = 0,
+    spec_gdn_checkpoint_mask: u64 = 0,
     ced_encoder_prefix_len: u32 = 0,
     matched_prefix_tokens: u32 = 0,
     prefix_cached_full_chunks: u32 = 0,
@@ -104,6 +111,9 @@ pub const GraphBatchRuntime = struct {
     pub const BatchRollbackError = error{
         InvalidBatchSize,
         InvalidSlot,
+        InvalidDraftStep,
+        DraftWidthExceedsCapacity,
+        MissingSpeculativeCheckpoint,
         AcceptedExceedsDraft,
         RollbackUnderflow,
     };
@@ -180,6 +190,10 @@ pub const GraphBatchRuntime = struct {
     slot_mla_kv: []hybrid.MlaFp4KvArena = &.{},
     slot_csa2_sum: []hybrid.Csa2SummaryArena = &.{},
     slot_mla_swa: []hybrid.MlaSwaRingArena = &.{},
+    /// Preallocated row-0 `f16` logits staging slice (`batch_arena`, zero hot-path alloc)
+    /// used by multi-slot `mla_csa2` `stepDecodeBatch` (`H4`) so every slot `bi` in
+    /// `0..b_usize` ends with its own coherent row in `model.logits_host[bi * v .. (bi + 1) * v]`.
+    mla_row0_logits_scratch: []f16 = &.{},
 
     prefix_cache: ?prefix_cache_mod.PrefixCache,
     slots: []GraphBatchSlotState,
@@ -198,18 +212,23 @@ pub const GraphBatchRuntime = struct {
     decode_batch_tokens: u64 = 0,
     teardown_recovery_errors: u64 = 0,
     last_teardown_error: ?anyerror = null,
-    // `C30` per-row batch speculative rollback tracking (zero hot-path alloc)
+    // `C30` / `H5` per-row batch speculative rollback tracking (preallocated in `batch_arena`, zero hot-path alloc)
     active_spec_slot_ids: [batch_sched.MAX_BATCH_SLOTS]u32 = @splat(0),
     active_spec_slot_count: u32 = 0,
-    gdn_conv_rollback_snap: []u8 = &.{},
-    gdn_conv_rollback_valid: bool = false,
+    spec_max_draft_width: u32 = 0,
+    spec_gdn_pool_bytes: usize = 0,
+    spec_gdn_conv_pool_bytes: usize = 0,
+    spec_qsa_bk_bytes: usize = 0,
+    gdn_state_spec_base_off: u64 = 0,
+    gdn_conv_spec_base_off: u64 = 0,
+    qsa_bk_spec_base_off: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
         model: *GraphModel,
         cfg: GraphBatchConfig,
     ) GraphBatchError!GraphBatchRuntime {
-        if (cfg.max_slots == 0 or cfg.max_slots > batch_sched.MAX_BATCH_SLOTS) {
+        if (cfg.max_slots == 0 or cfg.max_slots > batch_sched.MAX_BATCH_SLOTS or cfg.max_spec_draft_width > 63) {
             return error.InvalidConfig;
         }
         const needed_tree: u32 = @max(cfg.max_slots, 2);
@@ -227,6 +246,7 @@ pub const GraphBatchRuntime = struct {
         var num_gdn_layers: u32 = 0;
         var num_qsa_layers: u32 = 0;
         var num_gqa_layers: u32 = 0;
+        var num_mla_csa2_layers: u32 = 0;
         var qsa_chunk_tokens: u32 = 0;
         var qsa_max_blocks: u32 = 0;
         var max_conv_k: u32 = 0;
@@ -252,7 +272,28 @@ pub const GraphBatchRuntime = struct {
                     layer_to_kv_idx[l] = num_kv_layers;
                     num_kv_layers += 1;
                 },
-                .mla_csa2, .kda, .mla_dsa, .ds_v41_mla => {},
+                .mla_csa2 => {
+                    if (model.mla_kv_arena == null or model.csa2_summary_arena == null) {
+                        return error.UnsupportedArchitecture;
+                    }
+                    num_mla_csa2_layers += 1;
+                },
+                // `.kda`, `.mla_dsa`, and `.ds_v41_mla` lack per-slot batch arenas (`H4`).
+                .kda, .mla_dsa, .ds_v41_mla => return error.UnsupportedArchitecture,
+            }
+        }
+        // Reject `.causal_enc_dec` backbones that lack per-slot MLA+CED arenas (`H4`),
+        // and reject mixed `mla_csa2` + non-MLA layer stacks that lack unified per-slot isolation.
+        if (model.config.isCausalEncDec() and num_mla_csa2_layers == 0) {
+            return error.UnsupportedArchitecture;
+        }
+        if (num_mla_csa2_layers > 0 and (num_kv_layers > 0 or num_gdn_layers > 0)) {
+            return error.UnsupportedArchitecture;
+        }
+        if (num_mla_csa2_layers > 0) {
+            const req_logits = std.math.mul(usize, @as(usize, cfg.max_slots), @as(usize, model.config.vocab_size)) catch return error.InvalidConfig;
+            if (model.logits_host_mut.len < req_logits) {
+                return error.TreeNotEnabled;
             }
         }
         const kv_idx_to_layer = try allocator.alloc(u32, num_kv_layers);
@@ -315,6 +356,53 @@ pub const GraphBatchRuntime = struct {
         const qsa_block_keys_total_bytes: usize = @as(usize, num_qsa_layers) * qsa_block_keys_layer_stride_bytes;
         const prompt_hist_bytes: usize = amf.align64(@as(usize, cfg.max_slots) * model.max_seq_len * @sizeOf(u32));
 
+        // Pre-compute MLA per-slot arena + row-0 logits staging bytes (`H4`) and
+        // per-draft-step GDN/QSA speculative checkpoint bytes (`H5`) BEFORE `ADR-0020`
+        // live-RAM admission so `required_runtime_bytes` accurately reflects all pinned memory.
+        const has_mla_batch = (num_mla_csa2_layers > 0 and model.mla_kv_arena != null);
+        const slot_mla_kv_spec: hybrid.MlaFp4KvSpec = if (model.mla_kv_arena) |ka| .{
+            .num_kv_layers = ka.spec.num_kv_layers,
+            .max_tokens = model.max_seq_len,
+            .kv_lora_rank = ka.spec.kv_lora_rank,
+            .qk_rope_dim = ka.spec.qk_rope_dim,
+            .rope_tail_format = ka.spec.rope_tail_format,
+        } else .{ .num_kv_layers = 1, .max_tokens = 1, .kv_lora_rank = 32, .qk_rope_dim = 0 };
+        const slot_csa2_sum_spec: hybrid.Csa2SummarySpec = if (model.csa2_summary_arena) |sa| .{
+            .num_kv_layers = sa.spec.num_kv_layers,
+            .max_tokens = model.max_seq_len,
+            .index_dim = sa.spec.index_dim,
+            .block_tokens = sa.spec.block_tokens,
+            .coarse_group_blocks = sa.spec.coarse_group_blocks,
+        } else .{ .num_kv_layers = 1, .max_tokens = 1, .index_dim = 32 };
+        const slot_mla_swa_spec: ?hybrid.MlaSwaRingSpec = if (model.mla_swa_arena) |sw| sw.spec else null;
+        var batch_mla_bytes: usize = 0;
+        const mla_row0_logits_bytes: usize = if (has_mla_batch)
+            amf.align64(@as(usize, model.config.vocab_size) * @sizeOf(f16))
+        else
+            0;
+        if (has_mla_batch) {
+            const per_slot_kv = try hybrid.MlaFp4KvArena.requiredBytes(slot_mla_kv_spec);
+            const per_slot_sum = try hybrid.Csa2SummaryArena.requiredBytes(slot_csa2_sum_spec);
+            const per_slot_swa = if (slot_mla_swa_spec) |sw| try hybrid.MlaSwaRingArena.requiredBytes(sw) else 0;
+            const per_slot_total = std.math.add(usize, std.math.add(usize, per_slot_kv, per_slot_sum) catch return error.BudgetExceeded, per_slot_swa) catch return error.BudgetExceeded;
+            batch_mla_bytes = std.math.mul(usize, @as(usize, cfg.max_slots), per_slot_total) catch return error.BudgetExceeded;
+        }
+
+        const spec_needs_checkpoints: bool = (cfg.max_spec_draft_width > 0) and (num_gdn_layers > 0 or num_qsa_layers > 0);
+        const spec_checkpoint_count: usize = if (spec_needs_checkpoints) @as(usize, cfg.max_spec_draft_width) + 1 else 0;
+        const gdn_spec_state_snap_bytes: usize = if (spec_needs_checkpoints)
+            (std.math.mul(usize, spec_checkpoint_count, gdn_pool_bytes) catch return error.BudgetExceeded)
+        else
+            0;
+        const gdn_spec_conv_snap_bytes: usize = if (spec_needs_checkpoints)
+            (std.math.mul(usize, spec_checkpoint_count, gdn_conv_pool_bytes) catch return error.BudgetExceeded)
+        else
+            0;
+        const qsa_spec_bk_snap_bytes: usize = if (spec_needs_checkpoints)
+            (std.math.mul(usize, spec_checkpoint_count, qsa_block_keys_total_bytes) catch return error.BudgetExceeded)
+        else
+            0;
+
         // P1-B (`R9`, ADR-0020): Evaluate required runtime bytes vs live non-anonymous Mach RAM
         // and softly auto-scale optional `PrefixCache` + `GdnSnapshotPool` entries if tighter.
         const bytes_per_group: u64 = if (num_kv_layers > 0) blk: {
@@ -343,6 +431,11 @@ pub const GraphBatchRuntime = struct {
         const base_arena_raw: usize =
             gdn_pool_bytes +
             gdn_conv_pool_bytes +
+            gdn_spec_state_snap_bytes +
+            gdn_spec_conv_snap_bytes +
+            qsa_spec_bk_snap_bytes +
+            batch_mla_bytes +
+            mla_row0_logits_bytes +
             amf.align64(@as(usize, cfg.max_slots) * @sizeOf(u32)) +
             @as(usize, num_kv_layers) * kv_tiles_layer_stride_bytes +
             @as(usize, num_gqa_layers) * write_slots_layer_stride_bytes +
@@ -443,36 +536,16 @@ pub const GraphBatchRuntime = struct {
         else
             0;
 
-        const has_mla_batch = (model.mla_kv_arena != null);
-        const slot_mla_kv_spec: hybrid.MlaFp4KvSpec = if (model.mla_kv_arena) |ka| .{
-            .num_kv_layers = ka.spec.num_kv_layers,
-            .max_tokens = model.max_seq_len,
-            .kv_lora_rank = ka.spec.kv_lora_rank,
-            .qk_rope_dim = ka.spec.qk_rope_dim,
-            .rope_tail_format = ka.spec.rope_tail_format,
-        } else .{ .num_kv_layers = 1, .max_tokens = 1, .kv_lora_rank = 32, .qk_rope_dim = 0 };
-        const slot_csa2_sum_spec: hybrid.Csa2SummarySpec = if (model.csa2_summary_arena) |sa| .{
-            .num_kv_layers = sa.spec.num_kv_layers,
-            .max_tokens = model.max_seq_len,
-            .index_dim = sa.spec.index_dim,
-            .block_tokens = sa.spec.block_tokens,
-            .coarse_group_blocks = sa.spec.coarse_group_blocks,
-        } else .{ .num_kv_layers = 1, .max_tokens = 1, .index_dim = 32 };
-        const slot_mla_swa_spec: ?hybrid.MlaSwaRingSpec = if (model.mla_swa_arena) |sw| sw.spec else null;
-        var batch_mla_bytes: usize = 0;
-        if (has_mla_batch) {
-            const per_slot_kv = try hybrid.MlaFp4KvArena.requiredBytes(slot_mla_kv_spec);
-            const per_slot_sum = try hybrid.Csa2SummaryArena.requiredBytes(slot_csa2_sum_spec);
-            const per_slot_swa = if (slot_mla_swa_spec) |sw| try hybrid.MlaSwaRingArena.requiredBytes(sw) else 0;
-            batch_mla_bytes = @as(usize, cfg.max_slots) * (per_slot_kv + per_slot_sum + per_slot_swa);
-        }
-
         const arena_raw: usize =
             gdn_snap_bytes +
             pc_bytes +
             gdn_pool_bytes +
             gdn_conv_pool_bytes +
+            gdn_spec_state_snap_bytes +
+            gdn_spec_conv_snap_bytes +
+            qsa_spec_bk_snap_bytes +
             batch_mla_bytes +
+            mla_row0_logits_bytes +
             amf.align64(@as(usize, cfg.max_slots) * @sizeOf(u32)) + // gdn_slot_ids
             @as(usize, num_kv_layers) * kv_tiles_layer_stride_bytes +
             @as(usize, num_gqa_layers) * write_slots_layer_stride_bytes +
@@ -594,6 +667,25 @@ pub const GraphBatchRuntime = struct {
             qsa_block_keys_base_off = @intCast(batch_arena.offsetOf(raw.ptr));
         }
 
+        var gdn_state_spec_base_off: u64 = 0;
+        if (gdn_spec_state_snap_bytes > 0) {
+            const raw = try batch_arena.allocAligned(gdn_spec_state_snap_bytes, 64);
+            @memset(raw, 0);
+            gdn_state_spec_base_off = @intCast(batch_arena.offsetOf(raw.ptr));
+        }
+        var gdn_conv_spec_base_off: u64 = 0;
+        if (gdn_spec_conv_snap_bytes > 0) {
+            const raw = try batch_arena.allocAligned(gdn_spec_conv_snap_bytes, 64);
+            @memset(raw, 0);
+            gdn_conv_spec_base_off = @intCast(batch_arena.offsetOf(raw.ptr));
+        }
+        var qsa_bk_spec_base_off: u64 = 0;
+        if (qsa_spec_bk_snap_bytes > 0) {
+            const raw = try batch_arena.allocAligned(qsa_spec_bk_snap_bytes, 64);
+            @memset(raw, 0);
+            qsa_bk_spec_base_off = @intCast(batch_arena.offsetOf(raw.ptr));
+        }
+
         const prompt_hist_raw = try batch_arena.allocAligned(prompt_hist_bytes, 64);
         const prompt_hist_all: []u32 = @alignCast(std.mem.bytesAsSlice(u32, prompt_hist_raw));
 
@@ -603,7 +695,11 @@ pub const GraphBatchRuntime = struct {
         errdefer if (slot_csa2_sum.len > 0) allocator.free(slot_csa2_sum);
         var slot_mla_swa: []hybrid.MlaSwaRingArena = &.{};
         errdefer if (slot_mla_swa.len > 0) allocator.free(slot_mla_swa);
+        var mla_row0_logits_scratch: []f16 = &.{};
         if (has_mla_batch) {
+            const r0_raw = try batch_arena.allocAligned(mla_row0_logits_bytes, 64);
+            @memset(r0_raw, 0);
+            mla_row0_logits_scratch = @alignCast(std.mem.bytesAsSlice(f16, r0_raw[0 .. @as(usize, model.config.vocab_size) * @sizeOf(f16)]));
             slot_mla_kv = try allocator.alloc(hybrid.MlaFp4KvArena, cfg.max_slots);
             slot_csa2_sum = try allocator.alloc(hybrid.Csa2SummaryArena, cfg.max_slots);
             if (slot_mla_swa_spec != null) {
@@ -699,13 +795,6 @@ pub const GraphBatchRuntime = struct {
         errdefer allocator.free(scratch_evicted_handles);
         const p_res = try allocator.alloc(f32, model.config.vocab_size);
         errdefer allocator.free(p_res);
-        const gdn_conv_snap_bytes: usize = @as(usize, num_gdn_layers) * gdn_conv_layer_stride_bytes;
-        const gdn_conv_rollback_snap: []u8 = if (gdn_conv_snap_bytes > 0)
-            try allocator.alloc(u8, gdn_conv_snap_bytes)
-        else
-            &.{};
-        errdefer if (gdn_conv_rollback_snap.len > 0) allocator.free(gdn_conv_rollback_snap);
-        if (gdn_conv_rollback_snap.len > 0) @memset(gdn_conv_rollback_snap, 0);
 
         return .{
             .model = model,
@@ -752,6 +841,7 @@ pub const GraphBatchRuntime = struct {
             .slot_mla_kv = slot_mla_kv,
             .slot_csa2_sum = slot_csa2_sum,
             .slot_mla_swa = slot_mla_swa,
+            .mla_row0_logits_scratch = mla_row0_logits_scratch,
             .prefix_cache = prefix_cache,
             .slots = slots,
             .scratch_handles = scratch_handles,
@@ -759,13 +849,18 @@ pub const GraphBatchRuntime = struct {
             .p_res = p_res,
             .gpu_prefill_mode = eff_gpu_prefill_mode,
             .live_admission = live_admission,
-            .gdn_conv_rollback_snap = gdn_conv_rollback_snap,
+            .spec_max_draft_width = if (spec_needs_checkpoints) cfg.max_spec_draft_width else 0,
+            .spec_gdn_pool_bytes = if (spec_needs_checkpoints) gdn_pool_bytes else 0,
+            .spec_gdn_conv_pool_bytes = if (spec_needs_checkpoints) gdn_conv_pool_bytes else 0,
+            .spec_qsa_bk_bytes = if (spec_needs_checkpoints) qsa_block_keys_total_bytes else 0,
+            .gdn_state_spec_base_off = gdn_state_spec_base_off,
+            .gdn_conv_spec_base_off = gdn_conv_spec_base_off,
+            .qsa_bk_spec_base_off = qsa_bk_spec_base_off,
         };
     }
 
     pub fn deinit(self: *GraphBatchRuntime, allocator: std.mem.Allocator) void {
         for (self.slots) |*slot| self.unpinSlotLora(slot);
-        if (self.gdn_conv_rollback_snap.len > 0) allocator.free(self.gdn_conv_rollback_snap);
         if (self.slot_mla_swa.len > 0) allocator.free(self.slot_mla_swa);
         if (self.slot_csa2_sum.len > 0) allocator.free(self.slot_csa2_sum);
         if (self.slot_mla_kv.len > 0) allocator.free(self.slot_mla_kv);
@@ -1227,6 +1322,7 @@ pub const GraphBatchRuntime = struct {
         slot.sconv_pos = 0;
         slot.spec_base_pos = 0;
         slot.spec_draft_width = 0;
+        slot.spec_gdn_checkpoint_mask = 0;
         slot.loop_cd_think.reset();
         slot.loop_cd_think_snap = .{};
         slot.ced_encoder_prefix_len = 0;
@@ -3390,6 +3486,7 @@ pub const GraphBatchRuntime = struct {
             const saved_swa = m.mla_swa_arena;
             const saved_enc = m.ced_encoder_prefix_len;
             const saved_seq = m.seq_len;
+            const saved_mrope = m.mrope_next_pos;
             defer {
                 m.mla_kv_buf = saved_buf;
                 m.mla_kv_arena = saved_kv;
@@ -3397,6 +3494,7 @@ pub const GraphBatchRuntime = struct {
                 m.mla_swa_arena = saved_swa;
                 m.ced_encoder_prefix_len = saved_enc;
                 m.seq_len = saved_seq;
+                m.mrope_next_pos = saved_mrope;
             }
             m.mla_kv_buf = self.batch_buf;
             m.mla_kv_arena = self.slot_mla_kv[chunk.slot_id];
@@ -3404,6 +3502,7 @@ pub const GraphBatchRuntime = struct {
             m.mla_swa_arena = if (self.slot_mla_swa.len > 0) self.slot_mla_swa[chunk.slot_id] else null;
             m.ced_encoder_prefix_len = slot.ced_encoder_prefix_len;
             m.seq_len = slot.seq_len;
+            m.mrope_next_pos = slot.seq_len;
             if (chunk.start_pos > 0) {
                 @memcpy(m.token_history[0..chunk.start_pos], slot.prompt_tokens[0..chunk.start_pos]);
             }
@@ -3494,12 +3593,17 @@ pub const GraphBatchRuntime = struct {
         const v_size: usize = model.config.vocab_size;
 
         if (self.slot_mla_kv.len > 0) {
+            const total_logits_elems = std.math.mul(usize, b_usize, v_size) catch return error.InvalidState;
+            if (model.logits_host_mut.len < total_logits_elems or self.mla_row0_logits_scratch.len < v_size) {
+                return error.InvalidState;
+            }
             const saved_buf = model.mla_kv_buf;
             const saved_kv = model.mla_kv_arena;
             const saved_sum = model.csa2_summary_arena;
             const saved_swa = model.mla_swa_arena;
             const saved_enc = model.ced_encoder_prefix_len;
             const saved_seq = model.seq_len;
+            const saved_mrope = model.mrope_next_pos;
             defer {
                 model.mla_kv_buf = saved_buf;
                 model.mla_kv_arena = saved_kv;
@@ -3507,6 +3611,7 @@ pub const GraphBatchRuntime = struct {
                 model.mla_swa_arena = saved_swa;
                 model.ced_encoder_prefix_len = saved_enc;
                 model.seq_len = saved_seq;
+                model.mrope_next_pos = saved_mrope;
             }
             for (0..b_usize) |bi| {
                 const sid: u32 = view.slot_ids[bi];
@@ -3526,6 +3631,7 @@ pub const GraphBatchRuntime = struct {
                 model.mla_swa_arena = if (self.slot_mla_swa.len > 0) self.slot_mla_swa[sid] else null;
                 model.ced_encoder_prefix_len = slot.ced_encoder_prefix_len;
                 model.seq_len = pos;
+                model.mrope_next_pos = pos;
                 if (pos > 0) {
                     @memcpy(model.token_history[0..pos], slot.prompt_tokens[0..pos]);
                 }
@@ -3537,7 +3643,20 @@ pub const GraphBatchRuntime = struct {
                     model.sampleFromLastLogits(temp, view.rngs[bi].random(), self.p_res) catch return error.DecodeFailed
                 else
                     next_argmax;
+                // H4: Preserve every slot's coherent `f16` logits in its own batch row
+                // `model.logits_host[bi * v_size .. (bi + 1) * v_size]` (zero hot-path alloc).
+                if (b_usize > 1) {
+                    if (bi == 0) {
+                        @memcpy(self.mla_row0_logits_scratch[0..v_size], model.logits_host[0..v_size]);
+                    } else {
+                        @memcpy(model.logits_host_mut[bi * v_size .. (bi + 1) * v_size], model.logits_host[0..v_size]);
+                    }
+                }
             }
+            if (b_usize > 1) {
+                @memcpy(model.logits_host_mut[0..v_size], self.mla_row0_logits_scratch[0..v_size]);
+            }
+            model.last_logits_row = 0;
             self.decode_batch_steps += 1;
             self.decode_batch_tokens += b_usize;
             return;
@@ -4171,9 +4290,112 @@ pub const GraphBatchRuntime = struct {
         };
     }
 
+    /// Read-only view of slot `slot_id`'s live `GDN` recurrent state for GDN layer `gdn_idx`.
+    pub fn slotGdnStateSlice(self: *const GraphBatchRuntime, gdn_idx: u32, slot_id: u32) []const f32 {
+        if (gdn_idx >= self.num_gdn_layers or slot_id >= self.max_slots or self.gdn_slot_stride_bytes == 0) {
+            return &.{};
+        }
+        const raw = self.batch_arena.bytes();
+        const off: usize = @intCast(self.gdn_pool_base_off +
+            @as(u64, gdn_idx) * self.gdn_layer_stride_bytes +
+            @as(u64, slot_id) * self.gdn_slot_stride_bytes);
+        const len: usize = @intCast(self.gdn_slot_stride_bytes);
+        return @alignCast(std.mem.bytesAsSlice(f32, raw[off..][0..len]));
+    }
+
+    /// Read-only view of slot `slot_id`'s live `GDN` causal `conv1d` history for GDN layer `gdn_idx`.
+    pub fn slotGdnConvSlice(self: *const GraphBatchRuntime, gdn_idx: u32, slot_id: u32) []const f16 {
+        if (gdn_idx >= self.num_gdn_layers or slot_id >= self.max_slots or self.gdn_conv_f16_per_layer == 0) {
+            return &.{};
+        }
+        const raw = self.batch_arena.bytes();
+        const off: usize = @intCast(self.gdn_conv_pool_base_off +
+            @as(u64, gdn_idx) * self.gdn_conv_layer_stride_bytes +
+            @as(u64, slot_id) * self.gdn_conv_slot_stride_bytes);
+        const byte_len: usize = @as(usize, self.gdn_conv_f16_per_layer) * @sizeOf(f16);
+        return @alignCast(std.mem.bytesAsSlice(f16, raw[off..][0..byte_len]));
+    }
+
+    fn captureSpeculativeSlotCheckpoint(self: *GraphBatchRuntime, sid: u32, step_idx: u32) void {
+        const raw = self.batch_arena.bytes();
+        const step: usize = step_idx;
+        if (self.num_gdn_layers > 0 and self.gdn_slot_stride_bytes > 0 and self.spec_gdn_pool_bytes > 0) {
+            const src_base: usize = @intCast(self.gdn_pool_base_off);
+            const dst_base: usize = @intCast(self.gdn_state_spec_base_off);
+            const step_off: usize = step * self.spec_gdn_pool_bytes;
+            const len: usize = @intCast(self.gdn_slot_stride_bytes);
+            for (0..self.num_gdn_layers) |gi| {
+                const rel: usize = gi * @as(usize, @intCast(self.gdn_layer_stride_bytes)) +
+                    @as(usize, sid) * len;
+                @memcpy(raw[dst_base + step_off + rel ..][0..len], raw[src_base + rel ..][0..len]);
+            }
+        }
+        if (self.num_gdn_layers > 0 and self.gdn_conv_slot_stride_bytes > 0 and self.spec_gdn_conv_pool_bytes > 0) {
+            const src_base: usize = @intCast(self.gdn_conv_pool_base_off);
+            const dst_base: usize = @intCast(self.gdn_conv_spec_base_off);
+            const step_off: usize = step * self.spec_gdn_conv_pool_bytes;
+            const len: usize = @intCast(self.gdn_conv_slot_stride_bytes);
+            for (0..self.num_gdn_layers) |gi| {
+                const rel: usize = gi * @as(usize, @intCast(self.gdn_conv_layer_stride_bytes)) +
+                    @as(usize, sid) * len;
+                @memcpy(raw[dst_base + step_off + rel ..][0..len], raw[src_base + rel ..][0..len]);
+            }
+        }
+        if (self.num_qsa_layers > 0 and self.qsa_block_keys_slot_stride_bytes > 0 and self.spec_qsa_bk_bytes > 0) {
+            const src_base: usize = @intCast(self.qsa_block_keys_base_off);
+            const dst_base: usize = @intCast(self.qsa_bk_spec_base_off);
+            const step_off: usize = step * self.spec_qsa_bk_bytes;
+            const len: usize = @intCast(self.qsa_block_keys_slot_stride_bytes);
+            for (0..self.num_qsa_layers) |qi| {
+                const rel: usize = qi * @as(usize, @intCast(self.qsa_block_keys_layer_stride_bytes)) +
+                    @as(usize, sid) * len;
+                @memcpy(raw[dst_base + step_off + rel ..][0..len], raw[src_base + rel ..][0..len]);
+            }
+        }
+    }
+
+    fn restoreSpeculativeSlotCheckpoint(self: *GraphBatchRuntime, sid: u32, step_idx: u32) void {
+        const raw = self.batch_arena.bytes();
+        const step: usize = step_idx;
+        if (self.num_gdn_layers > 0 and self.gdn_slot_stride_bytes > 0 and self.spec_gdn_pool_bytes > 0) {
+            const dst_base: usize = @intCast(self.gdn_pool_base_off);
+            const src_base: usize = @intCast(self.gdn_state_spec_base_off);
+            const step_off: usize = step * self.spec_gdn_pool_bytes;
+            const len: usize = @intCast(self.gdn_slot_stride_bytes);
+            for (0..self.num_gdn_layers) |gi| {
+                const rel: usize = gi * @as(usize, @intCast(self.gdn_layer_stride_bytes)) +
+                    @as(usize, sid) * len;
+                @memcpy(raw[dst_base + rel ..][0..len], raw[src_base + step_off + rel ..][0..len]);
+            }
+        }
+        if (self.num_gdn_layers > 0 and self.gdn_conv_slot_stride_bytes > 0 and self.spec_gdn_conv_pool_bytes > 0) {
+            const dst_base: usize = @intCast(self.gdn_conv_pool_base_off);
+            const src_base: usize = @intCast(self.gdn_conv_spec_base_off);
+            const step_off: usize = step * self.spec_gdn_conv_pool_bytes;
+            const len: usize = @intCast(self.gdn_conv_slot_stride_bytes);
+            for (0..self.num_gdn_layers) |gi| {
+                const rel: usize = gi * @as(usize, @intCast(self.gdn_conv_layer_stride_bytes)) +
+                    @as(usize, sid) * len;
+                @memcpy(raw[dst_base + rel ..][0..len], raw[src_base + step_off + rel ..][0..len]);
+            }
+        }
+        if (self.num_qsa_layers > 0 and self.qsa_block_keys_slot_stride_bytes > 0 and self.spec_qsa_bk_bytes > 0) {
+            const dst_base: usize = @intCast(self.qsa_block_keys_base_off);
+            const src_base: usize = @intCast(self.qsa_bk_spec_base_off);
+            const step_off: usize = step * self.spec_qsa_bk_bytes;
+            const len: usize = @intCast(self.qsa_block_keys_slot_stride_bytes);
+            for (0..self.num_qsa_layers) |qi| {
+                const rel: usize = qi * @as(usize, @intCast(self.qsa_block_keys_layer_stride_bytes)) +
+                    @as(usize, sid) * len;
+                @memcpy(raw[dst_base + rel ..][0..len], raw[src_base + step_off + rel ..][0..len]);
+            }
+        }
+    }
+
     /// Snapshots per-slot speculative base positions, `LoopCdThinkTracker` states,
-    /// and per-slot GDN/sconv conv1d history before a concurrent `M > 1` draft batch
-    /// (`C30`, zero hot-path heap allocations).
+    /// and checkpoint `0` (`spec_base_pos`) of BOTH `gdn_pool` (`gdn_state`),
+    /// `gdn_conv_pool`, and `qsa_block_keys` before a concurrent `M > 1` draft batch
+    /// (`C30` / `H5`, zero hot-path heap allocations).
     pub fn beginSpeculativeBatchSlots(
         self: *GraphBatchRuntime,
         slot_ids: []const u32,
@@ -4182,22 +4404,69 @@ pub const GraphBatchRuntime = struct {
         if (slot_ids.len == 0 or slot_ids.len != draft_widths.len or slot_ids.len > self.max_slots or slot_ids.len > batch_sched.MAX_BATCH_SLOTS) {
             return error.InvalidBatchSize;
         }
-        for (slot_ids, draft_widths, 0..) |sid, width, bi| {
+        const needs_step_snaps = (self.num_gdn_layers > 0 or self.num_qsa_layers > 0);
+        for (slot_ids, draft_widths) |sid, width| {
             if (sid >= self.max_slots) return error.InvalidSlot;
+            if (needs_step_snaps and width > 0 and width > self.spec_max_draft_width) {
+                return error.DraftWidthExceedsCapacity;
+            }
+        }
+        for (slot_ids, draft_widths, 0..) |sid, width, bi| {
             const slot = &self.slots[sid];
             slot.in_use = true;
             slot.spec_base_pos = slot.seq_len;
             slot.spec_draft_width = width;
+            slot.spec_gdn_checkpoint_mask = 0;
             slot.loop_cd_think_snap = slot.loop_cd_think.snapshot();
             self.active_spec_slot_ids[bi] = sid;
+            if (needs_step_snaps and width > 0) {
+                self.captureSpeculativeSlotCheckpoint(sid, 0);
+                slot.spec_gdn_checkpoint_mask = 1;
+            }
         }
         self.active_spec_slot_count = @intCast(slot_ids.len);
-        if (self.gdn_conv_rollback_snap.len > 0 and self.num_gdn_layers > 0 and self.gdn_conv_layer_stride_bytes > 0) {
-            const raw = self.batch_arena.bytes();
-            const base: usize = @intCast(self.gdn_conv_pool_base_off);
-            if (base + self.gdn_conv_rollback_snap.len <= raw.len) {
-                @memcpy(self.gdn_conv_rollback_snap, raw[base..][0..self.gdn_conv_rollback_snap.len]);
-                self.gdn_conv_rollback_valid = true;
+    }
+
+    /// Captures per-draft-step checkpoint `step_idx` (`1..=spec_max_draft_width`, i.e., state
+    /// immediately after advancing `step_idx` drafted tokens from `spec_base_pos`) for all
+    /// active speculative batch slots bound by `beginSpeculativeBatchSlots` (`H5`, zero
+    /// hot-path heap allocations).
+    pub fn recordSpeculativeBatchStep(
+        self: *GraphBatchRuntime,
+        step_idx: u32,
+    ) BatchRollbackError!void {
+        if (self.active_spec_slot_count == 0) return error.InvalidBatchSize;
+        return self.recordSpeculativeBatchStepForIds(
+            self.active_spec_slot_ids[0..self.active_spec_slot_count],
+            step_idx,
+        );
+    }
+
+    /// Explicit `slot_ids` variant of `recordSpeculativeBatchStep` (`H5`, zero hot-path alloc).
+    pub fn recordSpeculativeBatchStepForIds(
+        self: *GraphBatchRuntime,
+        slot_ids: []const u32,
+        step_idx: u32,
+    ) BatchRollbackError!void {
+        if (slot_ids.len == 0 or slot_ids.len > self.max_slots or slot_ids.len > batch_sched.MAX_BATCH_SLOTS) {
+            return error.InvalidBatchSize;
+        }
+        if (step_idx == 0 or step_idx > 63) return error.InvalidDraftStep;
+        const needs_step_snaps = (self.num_gdn_layers > 0 or self.num_qsa_layers > 0);
+        if (needs_step_snaps and step_idx > self.spec_max_draft_width) {
+            return error.DraftWidthExceedsCapacity;
+        }
+        for (slot_ids) |sid| {
+            if (sid >= self.max_slots) return error.InvalidSlot;
+        }
+        if (!needs_step_snaps) return;
+
+        const bit: u64 = @as(u64, 1) << @intCast(step_idx);
+        for (slot_ids) |sid| {
+            const slot = &self.slots[sid];
+            if (step_idx <= slot.spec_draft_width) {
+                self.captureSpeculativeSlotCheckpoint(sid, step_idx);
+                slot.spec_gdn_checkpoint_mask |= bit;
             }
         }
     }
@@ -4205,8 +4474,9 @@ pub const GraphBatchRuntime = struct {
     /// Rolls back heterogeneous per-row accepted counts (`1..B` or `0..B`) across the
     /// active slots bound by `beginSpeculativeBatchSlots` (or slots `0..accepted_counts.len`
     /// when called directly), handling full-attention KV chunk trimming, `HybridKvRing`
-    /// SWA logical cursor rollback, `k = 4` `sconv`/conv1d rollback, and `LoopCdThinkTracker`
-    /// state rollback (`C30`, zero hot-path heap allocations).
+    /// SWA logical cursor rollback, exact per-step `gdn_state` + `gdn_conv` + `qsa_block_keys`
+    /// checkpoint restore (`H5`), and `LoopCdThinkTracker` state rollback (`C30`, zero
+    /// hot-path heap allocations).
     pub fn rollbackBatchSlots(
         self: *GraphBatchRuntime,
         accepted_counts: []const u32,
@@ -4234,7 +4504,9 @@ pub const GraphBatchRuntime = struct {
             return error.InvalidBatchSize;
         }
 
-        var summary: BatchRollbackSummary = .{};
+        const needs_step_snaps = (self.num_gdn_layers > 0 or self.num_qsa_layers > 0);
+        // Validate every slot & required speculative checkpoint upfront so partial failure
+        // never leaves slots half-rolled-back.
         for (slot_ids, accepted_counts) |sid, accepted| {
             if (sid >= self.max_slots) return error.InvalidSlot;
             const slot = &self.slots[sid];
@@ -4245,6 +4517,24 @@ pub const GraphBatchRuntime = struct {
             else
                 return error.RollbackUnderflow;
             if (accepted > width) return error.AcceptedExceedsDraft;
+            if (needs_step_snaps and accepted < width) {
+                if (accepted > self.spec_max_draft_width or accepted > 63) {
+                    return error.MissingSpeculativeCheckpoint;
+                }
+                const bit: u64 = @as(u64, 1) << @intCast(accepted);
+                if ((slot.spec_gdn_checkpoint_mask & bit) == 0) {
+                    return error.MissingSpeculativeCheckpoint;
+                }
+            }
+        }
+
+        var summary: BatchRollbackSummary = .{};
+        for (slot_ids, accepted_counts) |sid, accepted| {
+            const slot = &self.slots[sid];
+            const width: u32 = if (slot.spec_draft_width > 0)
+                slot.spec_draft_width
+            else
+                slot.seq_len - slot.spec_base_pos;
 
             const rejected: u32 = width - accepted;
             const target_len: u32 = slot.spec_base_pos + accepted;
@@ -4275,19 +4565,11 @@ pub const GraphBatchRuntime = struct {
             // 2. `HybridKvRing` SWA logical cursor rollback.
             slot.swa_logical_cursor = target_len;
 
-            // 3. `k = 4` `sconv` / per-slot GDN conv1d ring rollback.
+            // 3. Exact per-step `gdn_pool` (`gdn_state`), `gdn_conv_pool`, and `qsa_block_keys`
+            // checkpoint restore at `spec_base_pos + accepted` (`H5`).
             slot.sconv_pos = target_len;
-            if (rejected > 0 and self.gdn_conv_rollback_valid and self.gdn_conv_slot_stride_bytes > 0) {
-                const raw = self.batch_arena.bytes();
-                const base: usize = @intCast(self.gdn_conv_pool_base_off);
-                for (0..self.num_gdn_layers) |gi| {
-                    const rel: usize = gi * @as(usize, @intCast(self.gdn_conv_layer_stride_bytes)) +
-                        @as(usize, sid) * @as(usize, @intCast(self.gdn_conv_slot_stride_bytes));
-                    const len: usize = @intCast(self.gdn_conv_slot_stride_bytes);
-                    if (rel + len <= self.gdn_conv_rollback_snap.len and base + rel + len <= raw.len) {
-                        @memcpy(raw[base + rel ..][0..len], self.gdn_conv_rollback_snap[rel..][0..len]);
-                    }
-                }
+            if (rejected > 0 and needs_step_snaps) {
+                self.restoreSpeculativeSlotCheckpoint(sid, accepted);
             }
 
             // 4. `LoopCdThinkTracker` state rollback (`<= 64` step ring or pre-draft snapshot).
@@ -4299,13 +4581,13 @@ pub const GraphBatchRuntime = struct {
 
             slot.spec_base_pos = target_len;
             slot.spec_draft_width = 0;
+            slot.spec_gdn_checkpoint_mask = 0;
             summary.slots_rolled_back += 1;
             summary.total_accepted += accepted;
             summary.total_rejected += rejected;
         }
 
         self.active_spec_slot_count = 0;
-        self.gdn_conv_rollback_valid = false;
         return summary;
     }
 

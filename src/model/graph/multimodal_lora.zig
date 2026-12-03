@@ -24,6 +24,7 @@ const WeightShard = model_types_mod.WeightShard;
 const VisionPatchEmbedWeights = model_types_mod.VisionPatchEmbedWeights;
 const GraphVisionState = model_types_mod.GraphVisionState;
 const GraphModel = model_types_mod.GraphModel;
+const MultimodalPreallocOptions = GraphModel.MultimodalPreallocOptions;
 const MultimodalPrefillOptions = GraphModel.MultimodalPrefillOptions;
 const MultimodalPrefillResult = GraphModel.MultimodalPrefillResult;
 const MultimodalPrefillError = GraphModel.MultimodalPrefillError;
@@ -431,6 +432,59 @@ pub fn visionAneCalibration(self: *const GraphModel) ?vision_mod.VisionAneCalibr
     return self.vision_state.ane_calibration;
 }
 
+/// Preallocates `MultimodalScratchCache` host token/MRoPE buffers (using the caller's
+/// explicit `allocator`) and, when needed, the aliased vision-embedding stage buffer
+/// (`M4`) so steady-state `prefillMultimodal` requests perform zero heap or `mmap`/`mlock`
+/// allocations on the hot path.
+pub fn preallocateMultimodalScratch(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    opts: MultimodalPreallocOptions,
+) MultimodalPrefillError!void {
+    const target_tokens: u32 = if (opts.max_tokens > 0) opts.max_tokens else self.max_seq_len;
+    if (target_tokens > 0) {
+        try self.mm_scratch.ensureHostBuffers(allocator, target_tokens);
+    }
+    var desired_stage_bytes: usize = 0;
+    if (self.vision_state.hasLoadedWeights()) {
+        if (self.vision_state.runtime.scratch) |sc| {
+            const need_stage = (sc.lm_embeds_off < self.vision_state.tr_scratch_bytes);
+            if (need_stage or opts.max_vision_tokens > 0) {
+                const vcfg = self.vision_state.runtime.config;
+                const default_vis_toks: u32 = vcfg.maxMergedTokens() catch return error.Overflow;
+                const vis_cap: u32 = if (opts.max_vision_tokens > 0)
+                    opts.max_vision_tokens
+                else if (target_tokens > 0)
+                    @min(default_vis_toks, target_tokens)
+                else
+                    default_vis_toks;
+                if (vis_cap > 0) {
+                    desired_stage_bytes = std.math.mul(usize, vis_cap, @as(usize, self.config.hidden_size) * @sizeOf(f16)) catch return error.Overflow;
+                }
+            }
+        }
+    } else if (opts.max_vision_tokens > 0) {
+        desired_stage_bytes = std.math.mul(usize, opts.max_vision_tokens, @as(usize, self.config.hidden_size) * @sizeOf(f16)) catch return error.Overflow;
+    }
+    if (desired_stage_bytes > 0) {
+        if (self.vision_state.stage_buf != null and self.vision_state.stage_bytes >= desired_stage_bytes) {
+            return;
+        }
+        if (self.mm_scratch.stage_buf != null and self.mm_scratch.stage_bytes >= desired_stage_bytes) {
+            return;
+        }
+        const facts = try sysinfo.Facts.read();
+        const dev_info = try self.device.info();
+        const wired_budget = opts.budget_override orelse budget_mod.Budget.fromHost(facts, dev_info, .{});
+        _ = try self.mm_scratch.ensureStageBuffer(
+            self.device,
+            self.compute,
+            desired_stage_bytes,
+            wired_budget,
+        );
+    }
+}
+
 /// (`ImageIO` PNG or hardware `VideoToolbox` H.264/HEVC) directly as `MTLTexture`
 /// planes (`0` host copies). When `G22` ViT tower + PatchMerger weights are loaded
 /// (`vision_state`), runs `AnyResPatchifyEmbed` -> full `L_vis`-layer 2D-RoPE
@@ -477,6 +531,12 @@ pub fn prefillMultimodal(
             all_aligned,
             opts,
         );
+    }
+
+    // M4: Reject missing vision tower weights by default rather than silently synthesizing
+    // deterministic pseudo-random projection weights; tests must opt in explicitly.
+    if (!self.allow_synthetic_vision_for_test) {
+        return error.VisionWeightsMissing;
     }
 
     const eff_t_patch: u32 = if (opts.t_patch == 2 and frames.len >= 2) 2 else 1;
@@ -650,14 +710,13 @@ pub fn runMultimodalPrefillChunks(
     vision_tower_active: bool,
     vision_placement: vision_mod.VisionPlacement,
 ) MultimodalPrefillError!MultimodalPrefillResult {
-    _ = allocator;
     const prefix_u32: u32 = std.math.cast(u32, prefix_tokens.len) orelse return error.SequenceFull;
     const suffix_u32: u32 = std.math.cast(u32, suffix_tokens.len) orelse return error.SequenceFull;
     const pre_vis = std.math.add(u32, prefix_u32, total_vis_tokens) catch return error.SequenceFull;
     const total_tokens = std.math.add(u32, pre_vis, suffix_u32) catch return error.SequenceFull;
     if (total_tokens > self.max_seq_len) return error.SequenceFull;
 
-    try self.mm_scratch.ensureHostBuffers(@max(total_tokens, self.max_seq_len));
+    try self.mm_scratch.ensureHostBuffers(allocator, @max(total_tokens, self.max_seq_len));
     const full_toks = self.mm_scratch.full_toks[0..total_tokens];
     const vis_tok_id: u32 = if (self.config.image_token_id > 0 and self.config.image_token_id < self.config.vocab_size)
         self.config.image_token_id
@@ -865,12 +924,17 @@ pub fn prefillMultimodalVisionTower(
     }
 
     // If `sc.lm_embeds_off` aliases `tr_arena` `[0 .. tr_scratch_bytes)`, stage emitted embeddings
-    // into the reusable `mm_scratch.stage_buf` so steady-state calls perform 0 `mmap`/`mlock` (`F21.2`, `F15.4`).
+    // into the startup-preallocated `vision_state.stage_buf` (or reusable `mm_scratch.stage_buf`)
+    // so steady-state calls perform 0 `mmap`/`mlock` (`F21.2`, `F15.4`, `M4`).
     const need_stage = (sc.lm_embeds_off < self.vision_state.tr_scratch_bytes);
     var vis_embeds_bind = sc.lmEmbedsBinding();
+    var use_vision_prealloc_stage = false;
     if (need_stage) {
         const stage_bytes_raw = std.math.mul(usize, total_vis_tokens, @as(usize, self.config.hidden_size) * @sizeOf(f16)) catch return error.Overflow;
-        if (self.mm_scratch.stage_buf != null and self.mm_scratch.stage_bytes >= stage_bytes_raw) {
+        if (self.vision_state.stage_buf != null and self.vision_state.stage_bytes >= stage_bytes_raw) {
+            vis_embeds_bind = .{ .buffer = self.vision_state.stage_buf.?, .offset = 0 };
+            use_vision_prealloc_stage = true;
+        } else if (self.mm_scratch.stage_buf != null and self.mm_scratch.stage_bytes >= stage_bytes_raw) {
             vis_embeds_bind = .{ .buffer = self.mm_scratch.stage_buf.?, .offset = 0 };
         } else {
             const facts = try sysinfo.Facts.read();
@@ -1089,7 +1153,9 @@ pub fn prefillMultimodalVisionTower(
         {
             var out_lock = try offload.out_frame.lockPlane(0, true);
             errdefer out_lock.release();
-            const dst_embeds: []f16 = if (need_stage and self.mm_scratch.stage_arena != null)
+            const dst_embeds: []f16 = if (need_stage and use_vision_prealloc_stage and self.vision_state.stage_arena != null)
+                @alignCast(std.mem.bytesAsSlice(f16, self.vision_state.stage_arena.?.bytes()))
+            else if (need_stage and self.mm_scratch.stage_arena != null)
                 @alignCast(std.mem.bytesAsSlice(f16, self.mm_scratch.stage_arena.?.bytes()))
             else
                 sc.lmEmbedsF16();
@@ -1112,7 +1178,7 @@ pub fn prefillMultimodalVisionTower(
         .grid_w = ink_plan.merged_w,
         .temporal_stride = 1,
     } else anyres_plan_opt.?.toVisionGridSpec(tube_count, 1);
-    try self.mm_scratch.ensureHostBuffers(@max(total_tokens, self.max_seq_len));
+    try self.mm_scratch.ensureHostBuffers(allocator, @max(total_tokens, self.max_seq_len));
     const mrope_planar = self.mm_scratch.mrope_planar[0 .. @as(usize, total_tokens) * 3];
     const all_pos3d = self.mm_scratch.all_pos3d[0..total_tokens];
     const mrope_res = try vision_mod.buildMultimodalMropePositions(prefix_u32, grid, suffix_u32, mrope_planar);
@@ -1891,10 +1957,46 @@ pub fn initGraphVisionState(
     );
     errdefer rt.deinit();
 
+    var stage_arena_opt: ?arena_mod.WiredArena = null;
+    var stage_buf_opt: ?metal.Buffer = null;
+    var stage_bytes: usize = 0;
+    errdefer {
+        if (stage_buf_opt) |sb| {
+            compute.waitIdleBestEffort();
+            compute.removeResident(&.{sb}) catch |err| {
+                std.debug.panic("removeResident(vision_stage) failed in errdefer: {}", .{err});
+            };
+            sb.close();
+        }
+        if (stage_arena_opt) |*sa| sa.deinit();
+    }
+    if (rt.scratch) |sc| {
+        if (sc.lm_embeds_off < tr_scratch_bytes) {
+            const max_vis_toks = try vcfg.maxMergedTokens();
+            const stage_raw = std.math.mul(usize, max_vis_toks, @as(usize, vcfg.lm_hidden) * @sizeOf(f16)) catch return error.Overflow;
+            const alloc_stage_bytes = try page.alignUp(@max(stage_raw, page.APPLE_PAGE_SIZE));
+            const stage_plan_bytes: u64 = if (wired_budget.enforce_process_ledger)
+                alloc_stage_bytes
+            else
+                total_wired_bytes.* + alloc_stage_bytes;
+            try wired_budget.checkPlan(stage_plan_bytes);
+            var sa = try arena_mod.WiredArena.init(alloc_stage_bytes, wired_budget);
+            errdefer if (stage_arena_opt == null) sa.deinit();
+            const sb = try metal.Buffer.wrap(device, sa.bytes());
+            errdefer if (stage_buf_opt == null) sb.close();
+            try compute.makeResident(&.{sb});
+            stage_arena_opt = sa;
+            stage_buf_opt = sb;
+            stage_bytes = alloc_stage_bytes;
+            total_wired_bytes.* += alloc_stage_bytes;
+        }
+    }
+
     var sidecar_arena_opt: ?arena_mod.WiredArena = null;
     var sidecar_buf_opt: ?metal.Buffer = null;
     errdefer {
         if (sidecar_buf_opt) |sb| {
+            compute.waitIdleBestEffort();
             compute.removeResident(&.{sb}) catch |err| {
                 std.debug.panic("removeResident(vision_sidecar) failed in errdefer: {}", .{err});
             };
@@ -2029,6 +2131,9 @@ pub fn initGraphVisionState(
         .patch_embed = patch_embed,
         .sidecar_arena = sidecar_arena_opt,
         .sidecar_buf = sidecar_buf_opt,
+        .stage_arena = stage_arena_opt,
+        .stage_buf = stage_buf_opt,
+        .stage_bytes = stage_bytes,
         .ane_offload = ane_offload_opt,
         .ane_calibration = ane_cal_opt,
         .aliased_saved_bytes = vis_aliased_saved_bytes,

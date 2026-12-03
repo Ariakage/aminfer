@@ -403,11 +403,35 @@ test "M6.5 G14 GraphModel prefillMultimodal with HW VideoToolbox HEVC -> zero-co
     const suffix = [_]u32{ 11, 14 };
     const frames = [_]metal.VisionFrame{ f0, f1 };
 
+    // M4: Without loaded vision tower weights, `prefillMultimodal` must fail closed by default.
+    try std.testing.expectError(
+        error.VisionWeightsMissing,
+        model.prefillMultimodal(allocator, &prefix, &suffix, &frames, .{
+            .patch_size = 16,
+            .t_patch = 2,
+            .spatial_merge = 2,
+        }),
+    );
+
+    // Explicit test-only opt-in exercises the synthetic fallback ingress + MRoPE path.
+    model.allow_synthetic_vision_for_test = true;
     const res = try model.prefillMultimodal(allocator, &prefix, &suffix, &frames, .{
         .patch_size = 16,
         .t_patch = 2,
         .spatial_merge = 2,
     });
+    try std.testing.expect(model.mm_scratch.host_allocator != null);
+    const host_allocs_1 = model.mm_scratch.host_alloc_count;
+    const fb_allocs_1 = model.mm_scratch.fallback_alloc_count;
+    // Steady-state repeat call must reuse `mm_scratch` with 0 additional host or WiredArena allocs.
+    const res2 = try model.prefillMultimodal(allocator, &prefix, &suffix, &frames, .{
+        .patch_size = 16,
+        .t_patch = 2,
+        .spatial_merge = 2,
+    });
+    try std.testing.expectEqual(host_allocs_1, model.mm_scratch.host_alloc_count);
+    try std.testing.expectEqual(fb_allocs_1, model.mm_scratch.fallback_alloc_count);
+    try std.testing.expectEqual(res.first_token, res2.first_token);
     try std.testing.expect(res.all_frames_zero_copy);
     try std.testing.expect(res.all_frames_page_aligned);
     // 128x128 with patch=16 -> 8x8 raw patches -> 2x2 merge -> 4x4 = 16 visual tokens, t_patch=2 -> grid_t=1.
@@ -1413,9 +1437,25 @@ test "M7.8 G22 GraphModel text-only zero-overhead fast path + multi-layer ViT/An
 
     const prefix = [_]u32{ 1, 5, 9 };
     const suffix = [_]u32{ 11, 14 };
+    // M4: Aliased vision stage buffer is preallocated at vision init, and `preallocateMultimodalScratch`
+    // preallocates host buffers with the caller's explicit allocator so request-path alloc count is 0.
+    try std.testing.expect(vis_m.vision_state.stage_buf != null);
+    try vis_m.preallocateMultimodalScratch(allocator, .{});
+    try std.testing.expect(vis_m.mm_scratch.host_allocator != null);
+    const host_allocs_pre = vis_m.mm_scratch.host_alloc_count;
+    const stage_allocs_pre = vis_m.mm_scratch.stage_alloc_count;
+    const fb_allocs_pre = vis_m.mm_scratch.fallback_alloc_count;
+
     const mm = try vis_m.prefillMultimodal(allocator, &prefix, &suffix, &.{ f0, f1 }, .{
         .anyres_mode = .smart_resize,
     });
+    const mm_repeat = try vis_m.prefillMultimodal(allocator, &prefix, &suffix, &.{ f0, f1 }, .{
+        .anyres_mode = .smart_resize,
+    });
+    try std.testing.expectEqual(host_allocs_pre, vis_m.mm_scratch.host_alloc_count);
+    try std.testing.expectEqual(stage_allocs_pre, vis_m.mm_scratch.stage_alloc_count);
+    try std.testing.expectEqual(fb_allocs_pre, vis_m.mm_scratch.fallback_alloc_count);
+    try std.testing.expectEqual(mm.first_token, mm_repeat.first_token);
     try std.testing.expect(mm.vision_tower_active);
     try std.testing.expect(mm.all_frames_zero_copy);
     try std.testing.expectEqual(@as(u32, 16), mm.vision_tokens);
@@ -2028,4 +2068,168 @@ test "M9.5 W30: GraphBatchRuntime heterogeneous multi-slot LoRA + DoRA (base + a
         }
         try std.testing.expect(max_diff < 5e-2);
     }
+}
+
+test "H4 GraphBatchRuntime multi-slot mla_csa2 stepDecodeBatch preserves distinct per-slot logits and MLA admission sizing" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "h4-mla-batch-logits");
+    defer allocator.free(tmp_dir);
+    defer removeTestDir(allocator, tmp_dir);
+
+    var bundle = try buildSynthDeepSeek41Bundle(allocator, .{
+        .max_loops = 1,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(allocator);
+
+    const eng_const = try allocator.alloc([:0]const u8, bundle.engram_paths.len);
+    defer allocator.free(eng_const);
+    for (bundle.engram_paths, 0..) |p, i| eng_const[i] = p;
+
+    var ref0 = try GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .ple_paths = eng_const,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer ref0.deinit(allocator);
+
+    var ref1 = try GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .ple_paths = eng_const,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer ref1.deinit(allocator);
+
+    var batch_m = try GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .ple_paths = eng_const,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer batch_m.deinit(allocator);
+
+    var brt = try GraphBatchRuntime.init(allocator, &batch_m, .{
+        .max_slots = 2,
+        .prefix_cache_chunks = 0,
+    });
+    defer brt.deinit(allocator);
+
+    // H4: ADR-0020 live-RAM admission must include `batch_mla_bytes` + row-0 logits staging.
+    const per_slot_kv = try hybrid.MlaFp4KvArena.requiredBytes(brt.slot_mla_kv[0].spec);
+    const per_slot_sum = try hybrid.Csa2SummaryArena.requiredBytes(brt.slot_csa2_sum[0].spec);
+    const per_slot_swa: usize = if (brt.slot_mla_swa.len > 0)
+        try hybrid.MlaSwaRingArena.requiredBytes(brt.slot_mla_swa[0].spec)
+    else
+        0;
+    const expected_mla_min: u64 = @as(u64, 2) * (per_slot_kv + per_slot_sum + per_slot_swa) +
+        @as(u64, bundle.cfg.vocab_size) * @sizeOf(f16);
+    try std.testing.expect(brt.live_admission.required_wired_bytes >= expected_mla_min);
+
+    const prompt0 = [_]u32{ 5, 19, 42, 7, 13, 61 };
+    const prompt1 = [_]u32{ 88, 3, 17, 29, 91, 11, 24, 52 };
+
+    const ref0_first = try ref0.prefillChunk(&prompt0, 0, true);
+    const ref1_first = try ref1.prefillChunk(&prompt1, 0, true);
+
+    var rng0 = rng_mod.RequestRng.initDeterministic(10);
+    var rng1 = rng_mod.RequestRng.initDeterministic(20);
+    const pr0 = try brt.prefillSlot(&.{
+        .slot_id = 0,
+        .request_id = 1,
+        .user_tag = 0,
+        .tokens = &prompt0,
+        .start_pos = 0,
+        .total_prompt_len = prompt0.len,
+        .is_final_chunk = true,
+        .prefix_handle = 0,
+        .temperature = 0.0,
+        .rng = &rng0,
+        .ngram_domain = "",
+    });
+    const pr1 = try brt.prefillSlot(&.{
+        .slot_id = 1,
+        .request_id = 2,
+        .user_tag = 1,
+        .tokens = &prompt1,
+        .start_pos = 0,
+        .total_prompt_len = prompt1.len,
+        .is_final_chunk = true,
+        .prefix_handle = 0,
+        .temperature = 0.0,
+        .rng = &rng1,
+        .ngram_domain = "",
+    });
+    try std.testing.expectEqual(ref0_first, pr0.first_token);
+    try std.testing.expectEqual(ref1_first, pr1.first_token);
+
+    const v_size: usize = bundle.cfg.vocab_size;
+
+    // Step 1: batch decode `[slot 0, slot 1]` (`b = 2`) and compare BOTH rows bit-exact vs single-slot refs.
+    const ref0_d1 = try ref0.stepDecode(ref0_first, prompt0.len);
+    const ref1_d1 = try ref1.stepDecode(ref1_first, prompt1.len);
+
+    var slot_ids_1 = [_]u16{ 0, 1 };
+    var req_ids_1 = [_]u64{ 1, 2 };
+    var user_tags_1 = [_]u64{ 0, 1 };
+    var in_toks_1 = [_]u32{ pr0.first_token, pr1.first_token };
+    var pos_1 = [_]u32{ prompt0.len, prompt1.len };
+    var temps = [_]f32{ 0.0, 0.0 };
+    var rng_ptrs = [_]*rng_mod.RequestRng{ &rng0, &rng1 };
+    var domains = [_][]const u8{ "", "" };
+    var handles = [_]u64{ 0, 0 };
+    var out_toks_1 = [_]u32{ 0, 0 };
+
+    try brt.stepDecodeBatch(&.{
+        .slot_ids = &slot_ids_1,
+        .request_ids = &req_ids_1,
+        .user_tags = &user_tags_1,
+        .input_tokens = &in_toks_1,
+        .seq_positions = &pos_1,
+        .temperatures = &temps,
+        .rngs = &rng_ptrs,
+        .ngram_domains = &domains,
+        .prefix_handles = &handles,
+    }, &out_toks_1);
+
+    try std.testing.expectEqual(ref0_d1, out_toks_1[0]);
+    try std.testing.expectEqual(ref1_d1, out_toks_1[1]);
+    const row0_step1 = batch_m.logits_host[0..v_size];
+    const row1_step1 = batch_m.logits_host[v_size .. 2 * v_size];
+    try std.testing.expectEqualSlices(f16, ref0.logits_host[0..v_size], row0_step1);
+    try std.testing.expectEqualSlices(f16, ref1.logits_host[0..v_size], row1_step1);
+    try std.testing.expect(!std.mem.eql(f16, row0_step1, row1_step1));
+
+    // Step 2: reversed slot ordering `[slot 1, slot 0]` must populate row 0 with slot 1 and row 1 with slot 0!
+    const ref0_d2 = try ref0.stepDecode(ref0_d1, prompt0.len + 1);
+    const ref1_d2 = try ref1.stepDecode(ref1_d1, prompt1.len + 1);
+
+    var slot_ids_2 = [_]u16{ 1, 0 };
+    var req_ids_2 = [_]u64{ 2, 1 };
+    var user_tags_2 = [_]u64{ 1, 0 };
+    var in_toks_2 = [_]u32{ out_toks_1[1], out_toks_1[0] };
+    var pos_2 = [_]u32{ prompt1.len + 1, prompt0.len + 1 };
+    var rng_ptrs_2 = [_]*rng_mod.RequestRng{ &rng1, &rng0 };
+    var out_toks_2 = [_]u32{ 0, 0 };
+
+    try brt.stepDecodeBatch(&.{
+        .slot_ids = &slot_ids_2,
+        .request_ids = &req_ids_2,
+        .user_tags = &user_tags_2,
+        .input_tokens = &in_toks_2,
+        .seq_positions = &pos_2,
+        .temperatures = &temps,
+        .rngs = &rng_ptrs_2,
+        .ngram_domains = &domains,
+        .prefix_handles = &handles,
+    }, &out_toks_2);
+
+    try std.testing.expectEqual(ref1_d2, out_toks_2[0]);
+    try std.testing.expectEqual(ref0_d2, out_toks_2[1]);
+    try std.testing.expectEqualSlices(f16, ref1.logits_host[0..v_size], batch_m.logits_host[0..v_size]);
+    try std.testing.expectEqualSlices(f16, ref0.logits_host[0..v_size], batch_m.logits_host[v_size .. 2 * v_size]);
 }

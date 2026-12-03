@@ -1974,6 +1974,12 @@ test "M9.3 G28: bailing_hybrid (Ling-3.1) config, dense Q3 KDA, head_wise Gated 
     try std.testing.expect(cosSimF32(&cpu_logits, &serial_logits) >= 0.9999);
     try std.testing.expect(cosSimF32(&cpu_logits, &tree_post_logits) >= 0.9999);
 
+    // H4: `GraphBatchRuntime.init` must reject `.kda` / `.mla_dsa` models upfront.
+    try std.testing.expectError(
+        error.UnsupportedArchitecture,
+        GraphBatchRuntime.init(allocator, &serial_m, .{ .max_slots = 2 }),
+    );
+
     // 5. W30 LoRA/DoRA coverage on `bailing_hybrid` `linear_attn.{f_proj,g_proj}` + `self_attn.g_proj`
     var reg = try lora.LoraRegistry.init(.{
         .pool_bytes = 4 * 1024 * 1024,
@@ -2674,6 +2680,12 @@ test "M9.4 DeepSeek-V4.1 in-memory real-HF layout (24x4H mHC Sinkhorn-20 handoff
     try std.testing.expect(m94CosineSimF16(m_a.readLogitsF16()[0..vocab], m_b.readLogitsF16()[0..vocab]) >= 0.999);
     try std.testing.expectEqual(@as(u64, 0), m_a.m7Stats().encoder_layer_dispatches_decode);
     try std.testing.expectEqual(@as(u64, 0), m_b.m7Stats().encoder_layer_dispatches_decode);
+
+    // H4: `GraphBatchRuntime.init` must reject `.ds_v41_mla` / non-MLA-CSA2 `.causal_enc_dec` models upfront.
+    try std.testing.expectError(
+        error.UnsupportedArchitecture,
+        GraphBatchRuntime.init(allocator, &m_a, .{ .max_slots = 2 }),
+    );
 }
 
 test "L6 F12.3 F14 F22 GraphConfig rejects bits 256 and NaN params, GraphModel rejects OOB commitTreeKv nid and mismatched LoRA dims" {
@@ -3062,6 +3074,254 @@ test "C30 GraphBatchRuntime.rollbackBatchSlots handles heterogeneous per-row rol
     try std.testing.expectEqual(@as(u32, 12), info2.swa_logical_cursor);
     try std.testing.expectEqual(@as(u32, 12), info2.sconv_pos);
     try std.testing.expect(!info2.in_thinking);
+}
+
+test "H5 GraphBatchRuntime GDN hybrid partial-acceptance rollback restores bit-exact gdn_state, gdn_conv, and logits" {
+    const allocator = std.testing.allocator;
+    var bundle = try buildSynthQwen4TestBundle(allocator, 8, 2, 0, 1, 0, null);
+    defer bundle.deinit(allocator);
+    bundle.cfg.qsa_window_size = 0;
+
+    var spec_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+    });
+    defer spec_m.deinit(allocator);
+
+    var ref_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+    });
+    defer ref_m.deinit(allocator);
+
+    // 1. Default `max_spec_draft_width = 0` rejects speculative batch drafting on GDN models cleanly.
+    {
+        var rt_no_spec = try GraphBatchRuntime.init(allocator, &spec_m, .{
+            .max_slots = 4,
+        });
+        defer rt_no_spec.deinit(allocator);
+        try std.testing.expect(rt_no_spec.num_gdn_layers > 0);
+        try std.testing.expectError(
+            error.DraftWidthExceedsCapacity,
+            rt_no_spec.beginSpeculativeBatchSlots(&.{ 0, 1 }, &.{ 4, 4 }),
+        );
+    }
+
+    const draft_width: u32 = 4;
+    var rt_spec = try GraphBatchRuntime.init(allocator, &spec_m, .{
+        .max_slots = 4,
+        .max_spec_draft_width = draft_width,
+    });
+    defer rt_spec.deinit(allocator);
+    try std.testing.expect(rt_spec.num_gdn_layers > 0);
+    try std.testing.expect(rt_spec.gdn_conv_f16_per_layer > 0);
+
+    var rt_ref = try GraphBatchRuntime.init(allocator, &ref_m, .{
+        .max_slots = 4,
+    });
+    defer rt_ref.deinit(allocator);
+
+    const p0 = [_]u32{ 3, 11, 27, 41, 7 };
+    const p1 = [_]u32{ 9, 14, 22, 35, 51, 6 };
+    const p2 = [_]u32{ 2, 18, 30, 44 };
+    const prompts = [_][]const u32{ &p0, &p1, &p2 };
+
+    var rng_spec = [_]rng_mod.RequestRng{
+        rng_mod.RequestRng.initDeterministic(1),
+        rng_mod.RequestRng.initDeterministic(2),
+        rng_mod.RequestRng.initDeterministic(3),
+    };
+    var rng_ref = [_]rng_mod.RequestRng{
+        rng_mod.RequestRng.initDeterministic(1),
+        rng_mod.RequestRng.initDeterministic(2),
+        rng_mod.RequestRng.initDeterministic(3),
+    };
+    var rng_spec_ptrs = [_]*rng_mod.RequestRng{ &rng_spec[0], &rng_spec[1], &rng_spec[2] };
+    var rng_ref_ptrs = [_]*rng_mod.RequestRng{ &rng_ref[0], &rng_ref[1], &rng_ref[2] };
+
+    var base_pos: [3]u32 = undefined;
+    var base_tok: [3]u32 = undefined;
+    for (0..3) |s| {
+        const pr_s = try rt_spec.prefillSlot(&.{
+            .slot_id = @intCast(s),
+            .request_id = s + 1,
+            .user_tag = s,
+            .tokens = prompts[s],
+            .start_pos = 0,
+            .total_prompt_len = @intCast(prompts[s].len),
+            .is_final_chunk = true,
+            .prefix_handle = 0,
+            .temperature = 0.0,
+            .rng = rng_spec_ptrs[s],
+            .ngram_domain = "",
+        });
+        const pr_r = try rt_ref.prefillSlot(&.{
+            .slot_id = @intCast(s),
+            .request_id = s + 1,
+            .user_tag = s,
+            .tokens = prompts[s],
+            .start_pos = 0,
+            .total_prompt_len = @intCast(prompts[s].len),
+            .is_final_chunk = true,
+            .prefix_handle = 0,
+            .temperature = 0.0,
+            .rng = rng_ref_ptrs[s],
+            .ngram_domain = "",
+        });
+        try std.testing.expectEqual(pr_r.first_token, pr_s.first_token);
+        base_pos[s] = @intCast(prompts[s].len);
+        base_tok[s] = pr_s.first_token;
+    }
+
+    // 2. Speculative batch draft across 3 slots (`width = 4`), recording per-step checkpoints.
+    const vocab = bundle.cfg.vocab_size;
+    var draft_toks: [3][4]u32 = undefined;
+    for (0..3) |s| {
+        draft_toks[s][0] = base_tok[s];
+        for (1..4) |k| {
+            draft_toks[s][k] = @intCast((@as(usize, base_tok[s]) + (s + 1) * 7 + k * 13) % vocab);
+        }
+    }
+
+    const sids_u32 = [_]u32{ 0, 1, 2 };
+    const widths = [_]u32{ draft_width, draft_width, draft_width };
+    try rt_spec.beginSpeculativeBatchSlots(&sids_u32, &widths);
+
+    // Missing checkpoint guard: before recording step 2, requesting partial rollback to accepted=2 must fail cleanly.
+    try std.testing.expectError(
+        error.MissingSpeculativeCheckpoint,
+        rt_spec.rollbackBatchSlots(&.{ 0, 2, 4 }),
+    );
+    try std.testing.expectError(error.InvalidDraftStep, rt_spec.recordSpeculativeBatchStep(0));
+
+    const slot_ids_u16 = [_]u16{ 0, 1, 2 };
+    const req_ids = [_]u64{ 1, 2, 3 };
+    const tags = [_]u64{ 0, 1, 2 };
+    const temps = [_]f32{ 0.0, 0.0, 0.0 };
+    const domains = [_][]const u8{ "", "", "" };
+    const handles = [_]u64{ 0, 0, 0 };
+    var tmp_out = [_]u32{ 0, 0, 0 };
+
+    for (0..draft_width) |k| {
+        const in_k = [_]u32{ draft_toks[0][k], draft_toks[1][k], draft_toks[2][k] };
+        const pos_k = [_]u32{
+            base_pos[0] + @as(u32, @intCast(k)),
+            base_pos[1] + @as(u32, @intCast(k)),
+            base_pos[2] + @as(u32, @intCast(k)),
+        };
+        try rt_spec.stepDecodeBatch(&.{
+            .slot_ids = &slot_ids_u16,
+            .request_ids = &req_ids,
+            .user_tags = &tags,
+            .input_tokens = &in_k,
+            .seq_positions = &pos_k,
+            .temperatures = &temps,
+            .rngs = &rng_spec_ptrs,
+            .ngram_domains = &domains,
+            .prefix_handles = &handles,
+        }, &tmp_out);
+        try rt_spec.recordSpeculativeBatchStep(@intCast(k + 1));
+    }
+
+    // Advance clean reference runtime strictly by accepted prefix `[0, 2, 4]`:
+    // - slot 0: accepted = 0 (all 4 rejected)
+    // - slot 1: accepted = 2 (partial acceptance: 2 accepted, 2 rejected)
+    // - slot 2: accepted = 4 (all 4 accepted, 0 rejected)
+    const accepted = [_]u32{ 0, 2, 4 };
+    for (0..3) |s| {
+        var sid_1 = [_]u16{@intCast(s)};
+        var rid_1 = [_]u64{s + 1};
+        var tag_1 = [_]u64{s};
+        var tmp_1 = [_]f32{0.0};
+        var rng_1 = [_]*rng_mod.RequestRng{rng_ref_ptrs[s]};
+        var dom_1 = [_][]const u8{""};
+        var hnd_1 = [_]u64{0};
+        var out_1 = [_]u32{0};
+        for (0..accepted[s]) |k| {
+            var in_1 = [_]u32{draft_toks[s][k]};
+            var pos_1 = [_]u32{base_pos[s] + @as(u32, @intCast(k))};
+            try rt_ref.stepDecodeBatch(&.{
+                .slot_ids = &sid_1,
+                .request_ids = &rid_1,
+                .user_tags = &tag_1,
+                .input_tokens = &in_1,
+                .seq_positions = &pos_1,
+                .temperatures = &tmp_1,
+                .rngs = &rng_1,
+                .ngram_domains = &dom_1,
+                .prefix_handles = &hnd_1,
+            }, &out_1);
+        }
+    }
+
+    // Prove slot 1's live pre-rollback GDN state & conv1d at `base+4` actually differ from `base+2`.
+    try std.testing.expect(!std.mem.eql(f32, rt_spec.slotGdnStateSlice(0, 1), rt_ref.slotGdnStateSlice(0, 1)));
+    try std.testing.expect(!std.mem.eql(f16, rt_spec.slotGdnConvSlice(0, 1), rt_ref.slotGdnConvSlice(0, 1)));
+
+    // 3. Roll back heterogeneous accepted counts `[0, 2, 4]` and verify bit-exact GDN state & conv1d.
+    const sum = try rt_spec.rollbackBatchSlots(&accepted);
+    try std.testing.expectEqual(@as(u32, 3), sum.slots_rolled_back);
+    try std.testing.expectEqual(@as(u32, 6), sum.total_accepted);
+    try std.testing.expectEqual(@as(u32, 6), sum.total_rejected);
+
+    for (0..3) |s| {
+        const sid: u32 = @intCast(s);
+        try std.testing.expectEqual(base_pos[s] + accepted[s], rt_spec.slotRollbackInfo(sid).?.seq_len);
+        for (0..rt_spec.num_gdn_layers) |gi| {
+            try std.testing.expectEqualSlices(
+                f32,
+                rt_ref.slotGdnStateSlice(@intCast(gi), sid),
+                rt_spec.slotGdnStateSlice(@intCast(gi), sid),
+            );
+            try std.testing.expectEqualSlices(
+                f16,
+                rt_ref.slotGdnConvSlice(@intCast(gi), sid),
+                rt_spec.slotGdnConvSlice(@intCast(gi), sid),
+            );
+        }
+    }
+
+    // 4. Advance one post-rollback decode step on both runtimes and verify bit-exact logits & argmax!
+    const probe_toks = [_]u32{ 5, 19, 31 };
+    const probe_pos = [_]u32{
+        base_pos[0] + accepted[0],
+        base_pos[1] + accepted[1],
+        base_pos[2] + accepted[2],
+    };
+    var spec_next = [_]u32{ 0, 0, 0 };
+    var ref_next = [_]u32{ 0, 0, 0 };
+    try rt_spec.stepDecodeBatch(&.{
+        .slot_ids = &slot_ids_u16,
+        .request_ids = &req_ids,
+        .user_tags = &tags,
+        .input_tokens = &probe_toks,
+        .seq_positions = &probe_pos,
+        .temperatures = &temps,
+        .rngs = &rng_spec_ptrs,
+        .ngram_domains = &domains,
+        .prefix_handles = &handles,
+    }, &spec_next);
+    try rt_ref.stepDecodeBatch(&.{
+        .slot_ids = &slot_ids_u16,
+        .request_ids = &req_ids,
+        .user_tags = &tags,
+        .input_tokens = &probe_toks,
+        .seq_positions = &probe_pos,
+        .temperatures = &temps,
+        .rngs = &rng_ref_ptrs,
+        .ngram_domains = &domains,
+        .prefix_handles = &handles,
+    }, &ref_next);
+
+    try std.testing.expectEqualSlices(u32, &ref_next, &spec_next);
+    for (0..3) |s| {
+        const v_usize: usize = vocab;
+        try std.testing.expectEqualSlices(
+            f16,
+            ref_m.logits_host[s * v_usize .. (s + 1) * v_usize],
+            spec_m.logits_host[s * v_usize .. (s + 1) * v_usize],
+        );
+    }
 }
 
 test "G30 M82Runtime Inkling2 short-suffix SRAM-MMA M=32 prefill parity (uniform Q4 and hetero Q4/Q3)" {

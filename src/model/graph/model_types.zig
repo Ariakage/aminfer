@@ -272,6 +272,11 @@ pub const GraphVisionState = struct {
     patch_embed: ?VisionPatchEmbedWeights = null,
     sidecar_arena: ?arena_mod.WiredArena = null,
     sidecar_buf: ?metal.Buffer = null,
+    /// Preallocated aliased-embedding stage buffer (`M4`, allocated at vision init time
+    /// so steady-state `prefillMultimodal` performs zero request-path `mmap`/`mlock`).
+    stage_arena: ?arena_mod.WiredArena = null,
+    stage_buf: ?metal.Buffer = null,
+    stage_bytes: usize = 0,
     ane_offload: ?vision_mod.VisionAneOffload = null,
     ane_calibration: ?vision_mod.VisionAneCalibration = null,
     aliased_saved_bytes: usize = 0,
@@ -287,6 +292,9 @@ pub const GraphVisionState = struct {
     }
 
     pub fn deinit(self: *GraphVisionState, allocator: std.mem.Allocator, compute: metal.Compute) void {
+        if (self.stage_buf != null or self.sidecar_buf != null) {
+            compute.waitIdleBestEffort();
+        }
         if (self.ane_offload) |*offload| {
             offload.deinit();
             self.ane_offload = null;
@@ -299,6 +307,18 @@ pub const GraphVisionState = struct {
         }
         self.merger = null;
         self.patch_embed = null;
+        if (self.stage_buf) |buf| {
+            compute.removeResident(&.{buf}) catch |err| {
+                std.debug.panic("removeResident(vision_stage) failed in GraphModel.deinit: {}", .{err});
+            };
+            buf.close();
+            self.stage_buf = null;
+        }
+        if (self.stage_arena) |*sa| {
+            sa.deinit();
+            self.stage_arena = null;
+        }
+        self.stage_bytes = 0;
         if (self.sidecar_buf) |buf| {
             compute.removeResident(&.{buf}) catch |err| {
                 std.debug.panic("removeResident(vision_sidecar) failed in GraphModel.deinit: {}", .{err});
@@ -1094,8 +1114,12 @@ pub const GraphModel = struct {
 
     // M7.8 Native Full Vision Tower (`W20`, `G22`, `C16`/`D5`, ADR-0023 §5)
     vision_state: GraphVisionState = .{},
-    /// Reusable multimodal prefill scratch cache (`F21.2`, `F15.4`: zero steady-state alloc/mlock).
+    /// Reusable multimodal prefill scratch cache (`F21.2`, `F15.4`, `M4`: zero steady-state alloc/mlock).
     mm_scratch: MultimodalScratchCache = .{},
+    /// Test-only opt-in allowing deterministic synthetic vision projection when no vision
+    /// weights are loaded (`M4`). Defaults to `false` so production calls without vision
+    /// weights fail closed with `error.VisionWeightsMissing`.
+    allow_synthetic_vision_for_test: bool = false,
     gpu_timeout_drain_failures: u64 = 0,
     last_gpu_drain_error: ?anyerror = null,
 
@@ -1289,6 +1313,15 @@ pub const GraphModel = struct {
         vision_placement: vision_mod.VisionPlacement = .gpu,
     };
 
+    pub const MultimodalPreallocOptions = struct {
+        /// Host token/MRoPE buffer capacity (`0` defaults to `self.max_seq_len`).
+        max_tokens: u32 = 0,
+        /// Optional stage-buffer visual token capacity (`0` derives from loaded vision tower).
+        max_vision_tokens: u32 = 0,
+        /// Optional wired budget override (`null` queries host budget).
+        budget_override: ?budget_mod.Budget = null,
+    };
+
     pub const MultimodalPrefillError = GraphStepError || vision_mod.VisionIngress.InitError ||
         vision_mod.EncodeError || vision_mod.MropeError || sysinfo.Error || vmstat.Error ||
         budget_mod.PlanError || arena_mod.WiredArena.InitError ||
@@ -1296,6 +1329,7 @@ pub const GraphModel = struct {
         EmptyFrames,
         FrameGeometryMismatch,
         UnsupportedVisionFormat,
+        VisionWeightsMissing,
         OutOfMemory,
     };
 
@@ -1303,6 +1337,7 @@ pub const GraphModel = struct {
     pub const WIDE_FRAME_DISPATCH_FLUSH_LIMIT: u32 = metal.UNIFORM_SLOTS_PER_FRAME - 128;
 
     pub const MultimodalScratchCache = struct {
+        host_allocator: ?std.mem.Allocator = null,
         full_toks: []u32 = &.{},
         mrope_planar: []u32 = &.{},
         all_pos3d: []hybrid.Pos3D = &.{},
@@ -1321,29 +1356,39 @@ pub const GraphModel = struct {
         proj_buf: ?metal.Buffer = null,
         proj_token_in_dim: u32 = 0,
         proj_bytes: usize = 0,
+        host_alloc_count: u64 = 0,
+        stage_alloc_count: u64 = 0,
+        fallback_alloc_count: u64 = 0,
         teardown_errors: u64 = 0,
         last_teardown_error: ?anyerror = null,
 
-        pub fn ensureHostBuffers(self: *MultimodalScratchCache, capacity_tokens: u32) error{ OutOfMemory, Overflow }!void {
+        pub fn ensureHostBuffers(
+            self: *MultimodalScratchCache,
+            allocator: std.mem.Allocator,
+            capacity_tokens: u32,
+        ) error{ OutOfMemory, Overflow }!void {
             const cap: usize = capacity_tokens;
             if (self.full_toks.len >= cap and self.all_pos3d.len >= cap and self.mrope_planar.len >= cap * 3) {
                 return;
             }
-            const alloc = std.heap.page_allocator;
             const planar_cap = std.math.mul(usize, cap, 3) catch return error.Overflow;
-            const new_toks = try alloc.alloc(u32, cap);
-            errdefer alloc.free(new_toks);
-            const new_planar = try alloc.alloc(u32, planar_cap);
-            errdefer alloc.free(new_planar);
-            const new_pos3d = try alloc.alloc(hybrid.Pos3D, cap);
-            errdefer alloc.free(new_pos3d);
+            const new_toks = try allocator.alloc(u32, cap);
+            errdefer allocator.free(new_toks);
+            const new_planar = try allocator.alloc(u32, planar_cap);
+            errdefer allocator.free(new_planar);
+            const new_pos3d = try allocator.alloc(hybrid.Pos3D, cap);
+            errdefer allocator.free(new_pos3d);
 
-            if (self.full_toks.len > 0) alloc.free(self.full_toks);
-            if (self.mrope_planar.len > 0) alloc.free(self.mrope_planar);
-            if (self.all_pos3d.len > 0) alloc.free(self.all_pos3d);
+            if (self.host_allocator) |old_alloc| {
+                if (self.full_toks.len > 0) old_alloc.free(self.full_toks);
+                if (self.mrope_planar.len > 0) old_alloc.free(self.mrope_planar);
+                if (self.all_pos3d.len > 0) old_alloc.free(self.all_pos3d);
+            }
+            self.host_allocator = allocator;
             self.full_toks = new_toks;
             self.mrope_planar = new_planar;
             self.all_pos3d = new_pos3d;
+            self.host_alloc_count += 1;
         }
 
         pub const FallbackHandles = struct {
@@ -1368,6 +1413,9 @@ pub const GraphModel = struct {
             errdefer sb.close();
             try compute.makeResident(&.{sb});
 
+            if (self.stage_buf != null or self.stage_arena != null) {
+                compute.waitIdleBestEffort();
+            }
             if (self.stage_buf) |old_b| {
                 compute.removeResident(&.{old_b}) catch |err| {
                     self.teardown_errors += 1;
@@ -1379,6 +1427,7 @@ pub const GraphModel = struct {
             self.stage_arena = sa;
             self.stage_buf = sb;
             self.stage_bytes = aligned_bytes;
+            self.stage_alloc_count += 1;
             return .{ .buffer = sb, .offset = 0 };
         }
 
@@ -1411,6 +1460,7 @@ pub const GraphModel = struct {
                 try compute.makeResident(&.{ing.buffer()});
 
                 if (self.fallback_ingress) |*old_ing| {
+                    compute.waitIdleBestEffort();
                     if (self.fallback_ingress_resident) {
                         compute.removeResident(&.{old_ing.buffer()}) catch |err| {
                             self.teardown_errors += 1;
@@ -1424,6 +1474,7 @@ pub const GraphModel = struct {
                 self.fallback_max_tokens = new_max_toks;
                 self.fallback_max_patch_dim = new_max_patch;
                 self.fallback_max_mrope_tokens = new_max_mrope;
+                self.fallback_alloc_count += 1;
             }
 
             const proj_elems = std.math.mul(usize, hidden_size, token_in_dim) catch return error.Overflow;
@@ -1437,6 +1488,9 @@ pub const GraphModel = struct {
                 errdefer pb.close();
                 try compute.makeResident(&.{pb});
 
+                if (self.proj_buf != null or self.proj_arena != null) {
+                    compute.waitIdleBestEffort();
+                }
                 if (self.proj_buf) |old_pb| {
                     compute.removeResident(&.{old_pb}) catch |err| {
                         self.teardown_errors += 1;
@@ -1448,6 +1502,7 @@ pub const GraphModel = struct {
                 self.proj_arena = pa;
                 self.proj_buf = pb;
                 self.proj_bytes = proj_bytes;
+                self.fallback_alloc_count += 1;
             }
             if (need_proj_fill) {
                 const proj_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, self.proj_arena.?.bytes()[0 .. proj_elems * @sizeOf(f16)]));
@@ -1466,10 +1521,15 @@ pub const GraphModel = struct {
         }
 
         pub fn deinit(self: *MultimodalScratchCache, compute: metal.Compute) void {
-            const alloc = std.heap.page_allocator;
-            if (self.full_toks.len > 0) alloc.free(self.full_toks);
-            if (self.mrope_planar.len > 0) alloc.free(self.mrope_planar);
-            if (self.all_pos3d.len > 0) alloc.free(self.all_pos3d);
+            if (self.stage_buf != null or self.proj_buf != null or self.fallback_ingress != null) {
+                compute.waitIdleBestEffort();
+            }
+            if (self.host_allocator) |alloc| {
+                if (self.full_toks.len > 0) alloc.free(self.full_toks);
+                if (self.mrope_planar.len > 0) alloc.free(self.mrope_planar);
+                if (self.all_pos3d.len > 0) alloc.free(self.all_pos3d);
+            }
+            self.host_allocator = null;
             self.full_toks = &.{};
             self.mrope_planar = &.{};
             self.all_pos3d = &.{};
@@ -1566,6 +1626,7 @@ pub const GraphModel = struct {
     pub const visionAliasedSavedBytes = multimodal_lora_mod.visionAliasedSavedBytes;
     pub const visionPlacement = multimodal_lora_mod.visionPlacement;
     pub const visionAneCalibration = multimodal_lora_mod.visionAneCalibration;
+    pub const preallocateMultimodalScratch = multimodal_lora_mod.preallocateMultimodalScratch;
     pub const prefillMultimodal = multimodal_lora_mod.prefillMultimodal;
     pub const runMultimodalPrefillChunks = multimodal_lora_mod.runMultimodalPrefillChunks;
     pub const prefillMultimodalVisionTower = multimodal_lora_mod.prefillMultimodalVisionTower;
