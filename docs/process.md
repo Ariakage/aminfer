@@ -1038,7 +1038,7 @@ text token embeddings prior to `vis_override_src` `encodeCopyStrided` scatter in
 
 Update this before the context window runs out or when handing off.
 
-- Last updated: 2026-12-02
+- Last updated: 2026-12-03
 - Commits so far:
   - M0: `1ad0da8` AGENTS.md, `6d5053d` license, `3a573a5` docs baseline,
     `0518ea8` build graph and probe, `06e8656` wired regions, `e6c9221`
@@ -1326,8 +1326,9 @@ Update this before the context window runs out or when handing off.
     `e48dec9` SDK & Python converter fixes (`F3`, `F17`, `F18`, `F21`, `F24`, `L8`, `A1` typed errors);
     `57dbe85` runtime graph/qwen3/lora fixes (`F4`, `F12`, `F14`, `F20`–`F22`, `L6`, `L9`, `N4`);
     `d52873b` integrated CLI/CI wiring, `main.zig` review guards (`F2`/`L3`, `F5`, `F12.3`, `F13`, `F15.4`, `F18`, `L5`), `T1` parser fuzzing & `justfile`, `N2` `.gitignore`, plus `stepDraftTreeBatchSme2` & `test_amf_streaming.py` integration fixes
-  - 2026-12-02 Deep code review remediation (`eda68a3`, `86b9e92`, `567b808`, `aed2b21`, `5676111`, `efc1c84` + docs):
-    Wave 1 fixed `H1`/`H2`/`H4`/`H6`, `M1`–`M6`, `L2`–`L4`, `N1`, `sconv`/GDN rollback (`H5`), and `LoopCD` shader/row-config support (`H3`); Wave 2 (`efc1c84`) wired `AllowedMaskCallback` + per-row `LoopCdConfig` + `max_loops_override` isolation + constrained-`null` slot failure (`H3`), assistant-prefix/`starts_in_think` seeding (`M5`), `setSlotLora` `LoraError!void` propagation (`L1`), explicit `DFlareProposer`/`LoraRegistry` allocators (`L3`), `VisionWeightsMissing => AMI_SDK_ERR_UNSUPPORTED` (`M4` follow-up), and unaligned `alloc(u8, ...)` + `@alignCast` UB fixes in `src/model/qwen3/synth_tests.zig`, `src/bench/m99.zig`, and `src/bench/m98.zig` (`ReleaseSafe` `696/704`, `bench-m99` `all_passed = true`), plus updated `C30` partial/bench-only batch rollback status (`H5`)
+  - 2026-12-02/03 Deep code review remediation (`eda68a3`, `86b9e92`, `567b808`, `aed2b21`, `5676111`, `efc1c84`, `2c2de18`, `3925d2e` + docs):
+    Wave 1 fixed `H1`/`H2`/`H4`/`H6`, `M1`–`M6`, `L2`–`L4`, `N1`, `sconv`/GDN rollback (`H5`), and `LoopCD` shader/row-config support (`H3`); Wave 2 (`efc1c84`) wired `AllowedMaskCallback` + per-row `LoopCdConfig` + `max_loops_override` isolation + constrained-`null` slot failure (`H3`), assistant-prefix/`starts_in_think` seeding (`M5`), `setSlotLora` `LoraError!void` propagation (`L1`), explicit `DFlareProposer`/`LoraRegistry` allocators (`L3`), `VisionWeightsMissing => AMI_SDK_ERR_UNSUPPORTED` (`M4` follow-up), and unaligned `alloc(u8, ...)` + `@alignCast` UB fixes in `src/model/qwen3/synth_tests.zig`, `src/bench/m99.zig`, and `src/bench/m98.zig` (`ReleaseSafe` `696/704`, `bench-m99` `all_passed = true`), plus updated `C30` partial/bench-only batch rollback status (`H5`).
+    - 2026-12-03 follow-up (`3925d2e`): fixed a `threadgroup` WAR race in `ami_inkling2_moe_route` (`src/kernels/inkling2_hy4.metal`) by inserting `threadgroup_barrier(mem_flags::mem_threadgroup)` after `max_v = tg_freduce[0]` before `simdgroup 0` overwrites `tg_freduce[0]` (`test-m82-gpu` `29/29` 3x uncached + `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` clean; Debug & `ReleaseSafe` `696/704`). User-confirmed roadmap direction: `C30` `M > 1` concurrent batch speculative `BatchScheduler`/`serve` integration remains `Partial / bench-only` and is deferred to a dedicated future milestone gated on empirical M4 `B`-crossover bandwidth/expert-activation benchmarks.
 - Current test & build baseline (`M0`–`M6.8`, `M7.5`, `M7.8`, `M8.1`, `M8.15`,
   `M8.2`, `M8.25`, `M8.3`, `M9.1`–`M9.8` complete on M4,
   `M6.9` code complete, `M7` code & M4 loopback cluster verified, live HF frontier
