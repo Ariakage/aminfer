@@ -65,7 +65,7 @@ pub const INKLING2_DEFAULT_ATTN_SOFTCAP: f32 = 30.0;
 pub const INKLING2_SPLIT_KV_SIZE: u32 = 256;
 pub const INKLING2_SPLIT_KV_DEFAULT_MIN_LEN: u32 = 32768;
 pub const INKLING2_SPLIT_KV_MAX_BATCH_M: u32 = 8;
-pub const LOOPCD_MAX_BATCH_M: u32 = 16;
+pub const LOOPCD_MAX_BATCH_M: u32 = 64;
 pub const LOOPCD_MAX_VOCAB_SIZE: u32 = 262_144;
 pub const LOOPCD_MASK_VALUE_F32: f32 = -1.0e30;
 pub const MAX_ATTN_RES_BLOCKS: u32 = 8;
@@ -502,11 +502,10 @@ pub const LoopCdContrastParams = extern struct {
     m: u32,
     vocab_size: u32,
     eff_vocab: u32,
-    row_active_mask: u32,
+    adaptive_alpha: u32,
+    row_active_mask: u64,
     max_alpha: f32,
     beta: f32,
-    adaptive_alpha: u32,
-    _pad0: u32 = 0,
 };
 
 comptime {
@@ -539,8 +538,10 @@ comptime {
     if (@offsetOf(Inkling2GlobalSplitKvParams, "num_splits") != 28) @compileError("Inkling2GlobalSplitKvParams.num_splits offset mismatch");
     if (@offsetOf(Inkling2GlobalSplitKvParams, "attn_softcap") != 108) @compileError("Inkling2GlobalSplitKvParams.attn_softcap offset mismatch");
     if (@sizeOf(LoopCdContrastParams) != 32) @compileError("LoopCdContrastParams must be 32 bytes");
-    if (@offsetOf(LoopCdContrastParams, "row_active_mask") != 12) @compileError("LoopCdContrastParams.row_active_mask offset mismatch");
-    if (@offsetOf(LoopCdContrastParams, "adaptive_alpha") != 24) @compileError("LoopCdContrastParams.adaptive_alpha offset mismatch");
+    if (@offsetOf(LoopCdContrastParams, "adaptive_alpha") != 12) @compileError("LoopCdContrastParams.adaptive_alpha offset mismatch");
+    if (@offsetOf(LoopCdContrastParams, "row_active_mask") != 16) @compileError("LoopCdContrastParams.row_active_mask offset mismatch");
+    if (@offsetOf(LoopCdContrastParams, "max_alpha") != 24) @compileError("LoopCdContrastParams.max_alpha offset mismatch");
+    if (@offsetOf(LoopCdContrastParams, "beta") != 28) @compileError("LoopCdContrastParams.beta offset mismatch");
 }
 
 /// Preallocated scratch layout for `Inkling 2` global fixed-`256` Split-KV (`G30`, ADR-0027).
@@ -666,8 +667,8 @@ pub const LoopCdContrastArgs = struct {
     eff_vocab: u32 = 0,
     max_alpha: f32 = 0.5,
     beta: f32 = 0.1,
-    /// Bit `r` (`0 <= r < m`): `1` applies LoopCD contrast on row `r`; `0` passes `strong_logits` untouched.
-    row_active_mask: u32 = 0xFFFF,
+    /// Bit `r` (`0 <= r < m`, `r < 64`): `1` applies LoopCD contrast on row `r`; `0` passes `strong_logits` untouched.
+    row_active_mask: u64 = std.math.maxInt(u64),
     /// `true`: confidence-adaptive `alpha_t = max_alpha * (1 - max_p_strong)`; `false`: fixed `max_alpha`.
     adaptive_alpha: bool = true,
     input_dtype: LoopCdLogitsDType = .f32,
@@ -3920,7 +3921,7 @@ pub const Inkling2Hy4Pipelines = struct {
     }
 
     /// Encodes single-frame GPU `LoopCD` contrastive logits (`arXiv:2610.02185`)
-    /// for `M = 1..16` rows and `vocab_size <= 262,144` (`0` host sync, `0` stack spill).
+    /// for `M = 1..64` rows and `vocab_size <= 262,144` (`0` host sync, `0` stack spill).
     pub fn encodeLoopCdContrastLogits(
         self: Inkling2Hy4Pipelines,
         frame: *metal.Compute.Frame,
@@ -3939,10 +3940,10 @@ pub const Inkling2Hy4Pipelines = struct {
             .m = args.m,
             .vocab_size = args.vocab_size,
             .eff_vocab = eff,
+            .adaptive_alpha = if (args.adaptive_alpha) 1 else 0,
             .row_active_mask = args.row_active_mask,
             .max_alpha = args.max_alpha,
             .beta = args.beta,
-            .adaptive_alpha = if (args.adaptive_alpha) 1 else 0,
         };
         const pipe = switch (args.input_dtype) {
             .f32 => self.loopcd_contrast_logits_f32,
@@ -8663,46 +8664,58 @@ pub fn loopCdContrastLogitsCpuRef(
     eff_vocab: u32,
     max_alpha: f32,
     beta: f32,
-    row_active_mask: u32,
+    row_active_mask: u64,
     adaptive_alpha: bool,
 ) void {
     const v: usize = vocab_size;
     const eff: usize = if (eff_vocab > 0 and eff_vocab < vocab_size) eff_vocab else vocab_size;
     for (0..m) |r| {
         const base = r * v;
-        if ((row_active_mask & (@as(u32, 1) << @intCast(r))) == 0) {
+        if (r >= 64 or ((row_active_mask >> @intCast(r)) & 1) == 0) {
             @memcpy(out[base .. base + v], strong[base .. base + v]);
             continue;
         }
         var best_v: f32 = -std.math.inf(f32);
         var best_i: usize = 0;
+        var has_finite = false;
         for (0..eff) |j| {
             const sv = strong[base + j];
-            if (sv > best_v or (sv == best_v and j < best_i)) {
+            if (!std.math.isFinite(sv) or sv <= -1.0e29) continue;
+            if (!has_finite or sv > best_v or (sv == best_v and j < best_i)) {
                 best_v = sv;
                 best_i = j;
+                has_finite = true;
             }
         }
+        if (!has_finite) {
+            @memcpy(out[base .. base + v], strong[base .. base + v]);
+            continue;
+        }
         var alpha_t: f32 = @max(max_alpha, 0.0);
-        if (adaptive_alpha and best_v > -std.math.inf(f32)) {
+        if (adaptive_alpha) {
             var sum_e: f64 = 0.0;
             for (0..eff) |j| {
-                sum_e += @exp(@as(f64, strong[base + j] - best_v));
+                const sv = strong[base + j];
+                if (!std.math.isFinite(sv) or sv <= -1.0e29) continue;
+                sum_e += @exp(@as(f64, sv - best_v));
             }
             const max_p: f32 = if (sum_e > 0.0) @min(@as(f32, 1.0), @as(f32, @floatCast(1.0 / sum_e))) else 1.0;
             alpha_t = std.math.clamp(max_alpha * (1.0 - max_p), 0.0, @max(max_alpha, 0.0));
         }
-        const thresh: f32 = if (beta > 0.0 and best_v > -std.math.inf(f32))
+        const thresh: f32 = if (beta > 0.0)
             best_v + @log(beta)
         else
             -std.math.inf(f32);
         for (0..eff) |j| {
             const s = strong[base + j];
-            const w = weak[base + j];
-            out[base + j] = if (j == best_i or s >= thresh)
-                (1.0 + alpha_t) * s - alpha_t * w
-            else
-                LOOPCD_MASK_VALUE_F32;
+            const s_ok = std.math.isFinite(s) and s > -1.0e29;
+            if (s_ok and (j == best_i or s >= thresh)) {
+                const w_raw = weak[base + j];
+                const w_eff = if (std.math.isFinite(w_raw) and w_raw > -1.0e29) w_raw else s;
+                out[base + j] = if (alpha_t > 0.0) (1.0 + alpha_t) * s - alpha_t * w_eff else s;
+            } else {
+                out[base + j] = LOOPCD_MASK_VALUE_F32;
+            }
         }
         for (eff..v) |j| {
             out[base + j] = LOOPCD_MASK_VALUE_F32;
@@ -9302,6 +9315,270 @@ test "G30: GPU LoopCD contrast logits (f32 and f16) adaptive alpha, V_head mask,
             try std.testing.expectEqual(LOOPCD_MASK_VALUE_F32, o_f32[i]);
         } else {
             try std.testing.expectApproxEqAbs(ref_out[i], o_f32[i], 1e-4);
+        }
+    }
+}
+
+test "H3: GPU LoopCD contrast guards w=-inf/NaN at alpha_t==0 and supports 64-bit row_active_mask (row >= 32)" {
+    const gpa = std.testing.allocator;
+    const ctx = try TestMetalCtx.init();
+    defer ctx.deinit();
+
+    // 1. Weak logit `-inf` / `+inf` / `NaN` / `-1e30` with `alpha_t == 0` (both fixed max_alpha = 0
+    //    and adaptive max_p == 1.0) and with `alpha_t > 0` must produce finite `s` (zero NaNs) in
+    //    both f32 and f16 kernels (testing both vectorized `(v & 3) == 0` and scalar tail paths).
+    {
+        const m: u32 = 2;
+        const vocab_size: u32 = 130; // non-multiple of 4 -> exercises scalar path too; test 128 below
+        const n_elems: usize = @as(usize, m) * vocab_size;
+        var arena = try makeTestArena(n_elems * @sizeOf(f32) * 3 + n_elems * @sizeOf(f16) * 2 + 65536);
+        defer arena.deinit();
+
+        const s_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+        const w_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+        const o_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+        const s_f16_raw = try arena.allocAligned(n_elems * @sizeOf(f16), 64);
+        const w_f16_raw = try arena.allocAligned(n_elems * @sizeOf(f16), 64);
+
+        const s_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, s_f32_raw));
+        const w_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, w_f32_raw));
+        const o_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, o_f32_raw));
+        const s_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, s_f16_raw));
+        const w_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, w_f16_raw));
+
+        // Row 0: extreme confidence peak (max_p == 1.0 -> adaptive alpha_t == 0.0)
+        // Row 1: moderate logits with multiple tokens in V_head
+        for (0..vocab_size) |j| {
+            s_f32[0 * vocab_size + j] = -20.0;
+            w_f32[0 * vocab_size + j] = -std.math.inf(f32);
+            s_f32[1 * vocab_size + j] = 1.0;
+            w_f32[1 * vocab_size + j] = 0.5;
+        }
+        s_f32[0 * vocab_size + 3] = 50.0;
+        w_f32[0 * vocab_size + 3] = -std.math.inf(f32);
+        s_f32[1 * vocab_size + 0] = 6.0;
+        w_f32[1 * vocab_size + 0] = -std.math.inf(f32);
+        s_f32[1 * vocab_size + 1] = 5.5;
+        w_f32[1 * vocab_size + 1] = std.math.inf(f32);
+        s_f32[1 * vocab_size + 2] = 5.25;
+        w_f32[1 * vocab_size + 2] = std.math.nan(f32);
+        s_f32[1 * vocab_size + 3] = 5.0;
+        w_f32[1 * vocab_size + 3] = LOOPCD_MASK_VALUE_F32;
+        s_f32[1 * vocab_size + 4] = 4.75;
+        w_f32[1 * vocab_size + 4] = 2.0; // finite weak logit -> should contrast when alpha > 0
+
+        for (0..n_elems) |i| {
+            s_f16[i] = @floatCast(s_f32[i]);
+            w_f16[i] = if (w_f32[i] <= -1.0e29) -std.math.inf(f16) else @floatCast(w_f32[i]);
+        }
+
+        const gpu_buf = try metal.Buffer.wrap(ctx.device, arena.bytes());
+        defer gpu_buf.close();
+        var compute = try metal.Compute.initWithFrames(ctx.device, 2);
+        defer compute.close();
+        try compute.makeResident(&.{gpu_buf});
+
+        // Subcase 1a: f32 fixed max_alpha = 0.0 (alpha_t == 0.0 on all rows)
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try ctx.pipes.encodeLoopCdContrastLogits(&f, .{
+                .strong_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(s_f32_raw.ptr) },
+                .weak_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_f32_raw.ptr) },
+                .out_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(o_f32_raw.ptr) },
+                .m = m,
+                .vocab_size = vocab_size,
+                .eff_vocab = vocab_size,
+                .max_alpha = 0.0,
+                .beta = 0.1,
+                .row_active_mask = 0b11,
+                .adaptive_alpha = false,
+                .input_dtype = .f32,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+        for (o_f32) |v| try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expectApproxEqAbs(@as(f32, 50.0), o_f32[0 * vocab_size + 3], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 6.0), o_f32[1 * vocab_size + 0], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.5), o_f32[1 * vocab_size + 1], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.25), o_f32[1 * vocab_size + 2], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.0), o_f32[1 * vocab_size + 3], 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.75), o_f32[1 * vocab_size + 4], 1e-5);
+
+        // Subcase 1b: f16 adaptive alpha (row 0 has max_p == 1.0 -> alpha_t == 0.0; row 1 has alpha_t > 0)
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try ctx.pipes.encodeLoopCdContrastLogits(&f, .{
+                .strong_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(s_f16_raw.ptr) },
+                .weak_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_f16_raw.ptr) },
+                .out_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(o_f32_raw.ptr) },
+                .m = m,
+                .vocab_size = vocab_size,
+                .eff_vocab = vocab_size,
+                .max_alpha = 0.5,
+                .beta = 0.1,
+                .row_active_mask = 0b11,
+                .adaptive_alpha = true,
+                .input_dtype = .f16,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+        for (o_f32) |v| try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expectApproxEqAbs(@as(f32, 50.0), o_f32[0 * vocab_size + 3], 1e-4);
+        // Non-finite weak logits fall back to w_eff = s -> output equals s even when alpha_t > 0.
+        try std.testing.expectApproxEqAbs(@as(f32, 6.0), o_f32[1 * vocab_size + 0], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.5), o_f32[1 * vocab_size + 1], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.25), o_f32[1 * vocab_size + 2], 1e-4);
+        try std.testing.expectApproxEqAbs(@as(f32, 5.0), o_f32[1 * vocab_size + 3], 1e-4);
+        // Finite weak logit 2.0 < strong 4.75 -> amplified strictly above 4.75.
+        try std.testing.expect(o_f32[1 * vocab_size + 4] > 4.75);
+    }
+
+    // 2. 64-bit `row_active_mask` across `row >= 32` (`m = 40`, vectorized `vocab_size = 128`) in both f32 and f16.
+    {
+        const m: u32 = 40;
+        const vocab_size: u32 = 128; // multiple of 4 -> exercises float4/half4 vectorized path
+        const eff_vocab: u32 = 124;
+        const n_elems: usize = @as(usize, m) * vocab_size;
+        var arena = try makeTestArena(n_elems * @sizeOf(f32) * 3 + n_elems * @sizeOf(f16) * 2 + 65536);
+        defer arena.deinit();
+
+        const s_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+        const w_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+        const o_f32_raw = try arena.allocAligned(n_elems * @sizeOf(f32), 64);
+        const s_f16_raw = try arena.allocAligned(n_elems * @sizeOf(f16), 64);
+        const w_f16_raw = try arena.allocAligned(n_elems * @sizeOf(f16), 64);
+
+        const s_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, s_f32_raw));
+        const w_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, w_f32_raw));
+        const o_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, o_f32_raw));
+        const s_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, s_f16_raw));
+        const w_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, w_f16_raw));
+
+        for (0..m) |r| {
+            for (0..vocab_size) |j| {
+                const idx = r * vocab_size + j;
+                const sv = synthF32(idx * 7 + 3, 0.2);
+                const wv = synthF32(idx * 17 + 5, 0.2);
+                s_f32[idx] = sv;
+                w_f32[idx] = wv;
+            }
+            // Place a clear peak and a `-inf` weak logit inside the float4 vectorized region.
+            s_f32[r * vocab_size + 8] = 6.0;
+            w_f32[r * vocab_size + 8] = -std.math.inf(f32);
+            s_f32[r * vocab_size + 9] = 5.0;
+            w_f32[r * vocab_size + 9] = 1.0;
+            for (0..vocab_size) |j| {
+                const idx = r * vocab_size + j;
+                s_f16[idx] = @floatCast(s_f32[idx]);
+                w_f16[idx] = @floatCast(w_f32[idx]);
+            }
+        }
+
+        // Bits active below and above 32: rows 0, 31, 32, 33, 39 active; rows 1, 30, 34..38 inactive.
+        const mask64: u64 = (@as(u64, 1) << 0) | (@as(u64, 1) << 31) | (@as(u64, 1) << 32) |
+            (@as(u64, 1) << 33) | (@as(u64, 1) << 39);
+
+        const ref_out = try gpa.alloc(f32, n_elems);
+        defer gpa.free(ref_out);
+        loopCdContrastLogitsCpuRef(s_f32, w_f32, ref_out, m, vocab_size, eff_vocab, 0.5, 0.1, mask64, false);
+
+        const gpu_buf = try metal.Buffer.wrap(ctx.device, arena.bytes());
+        defer gpu_buf.close();
+        var compute = try metal.Compute.initWithFrames(ctx.device, 2);
+        defer compute.close();
+        try compute.makeResident(&.{gpu_buf});
+
+        // f32 kernel check across all 40 rows
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try ctx.pipes.encodeLoopCdContrastLogits(&f, .{
+                .strong_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(s_f32_raw.ptr) },
+                .weak_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_f32_raw.ptr) },
+                .out_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(o_f32_raw.ptr) },
+                .m = m,
+                .vocab_size = vocab_size,
+                .eff_vocab = eff_vocab,
+                .max_alpha = 0.5,
+                .beta = 0.1,
+                .row_active_mask = mask64,
+                .adaptive_alpha = false,
+                .input_dtype = .f32,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+        for (0..m) |r| {
+            const base = r * vocab_size;
+            const active = ((mask64 >> @intCast(r)) & 1) != 0;
+            if (!active) {
+                try std.testing.expectEqualSlices(f32, s_f32[base .. base + vocab_size], o_f32[base .. base + vocab_size]);
+            } else {
+                // Active row must keep peak finite despite w=-inf, amplify token 9, and mask padded tail.
+                try std.testing.expectApproxEqAbs(@as(f32, 6.0), o_f32[base + 8], 1e-4);
+                try std.testing.expectApproxEqAbs(@as(f32, 7.0), o_f32[base + 9], 1e-4);
+                try std.testing.expectEqual(LOOPCD_MASK_VALUE_F32, o_f32[base + eff_vocab]);
+                for (0..vocab_size) |j| {
+                    const rv = ref_out[base + j];
+                    const gv = o_f32[base + j];
+                    try std.testing.expect(std.math.isFinite(gv));
+                    if (rv <= -1.0e29) {
+                        try std.testing.expectEqual(LOOPCD_MASK_VALUE_F32, gv);
+                    } else {
+                        try std.testing.expectApproxEqAbs(rv, gv, 1e-4);
+                    }
+                }
+            }
+        }
+
+        // f16 kernel check across all 40 rows with max_alpha = 0.0 (zero NaNs in vectorized half4 path)
+        const s_f16_as_f32 = try gpa.alloc(f32, n_elems);
+        defer gpa.free(s_f16_as_f32);
+        const w_f16_as_f32 = try gpa.alloc(f32, n_elems);
+        defer gpa.free(w_f16_as_f32);
+        for (0..n_elems) |i| {
+            s_f16_as_f32[i] = @floatCast(s_f16[i]);
+            w_f16_as_f32[i] = @floatCast(w_f16[i]);
+        }
+        loopCdContrastLogitsCpuRef(s_f16_as_f32, w_f16_as_f32, ref_out, m, vocab_size, eff_vocab, 0.0, 0.1, mask64, false);
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try ctx.pipes.encodeLoopCdContrastLogits(&f, .{
+                .strong_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(s_f16_raw.ptr) },
+                .weak_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_f16_raw.ptr) },
+                .out_logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(o_f32_raw.ptr) },
+                .m = m,
+                .vocab_size = vocab_size,
+                .eff_vocab = eff_vocab,
+                .max_alpha = 0.0,
+                .beta = 0.1,
+                .row_active_mask = mask64,
+                .adaptive_alpha = false,
+                .input_dtype = .f16,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+        for (0..m) |r| {
+            const base = r * vocab_size;
+            const active = ((mask64 >> @intCast(r)) & 1) != 0;
+            if (!active) {
+                try std.testing.expectEqualSlices(f32, s_f16_as_f32[base .. base + vocab_size], o_f32[base .. base + vocab_size]);
+            } else {
+                try std.testing.expectApproxEqAbs(@as(f32, 6.0), o_f32[base + 8], 1e-4);
+                try std.testing.expectEqual(LOOPCD_MASK_VALUE_F32, o_f32[base + eff_vocab]);
+                for (0..vocab_size) |j| {
+                    const rv = ref_out[base + j];
+                    const gv = o_f32[base + j];
+                    try std.testing.expect(std.math.isFinite(gv));
+                    if (rv <= -1.0e29) {
+                        try std.testing.expectEqual(LOOPCD_MASK_VALUE_F32, gv);
+                    } else {
+                        try std.testing.expectApproxEqAbs(rv, gv, 1e-4);
+                    }
+                }
+            }
         }
     }
 }

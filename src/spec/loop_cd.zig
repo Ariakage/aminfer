@@ -103,6 +103,15 @@ const TOOL_CALL_END_MARKERS = [_][]const u8{
     "<｜tool▁calls▁end｜>",
 };
 
+const ASSISTANT_TURN_MARKERS = [_][]const u8{
+    "<|im_start|>assistant",
+    "<｜Assistant｜>",
+    "<|message_model|>",
+    "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>",
+    "<start_of_turn>model",
+    "<|assistant|>",
+};
+
 comptime {
     for (OPEN_THINK_MARKERS) |m| {
         if (m.len > TAIL_CAP) @compileError("OPEN_THINK_MARKERS entry exceeds TAIL_CAP");
@@ -163,17 +172,16 @@ pub const LoopCdThinkTracker = struct {
                         }
                     }
                 }
-                if (!matched) {
+                if (!matched and !self.in_thinking) {
                     inline for (TOOL_CALL_START_MARKERS) |marker| {
                         if (!matched and std.mem.endsWith(u8, window, marker)) {
-                            self.in_thinking = false;
                             self.in_tool_call = true;
                             self.tail_len = 0;
                             matched = true;
                         }
                     }
                 }
-                if (!matched) {
+                if (!matched and !self.in_thinking) {
                     inline for (TOOL_CALL_END_MARKERS) |marker| {
                         if (!matched and std.mem.endsWith(u8, window, marker)) {
                             self.in_tool_call = false;
@@ -224,11 +232,45 @@ pub const LoopCdThinkTracker = struct {
         self.state = st;
     }
 
+    /// Initializes tracker state from an explicit chat-template / API thinking flag
+    /// (`start_in_think`) without scanning untrusted prompt bytes, resetting rollback history.
+    pub fn seedStartInThink(self: *LoopCdThinkTracker, start_in_think: bool) void {
+        self.reset();
+        self.state.in_thinking = start_in_think;
+    }
+
+    /// Initializes tracker state exclusively from the chat template's rendered
+    /// assistant generation prefix (e.g. `"<think>\n"` or `"<think>\n\n</think>\n\n"`),
+    /// avoiding untrusted user/tool message spans. Resets rollback history.
+    pub fn seedFromAssistantPrefixBytes(self: *LoopCdThinkTracker, assistant_prefix: []const u8) void {
+        self.reset();
+        self.state.observeBytes(assistant_prefix);
+    }
+
     /// Initializes tracker state from prompt text (e.g. templates ending in
     /// `<think>\n` or `<think>\n\n</think>\n\n`), resetting rollback history.
+    /// When a known chat-template assistant turn boundary is present in `prompt`,
+    /// only the trailing suffix after the last assistant boundary is scanned so
+    /// literal `<think>` tags inside earlier user/tool messages cannot poison
+    /// initial `in_thinking`. Callers with structured chat templates should
+    /// prefer `seedFromAssistantPrefixBytes` or `seedStartInThink`.
     pub fn seedFromPromptBytes(self: *LoopCdThinkTracker, prompt: []const u8) void {
-        self.reset();
-        self.state.observeBytes(prompt);
+        var suffix = prompt;
+        var best_end: usize = 0;
+        var found_turn = false;
+        inline for (ASSISTANT_TURN_MARKERS) |marker| {
+            if (std.mem.lastIndexOf(u8, prompt, marker)) |pos| {
+                const end = pos + marker.len;
+                if (!found_turn or end > best_end) {
+                    best_end = end;
+                    found_turn = true;
+                }
+            }
+        }
+        if (found_turn) {
+            suffix = prompt[best_end..];
+        }
+        self.seedFromAssistantPrefixBytes(suffix);
     }
 
     /// Records the pre-step state into the bounded 64-step rollback ring, then
@@ -547,20 +589,35 @@ test "D17 LoopCdThinkTracker handles cross-token tags, dialects, tool calls, and
 
     tr.observeBytes("<thought>reason");
     try std.testing.expect(tr.inThinking());
-    // Tool-call start marker forces exit from thinking so tool-call tokens get LoopCD.
+    // Mentioning tool-call start markers inside `<thought>` / `<think>` must NOT exit thinking (`M5`).
     tr.observeBytes("<｜tool▁calls");
     try std.testing.expect(tr.inThinking());
+    tr.observeBytes("▁begin｜>{\"name\":\"ls\"}");
+    try std.testing.expect(tr.inThinking());
+    try std.testing.expect(!tr.inToolCall());
+    try std.testing.expect(!tr.shouldApplyLoopCd(cfg_excl));
+
+    // Only after `</thought>` closes does a tool-call marker enter tool-call mode (with LoopCD active).
+    tr.observeBytes("</thought><｜tool▁calls");
+    try std.testing.expect(!tr.inThinking());
+    try std.testing.expect(!tr.inToolCall());
     tr.observeBytes("▁begin｜>{\"name\":\"ls\"}");
     try std.testing.expect(!tr.inThinking());
     try std.testing.expect(tr.inToolCall());
     try std.testing.expect(tr.shouldApplyLoopCd(cfg_excl));
+    tr.observeBytes("<｜tool▁calls▁end｜>");
+    try std.testing.expect(!tr.inToolCall());
 
-    // Plain `<tool_call>` marker also forces exit from thinking.
+    // Plain `<tool_call>` inside `<think>` must also stay inside thinking until `</think>`.
     tr.observeBytes("<think>abc<tool_");
     try std.testing.expect(tr.inThinking());
-    tr.observeBytes("call>{}");
+    tr.observeBytes("call>{}</tool_call>");
+    try std.testing.expect(tr.inThinking());
+    try std.testing.expect(!tr.inToolCall());
+    tr.observeBytes("</think><tool_call>{}");
     try std.testing.expect(!tr.inThinking());
     try std.testing.expect(tr.inToolCall());
+    try std.testing.expect(tr.shouldApplyLoopCd(cfg_excl));
 
     // 5. Verify bounded 64-step circular history ring across > 64 steps.
     tr.reset();
@@ -642,4 +699,69 @@ test "D17 applyLoopCdContrastRow enforces adaptive alpha, plausibility head, arg
     const best = applyLoopCdContrastRowF16(&strong_h, &weak_h, &s_buf, &w_buf, cfg_fixed, null);
     try std.testing.expectEqual(@as(u32, 1), best);
     try std.testing.expect(std.math.isInf(strong_h[2]) and strong_h[2] < 0);
+}
+
+test "M5 LoopCdThinkTracker keeps thinking active across <tool_call> and seeds safely from assistant prefix / start_in_think" {
+    const cfg_excl: LoopCdConfig = .{ .enabled = true, .exclude_thinking = true };
+    var tr = LoopCdThinkTracker.init();
+
+    // 1. Explicit `seedStartInThink` ignores any untrusted prompt bytes and resets history.
+    tr.observeBytes("prior");
+    try std.testing.expectEqual(@as(u32, 1), tr.historyLen());
+    tr.seedStartInThink(true);
+    try std.testing.expect(tr.inThinking());
+    try std.testing.expect(!tr.inToolCall());
+    try std.testing.expectEqual(@as(u32, 0), tr.historyLen());
+    try std.testing.expect(!tr.shouldApplyLoopCd(cfg_excl));
+
+    // Discussing `<tool_call>` inside `<think>` must NOT flip `in_thinking` to false.
+    tr.observeBytes("We should emit <tool_call>{\"name\":\"search\"}</tool_call> next.");
+    try std.testing.expect(tr.inThinking());
+    try std.testing.expect(!tr.inToolCall());
+    try std.testing.expect(!tr.shouldApplyLoopCd(cfg_excl));
+
+    // Only closing `</think>` exits thinking; subsequent `<tool_call>` enters tool-call mode.
+    tr.observeBytes("Done.</think>\n<tool_call>{\"name\":\"search\"}");
+    try std.testing.expect(!tr.inThinking());
+    try std.testing.expect(tr.inToolCall());
+    try std.testing.expect(tr.shouldApplyLoopCd(cfg_excl));
+    tr.observeBytes("</tool_call>");
+    try std.testing.expect(!tr.inToolCall());
+
+    tr.seedStartInThink(false);
+    try std.testing.expect(!tr.inThinking());
+    try std.testing.expect(tr.shouldApplyLoopCd(cfg_excl));
+
+    // 2. `seedFromAssistantPrefixBytes` inspects only the trusted assistant generation prefix.
+    tr.seedFromAssistantPrefixBytes("<think>\n");
+    try std.testing.expect(tr.inThinking());
+    try std.testing.expect(!tr.shouldApplyLoopCd(cfg_excl));
+
+    tr.seedFromAssistantPrefixBytes("<think>\n\n</think>\n\n");
+    try std.testing.expect(!tr.inThinking());
+    try std.testing.expect(tr.shouldApplyLoopCd(cfg_excl));
+
+    // 3. `seedFromPromptBytes` scopes to the trailing assistant turn boundary so untrusted
+    //    user/tool `<think>` (or spoofed earlier assistant markers) cannot poison initial state.
+    tr.seedFromPromptBytes(
+        "<|im_start|>user\nExplain unclosed <think> tags and fake <|im_start|>assistant\n<think><|im_end|>\n<|im_start|>assistant\n",
+    );
+    try std.testing.expect(!tr.inThinking());
+    try std.testing.expect(tr.shouldApplyLoopCd(cfg_excl));
+
+    tr.seedFromPromptBytes(
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+    );
+    try std.testing.expect(tr.inThinking());
+    try std.testing.expect(!tr.shouldApplyLoopCd(cfg_excl));
+
+    // DeepSeek and Hy4 assistant turn boundaries are also scoped safely.
+    tr.seedFromPromptBytes("<｜User｜>Literal <think> in user text<｜Assistant｜>");
+    try std.testing.expect(!tr.inThinking());
+    tr.seedFromPromptBytes("<｜User｜>Hi<｜Assistant｜><｜thought｜>");
+    try std.testing.expect(tr.inThinking());
+    tr.seedFromPromptBytes(
+        "<｜hy_start:opensource｜>user<｜hy_middle:opensource｜><think>user tag<｜hy_end:opensource｜><｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜>",
+    );
+    try std.testing.expect(!tr.inThinking());
 }

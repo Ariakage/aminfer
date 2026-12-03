@@ -1358,6 +1358,7 @@ pub const M82LoadContext = struct {
 
 pub const M82Runtime = struct {
     pub const MAX_BATCH_SLOTS: usize = 16;
+    pub const MAX_SCONV_ROLLBACK_STEPS: u32 = 64;
 
     /// Per-slot speculative rollback metadata (`C30`) tracking full-attention KV
     /// length, `HybridKvRing` SWA logical cursor, `k = 4` `sconv` ring cursor,
@@ -1379,6 +1380,8 @@ pub const M82Runtime = struct {
         InvalidSlot,
         AcceptedExceedsDraft,
         RollbackUnderflow,
+        DraftWidthExceedsSnapshotCapacity,
+        MissingSconvSnapshot,
     };
 
     pub const BatchRollbackSummary = struct {
@@ -1411,6 +1414,7 @@ pub const M82Runtime = struct {
     loop_cd_think: loop_cd_mod.LoopCdThinkTracker = .{},
     loop_cd_row_mask_override: ?u64 = null,
     loop_cd_allowed_mask_cb: ?loop_cd_mod.AllowedMaskCallback = null,
+    loop_cd_row_configs_override: ?[]const loop_cd_mod.LoopCdConfig = null,
     loop_cd_in_aux_coda: bool = false,
     loop_cd_aux_coda_local_idx: u32 = 0,
     loop_cd_max_m: u32 = 0,
@@ -1425,12 +1429,18 @@ pub const M82Runtime = struct {
     loop_cd_strong_f32: []f32 = &.{},
     loop_cd_weak_f32: []f32 = &.{},
 
-    // `C30` per-row batch speculative rollback state & pre-draft `sconv` lag snapshots
+    // `C30` / `H5` per-row batch speculative rollback state & preallocated `sconv` snapshots
     batch_slots: [MAX_BATCH_SLOTS]BatchSlotRollbackState = @splat(.{}),
     active_batch_slot_ids: [MAX_BATCH_SLOTS]u32 = @splat(0),
     active_batch_slot_count: u32 = 0,
     sconv_rollback_h_snap: []u8 = &.{},
     sconv_rollback_kv_snap: []u8 = &.{},
+    sconv_rollback_h_step_snaps: []u8 = &.{},
+    sconv_rollback_kv_step_snaps: []u8 = &.{},
+    sconv_rollback_h_step_stride: usize = 0,
+    sconv_rollback_kv_step_stride: usize = 0,
+    sconv_rollback_max_steps: u32 = 0,
+    sconv_rollback_recorded_steps: u32 = 0,
     sconv_rollback_base_pos: u32 = 0,
     sconv_rollback_snap_valid: bool = false,
 
@@ -1751,6 +1761,14 @@ pub const M82Runtime = struct {
         self.loop_cd_think.seedFromPromptBytes(prompt);
     }
 
+    pub fn seedLoopCdAssistantPrefixBytes(self: *M82Runtime, assistant_prefix: []const u8) void {
+        self.loop_cd_think.seedFromAssistantPrefixBytes(assistant_prefix);
+    }
+
+    pub fn seedLoopCdStartInThink(self: *M82Runtime, start_in_think: bool) void {
+        self.loop_cd_think.seedStartInThink(start_in_think);
+    }
+
     pub fn observeLoopCdBytes(self: *M82Runtime, bytes: []const u8) void {
         self.loop_cd_think.observeBytes(bytes);
     }
@@ -1762,6 +1780,17 @@ pub const M82Runtime = struct {
     ) void {
         self.loop_cd_row_mask_override = row_mask;
         self.loop_cd_allowed_mask_cb = allowed_mask_cb;
+    }
+
+    /// Optional per-row `LoopCdConfig` override slice (non-owning, zero hot-path alloc)
+    /// allowing batched callers to supply heterogeneous `(max_alpha, beta, adaptive_alpha)`
+    /// per row without cross-request contamination (`H3`). Pass `null` to restore uniform
+    /// `self.loop_cd` behavior.
+    pub fn setLoopCdRowConfigsOverride(
+        self: *M82Runtime,
+        row_configs: ?[]const loop_cd_mod.LoopCdConfig,
+    ) void {
+        self.loop_cd_row_configs_override = row_configs;
     }
 
     /// Toggles `G30` short-suffix `(expert, 16 pairs, 64 outputs)` SRAM-MMA prefill (`M = 16..768`).
@@ -1826,6 +1855,79 @@ pub const M82Runtime = struct {
         return &self.batch_slots[slot_id];
     }
 
+    /// Preallocates zero-hot-path-alloc `sconv_h_ring` / `sconv_kv_ring` rollback
+    /// base + per-draft-step delta buffers (`H5`), supporting exact partial-acceptance
+    /// restore for any `0 <= accepted <= width` up to `sconv_rollback_max_steps`.
+    pub fn initSconvRollbackSnapshots(
+        self: *M82Runtime,
+        allocator: std.mem.Allocator,
+        requested_steps: u32,
+    ) std.mem.Allocator.Error!void {
+        self.deinitSconvRollbackSnapshots(allocator);
+        errdefer self.deinitSconvRollbackSnapshots(allocator);
+
+        const step_h_bytes: usize = if (self.sconv_h_ring) |hr|
+            @as(usize, hr.spec.num_layers) * @as(usize, hr.spec.hidden_dim) * @sizeOf(f16)
+        else
+            0;
+        const step_kv_bytes: usize = if (self.sconv_kv_ring) |kvr|
+            @as(usize, kvr.spec.num_layers) * @as(usize, kvr.spec.hidden_dim) * @sizeOf(f16)
+        else
+            0;
+        const step_total = step_h_bytes + step_kv_bytes;
+        const cap_by_mem: u32 = if (step_total > 0)
+            @intCast(@max(@as(usize, 16), (16 * 1024 * 1024) / step_total))
+        else
+            MAX_SCONV_ROLLBACK_STEPS;
+        const max_steps: u32 = @min(@max(requested_steps, @as(u32, 1)), @min(MAX_SCONV_ROLLBACK_STEPS, cap_by_mem));
+
+        if (self.sconv_h_ring) |hr| {
+            self.sconv_rollback_h_snap = try allocator.alloc(u8, hr.bytes().len);
+            @memset(self.sconv_rollback_h_snap, 0);
+            if (step_h_bytes > 0) {
+                self.sconv_rollback_h_step_snaps = try allocator.alloc(u8, @as(usize, max_steps) * step_h_bytes);
+                @memset(self.sconv_rollback_h_step_snaps, 0);
+            }
+            self.sconv_rollback_h_step_stride = step_h_bytes;
+        }
+        if (self.sconv_kv_ring) |kvr| {
+            self.sconv_rollback_kv_snap = try allocator.alloc(u8, kvr.bytes().len);
+            @memset(self.sconv_rollback_kv_snap, 0);
+            if (step_kv_bytes > 0) {
+                self.sconv_rollback_kv_step_snaps = try allocator.alloc(u8, @as(usize, max_steps) * step_kv_bytes);
+                @memset(self.sconv_rollback_kv_step_snaps, 0);
+            }
+            self.sconv_rollback_kv_step_stride = step_kv_bytes;
+        }
+        self.sconv_rollback_max_steps = max_steps;
+        self.sconv_rollback_recorded_steps = 0;
+        self.sconv_rollback_snap_valid = false;
+    }
+
+    pub fn deinitSconvRollbackSnapshots(self: *M82Runtime, allocator: std.mem.Allocator) void {
+        if (self.sconv_rollback_h_snap.len > 0) {
+            allocator.free(self.sconv_rollback_h_snap);
+            self.sconv_rollback_h_snap = &.{};
+        }
+        if (self.sconv_rollback_kv_snap.len > 0) {
+            allocator.free(self.sconv_rollback_kv_snap);
+            self.sconv_rollback_kv_snap = &.{};
+        }
+        if (self.sconv_rollback_h_step_snaps.len > 0) {
+            allocator.free(self.sconv_rollback_h_step_snaps);
+            self.sconv_rollback_h_step_snaps = &.{};
+        }
+        if (self.sconv_rollback_kv_step_snaps.len > 0) {
+            allocator.free(self.sconv_rollback_kv_step_snaps);
+            self.sconv_rollback_kv_step_snaps = &.{};
+        }
+        self.sconv_rollback_h_step_stride = 0;
+        self.sconv_rollback_kv_step_stride = 0;
+        self.sconv_rollback_max_steps = 0;
+        self.sconv_rollback_recorded_steps = 0;
+        self.sconv_rollback_snap_valid = false;
+    }
+
     /// Snapshots pre-speculation cursors, `LoopCdThinkTracker` state, and live
     /// `k = 4` `sconv` lag rings before a concurrent `M > 1` speculative draft batch.
     pub fn beginSpeculativeBatchSlots(
@@ -1836,8 +1938,14 @@ pub const M82Runtime = struct {
         if (slot_ids.len == 0 or slot_ids.len != draft_widths.len or slot_ids.len > MAX_BATCH_SLOTS) {
             return error.InvalidBatchSize;
         }
-        for (slot_ids, draft_widths, 0..) |sid, width, idx| {
+        for (slot_ids) |sid| {
             if (sid >= MAX_BATCH_SLOTS) return error.InvalidSlot;
+        }
+        const has_live_sconv = (self.sconv_h_ring != null or self.sconv_kv_ring != null);
+        if (slot_ids.len == 1 and has_live_sconv and self.sconv_rollback_max_steps > 0 and draft_widths[0] > self.sconv_rollback_max_steps) {
+            return error.DraftWidthExceedsSnapshotCapacity;
+        }
+        for (slot_ids, draft_widths, 0..) |sid, width, idx| {
             const slot = &self.batch_slots[sid];
             slot.active = true;
             slot.draft_base_pos = slot.seq_len;
@@ -1857,13 +1965,229 @@ pub const M82Runtime = struct {
             }
         }
         self.sconv_rollback_base_pos = self.sconv_pos;
+        self.sconv_rollback_recorded_steps = 0;
         self.sconv_rollback_snap_valid = true;
+    }
+
+    /// Captures the single newly-written `k = 4` `sconv` ring slot (`(base_pos + step_k) % 3`)
+    /// after advancing live `sconv_h_ring` / `sconv_kv_ring` by one draft token (`H5`, zero alloc).
+    /// Called automatically by `forwardInkling2` on committed steps while a speculative window is
+    /// active, and also exposed for explicit step-by-step callers and tests.
+    pub fn recordSpeculativeSconvStep(self: *M82Runtime) BatchRollbackError!void {
+        if (!self.sconv_rollback_snap_valid) return;
+        if (self.sconv_h_ring == null and self.sconv_kv_ring == null) return;
+        if (self.sconv_rollback_recorded_steps >= self.sconv_rollback_max_steps) {
+            return error.DraftWidthExceedsSnapshotCapacity;
+        }
+        self.recordSpeculativeSconvStepUnchecked();
+    }
+
+    fn recordSpeculativeSconvStepUnchecked(self: *M82Runtime) void {
+        const step_k = self.sconv_rollback_recorded_steps;
+        const ring_slot: usize = (self.sconv_rollback_base_pos + step_k) % ink_gpu.INKLING2_SCONV_RING_SLOTS;
+        if (self.sconv_h_ring) |*hr| {
+            captureSingleSconvRingSlot(
+                hr,
+                self.sconv_rollback_h_step_snaps,
+                self.sconv_rollback_h_step_stride,
+                step_k,
+                ring_slot,
+            );
+        }
+        if (self.sconv_kv_ring) |*kvr| {
+            captureSingleSconvRingSlot(
+                kvr,
+                self.sconv_rollback_kv_step_snaps,
+                self.sconv_rollback_kv_step_stride,
+                step_k,
+                ring_slot,
+            );
+        }
+        self.sconv_rollback_recorded_steps = step_k + 1;
+    }
+
+    fn captureSingleSconvRingSlot(
+        ring: *const ink_gpu.SconvRingArena,
+        step_snaps: []u8,
+        step_stride: usize,
+        step_k: u32,
+        ring_slot: usize,
+    ) void {
+        if (step_stride == 0) return;
+        const step_off: usize = @as(usize, step_k) * step_stride;
+        if (step_off + step_stride > step_snaps.len) return;
+        const row_bytes: usize = @as(usize, ring.spec.hidden_dim) * @sizeOf(f16);
+        for (0..ring.spec.num_layers) |l| {
+            const src_off: usize = @intCast(@as(u64, l) * ring.layer_stride_bytes + @as(u64, ring_slot) * row_bytes);
+            const dst_off: usize = step_off + l * row_bytes;
+            @memcpy(step_snaps[dst_off .. dst_off + row_bytes], ring.backing[src_off .. src_off + row_bytes]);
+        }
+    }
+
+    fn seedStepSnapFromBase(
+        ring: *const ink_gpu.SconvRingArena,
+        base_snap: []const u8,
+        step_snaps: []u8,
+        step_stride: usize,
+        step_k: u32,
+        ring_slot: usize,
+    ) void {
+        if (step_stride == 0 or base_snap.len != ring.bytes().len) return;
+        const step_off: usize = @as(usize, step_k) * step_stride;
+        if (step_off + step_stride > step_snaps.len) return;
+        const row_bytes: usize = @as(usize, ring.spec.hidden_dim) * @sizeOf(f16);
+        for (0..ring.spec.num_layers) |l| {
+            const src_off: usize = @intCast(@as(u64, l) * ring.layer_stride_bytes + @as(u64, ring_slot) * row_bytes);
+            const dst_off: usize = step_off + l * row_bytes;
+            @memcpy(step_snaps[dst_off .. dst_off + row_bytes], base_snap[src_off .. src_off + row_bytes]);
+        }
+    }
+
+    fn restoreSconvRingsFromPrefix(self: *M82Runtime, accepted: u32) void {
+        if (self.sconv_h_ring) |*hr| {
+            restoreSingleSconvRingFromPrefix(
+                hr,
+                self.sconv_rollback_h_snap,
+                self.sconv_rollback_h_step_snaps,
+                self.sconv_rollback_h_step_stride,
+                self.sconv_rollback_base_pos,
+                accepted,
+            );
+        }
+        if (self.sconv_kv_ring) |*kvr| {
+            restoreSingleSconvRingFromPrefix(
+                kvr,
+                self.sconv_rollback_kv_snap,
+                self.sconv_rollback_kv_step_snaps,
+                self.sconv_rollback_kv_step_stride,
+                self.sconv_rollback_base_pos,
+                accepted,
+            );
+        }
+    }
+
+    fn restoreSingleSconvRingFromPrefix(
+        ring: *ink_gpu.SconvRingArena,
+        base_snap: []const u8,
+        step_snaps: []const u8,
+        step_stride: usize,
+        base_pos: u32,
+        accepted: u32,
+    ) void {
+        if (base_snap.len != ring.bytes().len) return;
+        @memcpy(ring.bytes(), base_snap);
+        if (accepted == 0 or step_stride == 0) return;
+
+        const slots = ink_gpu.INKLING2_SCONV_RING_SLOTS;
+        const start_step: u32 = if (accepted > slots) accepted - slots else 0;
+        const row_bytes: usize = @as(usize, ring.spec.hidden_dim) * @sizeOf(f16);
+        var step_k: u32 = start_step;
+        while (step_k < accepted) : (step_k += 1) {
+            const step_off: usize = @as(usize, step_k) * step_stride;
+            if (step_off + step_stride > step_snaps.len) break;
+            const dst_slot: usize = (base_pos + step_k) % slots;
+            for (0..ring.spec.num_layers) |l| {
+                const dst_off: usize = @intCast(@as(u64, l) * ring.layer_stride_bytes + @as(u64, dst_slot) * row_bytes);
+                const src_off: usize = step_off + l * row_bytes;
+                @memcpy(ring.backing[dst_off .. dst_off + row_bytes], step_snaps[src_off .. src_off + row_bytes]);
+            }
+        }
+    }
+
+    fn captureSpeculativeSconvAfterCommit(
+        self: *M82Runtime,
+        cfg: *const graph.GraphConfig,
+        active_loops: u32,
+        base_pos: u32,
+        m: u32,
+    ) void {
+        if (!self.sconv_rollback_snap_valid or m == 0) return;
+        const expected_pos = self.sconv_rollback_base_pos + self.sconv_rollback_recorded_steps;
+        if (base_pos != expected_pos) return;
+        if (self.sconv_h_ring == null and self.sconv_kv_ring == null) return;
+
+        if (m == 1) {
+            if (self.sconv_rollback_recorded_steps < self.sconv_rollback_max_steps) {
+                self.recordSpeculativeSconvStepUnchecked();
+            }
+            return;
+        }
+
+        // Batched committed draft (`m > 1`): reconstruct exact per-step `sconv` slots
+        // directly from the saved pre-sconv `tree_*_sconv_in_off` buffers (`0` heap allocs).
+        const ls = cfg.axes.loop_schedule;
+        const core_start: u32 = if (ls.isRecurrent()) ls.start_layer else 0;
+        const core_end: u32 = if (ls.isRecurrent()) (if (ls.end_layer > ls.start_layer) ls.end_layer else cfg.num_hidden_layers) else 0;
+        const core_len: u32 = if (ls.isRecurrent()) (core_end - core_start) else 0;
+        const active_core_end_step: u32 = if (ls.isRecurrent()) (core_start + active_loops * core_len) else 0;
+        const coda_step_base: u32 = if (ls.isRecurrent()) (core_start + ls.max_loops * core_len) else 0;
+        const raw = self.arena.bytes();
+        const h_bytes: usize = @as(usize, cfg.hidden_size) * @sizeOf(f16);
+        const kv_dim: usize = cfg.kvDim();
+        const kv_bytes: usize = kv_dim * @sizeOf(f16);
+
+        for (0..m) |tok_idx| {
+            if (self.sconv_rollback_recorded_steps >= self.sconv_rollback_max_steps) break;
+            const step_k = self.sconv_rollback_recorded_steps;
+            const ring_slot: usize = (self.sconv_rollback_base_pos + step_k) % ink_gpu.INKLING2_SCONV_RING_SLOTS;
+
+            if (self.sconv_h_ring) |*hr| {
+                seedStepSnapFromBase(hr, self.sconv_rollback_h_snap, self.sconv_rollback_h_step_snaps, self.sconv_rollback_h_step_stride, step_k, ring_slot);
+                const step_off: usize = @as(usize, step_k) * self.sconv_rollback_h_step_stride;
+                const row_bytes: usize = @as(usize, hr.spec.hidden_dim) * @sizeOf(f16);
+                const copy_h: usize = @min(h_bytes, row_bytes);
+                if (step_off + self.sconv_rollback_h_step_stride <= self.sconv_rollback_h_step_snaps.len) {
+                    for (self.ink_steps, 0..) |*st, step_idx| {
+                        const si: u32 = @intCast(step_idx);
+                        if (ls.isRecurrent() and si >= active_core_end_step and si < coda_step_base) continue;
+                        const phys_l = self.physicalLayerForStep(si, cfg);
+                        const lw = &self.ink_layers[phys_l];
+                        if (lw.attn_sconv_w != null) {
+                            const src_off: usize = @as(usize, @intCast(st.tree_attn_sconv_in_off)) + tok_idx * h_bytes;
+                            const dst_off: usize = step_off + @as(usize, st.sconv_attn_slot) * row_bytes;
+                            @memcpy(self.sconv_rollback_h_step_snaps[dst_off .. dst_off + copy_h], raw[src_off .. src_off + copy_h]);
+                        }
+                        if (lw.mlp_sconv_w != null) {
+                            const src_off: usize = @as(usize, @intCast(st.tree_mlp_sconv_in_off)) + tok_idx * h_bytes;
+                            const dst_off: usize = step_off + @as(usize, st.sconv_mlp_slot) * row_bytes;
+                            @memcpy(self.sconv_rollback_h_step_snaps[dst_off .. dst_off + copy_h], raw[src_off .. src_off + copy_h]);
+                        }
+                    }
+                }
+            }
+            if (self.sconv_kv_ring) |*kvr| {
+                seedStepSnapFromBase(kvr, self.sconv_rollback_kv_snap, self.sconv_rollback_kv_step_snaps, self.sconv_rollback_kv_step_stride, step_k, ring_slot);
+                const step_off: usize = @as(usize, step_k) * self.sconv_rollback_kv_step_stride;
+                const row_bytes: usize = @as(usize, kvr.spec.hidden_dim) * @sizeOf(f16);
+                const copy_kv: usize = @min(kv_bytes, row_bytes);
+                if (step_off + self.sconv_rollback_kv_step_stride <= self.sconv_rollback_kv_step_snaps.len) {
+                    for (self.ink_steps, 0..) |*st, step_idx| {
+                        const si: u32 = @intCast(step_idx);
+                        if (ls.isRecurrent() and si >= active_core_end_step and si < coda_step_base) continue;
+                        const phys_l = self.physicalLayerForStep(si, cfg);
+                        const lw = &self.ink_layers[phys_l];
+                        if (lw.k_sconv_w != null or lw.k_sconv_dyn_proj != null) {
+                            const src_off: usize = @as(usize, @intCast(st.tree_k_sconv_in_off)) + tok_idx * kv_bytes;
+                            const dst_off: usize = step_off + @as(usize, st.sconv_k_slot) * row_bytes;
+                            @memcpy(self.sconv_rollback_kv_step_snaps[dst_off .. dst_off + copy_kv], raw[src_off .. src_off + copy_kv]);
+                        }
+                        if (lw.v_sconv_w != null or lw.v_sconv_dyn_proj != null) {
+                            const src_off: usize = @as(usize, @intCast(st.tree_v_sconv_in_off)) + tok_idx * kv_bytes;
+                            const dst_off: usize = step_off + @as(usize, st.sconv_v_slot) * row_bytes;
+                            @memcpy(self.sconv_rollback_kv_step_snaps[dst_off .. dst_off + copy_kv], raw[src_off .. src_off + copy_kv]);
+                        }
+                    }
+                }
+            }
+            self.sconv_rollback_recorded_steps = step_k + 1;
+        }
     }
 
     /// Rolls back heterogeneous per-row accepted counts (`1..B` or `0..B`) across
     /// active concurrent request slots: trims full-attention KV length, rewinds
     /// `HybridKvRing` SWA logical cursor, restores `k = 4` `sconv` ring state and
-    /// logical position, and rewinds `LoopCdThinkTracker` state (`C30`, zero alloc).
+    /// logical position for ALL `0 <= accepted <= width` (`H5`), and rewinds
+    /// `LoopCdThinkTracker` state (`C30`, zero alloc).
     pub fn rollbackBatchSlots(
         self: *M82Runtime,
         accepted_counts: []const u32,
@@ -1876,13 +2200,12 @@ pub const M82Runtime = struct {
             return error.InvalidBatchSize;
         }
 
-        var summary: BatchRollbackSummary = .{};
+        // Pre-validate every slot and snapshot availability before mutating state so errors stay atomic.
         for (accepted_counts, 0..) |accepted, row| {
             const sid: u32 = if (use_bound) self.active_batch_slot_ids[row] else @intCast(row);
             if (sid >= MAX_BATCH_SLOTS) return error.InvalidSlot;
             const slot = &self.batch_slots[sid];
             if (!slot.active) return error.InvalidSlot;
-
             const width: u32 = if (slot.draft_width > 0)
                 slot.draft_width
             else if (slot.seq_len >= slot.draft_base_pos)
@@ -1890,6 +2213,25 @@ pub const M82Runtime = struct {
             else
                 return error.RollbackUnderflow;
             if (accepted > width) return error.AcceptedExceedsDraft;
+        }
+
+        const has_live_sconv = (self.sconv_h_ring != null or self.sconv_kv_ring != null);
+        if (accepted_counts.len == 1 and self.sconv_rollback_snap_valid and has_live_sconv) {
+            const accepted0 = accepted_counts[0];
+            const target_sconv_pos = self.sconv_rollback_base_pos + accepted0;
+            if (accepted0 > 0 and self.sconv_pos > target_sconv_pos and accepted0 > self.sconv_rollback_recorded_steps) {
+                return error.MissingSconvSnapshot;
+            }
+        }
+
+        var summary: BatchRollbackSummary = .{};
+        for (accepted_counts, 0..) |accepted, row| {
+            const sid: u32 = if (use_bound) self.active_batch_slot_ids[row] else @intCast(row);
+            const slot = &self.batch_slots[sid];
+            const width: u32 = if (slot.draft_width > 0)
+                slot.draft_width
+            else
+                slot.seq_len - slot.draft_base_pos;
 
             const rejected: u32 = width - accepted;
             const target_len: u32 = slot.draft_base_pos + accepted;
@@ -1916,19 +2258,18 @@ pub const M82Runtime = struct {
 
         // For single-stream live `M82Runtime` rings (`accepted_counts.len == 1`),
         // restore live `sconv_h_ring`/`sconv_kv_ring`, `sconv_pos`, `dflare_ctx_hist_len`,
-        // and `loop_cd_think` bit-identically when rolled back.
+        // and `loop_cd_think` bit-identically for ALL `0 <= accepted <= width`.
         if (accepted_counts.len == 1) {
             const sid0: u32 = if (use_bound) self.active_batch_slot_ids[0] else 0;
+            const accepted0: u32 = accepted_counts[0];
             const target_pos = self.batch_slots[sid0].seq_len;
-            if (self.sconv_rollback_snap_valid and target_pos == self.sconv_rollback_base_pos) {
-                if (self.sconv_h_ring) |*hr| {
-                    if (self.sconv_rollback_h_snap.len == hr.bytes().len) {
-                        @memcpy(hr.bytes(), self.sconv_rollback_h_snap);
-                    }
-                }
-                if (self.sconv_kv_ring) |*kvr| {
-                    if (self.sconv_rollback_kv_snap.len == kvr.bytes().len) {
-                        @memcpy(kvr.bytes(), self.sconv_rollback_kv_snap);
+            if (self.sconv_rollback_snap_valid and has_live_sconv) {
+                const target_sconv_pos = self.sconv_rollback_base_pos + accepted0;
+                if (accepted0 == 0) {
+                    self.restoreSconvRingsFromPrefix(0);
+                } else if (summary.total_rolled_back > 0 or self.sconv_pos > target_sconv_pos) {
+                    if (accepted0 <= self.sconv_rollback_recorded_steps) {
+                        self.restoreSconvRingsFromPrefix(accepted0);
                     }
                 }
             }
@@ -1942,6 +2283,7 @@ pub const M82Runtime = struct {
         }
         self.active_batch_slot_count = 0;
         self.sconv_rollback_snap_valid = false;
+        self.sconv_rollback_recorded_steps = 0;
         return summary;
     }
 
@@ -1951,8 +2293,10 @@ pub const M82Runtime = struct {
         self.loop_cd_think.reset();
         self.loop_cd_row_mask_override = null;
         self.loop_cd_allowed_mask_cb = null;
+        self.loop_cd_row_configs_override = null;
         self.active_batch_slot_count = 0;
         self.sconv_rollback_snap_valid = false;
+        self.sconv_rollback_recorded_steps = 0;
         for (&self.batch_slots) |*slot| slot.* = .{};
         if (self.sconv_h_ring) |*r| @memset(r.bytes(), 0);
         if (self.sconv_kv_ring) |*r| @memset(r.bytes(), 0);
@@ -2023,8 +2367,7 @@ pub const M82Runtime = struct {
         if (self.last_hidden_f32.len > 0) allocator.free(self.last_hidden_f32);
         if (self.loop_cd_strong_f32.len > 0) allocator.free(self.loop_cd_strong_f32);
         if (self.loop_cd_weak_f32.len > 0) allocator.free(self.loop_cd_weak_f32);
-        if (self.sconv_rollback_h_snap.len > 0) allocator.free(self.sconv_rollback_h_snap);
-        if (self.sconv_rollback_kv_snap.len > 0) allocator.free(self.sconv_rollback_kv_snap);
+        self.deinitSconvRollbackSnapshots(allocator);
         for (self.owned_f32_slices) |s| allocator.free(s);
         if (self.owned_f32_slices.len > 0) allocator.free(self.owned_f32_slices);
         allocator.destroy(self);
@@ -2309,9 +2652,19 @@ pub const M82Runtime = struct {
         const core_len: u32 = if (is_recurrent) (core_end - core_start) else 0;
         const coda_step_base: u32 = if (is_recurrent) (core_start + ls.max_loops * core_len) else 0;
 
-        // Determine `D17` LoopCD activation before touching GPU state.
+        // Determine `D17` / `H3` LoopCD activation before touching GPU state.
+        var has_row_cfg_enabled = false;
+        if (self.loop_cd_row_configs_override) |cfgs| {
+            const limit: usize = @min(@as(usize, m), @min(cfgs.len, @as(usize, 64)));
+            for (0..limit) |ri| {
+                if (cfgs[ri].enabled) {
+                    has_row_cfg_enabled = true;
+                    break;
+                }
+            }
+        }
         const can_loop_cd = is_recurrent and R >= 2 and compute_logits and
-            self.loop_cd.enabled and self.loop_cd_max_m > 0 and self.loop_cd_weak_logits_off > 0;
+            (self.loop_cd.enabled or has_row_cfg_enabled) and self.loop_cd_max_m > 0 and self.loop_cd_weak_logits_off > 0;
         if (can_loop_cd and commit_state and m > self.loop_cd_max_m and vis_override_src == null) {
             // Split long committed prefill chunk so the final prompt token runs `LoopCD`
             // within the preallocated `<= 8 MiB` wired weak-logits budget (`0` heap allocs).
@@ -2349,12 +2702,27 @@ pub const M82Runtime = struct {
         var row_apply_mask: u64 = 0;
         if (can_loop_cd and m <= self.loop_cd_max_m) {
             const mask_m = loop_cd_mod.lowBitsMask(m);
-            row_apply_mask = if (self.loop_cd_row_mask_override) |ov|
-                (ov & mask_m)
-            else if (self.loop_cd_think.shouldApplyLoopCd(self.loop_cd))
-                mask_m
-            else
-                0;
+            if (self.loop_cd_row_configs_override) |cfgs| {
+                var cfg_mask: u64 = 0;
+                const limit: usize = @min(@as(usize, m), @as(usize, 64));
+                for (0..limit) |ri| {
+                    const rcfg = if (ri < cfgs.len) cfgs[ri] else self.loop_cd;
+                    if (rcfg.enabled) {
+                        cfg_mask |= (@as(u64, 1) << @intCast(ri));
+                    }
+                }
+                row_apply_mask = if (self.loop_cd_row_mask_override) |ov|
+                    (ov & cfg_mask & mask_m)
+                else
+                    (cfg_mask & mask_m);
+            } else {
+                row_apply_mask = if (self.loop_cd_row_mask_override) |ov|
+                    (ov & mask_m)
+                else if (self.loop_cd_think.shouldApplyLoopCd(self.loop_cd))
+                    mask_m
+                else
+                    0;
+            }
             const active_rows: u32 = @popCount(row_apply_mask);
             self.stats.loop_cd_active_steps += active_rows;
             self.stats.loop_cd_skipped_thinking_steps += m - active_rows;
@@ -2666,6 +3034,9 @@ pub const M82Runtime = struct {
             }
             self.syncDFlareActiveRow(if (m > 0) @as(usize, m) - 1 else 0, h_us);
             self.sconv_pos = base_pos + m;
+            if (self.sconv_rollback_snap_valid) {
+                self.captureSpeculativeSconvAfterCommit(cfg, R, base_pos, m);
+            }
         }
         return res;
     }
@@ -3241,7 +3612,8 @@ pub const M82Runtime = struct {
                     }
                     break :blk_sc state_b;
                 } else state_b;
-                if (!commit_state) {
+                const save_tree_sconv = (!commit_state) or (self.sconv_rollback_snap_valid and m > 1 and !self.loop_cd_in_aux_coda);
+                if (save_tree_sconv) {
                     try model.moe_pipes.encodeCopyStrided(f, .{
                         .src = model.proj_out_bind,
                         .dst = self.bindAt(step_st.tree_attn_sconv_in_off),
@@ -3252,7 +3624,7 @@ pub const M82Runtime = struct {
                     }, true);
                 }
                 try self.pipes.encodeRmsNormSconv4(f, .{
-                    .x = if (!commit_state) self.bindAt(step_st.tree_attn_sconv_in_off) else model.proj_out_bind,
+                    .x = if (save_tree_sconv) self.bindAt(step_st.tree_attn_sconv_in_off) else model.proj_out_bind,
                     .conv_w = sw,
                     .conv_w_f16 = false,
                     .conv_state_in = state_b,
@@ -3811,7 +4183,8 @@ pub const M82Runtime = struct {
                     }
                     break :blk_sc state_b;
                 } else state_b;
-                if (!commit_state) {
+                const save_tree_sconv = (!commit_state) or (self.sconv_rollback_snap_valid and m > 1 and !self.loop_cd_in_aux_coda);
+                if (save_tree_sconv) {
                     try model.moe_pipes.encodeCopyStrided(f, .{
                         .src = model.proj_out_bind,
                         .dst = self.bindAt(step_st.tree_mlp_sconv_in_off),
@@ -3822,7 +4195,7 @@ pub const M82Runtime = struct {
                     }, true);
                 }
                 try self.pipes.encodeRmsNormSconv4(f, .{
-                    .x = if (!commit_state) self.bindAt(step_st.tree_mlp_sconv_in_off) else model.proj_out_bind,
+                    .x = if (save_tree_sconv) self.bindAt(step_st.tree_mlp_sconv_in_off) else model.proj_out_bind,
                     .conv_w = sw,
                     .conv_w_f16 = false,
                     .conv_state_in = state_b,
@@ -4027,7 +4400,12 @@ pub const M82Runtime = struct {
         const weak_all = self.sliceF16(self.loop_cd_weak_logits_off, @as(usize, m) * v);
 
         for (0..m) |row_idx| {
-            if ((row_apply_mask & (@as(u64, 1) << @intCast(row_idx))) == 0) continue;
+            if (row_idx >= 64 or ((row_apply_mask >> @intCast(row_idx)) & 1) == 0) continue;
+            const row_cfg = if (self.loop_cd_row_configs_override) |cfgs|
+                (if (row_idx < cfgs.len) cfgs[row_idx] else self.loop_cd)
+            else
+                self.loop_cd;
+            if (!row_cfg.enabled) continue;
             const strong_row = strong_all[row_idx * v ..][0..v];
             const weak_row = weak_all[row_idx * v ..][0..v];
             const allowed_mask: ?[]const u32 = if (self.loop_cd_allowed_mask_cb) |cb|
@@ -4039,7 +4417,7 @@ pub const M82Runtime = struct {
                 weak_row,
                 self.loop_cd_strong_f32[0..v],
                 self.loop_cd_weak_f32[0..v],
-                self.loop_cd,
+                row_cfg,
                 allowed_mask,
             );
             model.out_token_ids_host[row_idx] = new_argmax;
@@ -4076,7 +4454,8 @@ pub const M82Runtime = struct {
         const dyn_proj = if (is_k) layer.k_sconv_dyn_proj else layer.v_sconv_dyn_proj;
         const static_w = if (is_k) layer.k_sconv_w else layer.v_sconv_w;
 
-        if (!commit_state) {
+        const save_tree_sconv = (!commit_state) or (self.sconv_rollback_snap_valid and m > 1 and !self.loop_cd_in_aux_coda);
+        if (save_tree_sconv) {
             const f = try ensureFrame(model, frame_opt);
             try model.moe_pipes.encodeCopyStrided(f, .{
                 .src = kv_bind,
@@ -4106,7 +4485,7 @@ pub const M82Runtime = struct {
                 .weight_scale = 1.0,
             }, true);
             try self.pipes.encodeRmsNormSconv4(f, .{
-                .x = if (!commit_state) self.bindAt(tree_in_off) else kv_bind,
+                .x = if (save_tree_sconv) self.bindAt(tree_in_off) else kv_bind,
                 .dyn_w = self.bindAt(self.dyn_sconv_w_off),
                 .conv_state_in = state_b,
                 .conv_state_out = state_out_b,
@@ -4125,7 +4504,7 @@ pub const M82Runtime = struct {
         } else if (static_w) |sw| {
             const f = try ensureFrame(model, frame_opt);
             try self.pipes.encodeRmsNormSconv4(f, .{
-                .x = if (!commit_state) self.bindAt(tree_in_off) else kv_bind,
+                .x = if (save_tree_sconv) self.bindAt(tree_in_off) else kv_bind,
                 .conv_w = sw,
                 .conv_w_f16 = false,
                 .conv_state_in = state_b,
@@ -5373,20 +5752,46 @@ pub const M82Runtime = struct {
     // Logits Finalization & Helpers
     // ------------------------------------------------------------------------
 
+    fn resolveUniformGpuLoopCdConfig(
+        self: *const M82Runtime,
+        m: u32,
+        loop_cd_row_mask: u64,
+    ) ?loop_cd_mod.LoopCdConfig {
+        if (self.loop_cd_row_configs_override) |cfgs| {
+            var uniform: ?loop_cd_mod.LoopCdConfig = null;
+            const limit: usize = @min(@as(usize, m), @as(usize, 64));
+            for (0..limit) |row_idx| {
+                if (((loop_cd_row_mask >> @intCast(row_idx)) & 1) == 0) continue;
+                const rcfg = if (row_idx < cfgs.len) cfgs[row_idx] else self.loop_cd;
+                if (!rcfg.enabled) return null;
+                if (uniform) |u| {
+                    if (u.max_alpha != rcfg.max_alpha or u.beta != rcfg.beta or u.adaptive_alpha != rcfg.adaptive_alpha) {
+                        return null;
+                    }
+                } else {
+                    uniform = rcfg;
+                }
+            }
+            return uniform;
+        }
+        return self.loop_cd;
+    }
+
     fn canUseGpuLoopCdContrast(
         self: *const M82Runtime,
         model: *const graph.GraphModel,
         m: u32,
         loop_cd_row_mask: u64,
-    ) bool {
-        if (loop_cd_row_mask == 0 or self.loop_cd_allowed_mask_cb != null) return false;
-        if (m == 0 or m > self.loop_cd_out_f32_max_m or m > ink_gpu.LOOPCD_MAX_BATCH_M) return false;
-        if (self.loop_cd_weak_logits_off == 0 or self.loop_cd_out_f32_off == 0) return false;
+    ) ?loop_cd_mod.LoopCdConfig {
+        if (loop_cd_row_mask == 0 or self.loop_cd_allowed_mask_cb != null) return null;
+        if (m == 0 or m > self.loop_cd_out_f32_max_m or m > ink_gpu.LOOPCD_MAX_BATCH_M) return null;
+        if (self.loop_cd_weak_logits_off == 0 or self.loop_cd_out_f32_off == 0) return null;
         const v = model.config.vocab_size;
-        if (v == 0 or v > ink_gpu.LOOPCD_MAX_VOCAB_SIZE) return false;
-        if (!std.math.isFinite(self.loop_cd.max_alpha) or self.loop_cd.max_alpha < 0.0) return false;
-        if (!std.math.isFinite(self.loop_cd.beta) or self.loop_cd.beta <= 0.0 or self.loop_cd.beta > 1.0) return false;
-        return true;
+        if (v == 0 or v > ink_gpu.LOOPCD_MAX_VOCAB_SIZE) return null;
+        const cfg = self.resolveUniformGpuLoopCdConfig(m, loop_cd_row_mask) orelse return null;
+        if (!std.math.isFinite(cfg.max_alpha) or cfg.max_alpha < 0.0) return null;
+        if (!std.math.isFinite(cfg.beta) or cfg.beta <= 0.0 or cfg.beta > 1.0) return null;
+        return cfg;
     }
 
     fn finalizeLogits(
@@ -5417,7 +5822,7 @@ pub const M82Runtime = struct {
         }
 
         const eff_vocab: u32 = if (unpadded_vocab_size > 0 and unpadded_vocab_size < v) unpadded_vocab_size else v;
-        const use_gpu_loop_cd = self.canUseGpuLoopCdContrast(model, m, loop_cd_row_mask);
+        const gpu_loop_cd_cfg = self.canUseGpuLoopCdContrast(model, m, loop_cd_row_mask);
 
         {
             const f = try ensureFrame(model, frame_opt);
@@ -5444,10 +5849,10 @@ pub const M82Runtime = struct {
                 .logit_softcap = logit_softcap,
             }, true);
 
-            // `G30`: Single-frame GPU `LoopCD` contrast + FP32 GPU argmax directly inside
+            // `G30` / `H3`: Single-frame GPU `LoopCD` contrast + FP32 GPU argmax directly inside
             // the active Metal 4 frame BEFORE end-of-forward commit (`mid_pass_flushes == 0`,
-            // unconstrained `allowed_mask_cb == null` fast path).
-            if (use_gpu_loop_cd) {
+            // unconstrained `allowed_mask_cb == null` uniform-config fast path with full 64-bit mask).
+            if (gpu_loop_cd_cfg) |lcd_gpu_cfg| {
                 const out_f32_bind = self.bindAt(self.loop_cd_out_f32_off);
                 try self.pipes.encodeLoopCdContrastLogits(f, .{
                     .strong_logits = model.logits_bind,
@@ -5456,10 +5861,10 @@ pub const M82Runtime = struct {
                     .m = m,
                     .vocab_size = v,
                     .eff_vocab = eff_vocab,
-                    .max_alpha = self.loop_cd.max_alpha,
-                    .beta = self.loop_cd.beta,
-                    .row_active_mask = @intCast(loop_cd_row_mask & 0xFFFF),
-                    .adaptive_alpha = self.loop_cd.adaptive_alpha,
+                    .max_alpha = lcd_gpu_cfg.max_alpha,
+                    .beta = lcd_gpu_cfg.beta,
+                    .row_active_mask = loop_cd_row_mask,
+                    .adaptive_alpha = lcd_gpu_cfg.adaptive_alpha,
                     .input_dtype = .f16,
                 }, true);
                 self.stats.loop_cd_gpu_contrast_dispatches += 1;
@@ -5478,15 +5883,16 @@ pub const M82Runtime = struct {
         // - GPU fast path: mirror active contrasted FP32 rows into `model.logits_host_mut` (`f16`)
         //   for downstream `T > 0` samplers / `DFlare` stochastic verification while preserving
         //   the GPU-computed `model.out_token_ids_host` argmax directly.
-        // - `C22` grammar callback (`allowed_mask_cb != null`) or oversized fallback: run CPU
-        //   `applyLoopCdContrastRow` so `V_head ∩ allowed == ∅` grammar fallback stays 100% intact.
-        if (use_gpu_loop_cd) {
+        // - `C22` grammar callback (`allowed_mask_cb != null`), heterogeneous per-row configs, or
+        //   oversized fallback: run CPU `applyLoopCdContrastRow` so `V_head ∩ allowed == ∅`
+        //   grammar fallback and per-row hyperparameters stay 100% intact.
+        if (gpu_loop_cd_cfg != null) {
             const v_us: usize = v;
             const strong_all = model.logitsHostMut();
             const out_f32_all = self.sliceF32(self.loop_cd_out_f32_off, @as(usize, m) * v_us);
             if (strong_all.len >= @as(usize, m) * v_us) {
                 for (0..m) |row_idx| {
-                    if ((loop_cd_row_mask & (@as(u64, 1) << @intCast(row_idx))) == 0) continue;
+                    if (row_idx >= 64 or ((loop_cd_row_mask >> @intCast(row_idx)) & 1) == 0) continue;
                     const dst_row = strong_all[row_idx * v_us ..][0..v_us];
                     const src_row = out_f32_all[row_idx * v_us ..][0..v_us];
                     for (0..v_us) |vi| {
@@ -6117,18 +6523,7 @@ fn loadInkling2(
     @memset(rt.sconv_h_ring.?.bytes(), 0);
     rt.sconv_kv_ring = try ink_gpu.SconvRingArena.init(&rt.arena, .{ .num_layers = eff_steps * 2, .hidden_dim = @max(kv_dim, @as(u32, 4)) });
     @memset(rt.sconv_kv_ring.?.bytes(), 0);
-    rt.sconv_rollback_h_snap = try allocator.alloc(u8, rt.sconv_h_ring.?.bytes().len);
-    errdefer {
-        allocator.free(rt.sconv_rollback_h_snap);
-        rt.sconv_rollback_h_snap = &.{};
-    }
-    @memset(rt.sconv_rollback_h_snap, 0);
-    rt.sconv_rollback_kv_snap = try allocator.alloc(u8, rt.sconv_kv_ring.?.bytes().len);
-    errdefer {
-        allocator.free(rt.sconv_rollback_kv_snap);
-        rt.sconv_rollback_kv_snap = &.{};
-    }
-    @memset(rt.sconv_rollback_kv_snap, 0);
+    try rt.initSconvRollbackSnapshots(allocator, @max(max_m, @as(u32, 16)));
     const max_blks: u32 = @min(@as(u32, ink_gpu.MAX_ATTN_RES_BLOCKS), (eff_steps / @max(@as(u32, 1), m82c.n_layers_per_attn_res_block)) + 3);
     rt.attn_res_ring = try ink_gpu.AttnResRingArena.init(&rt.arena, .{
         .max_blocks = max_blks,
@@ -8083,4 +8478,274 @@ test "C30 M82Runtime.rollbackBatchSlots handles heterogeneous 1..B accepted coun
     try std.testing.expectEqual(@as(u32, 1024), rt.batchSlotState(2).?.swa_logical_cursor);
     try std.testing.expectEqual(@as(u32, 1024), rt.batchSlotState(2).?.sconv_pos);
     try std.testing.expect(!rt.batchSlotState(2).?.think_tracker.inThinking());
+}
+
+test "H5 M82Runtime.rollbackBatchSlots restores GPU sconv_h_ring and sconv_kv_ring bit-exact for all 0 <= accepted <= width" {
+    const gpa = std.testing.allocator;
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    var pipes = try ink_gpu.Inkling2Hy4Pipelines.init(device, library);
+    defer pipes.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+
+    const num_layers_h: u32 = 2;
+    const h_dim: u32 = 16;
+    const num_layers_kv: u32 = 2;
+    const kv_dim: u32 = 8;
+    const base_pos: u32 = 5; // non-zero mod 3 to verify circular wrap alignment
+    const draft_width: u32 = 6; // spans > 2 full 3-slot ring wraps
+
+    const h_ring_bytes = try ink_gpu.SconvRingArena.requiredBytes(.{ .num_layers = num_layers_h, .hidden_dim = h_dim });
+    const kv_ring_bytes = try ink_gpu.SconvRingArena.requiredBytes(.{ .num_layers = num_layers_kv, .hidden_dim = kv_dim });
+    const arena_bytes = try page.alignUp(h_ring_bytes * 2 + kv_ring_bytes * 2 + 65536);
+
+    const test_budget = budget_mod.Budget.compute(.{
+        .memory_bytes = arena_bytes * 4,
+        .user_wire_limit = arena_bytes * 2,
+        .global_user_wire_limit = arena_bytes * 2,
+        .gpu_working_set_bytes = arena_bytes * 2,
+        .configured_cap = null,
+        .headroom_bytes = page.APPLE_PAGE_SIZE,
+    });
+    var arena = try arena_mod.WiredArena.init(arena_bytes, test_budget);
+    defer arena.deinit();
+    const buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer buf.close();
+    try compute.makeResident(&.{buf});
+    defer {
+        compute.removeResident(&.{buf}) catch |err| {
+            std.debug.panic("removeResident failed in H5 sconv rollback test: {}", .{err});
+        };
+    }
+
+    const spec_h_ring = try ink_gpu.SconvRingArena.init(&arena, .{ .num_layers = num_layers_h, .hidden_dim = h_dim });
+    const spec_kv_ring = try ink_gpu.SconvRingArena.init(&arena, .{ .num_layers = num_layers_kv, .hidden_dim = kv_dim });
+    const ref_h_ring = try ink_gpu.SconvRingArena.init(&arena, .{ .num_layers = num_layers_h, .hidden_dim = h_dim });
+    const ref_kv_ring = try ink_gpu.SconvRingArena.init(&arena, .{ .num_layers = num_layers_kv, .hidden_dim = kv_dim });
+
+    // Scratch buffers for running the real GPU `ami_inkling2_rmsnorm_sconv4` kernel.
+    const x_h_raw = try arena.allocAligned(@as(usize, h_dim) * @sizeOf(f16), 64);
+    const out_h_raw = try arena.allocAligned(@as(usize, h_dim) * @sizeOf(f16), 64);
+    const w_h_raw = try arena.allocAligned(@as(usize, h_dim) * 4 * @sizeOf(f32), 64);
+    const x_kv_raw = try arena.allocAligned(@as(usize, kv_dim) * @sizeOf(f16), 64);
+    const out_kv_raw = try arena.allocAligned(@as(usize, kv_dim) * @sizeOf(f16), 64);
+    const w_kv_raw = try arena.allocAligned(@as(usize, kv_dim) * 4 * @sizeOf(f32), 64);
+
+    const x_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_h_raw));
+    const out_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_h_raw));
+    const w_h: []f32 = @alignCast(std.mem.bytesAsSlice(f32, w_h_raw));
+    const x_kv: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_kv_raw));
+    const out_kv: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_kv_raw));
+    const w_kv: []f32 = @alignCast(std.mem.bytesAsSlice(f32, w_kv_raw));
+
+    for (w_h, 0..) |*wv, i| wv.* = 0.25 + 0.05 * @as(f32, @floatFromInt(i % 7));
+    for (w_kv, 0..) |*wv, i| wv.* = 0.20 + 0.04 * @as(f32, @floatFromInt(i % 5));
+
+    const stepSconvGpu = struct {
+        fn run(
+            p: ink_gpu.Inkling2Hy4Pipelines,
+            comp: *metal.Compute,
+            b: metal.Buffer,
+            ar: *const arena_mod.WiredArena,
+            h_ring: *const ink_gpu.SconvRingArena,
+            kv_ring: *const ink_gpu.SconvRingArena,
+            xh: []f16,
+            xh_ptr: [*]const u8,
+            oh_ptr: [*]const u8,
+            wh_ptr: [*]const u8,
+            xkv: []f16,
+            xkv_ptr: [*]const u8,
+            okv_ptr: [*]const u8,
+            wkv_ptr: [*]const u8,
+            state_pos: u32,
+            tok_seed: u32,
+        ) !void {
+            for (xh, 0..) |*v, c| {
+                v.* = @floatCast(@as(f32, @floatFromInt((tok_seed * 13 + c * 3) % 29)) * 0.1 - 1.2);
+            }
+            for (xkv, 0..) |*v, c| {
+                v.* = @floatCast(@as(f32, @floatFromInt((tok_seed * 17 + c * 5) % 23)) * 0.1 - 0.9);
+            }
+            var frame = try comp.beginFrame(5000);
+            errdefer frame.abort();
+            var barrier = false;
+            for (0..h_ring.spec.num_layers) |l| {
+                const sb = try h_ring.layerBinding(@intCast(l), b);
+                try p.encodeRmsNormSconv4(&frame, .{
+                    .x = .{ .buffer = b, .offset = ar.offsetOf(xh_ptr) },
+                    .conv_w = .{ .buffer = b, .offset = ar.offsetOf(wh_ptr) },
+                    .conv_w_f16 = false,
+                    .conv_state_in = sb,
+                    .conv_state_out = sb,
+                    .out = .{ .buffer = b, .offset = ar.offsetOf(oh_ptr) },
+                    .m = 1,
+                    .hidden_dim = h_ring.spec.hidden_dim,
+                    .state_pos = state_pos,
+                    .write_state = true,
+                    .apply_rms_norm = false,
+                    .apply_silu = false,
+                    .post_residual_scale = 1.0 / @sqrt(@as(f32, 5.0)),
+                }, barrier);
+                barrier = true;
+            }
+            for (0..kv_ring.spec.num_layers) |l| {
+                const sb = try kv_ring.layerBinding(@intCast(l), b);
+                try p.encodeRmsNormSconv4(&frame, .{
+                    .x = .{ .buffer = b, .offset = ar.offsetOf(xkv_ptr) },
+                    .conv_w = .{ .buffer = b, .offset = ar.offsetOf(wkv_ptr) },
+                    .conv_w_f16 = false,
+                    .conv_state_in = sb,
+                    .conv_state_out = sb,
+                    .out = .{ .buffer = b, .offset = ar.offsetOf(okv_ptr) },
+                    .m = 1,
+                    .hidden_dim = kv_ring.spec.hidden_dim,
+                    .state_pos = state_pos,
+                    .write_state = true,
+                    .apply_rms_norm = false,
+                    .apply_silu = false,
+                    .post_residual_scale = 1.0 / @sqrt(@as(f32, 5.0)),
+                }, barrier);
+                barrier = true;
+            }
+            try comp.wait(try frame.commit(), 5000);
+        }
+    }.run;
+
+    var rt: M82Runtime = .{
+        .family = .inkling2_loop,
+        .pipes = pipes,
+        .arena = arena,
+        .buf = buf,
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .effective_steps = 1,
+        .sconv_h_ring = spec_h_ring,
+        .sconv_kv_ring = spec_kv_ring,
+    };
+    try rt.initSconvRollbackSnapshots(gpa, 8);
+    defer rt.deinitSconvRollbackSnapshots(gpa);
+
+    // Exhaustively verify EVERY `0 <= accepted <= draft_width` (including partial acceptance
+    // `1, 2, 3, 4, 5` spanning multiple 3-slot circular ring wraps!).
+    for (0..draft_width + 1) |acc_us| {
+        const accepted: u32 = @intCast(acc_us);
+        @memset(rt.sconv_h_ring.?.bytes(), 0);
+        @memset(rt.sconv_kv_ring.?.bytes(), 0);
+        @memset(ref_h_ring.bytes(), 0);
+        @memset(ref_kv_ring.bytes(), 0);
+
+        // Advance both speculative runtime and reference through identical `base_pos` prefix.
+        for (0..base_pos) |p_idx| {
+            const p32: u32 = @intCast(p_idx);
+            try stepSconvGpu(pipes, &compute, buf, &arena, &rt.sconv_h_ring.?, &rt.sconv_kv_ring.?, x_h, x_h_raw.ptr, out_h_raw.ptr, w_h_raw.ptr, x_kv, x_kv_raw.ptr, out_kv_raw.ptr, w_kv_raw.ptr, p32, 100 + p32);
+            try stepSconvGpu(pipes, &compute, buf, &arena, &ref_h_ring, &ref_kv_ring, x_h, x_h_raw.ptr, out_h_raw.ptr, w_h_raw.ptr, x_kv, x_kv_raw.ptr, out_kv_raw.ptr, w_kv_raw.ptr, p32, 100 + p32);
+        }
+        rt.sconv_pos = base_pos;
+        try rt.configureBatchSlot(0, base_pos, 32);
+
+        // Ground truth: advance ONLY `accepted` tokens sequentially.
+        for (0..accepted) |k| {
+            const k32: u32 = @intCast(k);
+            try stepSconvGpu(pipes, &compute, buf, &arena, &ref_h_ring, &ref_kv_ring, x_h, x_h_raw.ptr, out_h_raw.ptr, w_h_raw.ptr, x_kv, x_kv_raw.ptr, out_kv_raw.ptr, w_kv_raw.ptr, base_pos + k32, 500 + k32);
+        }
+
+        // Speculative path: draft ALL `draft_width` tokens, recording each zero-alloc step snapshot.
+        const sids = [_]u32{0};
+        const widths = [_]u32{draft_width};
+        try rt.beginSpeculativeBatchSlots(&sids, &widths);
+        for (0..draft_width) |k| {
+            const k32: u32 = @intCast(k);
+            // Tokens >= accepted use deliberately distinct rejected token seeds (`900 + k`).
+            const seed: u32 = if (k32 < accepted) (500 + k32) else (900 + k32);
+            try stepSconvGpu(pipes, &compute, buf, &arena, &rt.sconv_h_ring.?, &rt.sconv_kv_ring.?, x_h, x_h_raw.ptr, out_h_raw.ptr, w_h_raw.ptr, x_kv, x_kv_raw.ptr, out_kv_raw.ptr, w_kv_raw.ptr, base_pos + k32, seed);
+            rt.sconv_pos = base_pos + k32 + 1;
+            rt.batchSlotStateMut(0).?.seq_len = base_pos + k32 + 1;
+            rt.batchSlotStateMut(0).?.sconv_pos = base_pos + k32 + 1;
+            try rt.recordSpeculativeSconvStep();
+        }
+
+        const acc_slice = [_]u32{accepted};
+        const sum = try rt.rollbackBatchSlots(&acc_slice);
+        try std.testing.expectEqual(accepted, sum.total_accepted);
+        try std.testing.expectEqual(draft_width - accepted, sum.total_rolled_back);
+        try std.testing.expectEqual(base_pos + accepted, rt.sconv_pos);
+        try std.testing.expectEqual(base_pos + accepted, rt.batchSlotState(0).?.sconv_pos);
+
+        // Both live rings must be BIT-FOR-BIT IDENTICAL to ground-truth sequential advancement!
+        try std.testing.expectEqualSlices(u8, ref_h_ring.bytes(), rt.sconv_h_ring.?.bytes());
+        try std.testing.expectEqualSlices(u8, ref_kv_ring.bytes(), rt.sconv_kv_ring.?.bytes());
+
+        // Advancing one more token on both must produce bit-identical GPU outputs!
+        var ref_next_h: [h_dim]f16 = undefined;
+        var ref_next_kv: [kv_dim]f16 = undefined;
+        try stepSconvGpu(pipes, &compute, buf, &arena, &ref_h_ring, &ref_kv_ring, x_h, x_h_raw.ptr, out_h_raw.ptr, w_h_raw.ptr, x_kv, x_kv_raw.ptr, out_kv_raw.ptr, w_kv_raw.ptr, base_pos + accepted, 777);
+        @memcpy(&ref_next_h, out_h);
+        @memcpy(&ref_next_kv, out_kv);
+
+        try stepSconvGpu(pipes, &compute, buf, &arena, &rt.sconv_h_ring.?, &rt.sconv_kv_ring.?, x_h, x_h_raw.ptr, out_h_raw.ptr, w_h_raw.ptr, x_kv, x_kv_raw.ptr, out_kv_raw.ptr, w_kv_raw.ptr, rt.sconv_pos, 777);
+        try std.testing.expectEqualSlices(f16, &ref_next_h, out_h);
+        try std.testing.expectEqualSlices(f16, &ref_next_kv, out_kv);
+    }
+
+    // Error guard: advancing live `sconv_pos` past `accepted` without recording step snapshots
+    // must fail atomically with `error.MissingSconvSnapshot` (never silently leaving corrupt rings).
+    rt.sconv_pos = base_pos;
+    try rt.configureBatchSlot(0, base_pos, 32);
+    const sids = [_]u32{0};
+    const widths = [_]u32{4};
+    try rt.beginSpeculativeBatchSlots(&sids, &widths);
+    rt.sconv_pos = base_pos + 4;
+    rt.batchSlotStateMut(0).?.seq_len = base_pos + 4;
+    const partial_acc = [_]u32{2};
+    try std.testing.expectError(error.MissingSconvSnapshot, rt.rollbackBatchSlots(&partial_acc));
+    // Slot state remained untouched on error!
+    try std.testing.expectEqual(base_pos + 4, rt.batchSlotState(0).?.seq_len);
+    // Width exceeding snapshot capacity is rejected upfront.
+    const too_wide = [_]u32{rt.sconv_rollback_max_steps + 1};
+    try std.testing.expectError(error.DraftWidthExceedsSnapshotCapacity, rt.beginSpeculativeBatchSlots(&sids, &too_wide));
+}
+
+test "H3 M82Runtime per-row LoopCdConfig override resolves uniform GPU vs heterogeneous CPU fallback" {
+    var rt: M82Runtime = .{
+        .family = .inkling2_loop,
+        .pipes = undefined,
+        .arena = undefined,
+        .buf = undefined,
+        .max_seq_len = 64,
+        .max_tree_nodes = 64,
+        .effective_steps = 4,
+    };
+    const cfg_a: loop_cd_mod.LoopCdConfig = .{ .enabled = true, .max_alpha = 0.5, .beta = 0.1, .adaptive_alpha = true };
+    const cfg_b: loop_cd_mod.LoopCdConfig = .{ .enabled = true, .max_alpha = 0.25, .beta = 0.2, .adaptive_alpha = false };
+    const cfg_off: loop_cd_mod.LoopCdConfig = .{ .enabled = false };
+
+    // Uniform active rows (row 0 and row 2 active with identical hyperparams, row 1 inactive) -> uniform GPU config!
+    const uniform_rows = [_]loop_cd_mod.LoopCdConfig{ cfg_a, cfg_off, cfg_a };
+    rt.setLoopCdRowConfigsOverride(&uniform_rows);
+    const uni = rt.resolveUniformGpuLoopCdConfig(3, 0b101);
+    try std.testing.expect(uni != null);
+    try std.testing.expectEqual(@as(f32, 0.5), uni.?.max_alpha);
+    try std.testing.expectEqual(@as(f32, 0.1), uni.?.beta);
+
+    // Heterogeneous active rows (row 0 = cfg_a, row 2 = cfg_b) -> returns null so CPU per-row path runs cleanly!
+    const hetero_rows = [_]loop_cd_mod.LoopCdConfig{ cfg_a, cfg_off, cfg_b };
+    rt.setLoopCdRowConfigsOverride(&hetero_rows);
+    try std.testing.expect(rt.resolveUniformGpuLoopCdConfig(3, 0b101) == null);
+
+    // 64-bit high row bit (row 35) resolves without 32-bit shift truncation!
+    var rows_40: [40]loop_cd_mod.LoopCdConfig = @splat(cfg_off);
+    rows_40[0] = cfg_b;
+    rows_40[35] = cfg_b;
+    rt.setLoopCdRowConfigsOverride(&rows_40);
+    const mask_hi: u64 = (@as(u64, 1) << 0) | (@as(u64, 1) << 35);
+    const uni_hi = rt.resolveUniformGpuLoopCdConfig(40, mask_hi);
+    try std.testing.expect(uni_hi != null);
+    try std.testing.expectEqual(@as(f32, 0.25), uni_hi.?.max_alpha);
+
+    rows_40[35] = cfg_a;
+    try std.testing.expect(rt.resolveUniformGpuLoopCdConfig(40, mask_hi) == null);
+    rt.setLoopCdRowConfigsOverride(null);
 }

@@ -3458,6 +3458,14 @@ test "G16: startup metallib numerical canary passes quickly and rejects NaN / co
     defer compute.close();
     try compute.makeResident(&.{gpu_buf});
 
+    for (0..2) |_| {
+        const r = try pipes.runStartupNumericalCanaryInBuffer(&compute, gpu_buf, scratch.bytes);
+        try std.testing.expect(r.max_abs_err_f16 <= CANARY_TOL_F16);
+        try std.testing.expect(r.max_abs_err_bf16 <= CANARY_TOL_BF16);
+        try std.testing.expect(r.max_abs_err_q4 <= CANARY_TOL_Q4);
+        try std.testing.expect(r.g18_max_abs_err <= CANARY_TOL_Q4);
+    }
+
     var best_us: f64 = std.math.inf(f64);
     for (0..8) |_| {
         const r = try pipes.runStartupNumericalCanaryInBuffer(&compute, gpu_buf, scratch.bytes);
@@ -3469,7 +3477,14 @@ test "G16: startup metallib numerical canary passes quickly and rejects NaN / co
     }
     const validation_on = (std.c.getenv("MTL_SHADER_VALIDATION") != null or std.c.getenv("MTL_DEBUG_LAYER") != null);
     if (!validation_on) {
-        try std.testing.expect(best_us < 350.0);
+        const max_watchdog_us: f64 = 2000.0;
+        if (!(best_us < max_watchdog_us)) {
+            std.debug.print(
+                "\n[G16 startup canary] best_us={d:.2} us exceeded CI watchdog {d:.1} us\n",
+                .{ best_us, max_watchdog_us },
+            );
+        }
+        try std.testing.expect(best_us < max_watchdog_us);
     }
 
     // Explicit unit checks for verifyCanarySlices rejection of NaN, Inf, and bf16 corruption.

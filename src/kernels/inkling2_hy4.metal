@@ -4801,20 +4801,30 @@ kernel void ami_inkling2_global_split_kv_merge(const device float2 *split_ml [[b
 // ===========================================================================
 // Single-Frame GPU `LoopCD` Contrastive Logit Kernels (`arXiv:2610.02185`)
 // ===========================================================================
-// Grid: (m, 1, 1) threadgroups of (256, 1, 1) threads (`m <= 16`, `vocab <= 262,144`).
+// Grid: (m, 1, 1) threadgroups of (256, 1, 1) threads (`m <= 64`, `vocab <= 262,144`).
 // Zero host sync, zero stack spills. Supports both in-place (`out == strong`)
-// and out-of-place execution, and passes inactive rows untouched via `row_active_mask`.
+// and out-of-place execution, and passes inactive rows untouched via 64-bit `row_active_mask`.
 struct LoopCdContrastParams {
     uint m;
     uint vocab_size;
     uint eff_vocab;
-    uint row_active_mask;
+    uint adaptive_alpha; // 1 = max_alpha * (1 - max_p_strong); 0 = fixed max_alpha
+    ulong row_active_mask;
     float max_alpha;
     float beta;
-    uint adaptive_alpha; // 1 = max_alpha * (1 - max_p_strong); 0 = fixed max_alpha
-    uint _pad0;
 };
 static_assert(sizeof(LoopCdContrastParams) == 32, "LoopCdContrastParams must be 32 bytes");
+
+static inline bool ink_is_finite_f32(float x) {
+    // Inspect IEEE-754 exponent bits directly so Metal default fast-math cannot fold away Inf/NaN checks.
+    return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline float ink_loopcd_contrast_elem(float s, float w, float alpha_t) {
+    const bool w_ok = ink_is_finite_f32(w) && (w > -1e29f);
+    const float w_eff = w_ok ? w : s;
+    return (alpha_t > 0.0f) ? fma(alpha_t, s - w_eff, s) : s;
+}
 
 kernel void ami_loopcd_contrast_logits_f32(const device float *strong_logits [[buffer(0)]],
                                            const device float *weak_logits [[buffer(1)]],
@@ -4835,7 +4845,7 @@ kernel void ami_loopcd_contrast_logits_f32(const device float *strong_logits [[b
     const device float *w_row = weak_logits + row_base;
     device float *o_row = out_logits + row_base;
 
-    if ((p.row_active_mask & (1u << row)) == 0u) {
+    if (row >= 64u || ((p.row_active_mask >> row) & 1ul) == 0ul) {
         if ((v & 3u) == 0u) {
             const uint vec_v = v >> 2;
             const device float4 *s4 = (const device float4 *)s_row;
@@ -4851,31 +4861,31 @@ kernel void ami_loopcd_contrast_logits_f32(const device float *strong_logits [[b
         return;
     }
 
-    // Pass 1: row max and deterministic lowest-index argmax over [0, eff_v).
-    float best_val = -INFINITY;
+    // Pass 1: row max and deterministic lowest-index argmax over finite unmasked [0, eff_v).
+    float best_val = -FLT_MAX;
     uint best_idx = 0xFFFFFFFFu;
     if ((v & 3u) == 0u) {
         const uint vec_end = eff_v & ~3u;
         for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
             const float4 x4 = *(const device float4 *)(s_row + base);
-            if (x4.x > best_val || (x4.x == best_val && (base + 0u) < best_idx)) { best_val = x4.x; best_idx = base + 0u; }
-            if (x4.y > best_val || (x4.y == best_val && (base + 1u) < best_idx)) { best_val = x4.y; best_idx = base + 1u; }
-            if (x4.z > best_val || (x4.z == best_val && (base + 2u) < best_idx)) { best_val = x4.z; best_idx = base + 2u; }
-            if (x4.w > best_val || (x4.w == best_val && (base + 3u) < best_idx)) { best_val = x4.w; best_idx = base + 3u; }
+            if (ink_is_finite_f32(x4.x) && x4.x > -1e29f && (best_idx == 0xFFFFFFFFu || x4.x > best_val || (x4.x == best_val && (base + 0u) < best_idx))) { best_val = x4.x; best_idx = base + 0u; }
+            if (ink_is_finite_f32(x4.y) && x4.y > -1e29f && (best_idx == 0xFFFFFFFFu || x4.y > best_val || (x4.y == best_val && (base + 1u) < best_idx))) { best_val = x4.y; best_idx = base + 1u; }
+            if (ink_is_finite_f32(x4.z) && x4.z > -1e29f && (best_idx == 0xFFFFFFFFu || x4.z > best_val || (x4.z == best_val && (base + 2u) < best_idx))) { best_val = x4.z; best_idx = base + 2u; }
+            if (ink_is_finite_f32(x4.w) && x4.w > -1e29f && (best_idx == 0xFFFFFFFFu || x4.w > best_val || (x4.w == best_val && (base + 3u) < best_idx))) { best_val = x4.w; best_idx = base + 3u; }
         }
         for (uint j = vec_end + tid; j < eff_v; j += 256u) {
             const float x = s_row[j];
-            if (x > best_val || (x == best_val && j < best_idx)) { best_val = x; best_idx = j; }
+            if (ink_is_finite_f32(x) && x > -1e29f && (best_idx == 0xFFFFFFFFu || x > best_val || (x == best_val && j < best_idx))) { best_val = x; best_idx = j; }
         }
     } else {
         for (uint j = tid; j < eff_v; j += 256u) {
             const float x = s_row[j];
-            if (x > best_val || (x == best_val && j < best_idx)) { best_val = x; best_idx = j; }
+            if (ink_is_finite_f32(x) && x > -1e29f && (best_idx == 0xFFFFFFFFu || x > best_val || (x == best_val && j < best_idx))) { best_val = x; best_idx = j; }
         }
     }
 
     const float sg_max = simd_max(best_val);
-    const uint sg_idx = simd_min((best_val == sg_max) ? best_idx : 0xFFFFFFFFu);
+    const uint sg_idx = simd_min((best_idx != 0xFFFFFFFFu && best_val == sg_max) ? best_idx : 0xFFFFFFFFu);
 
     threadgroup float tg_val[8];
     threadgroup uint tg_idx[8];
@@ -4887,18 +4897,18 @@ kernel void ami_loopcd_contrast_logits_f32(const device float *strong_logits [[b
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        float fv = -INFINITY;
+        float fv = -FLT_MAX;
         uint fi = 0xFFFFFFFFu;
         for (uint s = 0u; s < 8u; s++) {
             const float sv = tg_val[s];
             const uint si = tg_idx[s];
-            if (sv > fv || (sv == fv && si < fi)) {
+            if (si != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || sv > fv || (sv == fv && si < fi))) {
                 fv = sv;
                 fi = si;
             }
         }
         tg_val[0] = fv;
-        tg_idx[0] = (fi < eff_v) ? fi : 0u;
+        tg_idx[0] = fi;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4906,22 +4916,42 @@ kernel void ami_loopcd_contrast_logits_f32(const device float *strong_logits [[b
     const uint argmax_idx = tg_idx[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    if (argmax_idx >= eff_v) {
+        if ((v & 3u) == 0u) {
+            const uint vec_v = v >> 2;
+            const device float4 *s4 = (const device float4 *)s_row;
+            device float4 *o4 = (device float4 *)o_row;
+            for (uint j = tid; j < vec_v; j += 256u) {
+                o4[j] = s4[j];
+            }
+        } else {
+            for (uint j = tid; j < v; j += 256u) {
+                o_row[j] = s_row[j];
+            }
+        }
+        return;
+    }
+
     // Pass 2: confidence-adaptive alpha_t = max_alpha * (1 - max_p_strong).
-    if (p.adaptive_alpha != 0u && max_strong > -INFINITY) {
+    if (p.adaptive_alpha != 0u) {
         float local_sum = 0.0f;
         if ((v & 3u) == 0u) {
             const uint vec_end = eff_v & ~3u;
             for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
                 const float4 x4 = *(const device float4 *)(s_row + base);
-                local_sum += exp(x4.x - max_strong) + exp(x4.y - max_strong) +
-                             exp(x4.z - max_strong) + exp(x4.w - max_strong);
+                if (ink_is_finite_f32(x4.x) && x4.x > -1e29f) { local_sum += exp(x4.x - max_strong); }
+                if (ink_is_finite_f32(x4.y) && x4.y > -1e29f) { local_sum += exp(x4.y - max_strong); }
+                if (ink_is_finite_f32(x4.z) && x4.z > -1e29f) { local_sum += exp(x4.z - max_strong); }
+                if (ink_is_finite_f32(x4.w) && x4.w > -1e29f) { local_sum += exp(x4.w - max_strong); }
             }
             for (uint j = vec_end + tid; j < eff_v; j += 256u) {
-                local_sum += exp(s_row[j] - max_strong);
+                const float x = s_row[j];
+                if (ink_is_finite_f32(x) && x > -1e29f) { local_sum += exp(x - max_strong); }
             }
         } else {
             for (uint j = tid; j < eff_v; j += 256u) {
-                local_sum += exp(s_row[j] - max_strong);
+                const float x = s_row[j];
+                if (ink_is_finite_f32(x) && x > -1e29f) { local_sum += exp(x - max_strong); }
             }
         }
         const float sg_sum = simd_sum(local_sum);
@@ -4943,9 +4973,9 @@ kernel void ami_loopcd_contrast_logits_f32(const device float *strong_logits [[b
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const float alpha_t = tg_val[0];
-    const float thresh = (p.beta > 0.0f && max_strong > -INFINITY)
+    const float thresh = (p.beta > 0.0f)
         ? (max_strong + log(p.beta))
-        : -INFINITY;
+        : -FLT_MAX;
     constexpr float MASK_VAL = -1e30f;
 
     // Pass 3: apply plausibility mask V_head and contrastive rule, always keeping argmax.
@@ -4954,24 +4984,29 @@ kernel void ami_loopcd_contrast_logits_f32(const device float *strong_logits [[b
         for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
             const float4 s4 = *(const device float4 *)(s_row + base);
             const float4 w4 = *(const device float4 *)(w_row + base);
-            const float4 cd4 = fma(float4(alpha_t), s4 - w4, s4);
             float4 out4;
-            out4.x = ((base + 0u == argmax_idx) || (s4.x >= thresh)) ? cd4.x : MASK_VAL;
-            out4.y = ((base + 1u == argmax_idx) || (s4.y >= thresh)) ? cd4.y : MASK_VAL;
-            out4.z = ((base + 2u == argmax_idx) || (s4.z >= thresh)) ? cd4.z : MASK_VAL;
-            out4.w = ((base + 3u == argmax_idx) || (s4.w >= thresh)) ? cd4.w : MASK_VAL;
+            out4.x = (ink_is_finite_f32(s4.x) && s4.x > -1e29f && ((base + 0u == argmax_idx) || (s4.x >= thresh)))
+                ? ink_loopcd_contrast_elem(s4.x, w4.x, alpha_t) : MASK_VAL;
+            out4.y = (ink_is_finite_f32(s4.y) && s4.y > -1e29f && ((base + 1u == argmax_idx) || (s4.y >= thresh)))
+                ? ink_loopcd_contrast_elem(s4.y, w4.y, alpha_t) : MASK_VAL;
+            out4.z = (ink_is_finite_f32(s4.z) && s4.z > -1e29f && ((base + 2u == argmax_idx) || (s4.z >= thresh)))
+                ? ink_loopcd_contrast_elem(s4.z, w4.z, alpha_t) : MASK_VAL;
+            out4.w = (ink_is_finite_f32(s4.w) && s4.w > -1e29f && ((base + 3u == argmax_idx) || (s4.w >= thresh)))
+                ? ink_loopcd_contrast_elem(s4.w, w4.w, alpha_t) : MASK_VAL;
             *(device float4 *)(o_row + base) = out4;
         }
         for (uint j = vec_end + tid; j < eff_v; j += 256u) {
             const float s = s_row[j];
             const float w = w_row[j];
-            o_row[j] = ((j == argmax_idx) || (s >= thresh)) ? fma(alpha_t, s - w, s) : MASK_VAL;
+            o_row[j] = (ink_is_finite_f32(s) && s > -1e29f && ((j == argmax_idx) || (s >= thresh)))
+                ? ink_loopcd_contrast_elem(s, w, alpha_t) : MASK_VAL;
         }
     } else {
         for (uint j = tid; j < eff_v; j += 256u) {
             const float s = s_row[j];
             const float w = w_row[j];
-            o_row[j] = ((j == argmax_idx) || (s >= thresh)) ? fma(alpha_t, s - w, s) : MASK_VAL;
+            o_row[j] = (ink_is_finite_f32(s) && s > -1e29f && ((j == argmax_idx) || (s >= thresh)))
+                ? ink_loopcd_contrast_elem(s, w, alpha_t) : MASK_VAL;
         }
     }
 
@@ -5000,7 +5035,7 @@ kernel void ami_loopcd_contrast_logits_f16(const device half *strong_logits [[bu
     const device half *w_row = weak_logits + row_base;
     device float *o_row = out_logits + row_base;
 
-    if ((p.row_active_mask & (1u << row)) == 0u) {
+    if (row >= 64u || ((p.row_active_mask >> row) & 1ul) == 0ul) {
         if ((v & 3u) == 0u) {
             const uint vec_v = v >> 2;
             const device half4 *s4 = (const device half4 *)s_row;
@@ -5016,30 +5051,30 @@ kernel void ami_loopcd_contrast_logits_f16(const device half *strong_logits [[bu
         return;
     }
 
-    float best_val = -INFINITY;
+    float best_val = -FLT_MAX;
     uint best_idx = 0xFFFFFFFFu;
     if ((v & 3u) == 0u) {
         const uint vec_end = eff_v & ~3u;
         for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
             const float4 x4 = float4(*(const device half4 *)(s_row + base));
-            if (x4.x > best_val || (x4.x == best_val && (base + 0u) < best_idx)) { best_val = x4.x; best_idx = base + 0u; }
-            if (x4.y > best_val || (x4.y == best_val && (base + 1u) < best_idx)) { best_val = x4.y; best_idx = base + 1u; }
-            if (x4.z > best_val || (x4.z == best_val && (base + 2u) < best_idx)) { best_val = x4.z; best_idx = base + 2u; }
-            if (x4.w > best_val || (x4.w == best_val && (base + 3u) < best_idx)) { best_val = x4.w; best_idx = base + 3u; }
+            if (ink_is_finite_f32(x4.x) && x4.x > -1e29f && (best_idx == 0xFFFFFFFFu || x4.x > best_val || (x4.x == best_val && (base + 0u) < best_idx))) { best_val = x4.x; best_idx = base + 0u; }
+            if (ink_is_finite_f32(x4.y) && x4.y > -1e29f && (best_idx == 0xFFFFFFFFu || x4.y > best_val || (x4.y == best_val && (base + 1u) < best_idx))) { best_val = x4.y; best_idx = base + 1u; }
+            if (ink_is_finite_f32(x4.z) && x4.z > -1e29f && (best_idx == 0xFFFFFFFFu || x4.z > best_val || (x4.z == best_val && (base + 2u) < best_idx))) { best_val = x4.z; best_idx = base + 2u; }
+            if (ink_is_finite_f32(x4.w) && x4.w > -1e29f && (best_idx == 0xFFFFFFFFu || x4.w > best_val || (x4.w == best_val && (base + 3u) < best_idx))) { best_val = x4.w; best_idx = base + 3u; }
         }
         for (uint j = vec_end + tid; j < eff_v; j += 256u) {
             const float x = float(s_row[j]);
-            if (x > best_val || (x == best_val && j < best_idx)) { best_val = x; best_idx = j; }
+            if (ink_is_finite_f32(x) && x > -1e29f && (best_idx == 0xFFFFFFFFu || x > best_val || (x == best_val && j < best_idx))) { best_val = x; best_idx = j; }
         }
     } else {
         for (uint j = tid; j < eff_v; j += 256u) {
             const float x = float(s_row[j]);
-            if (x > best_val || (x == best_val && j < best_idx)) { best_val = x; best_idx = j; }
+            if (ink_is_finite_f32(x) && x > -1e29f && (best_idx == 0xFFFFFFFFu || x > best_val || (x == best_val && j < best_idx))) { best_val = x; best_idx = j; }
         }
     }
 
     const float sg_max = simd_max(best_val);
-    const uint sg_idx = simd_min((best_val == sg_max) ? best_idx : 0xFFFFFFFFu);
+    const uint sg_idx = simd_min((best_idx != 0xFFFFFFFFu && best_val == sg_max) ? best_idx : 0xFFFFFFFFu);
 
     threadgroup float tg_val[8];
     threadgroup uint tg_idx[8];
@@ -5051,18 +5086,18 @@ kernel void ami_loopcd_contrast_logits_f16(const device half *strong_logits [[bu
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid == 0u) {
-        float fv = -INFINITY;
+        float fv = -FLT_MAX;
         uint fi = 0xFFFFFFFFu;
         for (uint s = 0u; s < 8u; s++) {
             const float sv = tg_val[s];
             const uint si = tg_idx[s];
-            if (sv > fv || (sv == fv && si < fi)) {
+            if (si != 0xFFFFFFFFu && (fi == 0xFFFFFFFFu || sv > fv || (sv == fv && si < fi))) {
                 fv = sv;
                 fi = si;
             }
         }
         tg_val[0] = fv;
-        tg_idx[0] = (fi < eff_v) ? fi : 0u;
+        tg_idx[0] = fi;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -5070,21 +5105,41 @@ kernel void ami_loopcd_contrast_logits_f16(const device half *strong_logits [[bu
     const uint argmax_idx = tg_idx[0];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (p.adaptive_alpha != 0u && max_strong > -INFINITY) {
+    if (argmax_idx >= eff_v) {
+        if ((v & 3u) == 0u) {
+            const uint vec_v = v >> 2;
+            const device half4 *s4 = (const device half4 *)s_row;
+            device float4 *o4 = (device float4 *)o_row;
+            for (uint j = tid; j < vec_v; j += 256u) {
+                o4[j] = float4(s4[j]);
+            }
+        } else {
+            for (uint j = tid; j < v; j += 256u) {
+                o_row[j] = float(s_row[j]);
+            }
+        }
+        return;
+    }
+
+    if (p.adaptive_alpha != 0u) {
         float local_sum = 0.0f;
         if ((v & 3u) == 0u) {
             const uint vec_end = eff_v & ~3u;
             for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
                 const float4 x4 = float4(*(const device half4 *)(s_row + base));
-                local_sum += exp(x4.x - max_strong) + exp(x4.y - max_strong) +
-                             exp(x4.z - max_strong) + exp(x4.w - max_strong);
+                if (ink_is_finite_f32(x4.x) && x4.x > -1e29f) { local_sum += exp(x4.x - max_strong); }
+                if (ink_is_finite_f32(x4.y) && x4.y > -1e29f) { local_sum += exp(x4.y - max_strong); }
+                if (ink_is_finite_f32(x4.z) && x4.z > -1e29f) { local_sum += exp(x4.z - max_strong); }
+                if (ink_is_finite_f32(x4.w) && x4.w > -1e29f) { local_sum += exp(x4.w - max_strong); }
             }
             for (uint j = vec_end + tid; j < eff_v; j += 256u) {
-                local_sum += exp(float(s_row[j]) - max_strong);
+                const float x = float(s_row[j]);
+                if (ink_is_finite_f32(x) && x > -1e29f) { local_sum += exp(x - max_strong); }
             }
         } else {
             for (uint j = tid; j < eff_v; j += 256u) {
-                local_sum += exp(float(s_row[j]) - max_strong);
+                const float x = float(s_row[j]);
+                if (ink_is_finite_f32(x) && x > -1e29f) { local_sum += exp(x - max_strong); }
             }
         }
         const float sg_sum = simd_sum(local_sum);
@@ -5106,9 +5161,9 @@ kernel void ami_loopcd_contrast_logits_f16(const device half *strong_logits [[bu
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const float alpha_t = tg_val[0];
-    const float thresh = (p.beta > 0.0f && max_strong > -INFINITY)
+    const float thresh = (p.beta > 0.0f)
         ? (max_strong + log(p.beta))
-        : -INFINITY;
+        : -FLT_MAX;
     constexpr float MASK_VAL = -1e30f;
 
     if ((v & 3u) == 0u) {
@@ -5116,24 +5171,29 @@ kernel void ami_loopcd_contrast_logits_f16(const device half *strong_logits [[bu
         for (uint base = tid * 4u; base < vec_end; base += 256u * 4u) {
             const float4 s4 = float4(*(const device half4 *)(s_row + base));
             const float4 w4 = float4(*(const device half4 *)(w_row + base));
-            const float4 cd4 = fma(float4(alpha_t), s4 - w4, s4);
             float4 out4;
-            out4.x = ((base + 0u == argmax_idx) || (s4.x >= thresh)) ? cd4.x : MASK_VAL;
-            out4.y = ((base + 1u == argmax_idx) || (s4.y >= thresh)) ? cd4.y : MASK_VAL;
-            out4.z = ((base + 2u == argmax_idx) || (s4.z >= thresh)) ? cd4.z : MASK_VAL;
-            out4.w = ((base + 3u == argmax_idx) || (s4.w >= thresh)) ? cd4.w : MASK_VAL;
+            out4.x = (ink_is_finite_f32(s4.x) && s4.x > -1e29f && ((base + 0u == argmax_idx) || (s4.x >= thresh)))
+                ? ink_loopcd_contrast_elem(s4.x, w4.x, alpha_t) : MASK_VAL;
+            out4.y = (ink_is_finite_f32(s4.y) && s4.y > -1e29f && ((base + 1u == argmax_idx) || (s4.y >= thresh)))
+                ? ink_loopcd_contrast_elem(s4.y, w4.y, alpha_t) : MASK_VAL;
+            out4.z = (ink_is_finite_f32(s4.z) && s4.z > -1e29f && ((base + 2u == argmax_idx) || (s4.z >= thresh)))
+                ? ink_loopcd_contrast_elem(s4.z, w4.z, alpha_t) : MASK_VAL;
+            out4.w = (ink_is_finite_f32(s4.w) && s4.w > -1e29f && ((base + 3u == argmax_idx) || (s4.w >= thresh)))
+                ? ink_loopcd_contrast_elem(s4.w, w4.w, alpha_t) : MASK_VAL;
             *(device float4 *)(o_row + base) = out4;
         }
         for (uint j = vec_end + tid; j < eff_v; j += 256u) {
             const float s = float(s_row[j]);
             const float w = float(w_row[j]);
-            o_row[j] = ((j == argmax_idx) || (s >= thresh)) ? fma(alpha_t, s - w, s) : MASK_VAL;
+            o_row[j] = (ink_is_finite_f32(s) && s > -1e29f && ((j == argmax_idx) || (s >= thresh)))
+                ? ink_loopcd_contrast_elem(s, w, alpha_t) : MASK_VAL;
         }
     } else {
         for (uint j = tid; j < eff_v; j += 256u) {
             const float s = float(s_row[j]);
             const float w = float(w_row[j]);
-            o_row[j] = ((j == argmax_idx) || (s >= thresh)) ? fma(alpha_t, s - w, s) : MASK_VAL;
+            o_row[j] = (ink_is_finite_f32(s) && s > -1e29f && ((j == argmax_idx) || (s >= thresh)))
+                ? ink_loopcd_contrast_elem(s, w, alpha_t) : MASK_VAL;
         }
     }
 
