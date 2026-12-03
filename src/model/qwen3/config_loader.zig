@@ -11,6 +11,7 @@ const amf = @import("../../format/amf.zig");
 const dequant = @import("../../gpu/dequant.zig");
 const quant_formats = @import("../../gpu/quant_formats.zig");
 const attention = @import("../../gpu/attention.zig");
+const hybrid = @import("../../gpu/hybrid.zig");
 const moe = @import("../../gpu/moe.zig");
 const chat_template_mod = @import("../chat_template.zig");
 const sysinfo = @import("../../platform/sysinfo.zig");
@@ -164,6 +165,7 @@ pub const ModelConfig = struct {
     tie_word_embeddings: bool = false,
     bos_token_id: ?u32 = null,
     eos_token_id: ?u32 = null,
+    mrope_section: ?hybrid.MropeSection = null,
 
     pub const ConfigError = error{
         InvalidJson,
@@ -192,6 +194,15 @@ pub const ModelConfig = struct {
 
     pub fn kvDim(self: ModelConfig) u32 {
         return self.num_key_value_heads * self.head_dim;
+    }
+
+    pub fn effectiveMropeSection(self: ModelConfig) hybrid.MropeSection {
+        if (self.mrope_section) |sec| return sec;
+        if (self.head_dim == 64) return hybrid.MropeSection.QWEN38_DEFAULT;
+        if (self.head_dim == 128) return .{ .section = .{ 16, 24, 24 } };
+        const half_rot = self.head_dim / 2;
+        const third = half_rot / 3;
+        return .{ .section = .{ half_rot - 2 * third, third, third } };
     }
 
     pub fn validate(self: ModelConfig) ConfigError!void {
@@ -303,6 +314,31 @@ pub const ModelConfig = struct {
             }
         }
 
+        var mrope_section: ?hybrid.MropeSection = null;
+        if (obj.get("rope_scaling")) |rs_val| {
+            if (rs_val == .object) {
+                if (rs_val.object.get("mrope_section")) |ms_val| {
+                    if (ms_val == .array and ms_val.array.items.len == 3) {
+                        var sec: [3]u32 = undefined;
+                        var ok = true;
+                        for (0..3) |si| {
+                            switch (ms_val.array.items[si]) {
+                                .integer => |iv| {
+                                    if (iv >= 0 and iv <= std.math.maxInt(u32)) {
+                                        sec[si] = @intCast(iv);
+                                    } else ok = false;
+                                },
+                                else => ok = false,
+                            }
+                        }
+                        if (ok and (sec[0] + sec[1] + sec[2]) * 2 == head_dim) {
+                            mrope_section = .{ .section = sec };
+                        }
+                    }
+                }
+            }
+        }
+
         const cfg: ModelConfig = .{
             .arch = arch,
             .quant_bits = quant_bits,
@@ -325,6 +361,7 @@ pub const ModelConfig = struct {
             .tie_word_embeddings = jsonOptBool(obj, "tie_word_embeddings") orelse false,
             .bos_token_id = jsonOptTokenId(obj, "bos_token_id"),
             .eos_token_id = jsonOptTokenId(obj, "eos_token_id"),
+            .mrope_section = mrope_section,
         };
         try cfg.validate();
         return cfg;
@@ -537,10 +574,16 @@ pub const StepError = error{
     HybridPrefillNotEnabled,
     WavefrontFailed,
     BusContentionDeferred,
-} || metal.Error || dequant.EncodeError || moe.EncodeError ||
+} || metal.Error || dequant.EncodeError || moe.EncodeError || hybrid.EncodeError ||
     attention.RetiredKvQ8PoolError ||
     cache_mod.CacheError || predictor_mod.AneExpertPredictor.Error ||
     sme.Error || accept_mod.VerifyError;
+
+pub const CustomStepMropeOverride = struct {
+    pipes: *const hybrid.HybridPipelines,
+    pos3d_bind: metal.BufferBinding,
+    section: hybrid.MropeSection,
+};
 
 pub const VerifyTreeResult = struct {
     num_nodes: u32,
@@ -1131,6 +1174,8 @@ pub const Qwen3Model = struct {
     act_quant_bytes: u64 = 0,
     embed_dequant_f32: ?[]f32 = null,
     chat_template: ?chat_template_mod.ChatTemplate = null,
+    custom_step_embed_override: ?metal.BufferBinding = null,
+    custom_step_mrope_override: ?CustomStepMropeOverride = null,
 
     pub fn loadFromBytes(
         allocator: std.mem.Allocator,
@@ -1533,6 +1578,7 @@ pub const Qwen3Model = struct {
     // Metal 4 GPU, cold-expert NVMe, and hybrid ANE/GPU execution methods.
     pub const prefillToken = gpu_ane_exec.prefillToken;
     pub const stepDecode = gpu_ane_exec.stepDecode;
+    pub const stepDecodeVision = gpu_ane_exec.stepDecodeVision;
     pub const encodeLinearGemv = gpu_ane_exec.encodeLinearGemv;
     pub const encodeLinearGemvResidual = gpu_ane_exec.encodeLinearGemvResidual;
     pub const encodeLinearBatched = gpu_ane_exec.encodeLinearBatched;
@@ -1928,9 +1974,9 @@ fn loadCore(
     // Worst-case dispatches in one stepDecode / verifyTree command buffer:
     // 1 embed + 15 per uniform layer (+ up to 2*(NUM_SCHEME_BUCKETS-1) for hetero MoE) + 3 aux taps + 3 global.
     const per_layer_max_dispatches: u64 = if (config.arch == .qwen3_moe)
-        15 + 2 * (moe.NUM_SCHEME_BUCKETS - 1)
+        16 + 2 * (moe.NUM_SCHEME_BUCKETS - 1)
     else
-        15;
+        16;
     const max_dispatches: u64 = 1 + @as(u64, config.num_hidden_layers) * per_layer_max_dispatches + 6;
     if (max_dispatches > metal.UNIFORM_SLOTS_PER_FRAME) {
         return error.TooManyDispatchesForFrame;

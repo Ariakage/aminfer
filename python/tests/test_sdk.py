@@ -1187,6 +1187,153 @@ print("APPENDIX_A1_SAFE_OK")
                 qt.join(timeout=5.0)
             self.assertEqual(query_errors, [])
 
+    def test_13_h2_reentrant_close_vision_exception_and_multimodal_state(self) -> None:
+        # 1. Re-entrant `Engine.close()` inside `on_chunk` raises `BusyError` immediately instead of deadlocking.
+        with Engine(
+            self.amf_path,
+            config_json_path=self.config_path,
+            tokenizer_json_path=self.tokenizer_path,
+            max_seq_len=64,
+            startup_canary=False,
+        ) as eng:
+            def _reentrant_close_cb(_chunk: object) -> bool:
+                eng.close()
+                return True
+
+            with self.assertRaises(BusyError):
+                eng.generate(
+                    [1, 2, 3],
+                    GenerationConfig(max_tokens=4, temperature=0.0, ignore_eos=True),
+                    on_chunk=_reentrant_close_cb,
+                )
+            # Engine remains open & usable after rejecting re-entrant close, and closes cleanly on context exit.
+            post_out = eng.generate([1, 2, 3], GenerationConfig(max_tokens=2, temperature=0.0, ignore_eos=True))
+            self.assertEqual(post_out.generated_tokens, 2)
+
+        # 2. `VisionInput.lock_plane(read_only=False)` does NOT flush partial writes on exception,
+        #    and rejects same-thread re-entrant plane locks with `BusyError`.
+        with Engine(self.amf_path, max_seq_len=64, startup_canary=False) as eng2:
+            with VisionInput.create_iosurface(eng2, 32, 32, fmt=VisionFormat.BGRA8) as vis:
+                with vis.lock_plane(0, read_only=False) as mv_init:
+                    mv_init[0, 0] = 0x11
+                    mv_init[0, 1] = 0x22
+                    with self.assertRaises(BusyError):
+                        with vis.lock_plane(0, read_only=True):
+                            pass
+
+                with self.assertRaisesRegex(ValueError, "abort mid-write"):
+                    with vis.lock_plane(0, read_only=False) as mv_abort:
+                        mv_abort[0, 0] = 0xAB
+                        raise ValueError("abort mid-write")
+
+                with vis.lock_plane(0, read_only=True) as mv_verify:
+                    self.assertEqual(mv_verify[0, 0], 0x11)
+                    self.assertEqual(mv_verify[0, 1], 0x22)
+
+        # 3. Preallocated Qwen3 vision state: survives unlinked `.amf`, chunks long prefix/suffix > tree_nodes,
+        #    applies active LoRA, avoids `recordToken(0)` pollution, and runs 64x64 3D M-RoPE + `step_decode`.
+        from aminfer_tools.lora import generate_synthetic_lora
+
+        with tempfile.TemporaryDirectory(prefix="aminfer_py_h2_vis_") as vis_tmp:
+            vis_dir = pathlib.Path(vis_tmp)
+            cfg = Qwen3SynthConfig(
+                model_id="sdk-tiny-qwen3-h2-vis",
+                model_type="qwen3",
+                quant_bits=4,
+                group_size=64,
+                vocab_size=320,
+                hidden_size=128,
+                num_hidden_layers=2,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=64,
+                intermediate_size=256,
+                moe_intermediate_size=0,
+                num_experts=0,
+                num_experts_per_tok=0,
+                tie_word_embeddings=False,
+                embed_f16=True,
+            )
+            plans = _plan_qwen3_tensors(cfg, set())
+            plans.append(
+                _TensorPlan(
+                    "visual.patch_embed.proj.weight",
+                    TensorKind.DENSE,
+                    AmfDType.F16,
+                    0,
+                    0,
+                    NO_LAYER,
+                    NO_EXPERT,
+                    (128, 3072),
+                    0.02,
+                )
+            )
+            vis_amf = vis_dir / "model.amf"
+            _write_planned_amf(vis_amf, cfg.model_id, plans, seed=4321)
+
+            lora_path = vis_dir / "vis_r4.amlora"
+            generate_synthetic_lora(
+                lora_path,
+                adapter_id="vis-r4",
+                num_layers=2,
+                hidden_size=128,
+                q_dim=256,
+                kv_dim=128,
+                intermediate_size=256,
+                rank=4,
+                lora_alpha=8.0,
+                target_modules=("q_proj", "v_proj"),
+                layout="row_major",
+                dtype="f16",
+                seed=99,
+                zero_init_b=False,
+            )
+
+            with Engine(
+                vis_amf,
+                config_json_path=self.config_path,
+                tokenizer_json_path=self.tokenizer_path,
+                max_seq_len=192,
+                startup_canary=False,
+            ) as vis_eng:
+                # Unlink `.amf` on disk: hot-path `prefill_vision` must use startup-preallocated wired state!
+                vis_amf.unlink()
+
+                with VisionInput.create_iosurface(vis_eng, 64, 64, fmt=VisionFormat.BGRA8) as vis64:
+                    long_prefix = [5 + (i % 20) for i in range(70)]
+                    long_suffix = [30 + (i % 20) for i in range(70)]
+                    vres_base = vis_eng.prefill_vision(
+                        vis64,
+                        prefix=long_prefix,
+                        suffix=long_suffix,
+                        patch_size=16,
+                        spatial_merge=2,
+                        t_patch=1,
+                    )
+                    self.assertEqual(vres_base.vision_tokens, 4)
+                    self.assertEqual(vres_base.grid, (1, 2, 2))
+                    self.assertEqual(vres_base.total_prompt_tokens, 144)
+                    base_vis_logits = bytes(vis_eng.logits_view(DType.F32))
+
+                    # Follow-up `step_decode` succeeds with 3D M-RoPE delta active.
+                    next_id = vis_eng.step_decode(vres_base.first_token_id)
+                    self.assertGreaterEqual(next_id, 0)
+                    self.assertLess(next_id, 320)
+
+                    # Activating LoRA must deterministically alter `prefill_vision` logits (proving LoRA path is wired).
+                    vis_eng.load_lora("vis-lora", lora_path, pool_bytes=4 * 1024 * 1024)
+                    vis_eng.set_lora("vis-lora")
+                    _ = vis_eng.prefill_vision(
+                        vis64,
+                        prefix=long_prefix,
+                        suffix=long_suffix,
+                        patch_size=16,
+                        spatial_merge=2,
+                        t_patch=1,
+                    )
+                    lora_vis_logits = bytes(vis_eng.logits_view(DType.F32))
+                    self.assertNotEqual(lora_vis_logits, base_vis_logits)
+
 
 if __name__ == "__main__":
     unittest.main()

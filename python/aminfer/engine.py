@@ -42,10 +42,12 @@ from aminfer._bindings import (
     AMI_SDK_EFFORT_NO_THINK,
     AMI_SDK_EFFORT_XHIGH,
     AMI_SDK_ERR_BUFFER_TOO_SMALL,
+    AMI_SDK_ERR_BUSY,
     AMI_SDK_MAX_STOP_TOKENS,
     AMI_SDK_OK,
     AMI_SDK_TOKEN_NONE,
     STREAM_CB_TYPE,
+    BusyError,
     EmbedParamsC,
     EngineOptionsC,
     EngineStatsC,
@@ -571,7 +573,10 @@ class CancelToken:
             self._handle = None
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     def __enter__(self) -> CancelToken:
         return self
@@ -679,7 +684,10 @@ class Tokenizer:
 
     def __del__(self) -> None:
         if getattr(self, "_owned", False):
-            self.close()
+            try:
+                self.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def __enter__(self) -> Tokenizer:
         return self
@@ -838,7 +846,12 @@ class VisionInput:
         self._op_cond = threading.Condition(self._state_lock)
         self._closing = False
         self._active_ops = 0
+        self._owner_threads: dict[int, int] = {}
         self._lock_threads: list[int] = []
+        self._plane_readers = 0
+        self._plane_writer = False
+        self._writer_thread: int | None = None
+        self._reader_threads: dict[int, int] = {}
 
     @staticmethod
     def _coerce_ptr(ptr: int | ctypes.c_void_p) -> ctypes.c_void_p:
@@ -925,10 +938,17 @@ class VisionInput:
         with lock:
             if tid in self._lock_threads:
                 raise RuntimeError("Cannot close VisionInput while a plane is locked on this thread")
+            if self._owner_threads.get(tid, 0) > 0:
+                raise BusyError(
+                    AMI_SDK_ERR_BUSY,
+                    "AMI_SDK_ERR_BUSY",
+                    "cannot close VisionInput re-entrantly from an active operation on the same thread",
+                )
             if self._handle is None and self._active_ops == 0:
                 self._closing = True
                 return
             self._closing = True
+            self._op_cond.notify_all()
             self._op_cond.wait_for(lambda: self._active_ops == 0)
             handle = self._handle
             self._handle = None
@@ -936,7 +956,10 @@ class VisionInput:
             self._lib.ami_sdk_vision_destroy(handle)
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     def __enter__(self) -> VisionInput:
         return self
@@ -951,12 +974,45 @@ class VisionInput:
             return self._handle
 
     @contextlib.contextmanager
-    def _use_handle(self, *, track_lock_thread: bool = False) -> Iterator[ctypes.c_void_p]:
-        tid = threading.get_ident() if track_lock_thread else 0
+    def _use_handle(
+        self,
+        *,
+        track_lock_thread: bool = False,
+        exclusive_plane: bool = False,
+        read_plane: bool = False,
+    ) -> Iterator[ctypes.c_void_p]:
+        tid = threading.get_ident()
         with self._state_lock:
             if self._closing or self._handle is None:
                 raise RuntimeError("VisionInput is closed")
+            if exclusive_plane:
+                if self._writer_thread == tid or self._reader_threads.get(tid, 0) > 0:
+                    raise BusyError(
+                        AMI_SDK_ERR_BUSY,
+                        "AMI_SDK_ERR_BUSY",
+                        "VisionInput plane is already locked on this thread",
+                    )
+                self._op_cond.wait_for(
+                    lambda: self._closing or (not self._plane_writer and self._plane_readers == 0)
+                )
+                if self._closing or self._handle is None:
+                    raise RuntimeError("VisionInput is closed")
+                self._plane_writer = True
+                self._writer_thread = tid
+            elif read_plane:
+                if self._writer_thread == tid:
+                    raise BusyError(
+                        AMI_SDK_ERR_BUSY,
+                        "AMI_SDK_ERR_BUSY",
+                        "VisionInput plane is locked for writing on this thread",
+                    )
+                self._op_cond.wait_for(lambda: self._closing or not self._plane_writer)
+                if self._closing or self._handle is None:
+                    raise RuntimeError("VisionInput is closed")
+                self._plane_readers += 1
+                self._reader_threads[tid] = self._reader_threads.get(tid, 0) + 1
             self._active_ops += 1
+            self._owner_threads[tid] = self._owner_threads.get(tid, 0) + 1
             if track_lock_thread:
                 self._lock_threads.append(tid)
             handle = self._handle
@@ -966,8 +1022,23 @@ class VisionInput:
             with self._state_lock:
                 if track_lock_thread:
                     self._lock_threads.remove(tid)
+                rem_own = self._owner_threads.get(tid, 1) - 1
+                if rem_own <= 0:
+                    self._owner_threads.pop(tid, None)
+                else:
+                    self._owner_threads[tid] = rem_own
+                if exclusive_plane:
+                    self._plane_writer = False
+                    self._writer_thread = None
+                elif read_plane:
+                    self._plane_readers -= 1
+                    rem_rd = self._reader_threads.get(tid, 1) - 1
+                    if rem_rd <= 0:
+                        self._reader_threads.pop(tid, None)
+                    else:
+                        self._reader_threads[tid] = rem_rd
                 self._active_ops -= 1
-                if self._active_ops == 0:
+                if self._active_ops == 0 or exclusive_plane or (read_plane and self._plane_readers == 0):
                     self._op_cond.notify_all()
 
     @property
@@ -1010,7 +1081,11 @@ class VisionInput:
     def lock_plane(self, plane: int = 0, *, read_only: bool = True) -> Iterator[memoryview]:
         ro_mode = bool(read_only)
         ro_flag = 1 if ro_mode else 0
-        with self._use_handle(track_lock_thread=True) as handle:
+        with self._use_handle(
+            track_lock_thread=True,
+            exclusive_plane=not ro_mode,
+            read_plane=ro_mode,
+        ) as handle:
             base_ptr = ctypes.c_void_p()
             bpr = ctypes.c_size_t()
             height = ctypes.c_uint32()
@@ -1027,6 +1102,7 @@ class VisionInput:
             )
             mv: memoryview | None = None
             rw_buf: bytearray | None = None
+            commit_writeback = False
             addr = int(base_ptr.value or 0)
             bpr_val = int(bpr.value)
             h_val = int(height.value)
@@ -1043,9 +1119,10 @@ class VisionInput:
                     )
                     mv = memoryview(rw_buf).cast("B", shape=(h_val, bpr_val))
                 yield mv
+                commit_writeback = True
             finally:
                 try:
-                    if not ro_mode and rw_buf is not None and byte_len > 0:
+                    if commit_writeback and not ro_mode and rw_buf is not None and byte_len > 0:
                         src_arr = (ctypes.c_uint8 * byte_len).from_buffer(rw_buf)
                         try:
                             ctypes.memmove(addr, src_arr, byte_len)
@@ -1091,6 +1168,7 @@ class Engine:
         self._op_cond = threading.Condition(self._state_lock)
         self._closing = False
         self._active_ops = 0
+        self._owner_threads: dict[int, int] = {}
         self._active_streams: list[tuple[threading.Thread, threading.Event, CancelToken | None]] = []
         self._lib_path = lib_path
         self._lib = load_lib(lib_path)
@@ -1178,7 +1256,14 @@ class Engine:
             return
 
         current = threading.current_thread()
+        tid = threading.get_ident()
         with lock:
+            if self._owner_threads.get(tid, 0) > 0:
+                raise BusyError(
+                    AMI_SDK_ERR_BUSY,
+                    "AMI_SDK_ERR_BUSY",
+                    "cannot close Engine re-entrantly from an active operation on the same thread",
+                )
             if self._handle is None and not self._active_streams and self._active_ops == 0:
                 self._closing = True
                 return
@@ -1207,7 +1292,10 @@ class Engine:
             self._lib.ami_sdk_engine_destroy(handle)
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     def __enter__(self) -> Engine:
         return self
@@ -1223,15 +1311,22 @@ class Engine:
 
     @contextlib.contextmanager
     def _use_handle(self) -> Iterator[ctypes.c_void_p]:
+        tid = threading.get_ident()
         with self._state_lock:
             if self._closing or self._handle is None:
                 raise RuntimeError("Engine is closed")
             self._active_ops += 1
+            self._owner_threads[tid] = self._owner_threads.get(tid, 0) + 1
             handle = self._handle
         try:
             yield handle
         finally:
             with self._state_lock:
+                rem = self._owner_threads.get(tid, 1) - 1
+                if rem <= 0:
+                    self._owner_threads.pop(tid, None)
+                else:
+                    self._owner_threads[tid] = rem
                 self._active_ops -= 1
                 if self._active_ops == 0:
                     self._op_cond.notify_all()
@@ -1998,7 +2093,9 @@ class Engine:
 
             c_res = VisionResultC(struct_size=ctypes.sizeof(VisionResultC))
             with contextlib.ExitStack() as stack:
-                frame_handles = [stack.enter_context(f._use_handle()) for f in frame_list]
+                frame_handles = [
+                    stack.enter_context(f._use_handle(read_plane=True)) for f in frame_list
+                ]
                 f_ptrs = (ctypes.c_void_p * len(frame_handles))(*frame_handles)
                 check_status(
                     self._lib,

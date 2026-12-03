@@ -46,6 +46,107 @@ pub fn stepDecode(self: *Qwen3Model, token_id: u32, pos: u32) StepError!u32 {
     return runStep(self, token_id, pos, false);
 }
 
+pub fn stepDecodeVision(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head: bool) StepError!u32 {
+    return runStep(self, token_id, pos, skip_lm_head);
+}
+
+pub fn encodeStepInitialInput(
+    self: *const Qwen3Model,
+    frame: *metal.Compute.Frame,
+    token_id: u32,
+    insert_barrier_before: bool,
+) StepError!void {
+    if (self.custom_step_embed_override) |src_bind| {
+        const h = self.config.hidden_size;
+        try self.moe_pipes.encodeCopyStrided(frame, .{
+            .src = src_bind,
+            .dst = self.x_bind,
+            .num_rows = 1,
+            .copy_cols = h,
+            .src_stride = h,
+            .dst_stride = h,
+        }, insert_barrier_before);
+    } else {
+        try self.encodeEmbedLookupUnified(frame, .{
+            .weight = self.embed.weight,
+            .scale_bias = self.embed.scale_bias,
+            .tokens = .{ .token_id = token_id },
+            .out = self.x_bind,
+            .m = 1,
+            .vocab_size = self.config.vocab_size,
+            .hidden_size = self.config.hidden_size,
+        }, null, null, insert_barrier_before);
+    }
+}
+
+pub fn encodeStepQkNormRopeKvWrite(
+    self: *const Qwen3Model,
+    frame: *metal.Compute.Frame,
+    layer: LayerWeights,
+    l: usize,
+    chunk_idx: usize,
+    pos: u32,
+    insert_barrier_before: bool,
+) StepError!void {
+    const kv_pair = kvTileAt(self, l, chunk_idx);
+    if (self.custom_step_mrope_override) |mrope_ov| {
+        try mrope_ov.pipes.encodeG26QkNormRopeKv(frame, .{
+            .q = self.q_bind,
+            .k = self.k_bind,
+            .v = self.v_bind,
+            .q_norm = layer.q_norm,
+            .k_norm = layer.k_norm,
+            .norm_dtype = layer.qk_norm_dtype,
+            .positions_3d = mrope_ov.pos3d_bind,
+            .k_out = self.k_bind,
+            .v_out = self.v_bind,
+            .num_tokens = 1,
+            .num_q_heads = self.config.num_attention_heads,
+            .num_kv_heads = self.config.num_key_value_heads,
+            .k_head_dim = self.config.head_dim,
+            .v_head_dim = self.config.head_dim,
+            .rotary_dim = self.config.head_dim,
+            .start_pos = pos,
+            .mrope = mrope_ov.section,
+            .chunk_tokens = self.chunk_tokens,
+            .kv_only = false,
+            .write_to_tiles = false,
+            .rms_eps = self.config.rms_norm_eps,
+            .rope_theta = self.config.rope_theta,
+        }, insert_barrier_before);
+        try self.attn_pipes.encodeKvTreeCommit(frame, .{
+            .k_tree = self.k_bind,
+            .v_tree = self.v_bind,
+            .accepted_nodes = .{ .inline_u16 = &.{0} },
+            .accepted_count = 1,
+            .k_tile0 = kv_pair.k,
+            .v_tile0 = kv_pair.v,
+            .num_kv_heads = self.config.num_key_value_heads,
+            .head_dim = self.config.head_dim,
+            .base_pos = pos,
+            .chunk_tokens = self.chunk_tokens,
+        }, true);
+    } else {
+        try self.attn_pipes.encodeQkNormRopeKvWrite(frame, .{
+            .q = self.q_bind,
+            .k = self.k_bind,
+            .v = self.v_bind,
+            .q_norm = layer.q_norm,
+            .k_norm = layer.k_norm,
+            .k_tile = kv_pair.k,
+            .v_tile = kv_pair.v,
+            .num_q_heads = self.config.num_attention_heads,
+            .num_kv_heads = self.config.num_key_value_heads,
+            .head_dim = self.config.head_dim,
+            .pos = pos,
+            .chunk_tokens = self.chunk_tokens,
+            .rms_eps = self.config.rms_norm_eps,
+            .rope_theta = self.config.rope_theta,
+            .norm_dtype = layer.qk_norm_dtype,
+        }, insert_barrier_before);
+    }
+}
+
 pub fn kvTileAt(self: *const Qwen3Model, layer_idx: usize, chunk_idx: usize) struct { k: metal.KvTile, v: metal.KvTile } {
     std.debug.assert(chunk_idx >= self.num_retired_chunks);
     const active_idx: usize = chunk_idx - self.num_retired_chunks;
@@ -753,15 +854,7 @@ fn runStep(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head: bool) StepE
     var frame = try self.compute.beginFrame(self.timeout_ms);
     errdefer frame.abort();
 
-    try self.encodeEmbedLookupUnified(&frame, .{
-        .weight = self.embed.weight,
-        .scale_bias = self.embed.scale_bias,
-        .tokens = .{ .token_id = token_id },
-        .out = self.x_bind,
-        .m = 1,
-        .vocab_size = self.config.vocab_size,
-        .hidden_size = self.config.hidden_size,
-    }, null, null, false);
+    try encodeStepInitialInput(self, &frame, token_id, false);
 
     for (self.layers, 0..) |layer, l| {
         // input_layernorm: x -> x_norm (waits on embed lookup or prior layer)
@@ -778,25 +871,8 @@ fn runStep(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head: bool) StepE
         // q_proj, k_proj, v_proj (G18 fused homogeneous QKV GEMV fast path + heterogeneous GSQ guard).
         try self.encodeQkvProj(&frame, layer.q_proj, layer.k_proj, layer.v_proj, self.x_norm_bind, self.q_bind, self.k_bind, self.v_bind, 1, .batched_gemv, true);
 
-        // QK-Norm + NeoX RoPE + direct RGBA16Float IOSurface KV-tile write.
-        const kv_pair = kvTileAt(self, l, chunk_idx);
-        try self.attn_pipes.encodeQkNormRopeKvWrite(&frame, .{
-            .q = self.q_bind,
-            .k = self.k_bind,
-            .v = self.v_bind,
-            .q_norm = layer.q_norm,
-            .k_norm = layer.k_norm,
-            .k_tile = kv_pair.k,
-            .v_tile = kv_pair.v,
-            .num_q_heads = self.config.num_attention_heads,
-            .num_kv_heads = self.config.num_key_value_heads,
-            .head_dim = self.config.head_dim,
-            .pos = pos,
-            .chunk_tokens = self.chunk_tokens,
-            .rms_eps = self.config.rms_norm_eps,
-            .rope_theta = self.config.rope_theta,
-            .norm_dtype = layer.qk_norm_dtype,
-        }, true);
+        // QK-Norm + RoPE / 3D M-RoPE + RGBA16Float IOSurface KV-tile write.
+        try encodeStepQkNormRopeKvWrite(self, &frame, layer, l, chunk_idx, pos, true);
 
         // GQA decode attention over committed IOSurface (and retired q8) KV tiles.
         try encodeLayerGqaDecode(self, &frame, l, cur_seq_len, true);
@@ -1924,24 +2000,7 @@ fn encodeLayerAttentionDecode(
     }, barrier_before);
     try self.encodeQkvProj(frame, layer.q_proj, layer.k_proj, layer.v_proj, self.x_norm_bind, self.q_bind, self.k_bind, self.v_bind, 1, .batched_gemv, true);
 
-    const kv_pair = kvTileAt(self, l, chunk_idx);
-    try self.attn_pipes.encodeQkNormRopeKvWrite(frame, .{
-        .q = self.q_bind,
-        .k = self.k_bind,
-        .v = self.v_bind,
-        .q_norm = layer.q_norm,
-        .k_norm = layer.k_norm,
-        .k_tile = kv_pair.k,
-        .v_tile = kv_pair.v,
-        .num_q_heads = self.config.num_attention_heads,
-        .num_kv_heads = self.config.num_key_value_heads,
-        .head_dim = self.config.head_dim,
-        .pos = pos,
-        .chunk_tokens = self.chunk_tokens,
-        .rms_eps = self.config.rms_norm_eps,
-        .rope_theta = self.config.rope_theta,
-        .norm_dtype = layer.qk_norm_dtype,
-    }, true);
+    try encodeStepQkNormRopeKvWrite(self, frame, layer, l, chunk_idx, pos, true);
 
     try encodeLayerGqaDecode(self, frame, l, cur_seq_len, true);
 
@@ -2369,15 +2428,7 @@ fn runStepCold(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head: bool) S
     {
         var frame = try self.compute.beginFrame(self.timeout_ms);
         errdefer frame.abort();
-        try self.encodeEmbedLookupUnified(&frame, .{
-            .weight = self.embed.weight,
-            .scale_bias = self.embed.scale_bias,
-            .tokens = .{ .token_id = token_id },
-            .out = self.x_bind,
-            .m = 1,
-            .vocab_size = self.config.vocab_size,
-            .hidden_size = h,
-        }, null, null, false);
+        try encodeStepInitialInput(self, &frame, token_id, false);
         try encodeLayerAttentionDecode(self, &frame, 0, pos, cur_seq_len, chunk_idx, true);
         try encodeLayerRouter(self, &frame, 0, ws, self.scratch_buf, self.x_norm_bind, 1, true);
         const sig = try frame.commit();

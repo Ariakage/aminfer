@@ -25,6 +25,7 @@ const qwen3 = aminfer.qwen3;
 const lora_mod = aminfer.lora;
 const graph = aminfer.graph;
 const vision_mod = aminfer.vision;
+const hybrid_mod = aminfer.hybrid;
 const attention = aminfer.attention;
 const moe = aminfer.moe;
 const quant_rco = aminfer.quant_rco;
@@ -45,6 +46,7 @@ extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 extern "c" fn objc_getClass(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn sel_registerName(str: [*:0]const u8) ?*anyopaque;
 extern "c" fn objc_msgSend() void;
+extern "c" fn pthread_equal(t1: std.c.pthread_t, t2: std.c.pthread_t) c_int;
 
 extern "c" fn IOSurfaceLookup(csid: u32) ?*anyopaque;
 extern "c" fn IOSurfaceGetID(buffer: *anyopaque) u32;
@@ -1192,6 +1194,87 @@ pub const SdkTokenizer = struct {
 
 pub const SdkVisionInput = struct {
     frame: metal.VisionFrame,
+    mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    closing: u8 = 0,
+    destroy_claimed: u8 = 0,
+    active_ops: u32 = 0,
+    read_locks: u32 = 0,
+    write_locked: bool = false,
+    write_owner_thread: std.c.pthread_t = undefined,
+
+    fn beginQueryOp(self: *const SdkVisionInput) Status {
+        const m = @constCast(self);
+        _ = std.c.pthread_mutex_lock(&m.mutex);
+        defer _ = std.c.pthread_mutex_unlock(&m.mutex);
+        if (m.closing != 0) return fail(AMI_SDK_ERR_BUSY, "vision input is closing");
+        m.active_ops += 1;
+        return AMI_SDK_OK;
+    }
+
+    fn endQueryOp(self: *const SdkVisionInput) void {
+        const m = @constCast(self);
+        _ = std.c.pthread_mutex_lock(&m.mutex);
+        m.active_ops -= 1;
+        _ = std.c.pthread_mutex_unlock(&m.mutex);
+    }
+
+    fn beginPrefillRead(self: *const SdkVisionInput) Status {
+        const m = @constCast(self);
+        _ = std.c.pthread_mutex_lock(&m.mutex);
+        defer _ = std.c.pthread_mutex_unlock(&m.mutex);
+        if (m.closing != 0) return fail(AMI_SDK_ERR_BUSY, "vision input is closing");
+        if (m.write_locked) return fail(AMI_SDK_ERR_BUSY, "vision input plane is locked for writing");
+        m.active_ops += 1;
+        m.read_locks += 1;
+        return AMI_SDK_OK;
+    }
+
+    fn endPrefillRead(self: *const SdkVisionInput) void {
+        const m = @constCast(self);
+        _ = std.c.pthread_mutex_lock(&m.mutex);
+        m.read_locks -= 1;
+        m.active_ops -= 1;
+        _ = std.c.pthread_mutex_unlock(&m.mutex);
+    }
+};
+
+pub const Qwen3SdkVisionState = struct {
+    token_in_dim: u32,
+    proj_float_dt: aminfer.quant.FloatDType,
+    hybrid_pipes: hybrid_mod.HybridPipelines,
+    ingress: vision_mod.VisionIngress,
+    proj_arena: arena_mod.WiredArena,
+    proj_buf: metal.Buffer,
+    bias_arena: ?arena_mod.WiredArena,
+    bias_buf: ?metal.Buffer,
+    active_after_prefill: bool = false,
+    mrope_pos_delta: i64 = 0,
+
+    pub fn totalWiredBytes(self: *const Qwen3SdkVisionState) u64 {
+        const ing_b: u64 = self.ingress.arena.bytes().len;
+        const prj_b: u64 = self.proj_arena.bytes().len;
+        const bias_b: u64 = if (self.bias_arena) |*ba| ba.bytes().len else 0;
+        return ing_b + prj_b + bias_b;
+    }
+
+    pub fn deinit(self: *Qwen3SdkVisionState, compute: *metal.Compute) void {
+        compute.waitIdleBestEffort();
+        var res_bufs: [3]metal.Buffer = .{ self.ingress.buffer(), self.proj_buf, undefined };
+        var res_count: usize = 2;
+        if (self.bias_buf) |bb| {
+            res_bufs[res_count] = bb;
+            res_count += 1;
+        }
+        compute.removeResident(res_bufs[0..res_count]) catch |err| {
+            std.debug.panic("removeResident(qwen3_sdk_vision) failed: {}", .{err});
+        };
+        if (self.bias_buf) |bb| bb.close();
+        if (self.bias_arena) |*ba| ba.deinit();
+        self.proj_buf.close();
+        self.proj_arena.deinit();
+        self.ingress.deinit();
+        self.hybrid_pipes.close();
+    }
 };
 
 const ModelBackend = union(enum) {
@@ -1213,6 +1296,7 @@ pub const SdkEngine = struct {
     spec_eng: ?*spec_engine.SpecEngine = null,
     lora_registry: ?*lora_mod.LoraRegistry = null,
     active_lora_slot: u32 = lora_mod.NO_ADAPTER,
+    qwen3_vision: ?Qwen3SdkVisionState = null,
 
     vocab_size: u32,
     hidden_size: u32,
@@ -1254,6 +1338,10 @@ pub const SdkEngine = struct {
     cancel_mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
     active_calls: std.atomic.Value(u32) = .init(0),
     closing: std.atomic.Value(u8) = .init(0),
+    call_owner_valid: std.atomic.Value(u8) = .init(0),
+    call_owner_thread: std.c.pthread_t = undefined,
+    deferred_destroy: std.atomic.Value(u8) = .init(0),
+    destroy_claimed: std.atomic.Value(u8) = .init(0),
     active_cancel_token: ?*const SdkCancelToken = null,
 
     fn isCallCancelled(self: *const SdkEngine, cancel_token: ?*const SdkCancelToken) bool {
@@ -1272,18 +1360,41 @@ pub const SdkEngine = struct {
             return fail(AMI_SDK_ERR_BUSY, "engine is closing");
         }
         _ = self.active_calls.fetchAdd(1, .acq_rel);
+        self.call_owner_thread = std.c.pthread_self();
+        self.call_owner_valid.store(1, .release);
         _ = std.c.pthread_mutex_lock(&self.cancel_mutex);
         self.active_cancel_token = cancel_token;
         _ = std.c.pthread_mutex_unlock(&self.cancel_mutex);
         return AMI_SDK_OK;
     }
 
+    fn finalizeEngineTeardown(self: *SdkEngine) void {
+        _ = std.c.pthread_mutex_lock(&self.call_mutex);
+        while (self.active_calls.load(.seq_cst) > 0) {
+            std.atomic.spinLoopHint();
+            _ = std.c.sched_yield();
+        }
+        _ = std.c.pthread_mutex_unlock(&self.call_mutex);
+        _ = std.c.pthread_mutex_destroy(&self.call_mutex);
+        _ = std.c.pthread_mutex_destroy(&self.cancel_mutex);
+        self.destroy(gpa);
+    }
+
     fn endExclusiveCall(self: *SdkEngine) void {
         _ = std.c.pthread_mutex_lock(&self.cancel_mutex);
         self.active_cancel_token = null;
         _ = std.c.pthread_mutex_unlock(&self.cancel_mutex);
-        _ = self.active_calls.fetchSub(1, .acq_rel);
+        self.call_owner_valid.store(0, .release);
+        const prev_active = self.active_calls.fetchSub(1, .acq_rel);
+        const want_deferred = (self.deferred_destroy.load(.seq_cst) != 0);
         _ = std.c.pthread_mutex_unlock(&self.call_mutex);
+        if (want_deferred and prev_active == 1) {
+            if (self.destroy_claimed.swap(1, .acq_rel) == 0) {
+                const pool = objc_autoreleasePoolPush();
+                defer objc_autoreleasePoolPop(pool);
+                self.finalizeEngineTeardown();
+            }
+        }
     }
 
     fn beginSharedRef(self: *SdkEngine) Status {
@@ -1322,7 +1433,8 @@ pub const SdkEngine = struct {
             .graph => |*m| m.totalWiredBytes(),
         };
         const lora_bytes: u64 = if (self.lora_registry) |reg| reg.poolSlice().len else 0;
-        return base + lora_bytes;
+        const vis_bytes: u64 = if (self.qwen3_vision) |*qv| qv.totalWiredBytes() else 0;
+        return base + lora_bytes + vis_bytes;
     }
 
     fn metalDevice(self: *const SdkEngine) metal.Device {
@@ -1364,6 +1476,10 @@ pub const SdkEngine = struct {
         switch (self.backend) {
             .qwen3 => |*m| m.resetKvCache(),
             .graph => |*m| m.resetKvCache(),
+        }
+        if (self.qwen3_vision) |*qv| {
+            qv.active_after_prefill = false;
+            qv.mrope_pos_delta = 0;
         }
         self.history_len = 0;
         self.has_step_state = false;
@@ -1443,6 +1559,10 @@ pub const SdkEngine = struct {
         if (self.owned_tokenizer) |t| {
             t.destroy(allocator);
             self.owned_tokenizer = null;
+        }
+        if (self.qwen3_vision) |*qv| {
+            qv.deinit(&self.backend.qwen3.compute);
+            self.qwen3_vision = null;
         }
         self.sdk_arena.deinit();
         switch (self.backend) {
@@ -2436,6 +2556,20 @@ pub export fn ami_sdk_engine_create(
         .graph => |*m| m.deinit(gpa),
     };
 
+    var qwen3_vision_opt: ?Qwen3SdkVisionState = null;
+    errdefer if (qwen3_vision_opt) |*qv| qv.deinit(&backend.qwen3.compute);
+    if (!is_graph) {
+        qwen3_vision_opt = initQwen3SdkVisionFromAmf(
+            &amf_file,
+            &backend.qwen3,
+            full_budget,
+            sdk_arena.bytes().len,
+            live_reclaimable,
+            safety_margin,
+            strict_live,
+        ) catch |err| return mapRuntimeError(err);
+    }
+
     const logits_f32 = allocArenaSlice(f32, &sdk_arena, vocab_size) catch |err| return mapArenaAllocError(err);
     const hidden_norm_f16 = allocArenaSlice(f16, &sdk_arena, hidden_size) catch |err| return mapArenaAllocError(err);
     const hidden_norm_f32 = allocArenaSlice(f32, &sdk_arena, hidden_size) catch |err| return mapArenaAllocError(err);
@@ -2486,6 +2620,7 @@ pub export fn ami_sdk_engine_create(
     const eng = gpa.create(SdkEngine) catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "SdkEngine alloc failed");
     eng.* = .{
         .backend = backend,
+        .qwen3_vision = qwen3_vision_opt,
         .graph_cfg = maybe_gcfg,
         .amf_path_owned = amf_path_owned,
         .owned_tokenizer = owned_tokenizer,
@@ -2531,16 +2666,15 @@ pub export fn ami_sdk_engine_destroy(engine: ?*SdkEngine) callconv(.c) void {
     }
     _ = std.c.pthread_mutex_unlock(&eng.cancel_mutex);
 
-    _ = std.c.pthread_mutex_lock(&eng.call_mutex);
-    while (eng.active_calls.load(.seq_cst) > 0) {
-        std.atomic.spinLoopHint();
-        _ = std.c.sched_yield();
+    if (eng.call_owner_valid.load(.acquire) != 0 and
+        pthread_equal(eng.call_owner_thread, std.c.pthread_self()) != 0)
+    {
+        eng.deferred_destroy.store(1, .seq_cst);
+        return;
     }
-    _ = std.c.pthread_mutex_unlock(&eng.call_mutex);
-    _ = std.c.pthread_mutex_destroy(&eng.call_mutex);
-    _ = std.c.pthread_mutex_destroy(&eng.cancel_mutex);
 
-    eng.destroy(gpa);
+    if (eng.destroy_claimed.swap(1, .acq_rel) != 0) return;
+    eng.finalizeEngineTeardown();
 }
 
 pub export fn ami_sdk_engine_reset_kv(engine: ?*SdkEngine) callconv(.c) Status {
@@ -3346,7 +3480,23 @@ pub export fn ami_sdk_step_decode(
 
     eng.invalidateViews();
     const next_tok: u32 = switch (eng.backend) {
-        .qwen3 => |*m| m.stepDecode(token_id, pos) catch |err| return mapRuntimeError(err),
+        .qwen3 => |*m| blk: {
+            if (eng.qwen3_vision) |*qv| {
+                if (qv.active_after_prefill) {
+                    const adj_i64: i64 = @max(0, @as(i64, pos) + qv.mrope_pos_delta);
+                    const adj_u32: u32 = std.math.cast(u32, adj_i64) orelse pos;
+                    qv.ingress.mropePos3d()[0] = .{ .t = adj_u32, .h = adj_u32, .w = adj_u32 };
+                    m.custom_step_mrope_override = .{
+                        .pipes = &qv.hybrid_pipes,
+                        .pos3d_bind = qv.ingress.mropePos3dBinding(),
+                        .section = m.config.effectiveMropeSection(),
+                    };
+                    defer m.custom_step_mrope_override = null;
+                    break :blk m.stepDecode(token_id, pos) catch |err| return mapRuntimeError(err);
+                }
+            }
+            break :blk m.stepDecode(token_id, pos) catch |err| return mapRuntimeError(err);
+        },
         .graph => |*m| m.stepDecode(token_id, pos) catch |err| return mapRuntimeError(err),
     };
     eng.recordToken(token_id);
@@ -3703,6 +3853,7 @@ fn dispatchStreamToken(
         };
         if (cb(&ev, user_data) != 0) stopped_by_cb.* = true;
     }
+    if (eng.closing.load(.acquire) != 0) stopped_by_cb.* = true;
     return AMI_SDK_OK;
 }
 
@@ -3749,6 +3900,10 @@ fn generateTokensSpeculativeImpl(
     seedSpecSdkLoopCd(se, eng, prompt_ids, prompt_utf8, params);
 
     se.config.temperature = params.temperature;
+    if (eng.qwen3_vision) |*qv| {
+        qv.active_after_prefill = false;
+        qv.mrope_pos_delta = 0;
+    }
     eng.history_len = 0;
     eng.invalidateViews();
 
@@ -3833,7 +3988,7 @@ fn generateTokensSpeculativeImpl(
     captureLatestHiddenState(eng, 1);
 
     if (stream_cb) |cb| {
-        if (finish != .callback_stop and finish != .cancelled and eng.owned_tokenizer != null) {
+        if (finish != .callback_stop and finish != .cancelled and eng.closing.load(.acquire) == 0 and eng.owned_tokenizer != null) {
             var fctx: StreamDispatchCtx = .{
                 .cb = cb,
                 .user_data = user_data,
@@ -4013,11 +4168,15 @@ fn generateTokensImpl(
                     break;
                 }
             }
+            if (eng.closing.load(.acquire) != 0) {
+                finish = .cancelled;
+                break;
+            }
         }
     }
 
     if (stream_cb) |cb| {
-        if (finish != .callback_stop and finish != .cancelled and eng.owned_tokenizer != null) {
+        if (finish != .callback_stop and finish != .cancelled and eng.closing.load(.acquire) == 0 and eng.owned_tokenizer != null) {
             var fctx: StreamDispatchCtx = .{
                 .cb = cb,
                 .user_data = user_data,
@@ -5162,6 +5321,27 @@ pub export fn ami_sdk_vision_destroy(vision: ?*SdkVisionInput) callconv(.c) void
     const vis = vision orelse return;
     const pool = objc_autoreleasePoolPush();
     defer objc_autoreleasePoolPop(pool);
+
+    _ = std.c.pthread_mutex_lock(&vis.mutex);
+    if (vis.destroy_claimed != 0) {
+        _ = std.c.pthread_mutex_unlock(&vis.mutex);
+        return;
+    }
+    vis.closing = 1;
+    vis.destroy_claimed = 1;
+    if (vis.write_locked and pthread_equal(vis.write_owner_thread, std.c.pthread_self()) != 0) {
+        _ = bridge_c.ami_vision_frame_unlock(vis.frame.handle, 0);
+        vis.write_locked = false;
+    }
+    while (vis.active_ops > 0 or vis.read_locks > 0 or vis.write_locked) {
+        _ = std.c.pthread_mutex_unlock(&vis.mutex);
+        std.atomic.spinLoopHint();
+        _ = std.c.sched_yield();
+        _ = std.c.pthread_mutex_lock(&vis.mutex);
+    }
+    _ = std.c.pthread_mutex_unlock(&vis.mutex);
+    _ = std.c.pthread_mutex_destroy(&vis.mutex);
+
     vis.frame.close();
     gpa.destroy(vis);
 }
@@ -5172,6 +5352,10 @@ pub export fn ami_sdk_vision_query(
 ) callconv(.c) Status {
     const vis = vision orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "vision is NULL");
     const info = out_info orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "out_info is NULL");
+    const op_st = vis.beginQueryOp();
+    if (op_st != AMI_SDK_OK) return op_st;
+    defer vis.endQueryOp();
+
     const finfo = vis.frame.info() catch |err| return mapRuntimeError(err);
     const fmt_out: u32 = switch (finfo.format()) {
         .bgra8 => sdk_c.AMI_SDK_VISION_FMT_BGRA8,
@@ -5198,12 +5382,16 @@ pub export fn ami_sdk_vision_query(
 
 pub export fn ami_sdk_vision_cvpixelbuffer(vision: ?*const SdkVisionInput) callconv(.c) ?*anyopaque {
     const vis = vision orelse return null;
+    if (vis.beginQueryOp() != AMI_SDK_OK) return null;
+    defer vis.endQueryOp();
     const raw: *const AbiVisionFrameLayout = @ptrCast(@alignCast(vis.frame.handle));
     return raw.pixel_buffer;
 }
 
 pub export fn ami_sdk_vision_iosurface(vision: ?*const SdkVisionInput) callconv(.c) ?*anyopaque {
     const vis = vision orelse return null;
+    if (vis.beginQueryOp() != AMI_SDK_OK) return null;
+    defer vis.endQueryOp();
     const raw: *const AbiVisionFrameLayout = @ptrCast(@alignCast(vis.frame.handle));
     return raw.surface;
 }
@@ -5221,8 +5409,25 @@ pub export fn ami_sdk_vision_lock_plane(
     const bpr = out_bytes_per_row orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "out_bytes_per_row is NULL");
     const hgt = out_height orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "out_height is NULL");
 
+    _ = std.c.pthread_mutex_lock(&vis.mutex);
+    defer _ = std.c.pthread_mutex_unlock(&vis.mutex);
+    if (vis.closing != 0) return fail(AMI_SDK_ERR_BUSY, "vision input is closing");
+    if (read_only != 0) {
+        if (vis.write_locked) return fail(AMI_SDK_ERR_BUSY, "vision frame is locked for writing");
+    } else {
+        if (vis.write_locked or vis.read_locks > 0 or vis.active_ops > 0) {
+            return fail(AMI_SDK_ERR_BUSY, "vision frame is busy or already locked");
+        }
+    }
+
     const rc = bridge_c.ami_vision_frame_lock_plane(vis.frame.handle, plane, if (read_only != 0) 1 else 0, bptr, bpr, hgt);
     if (rc != bridge_c.AMI_OK) return fail(AMI_SDK_ERR_VISION, "vision lock_plane failed");
+    if (read_only != 0) {
+        vis.read_locks += 1;
+    } else {
+        vis.write_locked = true;
+        vis.write_owner_thread = std.c.pthread_self();
+    }
     return AMI_SDK_OK;
 }
 
@@ -5231,9 +5436,175 @@ pub export fn ami_sdk_vision_unlock(
     read_only: u32,
 ) callconv(.c) Status {
     const vis = vision orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "vision is NULL");
+    _ = std.c.pthread_mutex_lock(&vis.mutex);
+    defer _ = std.c.pthread_mutex_unlock(&vis.mutex);
+    if (read_only != 0) {
+        if (vis.read_locks == 0) return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "vision frame is not read-locked");
+    } else {
+        if (!vis.write_locked) return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "vision frame is not write-locked");
+    }
     const rc = bridge_c.ami_vision_frame_unlock(vis.frame.handle, if (read_only != 0) 1 else 0);
     if (rc != bridge_c.AMI_OK) return fail(AMI_SDK_ERR_VISION, "vision unlock failed");
+    if (read_only != 0) {
+        vis.read_locks -= 1;
+    } else {
+        vis.write_locked = false;
+    }
     return AMI_SDK_OK;
+}
+
+fn initQwen3SdkVisionFromAmf(
+    amf_file: *amf_mod.AmfFile,
+    m: *qwen3.Qwen3Model,
+    full_budget: budget_mod.Budget,
+    sdk_wired_bytes: u64,
+    live_reclaimable: u64,
+    safety_margin: u64,
+    strict_live: bool,
+) !?Qwen3SdkVisionState {
+    const proj_names = [_][]const u8{
+        "vision_proj.weight",
+        "visual.patch_embed.proj.weight",
+        "vision.patch_embed.proj.weight",
+        "multi_modal_projector.linear_1.weight",
+        "visual.merger.proj.weight",
+    };
+    const bias_names = [_][]const u8{
+        "vision_proj.bias",
+        "visual.patch_embed.proj.bias",
+        "vision.patch_embed.proj.bias",
+        "multi_modal_projector.linear_1.bias",
+        "visual.merger.proj.bias",
+    };
+    var proj_entry_opt: ?*const amf_mod.TensorEntry = null;
+    var bias_entry_opt: ?*const amf_mod.TensorEntry = null;
+    for (proj_names, bias_names) |pn, bn| {
+        if (amf_file.parsed.find(pn)) |pe| {
+            proj_entry_opt = pe;
+            bias_entry_opt = amf_file.parsed.find(bn);
+            break;
+        }
+    }
+    const proj_entry = proj_entry_opt orelse return null;
+    const proj_amf_dt = try proj_entry.dataType();
+    const proj_float_dt: aminfer.quant.FloatDType = switch (proj_amf_dt) {
+        .f16 => .f16,
+        .bf16 => .bf16,
+        else => return error.Unsupported,
+    };
+
+    const h_usize: usize = m.config.hidden_size;
+    if (proj_entry.rank < 2 or proj_entry.shape[0] != h_usize) {
+        return error.UnexpectedTensorShape;
+    }
+    var entry_elems: usize = 1;
+    for (0..proj_entry.rank) |ri| {
+        entry_elems = std.math.mul(usize, entry_elems, proj_entry.shape[ri]) catch return error.Overflow;
+    }
+    if (entry_elems == 0 or (entry_elems % h_usize) != 0) {
+        return error.UnexpectedTensorShape;
+    }
+    const token_in_dim = std.math.cast(u32, entry_elems / h_usize) orelse return error.Overflow;
+    const expected_proj_bytes = std.math.mul(usize, entry_elems, @sizeOf(f16)) catch return error.Overflow;
+    if (proj_entry.data_bytes < expected_proj_bytes or proj_entry.blob_bytes < proj_entry.data_bytes) {
+        return error.UnexpectedTensorShape;
+    }
+    const proj_arena_bytes = try page.alignUp(std.math.cast(usize, proj_entry.blob_bytes) orelse return error.Overflow);
+
+    var bias_arena_bytes: usize = 0;
+    if (bias_entry_opt) |be| {
+        const b_dt = try be.dataType();
+        if (b_dt != proj_amf_dt) return error.UnexpectedTensorDType;
+        if (be.rank != 1 or be.shape[0] != h_usize) return error.UnexpectedTensorShape;
+        const expected_bias_bytes = std.math.mul(usize, h_usize, @sizeOf(f16)) catch return error.Overflow;
+        if (be.data_bytes < expected_bias_bytes or be.blob_bytes < be.data_bytes) {
+            return error.UnexpectedTensorShape;
+        }
+        bias_arena_bytes = try page.alignUp(std.math.cast(usize, be.blob_bytes) orelse return error.Overflow);
+    }
+
+    const ing_cfg: vision_mod.VisionIngressConfig = .{
+        .max_tokens = m.max_seq_len,
+        .max_patch_dim = token_in_dim,
+        .max_hidden_size = m.config.hidden_size,
+        .max_mrope_tokens = m.max_seq_len,
+    };
+    const ing_bytes = try vision_mod.VisionIngress.requiredArenaBytes(ing_cfg);
+
+    const used_wired = std.math.add(u64, sdk_wired_bytes, m.totalWiredBytes()) catch return error.BudgetExceeded;
+    const vis_need_p = std.math.add(u64, ing_bytes, proj_arena_bytes) catch return error.BudgetExceeded;
+    const vis_need = std.math.add(u64, vis_need_p, bias_arena_bytes) catch return error.BudgetExceeded;
+    const total_wired_need = std.math.add(u64, used_wired, vis_need) catch return error.BudgetExceeded;
+    if (total_wired_need > full_budget.limit_bytes) return error.BudgetExceeded;
+    _ = try full_budget.planWithLiveRam(total_wired_need, 0, live_reclaimable, .{
+        .live_safety_margin_bytes = safety_margin,
+        .strict_live_ram = strict_live,
+    });
+
+    const vis_rem_limit = full_budget.limit_bytes - used_wired;
+    const vis_budget: budget_mod.Budget = .{
+        .limit_bytes = vis_rem_limit,
+        .binding_limit = full_budget.binding_limit,
+        .raw_limit_bytes = vis_rem_limit,
+    };
+
+    const hybrid_pipes = try hybrid_mod.HybridPipelines.init(m.device, m.library);
+    errdefer hybrid_pipes.close();
+
+    var ingress = try vision_mod.VisionIngress.init(m.device, m.library, vis_budget, ing_cfg);
+    errdefer ingress.deinit();
+
+    const rem_after_ing = vis_rem_limit - ingress.arena.bytes().len;
+    const proj_budget: budget_mod.Budget = .{
+        .limit_bytes = rem_after_ing,
+        .binding_limit = full_budget.binding_limit,
+        .raw_limit_bytes = rem_after_ing,
+    };
+    var proj_arena = try arena_mod.WiredArena.init(proj_arena_bytes, proj_budget);
+    errdefer proj_arena.deinit();
+    _ = try amf_file.loadBlob(proj_entry, &proj_arena);
+
+    const proj_buf = try metal.Buffer.wrap(m.device, proj_arena.bytes());
+    errdefer proj_buf.close();
+
+    var bias_arena_opt: ?arena_mod.WiredArena = null;
+    errdefer if (bias_arena_opt) |*ba| ba.deinit();
+    var bias_buf_opt: ?metal.Buffer = null;
+    errdefer if (bias_buf_opt) |bb| bb.close();
+
+    if (bias_entry_opt) |be| {
+        const rem_after_proj = rem_after_ing - proj_arena.bytes().len;
+        const bias_budget: budget_mod.Budget = .{
+            .limit_bytes = rem_after_proj,
+            .binding_limit = full_budget.binding_limit,
+            .raw_limit_bytes = rem_after_proj,
+        };
+        var ba = try arena_mod.WiredArena.init(bias_arena_bytes, bias_budget);
+        errdefer ba.deinit();
+        _ = try amf_file.loadBlob(be, &ba);
+        const bb = try metal.Buffer.wrap(m.device, ba.bytes());
+        bias_arena_opt = ba;
+        bias_buf_opt = bb;
+    }
+
+    var res_bufs: [3]metal.Buffer = .{ ingress.buffer(), proj_buf, undefined };
+    var res_count: usize = 2;
+    if (bias_buf_opt) |bb| {
+        res_bufs[res_count] = bb;
+        res_count += 1;
+    }
+    try m.compute.makeResident(res_bufs[0..res_count]);
+
+    return .{
+        .token_in_dim = token_in_dim,
+        .proj_float_dt = proj_float_dt,
+        .hybrid_pipes = hybrid_pipes,
+        .ingress = ingress,
+        .proj_arena = proj_arena,
+        .proj_buf = proj_buf,
+        .bias_arena = bias_arena_opt,
+        .bias_buf = bias_buf_opt,
+    };
 }
 
 fn prefillVisionQwen3(
@@ -5247,6 +5618,8 @@ fn prefillVisionQwen3(
 ) !void {
     if (eng.isCallCancelled(params.cancel_token)) return error.Cancelled;
     if (frames.len == 0) return error.EmptyFrames;
+    const qvis = &(eng.qwen3_vision orelse return error.Unsupported);
+
     const info0 = try frames[0].info();
     const fmt0 = info0.format();
     if (fmt0 != .bgra8 and fmt0 != .nv12) return error.UnsupportedVisionFormat;
@@ -5278,6 +5651,7 @@ fn prefillVisionQwen3(
     const tokens_per_tube = try geom.numTokens();
     const total_vis_tokens = std.math.mul(u32, tube_count, tokens_per_tube) catch return error.Overflow;
     const token_in_dim = try geom.tokenInDim();
+    if (token_in_dim != qvis.token_in_dim) return error.UnexpectedTensorShape;
 
     const prefix_u32 = std.math.cast(u32, prefix_ids.len) orelse return error.SequenceFull;
     const suffix_u32 = std.math.cast(u32, suffix_ids.len) orelse return error.SequenceFull;
@@ -5286,130 +5660,22 @@ fn prefillVisionQwen3(
     if (total_tokens == 0) return error.InvalidArgument;
     if (total_tokens > m.max_seq_len) return error.SequenceFull;
 
-    // F21.3: Load real vision projector weights from `.amf` (never synthesize pseudo-random weights).
-    var amf_file = try amf_mod.AmfFile.open(gpa, eng.amf_path_owned);
-    defer amf_file.close(gpa);
-
-    const proj_names = [_][]const u8{
-        "vision_proj.weight",
-        "visual.patch_embed.proj.weight",
-        "vision.patch_embed.proj.weight",
-        "multi_modal_projector.linear_1.weight",
-        "visual.merger.proj.weight",
-    };
-    const bias_names = [_][]const u8{
-        "vision_proj.bias",
-        "visual.patch_embed.proj.bias",
-        "vision.patch_embed.proj.bias",
-        "multi_modal_projector.linear_1.bias",
-        "visual.merger.proj.bias",
-    };
-    var proj_entry_opt: ?*const amf_mod.TensorEntry = null;
-    var bias_entry_opt: ?*const amf_mod.TensorEntry = null;
-    for (proj_names, bias_names) |pn, bn| {
-        if (amf_file.parsed.find(pn)) |pe| {
-            proj_entry_opt = pe;
-            bias_entry_opt = amf_file.parsed.find(bn);
-            break;
-        }
-    }
-    const proj_entry = proj_entry_opt orelse return error.Unsupported;
-    const proj_amf_dt = try proj_entry.dataType();
-    const proj_float_dt: aminfer.quant.FloatDType = switch (proj_amf_dt) {
-        .f16 => .f16,
-        .bf16 => .bf16,
-        else => return error.Unsupported,
-    };
-    const proj_elems = std.math.mul(usize, m.config.hidden_size, token_in_dim) catch return error.Overflow;
-    var entry_elems: usize = 1;
-    for (0..proj_entry.rank) |ri| {
-        entry_elems = std.math.mul(usize, entry_elems, proj_entry.shape[ri]) catch return error.Overflow;
-    }
-    if (proj_entry.rank < 2 or proj_entry.shape[0] != m.config.hidden_size or entry_elems != proj_elems) {
-        return error.UnexpectedTensorShape;
-    }
-    const expected_proj_bytes = std.math.mul(usize, proj_elems, @sizeOf(f16)) catch return error.Overflow;
-    if (proj_entry.data_bytes < expected_proj_bytes or proj_entry.blob_bytes < proj_entry.data_bytes) {
-        return error.UnexpectedTensorShape;
-    }
-
-    if (bias_entry_opt) |be| {
-        const b_dt = try be.dataType();
-        if (b_dt != proj_amf_dt) return error.UnexpectedTensorDType;
-        if (be.rank != 1 or be.shape[0] != m.config.hidden_size) return error.UnexpectedTensorShape;
-        const expected_bias_bytes = std.math.mul(usize, m.config.hidden_size, @sizeOf(f16)) catch return error.Overflow;
-        if (be.data_bytes < expected_bias_bytes or be.blob_bytes < be.data_bytes) {
-            return error.UnexpectedTensorShape;
-        }
-    }
-
     const grid: vision_mod.VisionGridSpec = .{
         .grid_t = tube_count,
         .grid_h = geom.mergedH(),
         .grid_w = geom.mergedW(),
     };
 
-    const facts = try sysinfo.Facts.read();
-    const dev_info = try m.device.info();
-    const vis_budget = budget_mod.Budget.fromHost(facts, dev_info, .{});
-
     var gpu_drain_err: ?metal.Error = null;
     var pending_gpu_sig: u64 = 0;
 
-    var ingress = try vision_mod.VisionIngress.init(m.device, m.library, vis_budget, .{
-        .max_tokens = total_vis_tokens,
-        .max_patch_dim = token_in_dim,
-        .max_hidden_size = m.config.hidden_size,
-        .max_mrope_tokens = total_tokens,
-    });
-    defer if (gpu_drain_err == null) ingress.deinit();
-
-    const proj_arena_bytes = try page.alignUp(std.math.cast(usize, proj_entry.blob_bytes) orelse return error.Overflow);
-    var proj_arena = try arena_mod.WiredArena.init(proj_arena_bytes, vis_budget);
-    defer if (gpu_drain_err == null) proj_arena.deinit();
-    _ = try amf_file.loadBlob(proj_entry, &proj_arena);
-
-    const proj_buf = try metal.Buffer.wrap(m.device, proj_arena.bytes());
-    defer if (gpu_drain_err == null) proj_buf.close();
-
-    var bias_arena_opt: ?arena_mod.WiredArena = null;
-    defer if (gpu_drain_err == null) {
-        if (bias_arena_opt) |*ba| ba.deinit();
-    };
-    var bias_buf_opt: ?metal.Buffer = null;
-    defer if (gpu_drain_err == null) {
-        if (bias_buf_opt) |bb| bb.close();
-    };
-    if (bias_entry_opt) |be| {
-        const bias_arena_bytes = try page.alignUp(std.math.cast(usize, be.blob_bytes) orelse return error.Overflow);
-        var ba = try arena_mod.WiredArena.init(bias_arena_bytes, vis_budget);
-        errdefer ba.deinit();
-        _ = try amf_file.loadBlob(be, &ba);
-        const bb = try metal.Buffer.wrap(m.device, ba.bytes());
-        bias_arena_opt = ba;
-        bias_buf_opt = bb;
-    }
-
-    var res_bufs: [3]metal.Buffer = .{ ingress.buffer(), proj_buf, undefined };
-    var res_count: usize = 2;
-    if (bias_buf_opt) |bb| {
-        res_bufs[res_count] = bb;
-        res_count += 1;
-    }
-    try m.compute.makeResident(res_bufs[0..res_count]);
-    defer if (gpu_drain_err == null) {
-        m.compute.removeResident(res_bufs[0..res_count]) catch |err| {
-            std.debug.panic("removeResident(sdk_vision) failed: {}", .{err});
-        };
-    };
     try m.compute.makeVisionFramesResident(frames);
     defer if (gpu_drain_err == null) {
         m.compute.removeVisionFramesResident(frames) catch |err| {
             std.debug.panic("removeVisionFramesResident(sdk_vision) failed: {}", .{err});
         };
     };
-    // F15.4: Ensure any committed GPU command buffer touching `ingress`, `proj_buf`,
-    // `bias_buf_opt`, or `frames` drains before residency removal or `munmap`.
+    // F15.4: Ensure any committed GPU command buffer touching `frames` drains before residency removal.
     defer if (pending_gpu_sig != 0) {
         m.compute.wait(pending_gpu_sig, @max(m.timeout_ms, 30_000)) catch |werr| {
             gpu_drain_err = werr;
@@ -5422,7 +5688,8 @@ fn prefillVisionQwen3(
         .mean = params.mean_rgb,
         .inv_std = params.inv_std_rgb,
     };
-    const bias_bind_opt: ?metal.BufferBinding = if (bias_buf_opt) |bb| .{ .buffer = bb, .offset = 0 } else null;
+    const bias_bind_opt: ?metal.BufferBinding = if (qvis.bias_buf) |bb| .{ .buffer = bb, .offset = 0 } else null;
+    const proj_bind: metal.BufferBinding = .{ .buffer = qvis.proj_buf, .offset = 0 };
 
     const vis_t0 = try vmstat.nowNs();
     {
@@ -5436,15 +5703,14 @@ fn prefillVisionQwen3(
             else
                 null;
             const tok_off: u32 = tube * tokens_per_tube;
-            const proj_bind: metal.BufferBinding = .{ .buffer = proj_buf, .offset = 0 };
             switch (fmt0) {
-                .bgra8 => try ingress.encodePatchifyEmbedBgra8(
+                .bgra8 => try qvis.ingress.encodePatchifyEmbedBgra8(
                     &vframe,
                     frames[f0_idx],
                     f1_opt,
                     proj_bind,
                     bias_bind_opt,
-                    proj_float_dt,
+                    qvis.proj_float_dt,
                     .f16,
                     m.config.hidden_size,
                     geom,
@@ -5452,13 +5718,13 @@ fn prefillVisionQwen3(
                     tok_off,
                     tube > 0,
                 ),
-                .nv12 => try ingress.encodePatchifyEmbedNv12(
+                .nv12 => try qvis.ingress.encodePatchifyEmbedNv12(
                     &vframe,
                     frames[f0_idx],
                     f1_opt,
                     proj_bind,
                     bias_bind_opt,
-                    proj_float_dt,
+                    qvis.proj_float_dt,
                     .f16,
                     m.config.hidden_size,
                     geom,
@@ -5478,206 +5744,101 @@ fn prefillVisionQwen3(
     const vis_t1 = try vmstat.nowNs();
     const vision_encode_us: f64 = @as(f64, @floatFromInt(vis_t1 -| vis_t0)) / 1000.0;
 
-    _ = try ingress.buildMropePositions(prefix_u32, grid, suffix_u32);
+    const mrope_res = try qvis.ingress.buildMropePositions(prefix_u32, grid, suffix_u32);
+    const pos3d_base = qvis.ingress.mropePos3dBinding();
+    const embed_base = qvis.ingress.embedOutBinding();
+    const mrope_sec = m.config.effectiveMropeSection();
 
-    // Execute `[prefix | vision_embeddings | suffix]` through Qwen3 layers on GPU,
-    // injecting `ingress.embedOutBinding()` directly into `x_bind` for visual tokens (`0` host copy).
     eng.resetKv();
+    defer {
+        m.custom_step_embed_override = null;
+        m.custom_step_mrope_override = null;
+    }
+
     const h = m.config.hidden_size;
     const compute_logits = (params.compute_logits != 0);
     var first_token: u32 = 0;
 
     if (prefix_u32 > 0) {
-        if (eng.isCallCancelled(params.cancel_token)) return error.Cancelled;
-        first_token = try m.prefillChunkWithOptions(prefix_ids, 0, .{
-            .compute_logits = compute_logits and total_vis_tokens == 0 and suffix_u32 == 0,
-            .preserve_all_top_hidden = total_vis_tokens == 0 and suffix_u32 == 0,
-        });
+        if (m.usesWideGpuPrefill() or (m.max_tree_nodes > 1 and !m.hasActiveLora() and !m.has_pure_cpu_sme2_dense)) {
+            const chunk_cap: usize = @max(@as(usize, 1), @as(usize, m.prefillChunkCap()));
+            var p_off: usize = 0;
+            while (p_off < prefix_ids.len) {
+                if (eng.isCallCancelled(params.cancel_token)) return error.Cancelled;
+                const take = @min(chunk_cap, prefix_ids.len - p_off);
+                const is_last_prefix = (p_off + take == prefix_ids.len);
+                const is_final_overall = is_last_prefix and total_vis_tokens == 0 and suffix_u32 == 0;
+                first_token = try m.prefillChunkWithOptions(
+                    prefix_ids[p_off .. p_off + take],
+                    @intCast(p_off),
+                    .{
+                        .compute_logits = compute_logits and is_final_overall,
+                        .preserve_all_top_hidden = is_final_overall,
+                    },
+                );
+                p_off += take;
+            }
+        } else {
+            for (prefix_ids, 0..) |tid, pi| {
+                if (eng.isCallCancelled(params.cancel_token)) return error.Cancelled;
+                const pos: u32 = @intCast(pi);
+                const is_final_overall = (pi + 1 == prefix_ids.len and total_vis_tokens == 0 and suffix_u32 == 0);
+                first_token = try m.stepDecodeVision(tid, pos, !(compute_logits and is_final_overall));
+            }
+        }
         for (prefix_ids) |tid| eng.recordToken(tid);
     }
 
-    // Stream each visual token embedding `[1, h] f16` from `ingress.embedOutBinding()` into `m.x_bind`
-    // and run Qwen3's GQA + MoE/Dense layers on GPU (`0` host pixel or embedding memcpy).
+    // Stream each visual token embedding `[1, h] f16` with 3D M-RoPE through Qwen3's
+    // unified single-step path (inheriting KV retirement, LoRA, SME2, cold MoE, and aux taps).
     for (0..total_vis_tokens) |vi| {
         if (eng.isCallCancelled(params.cancel_token)) return error.Cancelled;
         const pos: u32 = prefix_u32 + @as(u32, @intCast(vi));
         const is_final_overall = (suffix_u32 == 0 and vi + 1 == total_vis_tokens);
         const want_logits = compute_logits and is_final_overall;
 
-        var frame = try m.compute.beginFrame(m.timeout_ms);
-        errdefer frame.abort();
-
-        try m.moe_pipes.encodeCopyStrided(&frame, .{
-            .src = .{
-                .buffer = ingress.embedOutBinding().buffer,
-                .offset = ingress.embedOutBinding().offset + @as(u64, @intCast(vi)) * h * @sizeOf(f16),
+        m.custom_step_embed_override = .{
+            .buffer = embed_base.buffer,
+            .offset = embed_base.offset + @as(u64, @intCast(vi)) * h * @sizeOf(f16),
+        };
+        m.custom_step_mrope_override = .{
+            .pipes = &qvis.hybrid_pipes,
+            .pos3d_bind = .{
+                .buffer = pos3d_base.buffer,
+                .offset = pos3d_base.offset + @as(u64, pos) * @sizeOf(hybrid_mod.Pos3D),
             },
-            .dst = m.x_bind,
-            .num_rows = 1,
-            .copy_cols = h,
-            .src_stride = h,
-            .dst_stride = h,
-        }, false);
-
-        const has_retired = (m.retired_kv_pool != null and m.num_retired_chunks > 0);
-        const rpool_bind: ?metal.BufferBinding = if (has_retired) m.retired_kv_pool.?.binding(m.scratch_buf) else null;
-        const ret_plane_stride: u32 = if (has_retired) m.retired_kv_pool.?.plane_stride_bytes else 0;
-        const ret_chunk_stride: u32 = if (has_retired) m.retired_kv_pool.?.chunk_stride_bytes else 0;
-
-        for (m.layers) |layer| {
-            try m.attn_pipes.encodeRmsNorm(&frame, .{
-                .x = m.x_bind,
-                .w = layer.input_layernorm.binding,
-                .y = m.x_norm_bind,
-                .num_rows = 1,
-                .hidden_dim = h,
-                .eps = m.config.rms_norm_eps,
-                .w_dtype = layer.input_layernorm.dtype,
-            }, true);
-
-            try m.encodeLinearGemv(&frame, layer.q_proj, m.x_norm_bind, m.q_bind, true);
-            try m.encodeLinearGemv(&frame, layer.k_proj, m.x_norm_bind, m.k_bind, false);
-            try m.encodeLinearGemv(&frame, layer.v_proj, m.x_norm_bind, m.v_bind, false);
-
-            try m.attn_pipes.encodePrefillQkNormRopeKvWrite(&frame, .{
-                .q = m.q_bind,
-                .k = m.k_bind,
-                .v = m.v_bind,
-                .q_norm = layer.q_norm,
-                .k_norm = layer.k_norm,
-                .kv_tiles = layer.kv_tiles_binding,
-                .num_tokens = 1,
-                .num_q_heads = m.config.num_attention_heads,
-                .num_kv_heads = m.config.num_key_value_heads,
-                .head_dim = m.config.head_dim,
-                .start_pos = pos,
-                .chunk_tokens = m.chunk_tokens,
-                .num_retired_chunks = m.num_retired_chunks,
-                .kv_only = false,
-                .rms_eps = m.config.rms_norm_eps,
-                .rope_theta = m.config.rope_theta,
-                .norm_dtype = layer.qk_norm_dtype,
-            }, true);
-
-            try m.attn_pipes.encodeGqaCausalPrefillFlashAttn(&frame, .{
-                .q = m.q_bind,
-                .kv_tiles = layer.kv_tiles_binding,
-                .retired_pool = rpool_bind,
-                .retired_chunk_ids = if (has_retired) layer.retired_ids_binding else null,
-                .out = m.attn_out_bind,
-                .num_q = 1,
-                .q_start_pos = pos,
-                .kv_len = pos + 1,
-                .num_q_heads = m.config.num_attention_heads,
-                .num_kv_heads = m.config.num_key_value_heads,
-                .head_dim = m.config.head_dim,
-                .chunk_tokens = m.chunk_tokens,
-                .num_retired_chunks = if (has_retired) m.num_retired_chunks else 0,
-                .retired_plane_stride_bytes = ret_plane_stride,
-                .retired_chunk_stride_bytes = ret_chunk_stride,
-            }, true);
-
-            try m.encodeLinearGemv(&frame, layer.o_proj, m.attn_out_bind, m.proj_out_bind, true);
-            try m.moe_pipes.encodeResidualAdd(&frame, .{
-                .x = m.x_bind,
-                .delta = m.proj_out_bind,
-                .count = h,
-            }, true);
-
-            try m.attn_pipes.encodeRmsNorm(&frame, .{
-                .x = m.x_bind,
-                .w = layer.post_attention_layernorm.binding,
-                .y = m.x_norm_bind,
-                .num_rows = 1,
-                .hidden_dim = h,
-                .eps = m.config.rms_norm_eps,
-                .w_dtype = layer.post_attention_layernorm.dtype,
-            }, true);
-
-            switch (m.config.arch) {
-                .qwen3_moe => {
-                    const moe_args: moe.MoELayerArgs = .{
-                        .x = m.x_norm_bind,
-                        .router = layer.router,
-                        .weights_base = .{ .buffer = layer.expert_weights_buf, .offset = 0 },
-                        .expert_table = layer.expert_table,
-                        .workspace = &(m.moe_ws.?),
-                        .workspace_buf = m.scratch_buf,
-                        .residual = m.x_bind,
-                        .out = m.x_bind,
-                        .m = 1,
-                        .num_experts = m.config.num_experts,
-                        .top_k = m.config.num_experts_per_tok,
-                        .hidden_size = h,
-                        .intermediate_size = m.config.moe_intermediate_size,
-                        .norm_topk_prob = m.config.norm_topk_prob,
-                    };
-                    try m.encodeMoELayerDispatch(&frame, layer, moe_args, true);
-                },
-                .qwen3_dense => {
-                    try m.encodeLinearGemv(&frame, layer.dense_gate, m.x_norm_bind, m.dense_gate_bind, true);
-                    try m.encodeLinearGemv(&frame, layer.dense_up, m.x_norm_bind, m.dense_up_bind, false);
-                    try m.moe_pipes.encodeSiluMul(&frame, .{
-                        .gate = m.dense_gate_bind,
-                        .up = m.dense_up_bind,
-                        .out = m.dense_act_bind,
-                        .count = m.config.intermediate_size,
-                    }, true);
-                    try m.encodeLinearGemv(&frame, layer.dense_down, m.dense_act_bind, m.proj_out_bind, true);
-                    try m.moe_pipes.encodeResidualAdd(&frame, .{
-                        .x = m.x_bind,
-                        .delta = m.proj_out_bind,
-                        .count = h,
-                    }, true);
-                },
-            }
-        }
-
-        if (want_logits) {
-            try m.attn_pipes.encodeRmsNorm(&frame, .{
-                .x = m.x_bind,
-                .w = m.final_norm.binding,
-                .y = m.x_norm_bind,
-                .num_rows = 1,
-                .hidden_dim = h,
-                .eps = m.config.rms_norm_eps,
-                .w_dtype = m.final_norm.dtype,
-            }, true);
-            try m.encodeLinearGemv(&frame, m.lm_head, m.x_norm_bind, m.logits_bind, true);
-            try m.moe_pipes.encodeArgmaxRows(&frame, .{
-                .logits = m.logits_bind,
-                .out_token_ids = m.out_token_id_bind,
-                .num_rows = 1,
-                .vocab_size = m.config.vocab_size,
-                .logits_dtype = .f16,
-            }, true);
-        }
-
-        const sig = try frame.commit();
-        pending_gpu_sig = sig;
-        try m.compute.wait(sig, m.timeout_ms);
-        pending_gpu_sig = 0;
-        m.seq_len = pos + 1;
-        eng.recordToken(0);
-
-        if (want_logits) {
-            m.last_logits_row = 0;
-            first_token = m.out_token_ids_host[0];
-        }
+            .section = mrope_sec,
+        };
+        first_token = try m.stepDecodeVision(0, pos, !want_logits);
     }
+    m.custom_step_embed_override = null;
 
     if (suffix_u32 > 0) {
-        if (eng.isCallCancelled(params.cancel_token)) return error.Cancelled;
-        first_token = try m.prefillChunkWithOptions(suffix_ids, prefix_u32 + total_vis_tokens, .{
-            .compute_logits = compute_logits,
-            .preserve_all_top_hidden = true,
-        });
-        for (suffix_ids) |tid| eng.recordToken(tid);
+        for (suffix_ids, 0..) |tid, si| {
+            if (eng.isCallCancelled(params.cancel_token)) return error.Cancelled;
+            const pos: u32 = prefix_u32 + total_vis_tokens + @as(u32, @intCast(si));
+            const is_final_overall = (si + 1 == suffix_ids.len);
+            const want_logits = compute_logits and is_final_overall;
+            m.custom_step_mrope_override = .{
+                .pipes = &qvis.hybrid_pipes,
+                .pos3d_bind = .{
+                    .buffer = pos3d_base.buffer,
+                    .offset = pos3d_base.offset + @as(u64, pos) * @sizeOf(hybrid_mod.Pos3D),
+                },
+                .section = mrope_sec,
+            };
+            first_token = try m.stepDecodeVision(tid, pos, !want_logits);
+            eng.recordToken(tid);
+        }
     }
+    m.custom_step_mrope_override = null;
+
+    qvis.active_after_prefill = true;
+    qvis.mrope_pos_delta = @as(i64, mrope_res.next_text_pos) - @as(i64, total_tokens);
 
     if (compute_logits) {
         eng.has_step_state = true;
-        captureLatestHiddenState(eng, if (suffix_u32 > 0) suffix_u32 else 1);
+        captureLatestHiddenState(eng, 1);
     }
 
     out_res.* = std.mem.zeroes(VisionResult);
@@ -5741,6 +5902,10 @@ pub export fn ami_sdk_prefill_vision(
     var heap_frames: ?[]metal.VisionFrame = null;
     defer if (heap_frames) |hf| gpa.free(hf);
 
+    var stack_vis_refs: [32]*const SdkVisionInput = undefined;
+    var heap_vis_refs: ?[]*const SdkVisionInput = null;
+    defer if (heap_vis_refs) |hv| gpa.free(hv);
+
     const mframes: []metal.VisionFrame = if (frame_count <= stack_frames.len)
         stack_frames[0..frame_count]
     else blk: {
@@ -5749,8 +5914,25 @@ pub export fn ami_sdk_prefill_vision(
         };
         break :blk heap_frames.?;
     };
+    const vis_refs: []*const SdkVisionInput = if (frame_count <= stack_vis_refs.len)
+        stack_vis_refs[0..frame_count]
+    else blk: {
+        heap_vis_refs = gpa.alloc(*const SdkVisionInput, frame_count) catch {
+            return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "vision ref list alloc failed");
+        };
+        break :blk heap_vis_refs.?;
+    };
+
+    var locked_count: usize = 0;
+    defer for (0..locked_count) |li| {
+        vis_refs[li].endPrefillRead();
+    };
     for (0..frame_count) |i| {
         const vis = fptrs[i] orelse return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "frames[i] is NULL");
+        const rst = vis.beginPrefillRead();
+        if (rst != AMI_SDK_OK) return rst;
+        vis_refs[locked_count] = vis;
+        locked_count += 1;
         mframes[i] = vis.frame;
     }
 
@@ -5759,6 +5941,7 @@ pub export fn ami_sdk_prefill_vision(
 
     switch (eng.backend) {
         .graph => |*gm| {
+            eng.resetKv();
             const gres = gm.prefillMultimodal(gpa, prefix_slice, suffix_slice, mframes, .{
                 .patch_size = params.patch_size,
                 .t_patch = params.t_patch,
@@ -5769,6 +5952,9 @@ pub export fn ami_sdk_prefill_vision(
                 },
                 .compute_logits = params.compute_logits != 0,
             }) catch |err| return mapRuntimeError(err);
+
+            for (prefix_slice) |tid| eng.recordToken(tid);
+            for (suffix_slice) |tid| eng.recordToken(tid);
 
             if (params.compute_logits != 0) {
                 eng.has_step_state = true;
@@ -8116,4 +8302,112 @@ test "sdk.c_api: H1 synchronized query/accessor exports vs active call, configur
     destroy_thread.join();
     worker_thread2.join();
     try std.testing.expectEqual(@as(u32, 1), ami_sdk_cancel_token_is_cancelled(ctok));
+}
+
+const H2ReentrantDestroyCtx = struct {
+    eng: *SdkEngine,
+    calls: u32 = 0,
+    ret_code: i32 = 0,
+};
+
+fn h2ReentrantDestroyStreamCb(_: *const StreamEvent, user_data: ?*anyopaque) callconv(.c) i32 {
+    const ctx: *H2ReentrantDestroyCtx = @ptrCast(@alignCast(user_data.?));
+    ctx.calls += 1;
+    if (ctx.calls == 1) {
+        ami_sdk_engine_destroy(ctx.eng);
+    }
+    return ctx.ret_code;
+}
+
+test "sdk.c_api: H2 re-entrant ami_sdk_engine_destroy inside stream_cb, SdkVisionInput write exclusion, and unlinked Qwen3 vision prefill" {
+    // 1. Re-entrant `ami_sdk_engine_destroy` inside `stream_cb` (returning either 1 or 0)
+    //    must defer teardown until `ami_sdk_generate_tokens` unwinds without deadlocking.
+    for ([_]i32{ 1, 0 }) |cb_rc| {
+        var bnd = try CapiEmbeddedTestBundle.create("h2_reent", false);
+        defer bnd.deinit();
+        const eng = try bnd.createEngine();
+
+        var ctx: H2ReentrantDestroyCtx = .{ .eng = eng, .ret_code = cb_rc };
+        var gp: GenParams = undefined;
+        ami_sdk_gen_params_init(&gp);
+        gp.max_tokens = 8;
+        gp.ignore_eos = 1;
+        gp.temperature = 0.0;
+
+        const prompt = [_]u32{ 1, 2, 3 };
+        var out_ids: [8]u32 = undefined;
+        var gres: GenResult = std.mem.zeroes(GenResult);
+        const st = ami_sdk_generate_tokens(
+            eng,
+            &prompt,
+            prompt.len,
+            &gp,
+            h2ReentrantDestroyStreamCb,
+            &ctx,
+            &out_ids,
+            out_ids.len,
+            &gres,
+        );
+        try std.testing.expect(st == AMI_SDK_OK or st == AMI_SDK_ERR_CANCELLED);
+        try std.testing.expectEqual(@as(u32, 1), ctx.calls);
+    }
+
+    // 2. Preallocated `Qwen3SdkVisionState` (unlinked `.amf` hot path, zero `0` token pollution,
+    //    multi-token 3D M-RoPE `mrope_pos_delta` + `step_decode`, and `SdkVisionInput` write exclusion).
+    var vis_bnd = try CapiEmbeddedTestBundle.create("h2_qvis", true);
+    defer vis_bnd.deinit();
+    const vis_eng = try vis_bnd.createEngine();
+    defer ami_sdk_engine_destroy(vis_eng);
+
+    // Unlink `.amf` after engine creation: `ami_sdk_prefill_vision` must NOT reopen it on the hot path!
+    _ = std.c.unlink(&vis_bnd.amf_path_buf);
+
+    var vis64: ?*SdkVisionInput = null;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_vision_create_iosurface(vis_eng, 1, 64, 64, &vis64));
+    defer ami_sdk_vision_destroy(vis64);
+
+    // Write-lock exclusion: while locked with `read_only = 0`, nested `lock_plane` and `prefill_vision` return `AMI_SDK_ERR_BUSY`.
+    var base_ptr: ?*anyopaque = null;
+    var bpr: usize = 0;
+    var hgt: u32 = 0;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_vision_lock_plane(vis64, 0, 0, &base_ptr, &bpr, &hgt));
+    try std.testing.expect(base_ptr != null);
+
+    var dummy_ptr: ?*anyopaque = null;
+    var dummy_bpr: usize = 0;
+    var dummy_hgt: u32 = 0;
+    try std.testing.expectEqual(AMI_SDK_ERR_BUSY, ami_sdk_vision_lock_plane(vis64, 0, 1, &dummy_ptr, &dummy_bpr, &dummy_hgt));
+    try std.testing.expectEqual(AMI_SDK_ERR_INVALID_ARGUMENT, ami_sdk_vision_unlock(vis64, 1));
+
+    var vparams: VisionParams = undefined;
+    ami_sdk_vision_params_init(&vparams);
+    vparams.patch_size = 16;
+    vparams.spatial_merge = 2;
+    vparams.t_patch = 1;
+    const frames_arr = [_]?*const SdkVisionInput{vis64};
+    const prefix = [_]u32{ 10, 11, 12 };
+    const suffix = [_]u32{ 20, 21 };
+    var vres: VisionResult = std.mem.zeroes(VisionResult);
+
+    try std.testing.expectEqual(
+        AMI_SDK_ERR_BUSY,
+        ami_sdk_prefill_vision(vis_eng, &prefix, prefix.len, &frames_arr, 1, &suffix, suffix.len, &vparams, &vres),
+    );
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_vision_unlock(vis64, 0));
+
+    try std.testing.expectEqual(
+        AMI_SDK_OK,
+        ami_sdk_prefill_vision(vis_eng, &prefix, prefix.len, &frames_arr, 1, &suffix, suffix.len, &vparams, &vres),
+    );
+    // 64x64 with patch=16, merge=2 -> grid=(1, 2, 2), 4 visual tokens, `mrope_pos_delta = -2`.
+    try std.testing.expectEqual(@as(u32, 4), vres.vision_tokens);
+    try std.testing.expectEqual(@as(u32, 9), vres.total_prompt_tokens);
+    try std.testing.expectEqual(@as(u32, 5), vis_eng.history_len);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 10, 11, 12, 20, 21 }, vis_eng.history_ids[0..5]);
+    try std.testing.expectEqual(@as(i64, -2), vis_eng.qwen3_vision.?.mrope_pos_delta);
+
+    var next_tok: u32 = TOKEN_NONE;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_step_decode(vis_eng, vres.first_token_id, &next_tok));
+    try std.testing.expect(next_tok < vis_eng.vocab_size);
+    try std.testing.expectEqual(@as(u32, 6), vis_eng.history_len);
 }

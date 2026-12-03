@@ -99,15 +99,7 @@ pub fn runStepWithLora(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head:
 
     {
         const f = try ensureOptionalFrame(self, &frame_opt);
-        try self.encodeEmbedLookupUnified(f, .{
-            .weight = self.embed.weight,
-            .scale_bias = self.embed.scale_bias,
-            .tokens = .{ .token_id = token_id },
-            .out = self.x_bind,
-            .m = 1,
-            .vocab_size = self.config.vocab_size,
-            .hidden_size = h,
-        }, null, null, false);
+        try gpu_ane_exec.encodeStepInitialInput(self, f, token_id, false);
     }
 
     for (self.layers, 0..) |layer, l| {
@@ -144,24 +136,7 @@ pub fn runStepWithLora(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head:
         {
             const had = (frame_opt != null);
             const f = try ensureOptionalFrame(self, &frame_opt);
-            const kv_pair = gpu_ane_exec.kvTileAt(self, l, chunk_idx);
-            try self.attn_pipes.encodeQkNormRopeKvWrite(f, .{
-                .q = self.q_bind,
-                .k = self.k_bind,
-                .v = self.v_bind,
-                .q_norm = layer.q_norm,
-                .k_norm = layer.k_norm,
-                .k_tile = kv_pair.k,
-                .v_tile = kv_pair.v,
-                .num_q_heads = self.config.num_attention_heads,
-                .num_kv_heads = self.config.num_key_value_heads,
-                .head_dim = self.config.head_dim,
-                .pos = pos,
-                .chunk_tokens = self.chunk_tokens,
-                .rms_eps = self.config.rms_norm_eps,
-                .rope_theta = self.config.rope_theta,
-                .norm_dtype = layer.qk_norm_dtype,
-            }, had);
+            try gpu_ane_exec.encodeStepQkNormRopeKvWrite(self, f, layer, l, chunk_idx, pos, had);
             try gpu_ane_exec.encodeLayerGqaDecode(self, f, l, cur_seq_len, true);
             if (!o_has_lora) {
                 try gpu_ane_exec.encodeProjResidualAndPostNorm(
@@ -1308,15 +1283,7 @@ pub fn runStepHeterogeneous(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_
 
     {
         const f = try ensureOptionalFrame(self, &frame_opt);
-        try self.encodeEmbedLookupUnified(f, .{
-            .weight = self.embed.weight,
-            .scale_bias = self.embed.scale_bias,
-            .tokens = .{ .token_id = token_id },
-            .out = self.x_bind,
-            .m = 1,
-            .vocab_size = self.config.vocab_size,
-            .hidden_size = h,
-        }, null, null, false);
+        try gpu_ane_exec.encodeStepInitialInput(self, f, token_id, false);
     }
 
     for (self.layers, 0..) |layer, l| {
@@ -1341,24 +1308,7 @@ pub fn runStepHeterogeneous(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_
         {
             const had = (frame_opt != null);
             const f = try ensureOptionalFrame(self, &frame_opt);
-            const kv_pair = gpu_ane_exec.kvTileAt(self, l, chunk_idx);
-            try self.attn_pipes.encodeQkNormRopeKvWrite(f, .{
-                .q = self.q_bind,
-                .k = self.k_bind,
-                .v = self.v_bind,
-                .q_norm = layer.q_norm,
-                .k_norm = layer.k_norm,
-                .k_tile = kv_pair.k,
-                .v_tile = kv_pair.v,
-                .num_q_heads = self.config.num_attention_heads,
-                .num_kv_heads = self.config.num_key_value_heads,
-                .head_dim = self.config.head_dim,
-                .pos = pos,
-                .chunk_tokens = self.chunk_tokens,
-                .rms_eps = self.config.rms_norm_eps,
-                .rope_theta = self.config.rope_theta,
-                .norm_dtype = layer.qk_norm_dtype,
-            }, had);
+            try gpu_ane_exec.encodeStepQkNormRopeKvWrite(self, f, layer, l, chunk_idx, pos, had);
             try gpu_ane_exec.encodeLayerGqaDecode(self, f, l, cur_seq_len, true);
         }
 
