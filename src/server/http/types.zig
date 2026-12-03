@@ -1360,10 +1360,12 @@ pub const TokenStream = struct {
 
         if (ctx.had_reasoning and token_delta > 0) {
             self.reasoning_tokens_seen +|= token_delta;
-            if (self.thinking_budget_tokens orelse self.slot.thinking_budget_tokens) |budget| {
-                if (self.reasoning_tokens_seen >= budget) {
-                    self.thinking_budget_reached.store(true, .release);
-                }
+        }
+        if (!self.worker_think_splitter.in_think) {
+            self.thinking_budget_reached.store(false, .release);
+        } else if (self.thinking_budget_tokens orelse self.slot.thinking_budget_tokens) |budget| {
+            if (self.reasoning_tokens_seen >= budget) {
+                self.thinking_budget_reached.store(true, .release);
             }
         }
 

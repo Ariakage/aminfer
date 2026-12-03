@@ -8055,8 +8055,17 @@ const BatchServeRunner = struct {
             var sub_slot_errors: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]?aminfer.batch_scheduler.BackendError = @splat(null);
             var sub_b: usize = 0;
 
+            const max_sub_b: usize = blk_cap: {
+                if (self.graph_batch_rt) |grt| {
+                    const lcd_cap = grt.model.loop_cd_max_m;
+                    if (lcd_cap > 0 and !grt.model.config.axes.hasMlaCsa2()) {
+                        break :blk_cap @min(@as(usize, aminfer.batch_scheduler.MAX_BATCH_SLOTS), @as(usize, lcd_cap));
+                    }
+                }
+                break :blk_cap aminfer.batch_scheduler.MAX_BATCH_SLOTS;
+            };
             var bi: usize = start_bi;
-            while (bi < b_sz) : (bi += 1) {
+            while (bi < b_sz and sub_b < max_sub_b) : (bi += 1) {
                 if (processed[bi]) continue;
                 const sid = view.slot_ids[bi];
                 if (self.slotLoopGroupKey(bi, sid) != group_key) continue;

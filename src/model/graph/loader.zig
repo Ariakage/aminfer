@@ -1167,7 +1167,7 @@ pub fn loadInternal(
         break :blk_lcd @min(max_m, @max(min_dflare, cap_by_mem));
     } else 0;
     if (graph_loop_cd_max_m > 0) {
-        addAligned(&tree_scratch_bytes, @as(usize, graph_loop_cd_max_m) * h * 2); // loop_cd_pass0_x
+        addAligned(&tree_scratch_bytes, @as(usize, @max(max_m, graph_loop_cd_max_m)) * h * 2); // loop_cd_pass0_x
         addAligned(&tree_scratch_bytes, @as(usize, graph_loop_cd_max_m) * @as(usize, config.vocab_size) * 2); // loop_cd_weak_logits
     }
     addAligned(&tree_scratch_bytes, @as(usize, max_m) * h * 2); // x_norm
@@ -2335,7 +2335,7 @@ pub fn loadInternal(
         if (loop_cd_weak_f32.len > 0) allocator.free(loop_cd_weak_f32);
     }
     if (graph_loop_cd_max_m > 0) {
-        const lcd_x_raw = try tr_arena.allocAligned(@as(usize, graph_loop_cd_max_m) * h * 2, 64);
+        const lcd_x_raw = try tr_arena.allocAligned(@as(usize, @max(max_m, graph_loop_cd_max_m)) * h * 2, 64);
         const lcd_wl_raw = try tr_arena.allocAligned(@as(usize, graph_loop_cd_max_m) * @as(usize, config.vocab_size) * 2, 64);
         loop_cd_pass0_x_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(lcd_x_raw.ptr) };
         loop_cd_weak_logits_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(lcd_wl_raw.ptr) };

@@ -1278,25 +1278,81 @@ fn emitThinkingPrefixChain(
     after_think_pc: u16,
 ) CompileError!u16 {
     if (mode == .none or think_close.len == 0) return after_think_pc;
-    var non_lt = ByteSet.all;
-    non_lt.remove('<');
-    const cs_non_lt = try prog.internCharset(non_lt);
 
     const post_close = if (ws_rule) |ws|
         try prog.emitInst(.{ .kind = .rule_ref, .arg = ws, .next = after_think_pc })
     else
         after_think_pc;
-    const close_pc = try emitLiteral(prog, think_close, post_close);
-    const think_loop = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = close_pc });
-    const think_ch = try prog.emitInst(.{ .kind = .charset, .arg = cs_non_lt, .next = think_loop });
-    prog.insts[think_loop].arg = think_ch;
+
+    const think_entry: u16 = if (think_close.len <= 32) blk_kmp: {
+        // Exact KMP automaton matching arbitrary UTF-8 bytes (including `<` and partial
+        // close-tag prefixes before forced budget cutoffs) up to the FIRST `think_close`.
+        const L = think_close.len;
+        var pi: [32]u8 = @splat(0);
+        for (1..L) |idx| {
+            var j: usize = pi[idx - 1];
+            while (j > 0 and think_close[idx] != think_close[j]) {
+                j = pi[j - 1];
+            }
+            if (think_close[idx] == think_close[j]) j += 1;
+            pi[idx] = @intCast(j);
+        }
+        var state_pcs: [32]u16 = undefined;
+        for (0..L) |s| {
+            state_pcs[s] = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = 0 });
+        }
+        for (0..L) |s| {
+            const next_match = if (s + 1 == L) post_close else state_pcs[s + 1];
+            const match_pc = try prog.emitInst(.{ .kind = .byte, .arg = think_close[s], .next = next_match });
+
+            var rest_set = ByteSet.all;
+            rest_set.remove(think_close[s]);
+            var fb_bytes: [32]u8 = undefined;
+            var fb_targets: [32]u16 = undefined;
+            var fb_cnt: usize = 0;
+            if (s > 0) {
+                var j: usize = pi[s - 1];
+                while (true) {
+                    const cand_b = think_close[j];
+                    if (rest_set.contains(cand_b)) {
+                        rest_set.remove(cand_b);
+                        fb_bytes[fb_cnt] = cand_b;
+                        fb_targets[fb_cnt] = state_pcs[j + 1];
+                        fb_cnt += 1;
+                    }
+                    if (j == 0) break;
+                    j = pi[j - 1];
+                }
+            }
+            const cs_rest = try prog.internCharset(rest_set);
+            var else_pc = try prog.emitInst(.{ .kind = .charset, .arg = cs_rest, .next = state_pcs[0] });
+            var fi = fb_cnt;
+            while (fi > 0) {
+                fi -= 1;
+                const fb_pc = try prog.emitInst(.{ .kind = .byte, .arg = fb_bytes[fi], .next = fb_targets[fi] });
+                else_pc = try prog.emitInst(.{ .kind = .branch, .arg = fb_pc, .next = else_pc });
+            }
+            prog.insts[state_pcs[s]].arg = match_pc;
+            prog.insts[state_pcs[s]].next = else_pc;
+        }
+        break :blk_kmp state_pcs[0];
+    } else blk_lt: {
+        var non_lt = ByteSet.all;
+        non_lt.remove('<');
+        const cs_non_lt = try prog.internCharset(non_lt);
+        const close_pc = try emitLiteral(prog, think_close, post_close);
+        const think_loop = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = close_pc });
+        const think_ch = try prog.emitInst(.{ .kind = .charset, .arg = cs_non_lt, .next = think_loop });
+        prog.insts[think_loop].arg = think_ch;
+        break :blk_lt think_loop;
+    };
 
     return switch (mode) {
         .none => after_think_pc,
-        .already_in_think => think_loop,
+        .already_in_think => think_entry,
         .optional_block => blk: {
             if (think_open.len == 0) break :blk after_think_pc;
-            const open_pc = try emitLiteral(prog, think_open, think_loop);
+            const open_pc = try emitLiteral(prog, think_open, think_entry);
             break :blk try prog.emitInst(.{ .kind = .branch, .arg = open_pc, .next = after_think_pc });
         },
     };
@@ -2648,14 +2704,19 @@ pub fn compileStrictToolCallsWithOpts(
             const wrapped_obj = try prog.emitInst(.{ .kind = .byte, .arg = '{', .next = wrapped_obj_ws });
             const raw_args = try prog.emitInst(.{ .kind = .rule_ref, .arg = args_rule, .next = close_tag });
             const payload_either = try prog.emitInst(.{ .kind = .branch, .arg = wrapped_obj, .next = raw_args });
-            const inv_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = payload_either });
-            const inv_tag = try emitLiteral(prog, "<|content_invoke_tool_json|>", inv_ws);
-            const hdr_name = try emitLiteral(prog, tspec.name, inv_tag);
-            const with_hdr_name = try prog.emitInst(.{ .kind = .branch, .arg = hdr_name, .next = inv_tag });
-            const msg_model = try emitLiteral(prog, "<|message_model|>", with_hdr_name);
-            // Also tolerate `<|content_text|><|end_message|><|message_model|>` after forced thinking budget cutoff!
-            const cutoff_reopen = try emitLiteral(prog, "<|content_text|><|end_message|><|message_model|>", with_hdr_name);
-            const after_opt_hdr = try prog.emitInst(.{ .kind = .branch, .arg = cutoff_reopen, .next = with_hdr_name });
+            const inv_ws_either = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = payload_either });
+            const inv_tag_either = try emitLiteral(prog, "<|content_invoke_tool_json|>", inv_ws_either);
+            const hdr_named = try emitLiteral(prog, tspec.name, inv_tag_either);
+
+            // Without a recipient header name, require `"name": "<tool>"` inside JSON (`wrapped_obj`).
+            const inv_ws_wrapped = try prog.emitInst(.{ .kind = .rule_ref, .arg = base.ws, .next = wrapped_obj });
+            const inv_tag_wrapped = try emitLiteral(prog, "<|content_invoke_tool_json|>", inv_ws_wrapped);
+            const call_body = try prog.emitInst(.{ .kind = .branch, .arg = hdr_named, .next = inv_tag_wrapped });
+
+            const msg_model = try emitLiteral(prog, "<|message_model|>", call_body);
+            // Tolerate `<|message_model|><|content_text|><|end_message|><|message_model|>` after forced thinking budget cutoff!
+            const cutoff_reopen = try emitLiteral(prog, "<|message_model|><|content_text|><|end_message|><|message_model|>", call_body);
+            const after_opt_hdr = try prog.emitInst(.{ .kind = .branch, .arg = cutoff_reopen, .next = call_body });
             tool_alts[idx] = try prog.emitInst(.{ .kind = .branch, .arg = msg_model, .next = after_opt_hdr });
         }
     } else if (opts.format == .deepseek) {
@@ -3761,9 +3822,10 @@ test "H1 dialect-aware ThinkingEnvelopeMode JSON/schema/GBNF and DeepSeek/Inklin
             .think_open = "<think>",
             .think_close = "</think>",
         });
-        try std.testing.expect(prog.matchesComplete("reasoning with {braces} inside</think>\n{\"ok\":true}"));
+        try std.testing.expect(prog.matchesComplete("reasoning with {braces} and 3 < 5 and partial </th\n</think>\n{\"ok\":true}"));
         try std.testing.expect(prog.matchesComplete("</think>{\"a\":1}"));
         try std.testing.expect(!prog.matchesComplete("unclosed reasoning {\"ok\":true}"));
+        try std.testing.expect(!prog.matchesComplete("first</think>garbage after close</think>{\"ok\":true}"));
     }
 
     // 2. `json_schema` with Hy4 `<think:opensource>` .. `</think:opensource>` `.already_in_think`.
@@ -3826,8 +3888,11 @@ test "H1 dialect-aware ThinkingEnvelopeMode JSON/schema/GBNF and DeepSeek/Inklin
             .think_open = "<|content_thinking|>",
             .think_close = "<|end_message|>",
         });
-        const ink_out = "<|content_thinking|>plan<|end_message|><|content_invoke_tool_json|>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Seoul\"}}<|end_message|>";
+        const ink_out = "<|content_thinking|>plan with x < y<|end_message|><|content_invoke_tool_json|>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Seoul\"}}<|end_message|>";
         try std.testing.expect(prog.matchesComplete(ink_out));
+        const ink_cutoff_out = "<|content_thinking|>cut</<|end_message|><|message_model|><|content_text|><|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"city\":\"Seoul\"}<|end_message|>";
+        try std.testing.expect(prog.matchesComplete(ink_cutoff_out));
+        try std.testing.expect(!prog.matchesComplete("<|message_model|><|content_invoke_tool_json|>{\"city\":\"Seoul\"}<|end_message|>"));
     }
 
     // 6. Hy4 strict XML-arg tool-call envelope with `.already_in_think`.

@@ -1113,17 +1113,24 @@ pub const ToolCallParser = struct {
         }
         if (val_pos_opt == null and self.active_format == .inkling2 and self.has_header_name) {
             // Inkling 2 recipient-header form: `<|message_model|>{tool_name}<|content_invoke_tool_json|>{"city":"Tokyo"}<|end_message|>`
-            // When the first JSON key is NOT `"name"`/`"args"`/`"arguments"`/`"input"`, stream the raw JSON object directly!
             const trimmed_start = std.mem.indexOfScalar(u8, buf, '{');
             if (trimmed_start) |brace_pos| {
                 const rest = buf[brace_pos + 1 ..];
                 if (std.mem.indexOfScalar(u8, rest, ':') != null or std.mem.indexOfScalar(u8, rest, '}') != null) {
-                    const has_wrapper_key = (findJsonFieldValueStart(buf, "name") != null) or
-                        (std.mem.indexOf(u8, rest, "\"args\"") != null) or
+                    const has_args_wrapper_key = (std.mem.indexOf(u8, rest, "\"args\"") != null) or
                         (std.mem.indexOf(u8, rest, "\"arguments\"") != null) or
                         (std.mem.indexOf(u8, rest, "\"input\"") != null);
-                    if (!has_wrapper_key) {
-                        val_pos_opt = brace_pos;
+                    if (!has_args_wrapper_key) {
+                        if (findJsonFieldValueStart(buf, "name") != null) {
+                            var parsed_name_buf: [MAX_TOOL_NAME_BYTES]u8 = undefined;
+                            if (findJsonStringField(buf, "name", &parsed_name_buf)) |pn| {
+                                if (!std.mem.eql(u8, pn, self.nameSlice()) or std.mem.indexOfScalar(u8, rest, '}') != null) {
+                                    val_pos_opt = brace_pos;
+                                }
+                            }
+                        } else {
+                            val_pos_opt = brace_pos;
+                        }
                     }
                 }
             }

@@ -3752,4 +3752,46 @@ test "M3 Expect: 100-continue + Transfer-Encoding: chunked EAGAIN does not doubl
         try std.testing.expect(std.mem.indexOf(u8, all_rx, "HTTP/1.1 100 Continue\r\n\r\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, all_rx, "HTTP/1.1 400 Bad Request\r\n") != null);
     }
+
+    // 3. `ToolCallParser` parses Inkling 2 recipient-header calls whose raw JSON argument is named `"name"`,
+    //    and `TokenStream` clears `thinking_budget_reached` when `</think>` closes naturally on the budget token.
+    {
+        var tcp: framing.ToolCallParser = .{};
+        tcp.resetForDialect(7, .inkling2);
+        const TcCap = struct {
+            got_name: [64]u8 = undefined,
+            got_name_len: usize = 0,
+            args_buf: [128]u8 = undefined,
+            args_len: usize = 0,
+            ended: bool = false,
+            fn onEv(c: *@This(), ev: framing.ToolCallStreamEvent) error{}!void {
+                switch (ev) {
+                    .tool_start => |ts| {
+                        @memcpy(c.got_name[0..ts.name.len], ts.name);
+                        c.got_name_len = ts.name.len;
+                    },
+                    .tool_args_delta => |ad| {
+                        @memcpy(c.args_buf[c.args_len..][0..ad.delta.len], ad.delta);
+                        c.args_len += ad.delta.len;
+                    },
+                    .tool_end => c.ended = true,
+                    .text => {},
+                }
+            }
+        };
+        var tcap: TcCap = .{};
+        try tcp.feed("<|message_model|>create_user<|content_invoke_tool_json|>{\"name\":\"Alice\"}<|end_message|>", &tcap, TcCap.onEv);
+        try std.testing.expect(tcap.ended);
+        try std.testing.expectEqualStrings("create_user", tcap.got_name[0..tcap.got_name_len]);
+        try std.testing.expectEqualStrings("{\"name\":\"Alice\"}", tcap.args_buf[0..tcap.args_len]);
+
+        const slot = &srv.slots[0];
+        slot.resetForConnection(-1, false, null);
+        var ts = types.TokenStream{ .server = srv, .slot = slot, .generation = slot.generation };
+        ts.setThinkingBudget(2, .deepseek, true);
+        try std.testing.expect(ts.emitTokenBytes("step1 "));
+        try std.testing.expect(!ts.thinkingBudgetExceeded());
+        try std.testing.expect(ts.emitTokenBytes("step2</think>{"));
+        try std.testing.expect(!ts.thinkingBudgetExceeded());
+    }
 }
