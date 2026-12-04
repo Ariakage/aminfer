@@ -254,6 +254,52 @@ pub fn fillDeterministicQ4(
     };
 }
 
+pub fn fillDeterministicAffineG64(
+    allocator: std.mem.Allocator,
+    seed: u64,
+    n: usize,
+    k: usize,
+    bits: u32,
+    amp: f32,
+) !struct { bytes: []u8, data_bytes: u64, params_offset: u64, params_bytes: u64 } {
+    const groups_per_row = k / 64;
+    const grp_code_bytes: usize = (64 * bits) / 8;
+    const q_bytes = n * groups_per_row * grp_code_bytes;
+    const p_off: usize = amf.align64(q_bytes);
+    const p_bytes = n * groups_per_row * 4;
+    const out = try allocator.alloc(u8, p_off + p_bytes);
+    @memset(out, 0);
+    var s: u64 = seed ^ 0x9e3779b97f4a7c15;
+    const words = std.mem.bytesAsSlice(u64, out[0 .. (q_bytes / 8) * 8]);
+    for (words) |*w| {
+        s +%= 0x9e3779b97f4a7c15;
+        var z = s;
+        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+        w.* = z ^ (z >> 31);
+    }
+    const rem_start = words.len * 8;
+    for (rem_start..q_bytes) |i| {
+        s +%= 0x9e3779b97f4a7c15;
+        out[i] = @truncate(s >> 24);
+    }
+    const max_q: f32 = @floatFromInt((@as(u32, 1) << @intCast(bits)) - 1);
+    const scale_f16: u16 = @bitCast(@as(f16, @floatCast(amp / (max_q * 0.5))));
+    const bias_f16: u16 = @bitCast(@as(f16, @floatCast(-amp)));
+    var pi: usize = p_off;
+    for (0..n * groups_per_row) |_| {
+        std.mem.writeInt(u16, out[pi..][0..2], scale_f16, .little);
+        std.mem.writeInt(u16, out[pi + 2 ..][0..2], bias_f16, .little);
+        pi += 4;
+    }
+    return .{
+        .bytes = out,
+        .data_bytes = @intCast(q_bytes),
+        .params_offset = @intCast(p_off),
+        .params_bytes = @intCast(p_bytes),
+    };
+}
+
 pub const SynthQwen4BenchSpec = struct {
     hidden_size: u32 = 64,
     vocab_size: u32 = 128,
@@ -273,6 +319,7 @@ pub const SynthQwen4BenchSpec = struct {
     ple_num_shards: u32 = 0,
     ple_rows: u64 = 64,
     use_q4_experts: bool = false,
+    mixed_q3_q4_q6_experts: bool = false,
     include_steplora: bool = false,
     core_start_layer: ?u32 = null,
     tmp_dir: ?[]const u8 = null,
@@ -398,6 +445,15 @@ pub fn buildSynthQwen4Bundle(
         ) !void {
             const dup = try alloc.dupe(u8, nm);
             try names.append(alloc, dup);
+            const q_bits: u64 = switch (dt) {
+                .q2_affine => 2,
+                .q3_affine => 3,
+                .q4_affine => 4,
+                .q5_affine => 5,
+                .q6_affine => 6,
+                .q8_affine => 8,
+                else => 4,
+            };
             try list.append(alloc, .{
                 .name = dup,
                 .kind = kind,
@@ -407,7 +463,7 @@ pub fn buildSynthQwen4Bundle(
                 .shape = shape,
                 .ndim = ndim,
                 .bytes = data,
-                .data_bytes_override = if (p_bytes > 0) @as(u64, shape[0]) * (@as(u64, shape[1]) / 2) else 0,
+                .data_bytes_override = if (p_bytes > 0) @as(u64, shape[0]) * ((@as(u64, shape[1]) * q_bits) / 8) else 0,
                 .params_offset = p_off,
                 .params_bytes = p_bytes,
             });
@@ -467,7 +523,22 @@ pub fn buildSynthQwen4Bundle(
             const is_cold = (cold_experts_per_layer > 0 and e >= num_experts - cold_experts_per_layer);
             const ekind: amf.TensorKind = if (is_cold) .cold_expert else .hot_expert;
             const eseed = sbase * 1000 + e * 7;
-            if (spec.use_q4_experts) {
+            if (spec.mixed_q3_q4_q6_experts) {
+                const mod_idx = e % 5;
+                const e_dt: amf.DType = if (mod_idx < 2) .q3_affine else if (mod_idx < 4) .q4_affine else .q6_affine;
+                const e_bits: u32 = switch (e_dt) {
+                    .q3_affine => 3,
+                    .q4_affine => 4,
+                    .q6_affine => 6,
+                    else => unreachable,
+                };
+                const gq = try fillDeterministicAffineG64(allocator, eseed + 1, moe_inter, h, e_bits, 0.05);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.gate_proj", .{ l, e }), ekind, e_dt, @intCast(l), @intCast(e), .{ moe_inter, h, 0, 0 }, 2, gq.bytes, gq.params_offset, gq.params_bytes);
+                const uq = try fillDeterministicAffineG64(allocator, eseed + 2, moe_inter, h, e_bits, 0.05);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.up_proj", .{ l, e }), ekind, e_dt, @intCast(l), @intCast(e), .{ moe_inter, h, 0, 0 }, 2, uq.bytes, uq.params_offset, uq.params_bytes);
+                const dq = try fillDeterministicAffineG64(allocator, eseed + 3, h, moe_inter, e_bits, 0.05);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.down_proj", .{ l, e }), ekind, e_dt, @intCast(l), @intCast(e), .{ h, moe_inter, 0, 0 }, 2, dq.bytes, dq.params_offset, dq.params_bytes);
+            } else if (spec.use_q4_experts) {
                 const gq = try fillDeterministicQ4(allocator, eseed + 1, moe_inter, h, 0.05);
                 try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.gate_proj", .{ l, e }), ekind, .q4_affine, @intCast(l), @intCast(e), .{ moe_inter, h, 0, 0 }, 2, gq.bytes, gq.params_offset, gq.params_bytes);
                 const uq = try fillDeterministicQ4(allocator, eseed + 2, moe_inter, h, 0.05);

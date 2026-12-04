@@ -2,9 +2,13 @@
 
 const std = @import("std");
 const metal = @import("../../bridge/metal.zig");
+const quant = @import("../../quant/spec.zig");
+const dequant = @import("../../gpu/dequant.zig");
+const quant_formats = @import("../../gpu/quant_formats.zig");
 const attention = @import("../../gpu/attention.zig");
 const moe = @import("../../gpu/moe.zig");
 const hybrid = @import("../../gpu/hybrid.zig");
+const cache_mod = @import("../../storage/cache.zig");
 const ple_mod = @import("../../storage/ple.zig");
 const qwen3 = @import("../qwen3.zig");
 const lora = @import("../lora.zig");
@@ -12,7 +16,9 @@ const lora = @import("../lora.zig");
 const model_types_mod = @import("model_types.zig");
 
 const GraphStepError = model_types_mod.GraphStepError;
+const GraphLayerWeights = model_types_mod.GraphLayerWeights;
 const PleRuntime = model_types_mod.PleRuntime;
+const ColdRuntime = model_types_mod.ColdRuntime;
 const GraphModel = model_types_mod.GraphModel;
 const WIDE_FRAME_DISPATCH_FLUSH_LIMIT = GraphModel.WIDE_FRAME_DISPATCH_FLUSH_LIMIT;
 pub fn usesWideGpuPrefill(self: *const GraphModel) bool {
@@ -20,7 +26,7 @@ pub fn usesWideGpuPrefill(self: *const GraphModel) bool {
         self.gpu_prefill_mode == .wide and
         self.wide_prefill_max_tokens > 0 and
         self.supports_wide_prefill and
-        self.cold_rt == null and
+        (self.cold_rt == null or self.effective_max_loops <= 1) and
         self.adapter_rt == null and
         !self.enable_loop_early_exit;
 }
@@ -96,6 +102,7 @@ pub fn maybeFlushWideFrame(
         const flush_sig = try frame.commit();
         frame_active.* = false;
         try self.waitWithTimeoutDrain(flush_sig);
+        self.releasePendingColdPins();
         frame.* = try self.compute.beginFrame(self.timeout_ms);
         frame_active.* = true;
         self.beginLoraFrame(frame.slot);
@@ -265,32 +272,9 @@ pub fn preparePleLayerWide(
         return;
     }
     const layer_rows = try prt.store.layerTotalRows(@intCast(l));
-    const order = self.config.ple_ngram_order;
     const h: usize = self.config.hidden_size;
 
-    for (0..m) |node| {
-        var ngram_buf: [8]u32 = undefined;
-        var collected: usize = 0;
-        ngram_buf[0] = token_ids[node];
-        collected = 1;
-        if (order > 1) {
-            var back: usize = 1;
-            while (collected < order and back <= node) : (back += 1) {
-                ngram_buf[collected] = token_ids[node - back];
-                collected += 1;
-            }
-            var past_back: u32 = 1;
-            while (collected < order and base_pos >= past_back) : (past_back += 1) {
-                ngram_buf[collected] = self.token_history[base_pos - past_back];
-                collected += 1;
-            }
-        }
-        var chrono: [8]u32 = undefined;
-        for (0..collected) |k| {
-            chrono[k] = ngram_buf[collected - 1 - k];
-        }
-        self.ple_row_indices_host[node] = ple_mod.hashPleNgram(chrono[0..collected], order, layer_rows);
-    }
+    self.fillPleNgramRowIds(layer_rows, token_ids, null, base_pos, m, self.ple_row_indices_host);
 
     const f32_slice = prt.f32_tmp[0 .. @as(usize, m) * h];
     @memset(f32_slice, 0.0);
@@ -367,12 +351,16 @@ pub fn prefillWideChunk(
     }
     if (self.ple_rt) |prt| {
         prt.scratch.resetStep();
+        try self.prefetchInitialPleLayers(tokens, null, base_pos, m, 0, active_end_layer);
     }
     self.ds_active_multimodal = false;
 
     var frame = try self.compute.beginFrame(self.timeout_ms);
     var frame_active = true;
-    errdefer if (frame_active) frame.abort();
+    errdefer {
+        if (frame_active) frame.abort();
+        self.releasePendingColdPins();
+    }
     self.beginLoraFrame(frame.slot);
     var frame_est_dispatches: u32 = 8;
 
@@ -567,6 +555,7 @@ pub fn prefillWideChunk(
         const sig = try frame.commit();
         frame_active = false;
         try self.waitWithTimeoutDrain(sig);
+        self.releasePendingColdPins();
         if (self.ced_bridge != null) {
             try self.projectCedEncoderToDecoderKv(base_pos, m, true);
             for (0..m) |i| {
@@ -585,7 +574,10 @@ pub fn prefillWideChunk(
         self.updateCedEncoderSummaryNoBridge(base_pos, m, true);
         var dec_frame = try self.compute.beginFrame(self.timeout_ms);
         var dec_frame_active = true;
-        errdefer if (dec_frame_active) dec_frame.abort();
+        errdefer {
+            if (dec_frame_active) dec_frame.abort();
+            self.releasePendingColdPins();
+        }
         self.beginLoraFrame(dec_frame.slot);
         var dec_est_dispatches: u32 = 8;
         try self.encodeEmbedLookupUnified(&dec_frame, .{
@@ -640,6 +632,7 @@ pub fn prefillWideChunk(
         const dec_sig = try dec_frame.commit();
         dec_frame_active = false;
         try self.waitWithTimeoutDrain(dec_sig);
+        self.releasePendingColdPins();
         for (0..m) |i| {
             self.token_history[base_pos + @as(u32, @intCast(i))] = tokens[i];
         }
@@ -719,6 +712,7 @@ pub fn prefillWideChunk(
     const sig = try frame.commit();
     frame_active = false;
     try self.waitWithTimeoutDrain(sig);
+    self.releasePendingColdPins();
 
     if (self.has_qwen4_hc and self.last_four_stream_hidden_host.len == 4 * @as(usize, h)) {
         const st_last = self.wp_qwen4_hc_scratch.stream_host[@as(usize, m - 1) * 4 * h ..][0 .. 4 * h];
@@ -2455,6 +2449,9 @@ pub fn execLayerWide(
                 var f_opt: ?metal.Compute.Frame = frame.*;
                 try self.execClusterMoeFfn(&f_opt, l, layer, ws_ptr, router_src, self.wp_x_norm_bind, self.wp_x_norm_host, self.wp_proj_out_bind, self.wp_proj_out_host, eff_x_bind, eff_m, layer_top_k, needs_proj_out);
                 frame.* = f_opt orelse try self.compute.beginFrame(self.timeout_ms);
+                self.beginLoraFrame(frame.slot);
+            } else if (layer.has_cold_experts and self.cold_rt != null) {
+                try self.execWideColdMoeFfn(frame, l, layer, ws_ptr, router_src, moe_args);
             } else {
                 try self.encodeMoELayerDispatch(frame, layer, moe_args, true);
             }
@@ -2553,5 +2550,337 @@ pub fn execLayerWide(
                 }, true);
             }
         }
+    }
+}
+
+fn computeMaxColdWindowEnd(
+    crt: *const ColdRuntime,
+    layer: usize,
+    unique_experts: []const u32,
+    start: usize,
+    cap_ge: [cache_mod.MAX_SLOT_CLASSES]u32,
+) usize {
+    const class_count: usize = crt.pool.class_count;
+    const row_base: usize = layer * @as(usize, crt.expert_cache.num_experts);
+    var need_ge: [cache_mod.MAX_SLOT_CLASSES]u32 = @splat(0);
+    var end: usize = start;
+    while (end < unique_experts.len) : (end += 1) {
+        const eid: usize = unique_experts[end];
+        if (eid >= crt.expert_cache.num_experts) break;
+        const placement = crt.expert_cache.records[row_base + eid].placement orelse break;
+        switch (placement) {
+            .local_wired_ram => continue,
+            .thunderbolt_peer => break,
+            .local_nvme_ssd => |cold| {
+                const needed_bytes: usize = @intCast(cold.totalBlobBytes());
+                const c_opt = crt.pool.classForBytes(needed_bytes);
+                if (c_opt == null) break;
+                const c: usize = c_opt.?;
+                var fits = true;
+                for (0..@min(c + 1, class_count)) |ci| {
+                    if (need_ge[ci] + 1 > cap_ge[ci]) {
+                        fits = false;
+                        break;
+                    }
+                }
+                if (!fits) break;
+                for (0..@min(c + 1, class_count)) |ci| {
+                    need_ge[ci] += 1;
+                }
+            },
+        }
+    }
+    return end;
+}
+
+/// P4: Windowed cold-capable wide-prefill MoE FFN (`M <= 256`).
+/// Encodes RouterProj + RouteTopK into the open `frame`, flushes & waits (releasing
+/// any prior layer's `pending_frame_pins`), reopens `frame` (+ `beginLoraFrame`),
+/// optionally applies `filterColdTailWorkspace`, and acquires active cold experts via
+/// `acquireLayerBatchPinned`. When all `num_unique` experts fit in one window, runs
+/// a single `encodeMoEFfnOnlyDispatch` leaving `frame` open; when slots are tighter
+/// than `num_unique` (e.g. `--cold-slots 32`), partitions into zero-alloc class-safe
+/// sub-windows accumulating disjoint `(tok, k)` FP32 rows into `ws.down_out` and
+/// running `encodeReduce` + `shared_expert` ONCE on the final sub-window so
+/// `error.NoEvictableSlot` is structurally impossible.
+pub fn execWideColdMoeFfn(
+    self: *GraphModel,
+    frame: *metal.Compute.Frame,
+    l: usize,
+    layer: *GraphLayerWeights,
+    ws_ptr: *moe.MoeWorkspace,
+    router_src_in: moe.RouterSource,
+    moe_args: moe.MoELayerArgs,
+) GraphStepError!void {
+    const crt = self.cold_rt.?;
+    const h: u32 = self.config.hidden_size;
+    const eff_m: u32 = moe_args.m;
+    const layer_top_k: u32 = moe_args.top_k;
+    const logits_bind: metal.BufferBinding = .{ .buffer = self.scratch_buf, .offset = ws_ptr.router_logits_off };
+
+    var resolved_router = router_src_in;
+    const router_uses_qf = dequant.usesQuantFormats(layer.router_amf_dtype, layer.router_group_size);
+    if (router_uses_qf and resolved_router != .logits) {
+        const qfp = if (self.qf_pipes) |*p| p else return error.PipelineNotInitialized;
+        const r_dt = quant_formats.DType.fromAmf(layer.router_amf_dtype) orelse return error.InvalidBatchSize;
+        resolved_router = .{ .quant_format = .{
+            .dtype = r_dt,
+            .group_size = layer.router_group_size,
+            .tensor_scale_per_row = layer.router_tensor_scale_per_row,
+            .qweight = layer.router_binding,
+            .params = layer.router_scale_bias,
+            .qf_pipes = qfp,
+        } };
+    }
+
+    // 1. Router projection -> `ws_ptr.router_logits` (`barrier_before = true`).
+    switch (resolved_router) {
+        .weights => |w| try self.moe_pipes.encodeRouterProj(frame, w.dtype, .{
+            .x = moe_args.x,
+            .router_weights = w.binding,
+            .logits = logits_bind,
+            .m = eff_m,
+            .num_experts = self.config.num_experts,
+            .hidden_size = h,
+        }, true),
+        .quant_weights => |qw| try self.moe_pipes.encodeRouterProjQuant(frame, qw.bits, .{
+            .x = moe_args.x,
+            .qweight = qw.qweight,
+            .scale_bias = qw.scale_bias,
+            .logits = logits_bind,
+            .m = eff_m,
+            .num_experts = self.config.num_experts,
+            .hidden_size = h,
+        }, true),
+        .quant_format => |qfr| {
+            if (eff_m == 1) {
+                try qfr.qf_pipes.encodeGemv(frame, qfr.dtype, qfr.group_size, .{
+                    .x = moe_args.x,
+                    .qweight = qfr.qweight,
+                    .params = qfr.params,
+                    .y = logits_bind,
+                    .n = self.config.num_experts,
+                    .k = h,
+                    .tensor_scale_per_row = qfr.tensor_scale_per_row,
+                }, true);
+            } else {
+                try qfr.qf_pipes.encodeGemvBatch(frame, qfr.dtype, qfr.group_size, .{
+                    .x = moe_args.x,
+                    .qweight = qfr.qweight,
+                    .params = qfr.params,
+                    .y = logits_bind,
+                    .m = eff_m,
+                    .n = self.config.num_experts,
+                    .k = h,
+                    .tensor_scale_per_row = qfr.tensor_scale_per_row,
+                }, true);
+            }
+        },
+        .logits => {},
+    }
+
+    // 2. RouteTopK into `ws_ptr` (`barrier_before = true`, same Metal 4 frame).
+    const router_is_f16 = (resolved_router == .quant_format);
+    const route_logits_dt: moe.LogitsDType = if (router_is_f16) .f16 else .f32;
+    const use_bkt = layer.is_hetero_moe and layer.expert_dtypes_binding != null;
+    if (self.config.moe_scoring_sigmoid or self.config.moe_scoring_sqrtsoftplus or layer.router_bias != null) {
+        const active_bias = if (self.ds_active_multimodal and layer.router_bias_vl != null) layer.router_bias_vl else layer.router_bias;
+        const active_bias_dt = if (self.ds_active_multimodal and layer.router_bias_vl != null) layer.router_bias_vl_dtype else layer.router_bias_dtype;
+        try self.hybrid_pipes.encodeG26MoeRouteSigmoid(frame, .{
+            .logits = logits_bind,
+            .logits_f16 = router_is_f16,
+            .bias = active_bias,
+            .bias_dtype = active_bias_dt,
+            .sched_hdr = .{ .buffer = self.scratch_buf, .offset = ws_ptr.schedule_header_off },
+            .unique_experts = .{ .buffer = self.scratch_buf, .offset = ws_ptr.unique_experts_off },
+            .expert_token_offsets = .{ .buffer = self.scratch_buf, .offset = ws_ptr.expert_token_offsets_off },
+            .token_indices = .{ .buffer = self.scratch_buf, .offset = ws_ptr.token_indices_off },
+            .routing_weights = .{ .buffer = self.scratch_buf, .offset = ws_ptr.routing_weights_off },
+            .slot_k_indices = .{ .buffer = self.scratch_buf, .offset = ws_ptr.slot_k_indices_off },
+            .scratch_topk_experts = .{ .buffer = self.scratch_buf, .offset = ws_ptr.scratch_topk_experts_off },
+            .scratch_topk_weights = .{ .buffer = self.scratch_buf, .offset = ws_ptr.scratch_topk_weights_off },
+            .expert_schemes = if (use_bkt) layer.expert_dtypes_binding else null,
+            .bucket_headers = if (use_bkt) .{ .buffer = self.scratch_buf, .offset = ws_ptr.bucket_headers_off } else null,
+            .bucket_unique_experts = if (use_bkt) .{ .buffer = self.scratch_buf, .offset = ws_ptr.bucket_unique_experts_off } else null,
+            .bucket_expert_token_offsets = if (use_bkt) .{ .buffer = self.scratch_buf, .offset = ws_ptr.bucket_expert_token_offsets_off } else null,
+            .is_bucketed = use_bkt,
+            .bucket_unique_stride = ws_ptr.bucket_unique_stride_u32,
+            .bucket_offsets_stride = ws_ptr.bucket_offsets_stride_u32,
+            .m = eff_m,
+            .num_experts = self.config.num_experts,
+            .top_k = layer_top_k,
+            .norm_topk_prob = self.config.norm_topk_prob,
+            .n_group = self.config.moe_n_group,
+            .topk_group = self.config.moe_topk_group,
+            .group_score_topk = self.config.moe_group_score_topk,
+            .routed_scaling_factor = self.config.moe_routed_scaling_factor,
+            .score_mode = if (self.config.moe_scoring_sqrtsoftplus) 1 else 0,
+            .gate_up_groups_x_q = moe.gateUpGroupsXQ(self.config.moe_intermediate_size),
+            .gate_up_groups_x_f = moe.gateUpGroupsXF(self.config.moe_intermediate_size),
+            .down_groups_x = moe.downGroupsX(h),
+            .down_groups_x_q8 = moe.downGroupsXQ8(h),
+        }, true);
+    } else if (use_bkt) {
+        try self.moe_pipes.encodeRouteTopKBucketed(frame, route_logits_dt, .{
+            .logits = logits_bind,
+            .expert_schemes = layer.expert_dtypes_binding.?,
+            .workspace = ws_ptr,
+            .workspace_buf = self.scratch_buf,
+            .m = eff_m,
+            .num_experts = self.config.num_experts,
+            .top_k = layer_top_k,
+            .norm_topk_prob = self.config.norm_topk_prob,
+            .hidden_size = h,
+            .intermediate_size = self.config.moe_intermediate_size,
+        }, true);
+    } else {
+        try self.moe_pipes.encodeRouteTopK(frame, route_logits_dt, .{
+            .logits = logits_bind,
+            .workspace = ws_ptr,
+            .workspace_buf = self.scratch_buf,
+            .m = eff_m,
+            .num_experts = self.config.num_experts,
+            .top_k = layer_top_k,
+            .norm_topk_prob = self.config.norm_topk_prob,
+        }, true);
+    }
+
+    // 3. Commit & wait `frame.*` (releasing any prior `pending_frame_pins`), then
+    //    immediately reopen `frame.*` + `beginLoraFrame(frame.slot)`.
+    try self.flushAndReopenWideFrame(frame);
+
+    // 4. Optional opt-in `C27` cold-tail skipping (`0.0` default = 100% lossless).
+    if (self.cold_expert_min_weight > 0.0) {
+        const ed_opt: ?[]const quant.WeightDType = if (layer.is_hetero_moe and layer.expert_dtypes_host.len >= self.config.num_experts)
+            layer.expert_dtypes_host
+        else
+            null;
+        _ = crt.expert_cache.filterColdTailWorkspace(
+            @intCast(l),
+            ws_ptr,
+            eff_m,
+            layer_top_k,
+            h,
+            self.config.norm_topk_prob,
+            self.cold_expert_min_weight,
+            ed_opt,
+        );
+    }
+
+    var ffn_args = moe_args;
+    ffn_args.router = .{ .logits = .{ .binding = logits_bind, .dtype = route_logits_dt } };
+    ffn_args.skip_routing = true;
+
+    const orig_num_u: usize = ws_ptr.schedule_header.num_unique_experts;
+    if (orig_num_u == 0) {
+        try self.encodeMoEFfnOnlyDispatch(frame, layer, ffn_args, false);
+        return;
+    }
+
+    var cap_ge: [cache_mod.MAX_SLOT_CLASSES]u32 = @splat(0);
+    for (0..crt.pool.class_count) |ci| {
+        cap_ge[ci] = crt.expert_cache.countUnpinnedEligibleSlots(crt.pool.class_specs[ci].slot_bytes);
+    }
+
+    // 5a. Common fast path: all `orig_num_u` experts fit inside a single batch window.
+    if (computeMaxColdWindowEnd(crt, l, ws_ptr.unique_experts[0..orig_num_u], 0, cap_ge) == orig_num_u) {
+        var single_ok = true;
+        crt.expert_cache.acquireLayerBatchPinned(
+            @intCast(l),
+            ws_ptr.unique_experts[0..orig_num_u],
+            ws_ptr.expert_token_offsets[0 .. orig_num_u + 1],
+            layer.expert_table_host,
+        ) catch |err| {
+            if (err == error.NoEvictableSlot and orig_num_u > 1) {
+                single_ok = false;
+            } else {
+                return err;
+            }
+        };
+        if (single_ok) {
+            crt.pending_frame_pins = true;
+            try self.encodeMoEFfnOnlyDispatch(frame, layer, ffn_args, false);
+            return;
+        }
+    }
+
+    // 5b. Tight-slot sub-windowing fallback (`0` heap allocs): partition `unique_experts`
+    //     into contiguous class-safe sub-windows, run GateUp+DownProj on non-final windows
+    //     (accumulating disjoint FP32 `(tok, k)` rows in `ws_ptr.down_out`), flush + release
+    //     pins + reopen frame between windows, and run full `encodeMoEFfnOnlyDispatch`
+    //     (GateUp+DownProj + single FP32 `encodeReduce` + single `shared_expert`) on the
+    //     final sub-window.
+    std.debug.assert(orig_num_u <= moe.MAX_EXPERTS);
+    var orig_u: [moe.MAX_EXPERTS]u32 = undefined;
+    var orig_off: [moe.MAX_EXPERTS + 1]u32 = undefined;
+    @memcpy(orig_u[0..orig_num_u], ws_ptr.unique_experts[0..orig_num_u]);
+    @memcpy(orig_off[0 .. orig_num_u + 1], ws_ptr.expert_token_offsets[0 .. orig_num_u + 1]);
+    const use_bkt_host = use_bkt and layer.expert_dtypes_host.len >= self.config.num_experts;
+
+    var u_start: usize = 0;
+    while (u_start < orig_num_u) {
+        for (0..crt.pool.class_count) |ci| {
+            cap_ge[ci] = crt.expert_cache.countUnpinnedEligibleSlots(crt.pool.class_specs[ci].slot_bytes);
+        }
+        var u_end = computeMaxColdWindowEnd(crt, l, orig_u[0..orig_num_u], u_start, cap_ge);
+        if (u_end <= u_start) return error.NoEvictableSlot;
+
+        while (true) {
+            const win_u = orig_u[u_start..u_end];
+            const win_off = orig_off[u_start .. u_end + 1];
+            crt.expert_cache.acquireLayerBatchPinned(@intCast(l), win_u, win_off, layer.expert_table_host) catch |err| {
+                if (err == error.NoEvictableSlot and (u_end - u_start) > 1) {
+                    u_end = u_start + (u_end - u_start) / 2;
+                    continue;
+                }
+                return err;
+            };
+            break;
+        }
+        crt.pending_frame_pins = true;
+
+        const win_len: usize = u_end - u_start;
+        @memcpy(ws_ptr.unique_experts[0..win_len], orig_u[u_start..u_end]);
+        @memcpy(ws_ptr.expert_token_offsets[0 .. win_len + 1], orig_off[u_start .. u_end + 1]);
+        ws_ptr.schedule_header.* = .{
+            .num_unique_experts = @intCast(win_len),
+            .total_assignments = orig_off[u_end] - orig_off[u_start],
+            .m = eff_m,
+            .top_k = layer_top_k,
+        };
+        if (use_bkt_host) {
+            for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+                const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
+                const u_base: usize = s_idx * ws_ptr.bucket_unique_stride_u32;
+                const o_base: usize = s_idx * ws_ptr.bucket_offsets_stride_u32;
+                var u_s: u32 = 0;
+                var a_s: u32 = 0;
+                var last_end: u32 = 0;
+                for (u_start..u_end) |u| {
+                    const eid = orig_u[u];
+                    if (layer.expert_dtypes_host[eid] != scheme) continue;
+                    ws_ptr.bucket_unique_experts[u_base + u_s] = eid;
+                    ws_ptr.bucket_expert_token_offsets[o_base + u_s] = orig_off[u];
+                    last_end = orig_off[u + 1];
+                    a_s += (orig_off[u + 1] - orig_off[u]);
+                    u_s += 1;
+                }
+                ws_ptr.bucket_expert_token_offsets[o_base + u_s] = last_end;
+                ws_ptr.bucketHeaderMut(scheme).* = .{
+                    .num_unique_experts = u_s,
+                    .total_assignments = a_s,
+                    .m = eff_m,
+                    .top_k = layer_top_k,
+                };
+            }
+        }
+
+        if (u_end < orig_num_u) {
+            try self.encodeMoERoutedDownOnlyDispatch(frame, layer, ffn_args, false);
+            try self.flushAndReopenWideFrame(frame);
+        } else {
+            try self.encodeMoEFfnOnlyDispatch(frame, layer, ffn_args, false);
+        }
+        u_start = u_end;
     }
 }

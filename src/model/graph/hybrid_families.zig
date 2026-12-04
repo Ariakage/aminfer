@@ -438,6 +438,40 @@ pub fn buildNodeCausalContext(
     return out_prev[0..collected];
 }
 
+pub fn fillQwen4PleRowIds(
+    self: *const GraphModel,
+    ple_w: Qwen4PleLayerWeights,
+    layer_rows: u64,
+    token_ids: []const u32,
+    ancestor_masks_opt: ?[]const u64,
+    base_pos: u32,
+    m: u32,
+    out_row_ids: []u64,
+) GraphStepError!usize {
+    const num_heads: usize = ple_w.num_heads;
+    if (num_heads == 0 or ple_w.mult_len < 2 or layer_rows == 0 or m == 0) return 0;
+    const total_ids: usize = @as(usize, m) * num_heads;
+    if (out_row_ids.len < total_ids) return 0;
+    const max_hist: usize = ple_w.mult_len - 1;
+    var win_storage: [ple_mod.PLE_MAX_NGRAM_SIZE]u32 = undefined;
+    for (0..m) |node| {
+        const prev_slice = self.buildNodeCausalContext(token_ids, ancestor_masks_opt, base_pos, node, max_hist, win_storage[0..max_hist]);
+        win_storage[prev_slice.len] = token_ids[node];
+        const tok_window = win_storage[0 .. prev_slice.len + 1];
+        const dst_rows = out_row_ids[node * num_heads ..][0..num_heads];
+        try ple_mod.computeQwen4PleRowIds(
+            tok_window,
+            self.config.eos_token_id,
+            ple_w.layer_mult[0..ple_w.mult_len],
+            ple_w.ngram_offsets[0..num_heads],
+            ple_w.ngram_vocabs[0..num_heads],
+            layer_rows,
+            dst_rows,
+        );
+    }
+    return total_ids;
+}
+
 pub fn prepareQwen4PleLayer(
     self: *GraphModel,
     prt: *PleRuntime,
@@ -461,24 +495,17 @@ pub fn prepareQwen4PleLayer(
     const layer_rows = try prt.store.layerTotalRows(store_layer);
     if (layer_rows == 0) return false;
 
-    const max_hist: usize = ple_w.mult_len - 1;
-    var win_storage: [ple_mod.PLE_MAX_NGRAM_SIZE]u32 = undefined;
-    const row_ids_all = self.qwen4_ple_row_ids_host[0 .. @as(usize, m) * num_heads];
-    for (0..m) |node| {
-        const prev_slice = self.buildNodeCausalContext(token_ids, ancestor_masks_opt, base_pos, node, max_hist, win_storage[0..max_hist]);
-        win_storage[prev_slice.len] = token_ids[node];
-        const tok_window = win_storage[0 .. prev_slice.len + 1];
-        const dst_rows = row_ids_all[node * num_heads ..][0..num_heads];
-        try ple_mod.computeQwen4PleRowIds(
-            tok_window,
-            self.config.eos_token_id,
-            ple_w.layer_mult[0..ple_w.mult_len],
-            ple_w.ngram_offsets[0..num_heads],
-            ple_w.ngram_vocabs[0..num_heads],
-            layer_rows,
-            dst_rows,
-        );
-    }
+    const total_ids = try self.fillQwen4PleRowIds(
+        ple_w,
+        layer_rows,
+        token_ids,
+        ancestor_masks_opt,
+        base_pos,
+        m,
+        self.qwen4_ple_row_ids_host,
+    );
+    if (total_ids == 0) return false;
+    const row_ids_all = self.qwen4_ple_row_ids_host[0..total_ids];
 
     const shard_dim: usize = prt.store.embed_dim;
     const raw_row_dim: usize = num_heads * shard_dim;
@@ -511,6 +538,32 @@ pub fn prepareQwen4PleLayer(
         const dst_row = sc.emb_host[tok * ple_in ..][0..ple_in];
         for (0..copy_cols) |d| dst_row[d] = @floatCast(src_row[d]);
         for (copy_cols..ple_in) |d| dst_row[d] = 0;
+    }
+
+    // P3.3: On `loop_step == 0`, immediately overlap NVMe prefetch of the NEXT
+    // Qwen4 PLE layer while intermediate GPU layers execute.
+    if (loop_step == 0) {
+        var next_l: usize = l + 1;
+        while (next_l < self.layers.len) : (next_l += 1) {
+            if (self.layers[next_l].qwen4_ple) |next_ple_w| {
+                if (resolvePleStoreLayer(&prt.store, next_l)) |next_store_layer| {
+                    const next_rows = try prt.store.layerTotalRows(next_store_layer);
+                    const next_ids = try self.fillQwen4PleRowIds(
+                        next_ple_w,
+                        next_rows,
+                        token_ids,
+                        ancestor_masks_opt,
+                        base_pos,
+                        m,
+                        self.qwen4_ple_row_ids_host,
+                    );
+                    if (next_ids > 0) {
+                        _ = try prt.store.prefetchRows(next_store_layer, self.qwen4_ple_row_ids_host[0..next_ids]);
+                    }
+                }
+                break;
+            }
+        }
     }
     return true;
 }

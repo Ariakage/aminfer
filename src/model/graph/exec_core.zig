@@ -1306,6 +1306,51 @@ pub fn stepDecode(self: *GraphModel, token_id: u32, pos: u32) GraphStepError!u32
     return vr.argmax_tokens[0];
 }
 
+/// Single-token verify-and-commit fast path (`P5.4`):
+/// evaluates `token_id` at `pos` with `commit_state_on_final = true` so KV tiles,
+/// GDN state (in-place when `m == 1`), Qwen4 PLE conv state, and DFlare context
+/// taps commit inside one forward pass with zero separate `commitTreeKv` frame,
+/// then runs all post-accept host state updates identically to `commitTreeKv(&.{0})`.
+pub fn verifySingleAndCommit(
+    self: *GraphModel,
+    token_id: u32,
+    pos: u32,
+) GraphStepError!qwen3.VerifyTreeResult {
+    if (pos >= self.max_seq_len) return error.SequenceFull;
+    if (token_id >= self.config.vocab_size) return error.TokenOutOfRange;
+
+    try self.retireBeforeCommitRange(pos, 1);
+    const tok = [_]u32{token_id};
+    const p = [_]u32{pos};
+    const mask = [_]u64{1};
+    const vr = try self.runForwardInternal(
+        &tok,
+        &p,
+        &mask,
+        pos,
+        self.effective_max_loops,
+        true,
+        0,
+        null,
+        true, // commit_state_on_final = true: KV + GDN in-place in one pass
+        null,
+        null,
+    );
+    self.token_history[pos] = token_id;
+    if (self.enable_feature_taps) {
+        const acc = [_]u16{0};
+        try self.commitFeatureTaps(&acc);
+    }
+    self.seq_len = pos + 1;
+    self.mrope_next_pos = @max(self.mrope_next_pos, pos + 1);
+    self.last_verified_nodes = 0;
+    if (self.last_dsa_valid) {
+        self.last_dsa_selected_row = 0;
+    }
+    try self.retireExcessCompletedChunks();
+    return vr;
+}
+
 /// Evaluates an `M = 1..64` speculative candidate tree under full `Core x R`
 /// without mutating committed KV tiles or committed `GDN` state `S_t`.
 /// Intermediate loop steps `r < R - 1` skip full-vocabulary `lm_head`.
@@ -1836,14 +1881,20 @@ pub fn runForwardInternalEx(
         self.ancestor_masks_host[i] = ancestor_masks[i];
     }
 
-    // Reset `LoopPleScratch` at the start of every step (`r = 0` will populate).
+    // Reset `LoopPleScratch` at the start of every step (`r = 0` will populate),
+    // and submit non-blocking Layer-0 async PLE prefetches (`P3.3`) so external
+    // storage fetches overlap with Layer 0 GPU compute.
     if (self.ple_rt) |prt| {
         prt.scratch.resetStep();
+        try self.prefetchInitialPleLayers(token_ids, ancestor_masks, base_pos, m, phase_start, phase_end);
     }
     self.ds_active_multimodal = (vis_override != null);
 
     var frame_opt: ?metal.Compute.Frame = null;
-    errdefer if (frame_opt) |*f| f.abort();
+    errdefer {
+        if (frame_opt) |*f| f.abort();
+        self.releasePendingColdPins();
+    }
 
     // 1. Token embedding lookup `[m, H]` + optional GPU visual token override (`G14`).
     {
@@ -2013,6 +2064,7 @@ pub fn runForwardInternalEx(
                 try self.encodeMhcCollapseStreams(f, mhc.binding(self.scratch_buf), self.x_bind, m, true);
             }
             try self.flushFrame(&frame_opt);
+            self.releasePendingColdPins();
             if (self.shouldEarlyExitCpu(m)) {
                 self.loop_stats.early_exit_tokens += m;
                 // Commit core layers' `r = 0` scratch states if `commit_state_on_final`!
@@ -2229,6 +2281,7 @@ pub fn runForwardInternalEx(
     }
 
     try self.flushFrame(&frame_opt);
+    self.releasePendingColdPins();
     if (compute_logits and run_loop_cd and !did_early_exit) {
         self.contrastLoopCdLogits(m, loop_cd_row_mask);
     }
@@ -2816,6 +2869,9 @@ pub fn execGdnAttention(
         const committed_s = try ga.committedBinding(self.scratch_buf, g.gdn_idx);
         const scratch_s = try ga.scratchBinding(self.scratch_buf, g.gdn_idx);
         if (m == 1) {
+            // P3.2: `ami_gdn_decode` is strictly safe in-place (`state_out == state_in`),
+            // eliminating the redundant `encodeCommitScratchState` copy on `m == 1` final commits.
+            const commit_in_place = is_final_pass and commit_state;
             try self.hybrid_pipes.encodeGdnDecode(f, .{
                 .q = q_eff_bind,
                 .k = k_eff_bind,
@@ -2826,7 +2882,7 @@ pub fn execGdnAttention(
                 .norm_w = if (g.out_norm) |n| n.binding else null,
                 .norm_dtype = if (g.out_norm) |n| n.dtype else .f16,
                 .state_in = committed_s,
-                .state_out = scratch_s,
+                .state_out = if (commit_in_place) committed_s else scratch_s,
                 .out = self.attn_out_bind,
                 .num_k_heads = self.config.linear_num_key_heads,
                 .num_v_heads = self.config.linear_num_value_heads,
@@ -2835,10 +2891,9 @@ pub fn execGdnAttention(
                 .rms_eps = self.config.rms_norm_eps,
                 .out_gate_sigmoid = self.config.gdn_output_gate_sigmoid,
             }, true);
-            if (!is_final_pass or !commit_state) {
+            if (!commit_in_place) {
                 self.loop_stats.gdn_scratch_evals += 1;
             } else {
-                try self.hybrid_pipes.encodeCommitScratchState(f, ga, self.scratch_buf, g.gdn_idx, true);
                 self.loop_stats.gdn_final_commits += 1;
             }
         } else if (commit_state) {
@@ -3589,7 +3644,12 @@ pub fn execMoeFfn(
                 .logits => {},
             }
         }
-        try self.flushFrame(frame_opt);
+        // P3.1: Only flush before RouteTopK when `loop_step >= 1` needs CPU masking of
+        // `router_logits`; on `loop_step == 0`, keep RouterProj + RouteTopK in the SAME
+        // Metal 4 frame with an explicit compute barrier (`route_barrier = true`)!
+        if (loop_step >= 1) {
+            try self.flushFrame(frame_opt);
+        }
 
         const n_exp: usize = self.config.num_experts;
         const top_k: usize = layer_top_k;
@@ -3638,13 +3698,16 @@ pub fn execMoeFfn(
         // 2. Run top-k CSR schedule on GPU (`ami_moe_route_topk` or `ami_moe_route_topk_sigmoid`), then pin active experts.
         {
             const f = try self.ensureFrame(frame_opt);
+            const route_barrier = (loop_step == 0);
+            const router_is_f16 = (router_src == .quant_format);
+            const route_logits_dt: moe.LogitsDType = if (router_is_f16) .f16 else .f32;
             if (self.config.moe_scoring_sigmoid or self.config.moe_scoring_sqrtsoftplus or layer.router_bias != null) {
                 const use_bkt = layer.is_hetero_moe and layer.expert_dtypes_binding != null;
                 const active_bias = if (self.ds_active_multimodal and layer.router_bias_vl != null) layer.router_bias_vl else layer.router_bias;
                 const active_bias_dt = if (self.ds_active_multimodal and layer.router_bias_vl != null) layer.router_bias_vl_dtype else layer.router_bias_dtype;
                 try self.hybrid_pipes.encodeG26MoeRouteSigmoid(f, .{
                     .logits = logits_bind,
-                    .logits_f16 = false,
+                    .logits_f16 = router_is_f16,
                     .bias = active_bias,
                     .bias_dtype = active_bias_dt,
                     .sched_hdr = .{ .buffer = self.scratch_buf, .offset = layer_ws.schedule_header_off },
@@ -3675,9 +3738,9 @@ pub fn execMoeFfn(
                     .gate_up_groups_x_f = moe.gateUpGroupsXF(self.config.moe_intermediate_size),
                     .down_groups_x = moe.downGroupsX(h),
                     .down_groups_x_q8 = moe.downGroupsXQ8(h),
-                }, false);
+                }, route_barrier);
             } else if (layer.is_hetero_moe and layer.expert_dtypes_binding != null) {
-                try self.moe_pipes.encodeRouteTopKBucketed(f, .f32, .{
+                try self.moe_pipes.encodeRouteTopKBucketed(f, route_logits_dt, .{
                     .logits = logits_bind,
                     .expert_schemes = layer.expert_dtypes_binding.?,
                     .workspace = &layer_ws,
@@ -3688,9 +3751,9 @@ pub fn execMoeFfn(
                     .norm_topk_prob = self.config.norm_topk_prob,
                     .hidden_size = h,
                     .intermediate_size = self.config.moe_intermediate_size,
-                }, false);
+                }, route_barrier);
             } else {
-                try self.moe_pipes.encodeRouteTopK(f, .f32, .{
+                try self.moe_pipes.encodeRouteTopK(f, route_logits_dt, .{
                     .logits = logits_bind,
                     .workspace = &layer_ws,
                     .workspace_buf = self.scratch_buf,
@@ -3698,7 +3761,7 @@ pub fn execMoeFfn(
                     .num_experts = self.config.num_experts,
                     .top_k = layer_top_k,
                     .norm_topk_prob = self.config.norm_topk_prob,
-                }, false);
+                }, route_barrier);
             }
         }
         try self.flushFrame(frame_opt);
@@ -3732,12 +3795,15 @@ pub fn execMoeFfn(
         }
 
         const num_unique: usize = layer_ws.schedule_header.num_unique_experts;
-        for (0..num_unique) |u| {
-            const eid: u16 = @intCast(layer_ws.unique_experts[u]);
-            const pin = try crt.expert_cache.acquirePinned(@intCast(l), eid);
-            layer.expert_table_host[eid] = pin.weights;
+        if (num_unique > 0) {
+            try crt.expert_cache.acquireLayerBatchPinned(
+                @intCast(l),
+                layer_ws.unique_experts[0..num_unique],
+                layer_ws.expert_token_offsets[0 .. num_unique + 1],
+                layer.expert_table_host,
+            );
+            crt.pending_frame_pins = true;
         }
-        errdefer crt.expert_cache.releasePins();
 
         if (loop_step >= 1) {
             const after_misses = crt.expert_cache.telemetry().sync_misses;
@@ -3745,6 +3811,9 @@ pub fn execMoeFfn(
         }
 
         // 3. Execute deduplicated SwiGLU FFN + optional `shared_expert` on GPU using pinned slots!
+        //    P3.1: Leave `frame_opt` open across `[HC Post + Layer l+1 Attn/GDN + Router + RouteTopK]`;
+        //    `flushFrame` releases `pending_frame_pins` right after GPU completion so two layers'
+        //    cold pins NEVER coexist!
         const moe_args: moe.MoELayerArgs = .{
             .x = self.x_norm_bind,
             .router = .{ .logits = .{ .binding = logits_bind, .dtype = .f32 } },
@@ -3774,8 +3843,6 @@ pub fn execMoeFfn(
             const f = try self.ensureFrame(frame_opt);
             try self.encodeMoEFfnOnlyDispatch(f, layer, moe_args, false);
         }
-        try self.flushFrame(frame_opt);
-        crt.expert_cache.releasePins();
     } else {
         // Fast all-wired MoE path: single command buffer, 0 CPU-GPU syncs!
         if (loop_step >= 1) {
@@ -4191,6 +4258,151 @@ pub fn encodeOneBucketGateUpAfterRoute(
     }, gu_barrier) catch |err| return mapQuantOrHybridErr(err);
 }
 
+/// Encodes ONLY the routed GateUpSwiglu + DownProj stages into `args.workspace.down_out`
+/// (skipping `encodeReduce` and `shared_expert`). Used by `P4` tight-slot cold-MoE
+/// wide-prefill non-final sub-windows so disjoint `(tok, k)` rows accumulate cleanly in
+/// FP32 `down_out`, while the final sub-window runs `encodeMoEFfnOnlyDispatch` once!
+pub fn encodeMoERoutedDownOnlyDispatch(
+    self: *const GraphModel,
+    frame: *metal.Compute.Frame,
+    layer: *const GraphLayerWeights,
+    args: moe.MoELayerArgs,
+    barrier_before: bool,
+) moe.EncodeError!void {
+    var base = args;
+    base.skip_routing = true;
+    if (base.swiglu_limit == 0.0) {
+        base.swiglu_limit = self.config.swiglu_limit;
+    }
+    const use_bkt = layer.is_hetero_moe and layer.expert_dtypes_binding != null;
+    const qf_ptr: ?*const quant_formats.QuantFormatPipelines = if (self.qf_pipes) |*qfp| qfp else null;
+    const act_b: ?metal.BufferBinding = if (self.act_quant_buf) |ab| .{ .buffer = ab, .offset = 0 } else null;
+    const ws = base.workspace;
+    const wb = base.workspace_buf;
+
+    // 1. GateUpSwiglu
+    if (use_bkt) {
+        var first_gu = true;
+        for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+            const cap = layer.expert_scheme_counts[s_idx];
+            if (cap == 0) continue;
+            const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
+            if (ws.bucketHeader(scheme).num_unique_experts == 0) continue;
+            const desc = layer.expert_scheme_descs[s_idx];
+            try self.encodeOneBucketGateUpAfterRoute(frame, base, desc, scheme, cap, false, qf_ptr, act_b, if (first_gu) barrier_before else false);
+            first_gu = false;
+        }
+    } else {
+        const desc = layer.expert_scheme_descs[0];
+        try self.encodeOneBucketGateUpAfterRoute(frame, base, desc, null, base.num_experts, false, qf_ptr, act_b, barrier_before);
+    }
+
+    // 2. DownProj (writes disjoint `(tok, k)` rows into `ws.down_out` in FP32)
+    const inter_bind = metal.BufferBinding{ .buffer = wb, .offset = ws.inter_off };
+    if (use_bkt) {
+        var first_dn = true;
+        for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+            const cap = layer.expert_scheme_counts[s_idx];
+            if (cap == 0) continue;
+            const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
+            if (ws.bucketHeader(scheme).num_unique_experts == 0) continue;
+            const desc = layer.expert_scheme_descs[s_idx];
+            try encodeOneBucketDownOnly(self, frame, base, inter_bind, desc, scheme, cap, qf_ptr, first_dn);
+            first_dn = false;
+        }
+    } else {
+        const desc = layer.expert_scheme_descs[0];
+        var inter_eff = inter_bind;
+        var dn_barrier = true;
+        const aq_dn = self.act_quant_policy.resolveForTensor(desc.down_dtype, base.intermediate_size);
+        if (aq_dn != .none and desc.usesQuantFormatsDown()) {
+            const rows = base.m * base.top_k;
+            const need = std.math.mul(u64, @as(u64, rows) * base.intermediate_size, @sizeOf(f16)) catch return error.Overflow;
+            if (qf_ptr) |qf| {
+                if (act_b) |scratch| {
+                    if (self.act_quant_bytes >= need) {
+                        qf.encodeActQuantEmulate(frame, aq_dn, .{
+                            .x_in = inter_eff,
+                            .x_out = scratch,
+                            .m = rows,
+                            .k = base.intermediate_size,
+                        }, dn_barrier) catch |err| return mapQuantOrHybridErr(err);
+                        inter_eff = scratch;
+                        dn_barrier = true;
+                    }
+                }
+            }
+        }
+        try encodeOneBucketDownOnly(self, frame, base, inter_eff, desc, null, base.num_experts, qf_ptr, dn_barrier);
+    }
+}
+
+fn encodeOneBucketDownOnly(
+    self: *const GraphModel,
+    frame: *metal.Compute.Frame,
+    base: moe.MoELayerArgs,
+    inter_in: metal.BufferBinding,
+    desc: moe.MoeSchemeDesc,
+    scheme_bucket: ?quant.WeightDType,
+    cap: u32,
+    qf_pipes: ?*const quant_formats.QuantFormatPipelines,
+    insert_barrier_before: bool,
+) moe.EncodeError!void {
+    if (!desc.usesQuantFormatsDown()) {
+        const dn_args: moe.DownProjArgs = .{
+            .weights_base = base.weights_base,
+            .expert_table = base.expert_table,
+            .workspace = base.workspace,
+            .workspace_buf = base.workspace_buf,
+            .m = base.m,
+            .num_experts = base.num_experts,
+            .top_k = base.top_k,
+            .hidden_size = base.hidden_size,
+            .intermediate_size = base.intermediate_size,
+            .scheme_bucket = scheme_bucket,
+            .max_active_override = cap,
+            .use_indirect = false,
+        };
+        switch (desc.down_dtype) {
+            .f16 => try self.moe_pipes.encodeDownProjFloat(frame, .f16, dn_args, insert_barrier_before),
+            .bf16 => try self.moe_pipes.encodeDownProjFloat(frame, .bf16, dn_args, insert_barrier_before),
+            .q4_affine => try self.moe_pipes.encodeDownProj(frame, .q4, dn_args, insert_barrier_before),
+            .q3_affine => try self.moe_pipes.encodeDownProj(frame, .q3, dn_args, insert_barrier_before),
+            .q2_affine => try self.moe_pipes.encodeDownProj(frame, .q2, dn_args, insert_barrier_before),
+            else => return error.InvalidArgument,
+        }
+        return;
+    }
+    const qf = qf_pipes orelse return error.PipelineNotInitialized;
+    const qf_dt = quant_formats.DType.fromAmf(desc.down_dtype) orelse return error.InvalidArgument;
+    const cap_active: u32 = @min(cap, base.num_experts);
+    const max_active: u32 = @min(base.m * base.top_k, cap_active);
+    if (max_active == 0) return;
+    const ws = base.workspace;
+    const wb = base.workspace_buf;
+    const hdr_off = if (scheme_bucket) |s| ws.bucketHeaderOffset(s) else ws.schedule_header_off;
+    const unique_off = if (scheme_bucket) |s| ws.bucketUniqueOffset(s) else ws.unique_experts_off;
+    const offsets_off = if (scheme_bucket) |s| ws.bucketOffsetsOffset(s) else ws.expert_token_offsets_off;
+    qf.encodeMoeDownProj(frame, qf_dt, desc.down_group_size, .{
+        .inter = inter_in,
+        .weights_base = base.weights_base,
+        .expert_table = base.expert_table,
+        .sched_hdr = .{ .buffer = wb, .offset = hdr_off },
+        .unique_experts = .{ .buffer = wb, .offset = unique_off },
+        .expert_token_offsets = .{ .buffer = wb, .offset = offsets_off },
+        .token_indices = .{ .buffer = wb, .offset = ws.token_indices_off },
+        .routing_weights = .{ .buffer = wb, .offset = ws.routing_weights_off },
+        .slot_k_indices = .{ .buffer = wb, .offset = ws.slot_k_indices_off },
+        .down_out = .{ .buffer = wb, .offset = ws.down_out_off },
+        .num_unique_experts = max_active,
+        .hidden_size = base.hidden_size,
+        .intermediate_size = base.intermediate_size,
+        .top_k = base.top_k,
+        .tensor_scale_per_row = desc.down_tensor_scale_per_row,
+        .indirect_args = null,
+    }, insert_barrier_before) catch |err| return mapQuantOrHybridErr(err);
+}
+
 pub fn mapQuantOrHybridErr(err: anyerror) moe.EncodeError {
     return switch (err) {
         error.ZeroDimension => error.ZeroDimension,
@@ -4323,6 +4535,116 @@ pub fn execLinearWithOptionalStepLora(
     try self.encodeLinearBatched(f, lin, x_bind, y_bind, m, barrier_before);
 }
 
+/// Computes deterministic PLE N-gram row indices for `token_ids[0..m]` using either
+/// `ancestor_masks` (tree/decode) or sequential causal history (`null` for wide prefill).
+pub fn fillPleNgramRowIds(
+    self: *const GraphModel,
+    layer_rows: u64,
+    token_ids: []const u32,
+    ancestor_masks_opt: ?[]const u64,
+    base_pos: u32,
+    m: u32,
+    out_row_ids: []u64,
+) void {
+    const order = self.config.ple_ngram_order;
+    const eff_order: usize = @min(@as(usize, order), 8);
+    for (0..m) |node| {
+        var ngram_buf: [8]u32 = undefined;
+        var collected: usize = 0;
+        ngram_buf[0] = token_ids[node];
+        collected = 1;
+
+        if (eff_order > 1) {
+            if (ancestor_masks_opt) |ancestor_masks| {
+                var anc_nodes: [8]u32 = undefined;
+                var n_anc: usize = 0;
+                const mask = ancestor_masks[node];
+                if (node > 0) {
+                    var cand: isize = @as(isize, @intCast(node)) - 1;
+                    while (cand >= 0 and n_anc < eff_order - 1) : (cand -= 1) {
+                        if (((mask >> @intCast(cand)) & 1) != 0) {
+                            anc_nodes[n_anc] = @intCast(cand);
+                            n_anc += 1;
+                        }
+                    }
+                }
+                for (0..n_anc) |a| {
+                    ngram_buf[collected] = token_ids[anc_nodes[a]];
+                    collected += 1;
+                }
+            } else {
+                var back: usize = 1;
+                while (collected < eff_order and back <= node) : (back += 1) {
+                    ngram_buf[collected] = token_ids[node - back];
+                    collected += 1;
+                }
+            }
+            var past_back: u32 = 1;
+            while (collected < eff_order and base_pos >= past_back) : (past_back += 1) {
+                ngram_buf[collected] = self.token_history[base_pos - past_back];
+                collected += 1;
+            }
+        }
+        var chrono: [8]u32 = undefined;
+        for (0..collected) |k| {
+            chrono[k] = ngram_buf[collected - 1 - k];
+        }
+        out_row_ids[node] = ple_mod.hashPleNgram(chrono[0..collected], order, layer_rows);
+    }
+}
+
+/// P3.3: Submits non-blocking Layer-0 async PLE prefetches before Layer 0 begins so
+/// external NVMe fetches for Layer 1+ PLE pages overlap with Layer 0 GPU compute.
+pub fn prefetchInitialPleLayers(
+    self: *GraphModel,
+    token_ids: []const u32,
+    ancestor_masks_opt: ?[]const u64,
+    base_pos: u32,
+    m: u32,
+    phase_start: u32,
+    phase_end: u32,
+) GraphStepError!void {
+    const prt = self.ple_rt orelse return;
+    if (m == 0) return;
+
+    if (self.has_qwen4_ple) {
+        const end_l = @min(@as(usize, phase_end), self.layers.len);
+        for (phase_start..end_l) |l| {
+            if (prt.store.cache.async_reader.availableSlots() == 0) break;
+            const ple_w = self.layers[l].qwen4_ple orelse continue;
+            const store_layer = GraphModel.resolvePleStoreLayer(&prt.store, l) orelse continue;
+            const layer_rows = try prt.store.layerTotalRows(store_layer);
+            const total_ids = try self.fillQwen4PleRowIds(
+                ple_w,
+                layer_rows,
+                token_ids,
+                ancestor_masks_opt,
+                base_pos,
+                m,
+                self.qwen4_ple_row_ids_host,
+            );
+            if (total_ids > 0) {
+                _ = try prt.store.prefetchRows(store_layer, self.qwen4_ple_row_ids_host[0..total_ids]);
+            }
+        }
+        return;
+    }
+
+    if (self.config.axes.memory_lookup_kind == .ple_ngram) {
+        const end_l = @min(@as(usize, phase_end), self.layers.len);
+        var prefetched_layers: usize = 0;
+        for (phase_start..end_l) |l| {
+            if (prt.store.cache.async_reader.availableSlots() == 0 or prefetched_layers >= 4) break;
+            if (!prt.store.hasLayer(@intCast(l))) continue;
+            const layer_rows = try prt.store.layerTotalRows(@intCast(l));
+            if (layer_rows == 0) continue;
+            self.fillPleNgramRowIds(layer_rows, token_ids, ancestor_masks_opt, base_pos, m, self.ple_row_indices_host);
+            _ = try prt.store.prefetchRows(@intCast(l), self.ple_row_indices_host[0..m]);
+            prefetched_layers += 1;
+        }
+    }
+}
+
 /// Populates `ple_f16_host` for `layer l` via `PleStore.lookupForLoopStep` (`C10`, ADR-0019 #2).
 pub fn preparePleLayer(
     self: *GraphModel,
@@ -4335,46 +4657,10 @@ pub fn preparePleLayer(
     loop_step: u32,
 ) GraphStepError!void {
     const layer_rows = try prt.store.layerTotalRows(@intCast(l));
-    const order = self.config.ple_ngram_order;
     const h: usize = self.config.hidden_size;
 
     // Compute deterministic N-gram row indices per node using ancestor masks + history.
-    for (0..m) |node| {
-        var ngram_buf: [8]u32 = undefined;
-        var collected: usize = 0;
-        ngram_buf[0] = token_ids[node];
-        collected = 1;
-
-        if (order > 1) {
-            var anc_nodes: [8]u32 = undefined;
-            var n_anc: usize = 0;
-            const mask = ancestor_masks[node];
-            if (node > 0) {
-                var cand: isize = @as(isize, @intCast(node)) - 1;
-                while (cand >= 0 and n_anc < order - 1) : (cand -= 1) {
-                    if (((mask >> @intCast(cand)) & 1) != 0) {
-                        anc_nodes[n_anc] = @intCast(cand);
-                        n_anc += 1;
-                    }
-                }
-            }
-            for (0..n_anc) |a| {
-                ngram_buf[collected] = token_ids[anc_nodes[a]];
-                collected += 1;
-            }
-            var past_back: u32 = 1;
-            while (collected < order and base_pos >= past_back) : (past_back += 1) {
-                ngram_buf[collected] = self.token_history[base_pos - past_back];
-                collected += 1;
-            }
-        }
-        // Reverse collected suffix into chronological order `[oldest .. newest]`.
-        var chrono: [8]u32 = undefined;
-        for (0..collected) |k| {
-            chrono[k] = ngram_buf[collected - 1 - k];
-        }
-        self.ple_row_indices_host[node] = ple_mod.hashPleNgram(chrono[0..collected], order, layer_rows);
-    }
+    self.fillPleNgramRowIds(layer_rows, token_ids, ancestor_masks, base_pos, m, self.ple_row_indices_host);
 
     const f32_slice = prt.f32_tmp[0 .. @as(usize, m) * h];
     @memset(f32_slice, 0.0);
@@ -4418,6 +4704,7 @@ pub fn pleLayerBinding(self: *const GraphModel, l: usize) metal.BufferBinding {
 pub fn flushAndReopenWideFrame(self: *GraphModel, frame: *metal.Compute.Frame) GraphStepError!void {
     const sig = try frame.commit();
     try self.waitWithTimeoutDrain(sig);
+    self.releasePendingColdPins();
     frame.* = try self.compute.beginFrame(self.timeout_ms);
     self.beginLoraFrame(frame.slot);
 }
@@ -4761,6 +5048,15 @@ pub fn ensureFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Er
     return &(frame_opt.*.?);
 }
 
+pub fn releasePendingColdPins(self: *GraphModel) void {
+    if (self.cold_rt) |crt| {
+        if (crt.pending_frame_pins) {
+            crt.expert_cache.releasePins();
+            crt.pending_frame_pins = false;
+        }
+    }
+}
+
 pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Error!void {
     if (frame_opt.*) |*f| {
         if (self.pre_commit_bench_hook) |hook| {
@@ -4768,6 +5064,7 @@ pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Err
         }
         const sig = try f.commit();
         frame_opt.* = null;
-        try self.compute.wait(sig, self.timeout_ms);
+        try self.waitWithTimeoutDrain(sig);
+        self.releasePendingColdPins();
     }
 }

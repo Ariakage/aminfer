@@ -3691,3 +3691,384 @@ test "Qwen3.8 / Qwen3-VL vision sidecar posemb_grid_size, axial half-split RoPE,
     try std.testing.expect(!vcfg.merger_is_swiglu);
     try std.testing.expectApproxEqAbs(@as(f32, 1e-6), vcfg.layer_norm_eps, 1e-9);
 }
+
+test "Wave 2 P4: cold-MoE wide prefill (M >= 32, single-window and tight-slot multi-window) matches tree64" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "wave2_p4_wide_cold");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    // 24 experts/layer, 20 cold experts/layer, top_k = 4, Q4 affine weights.
+    var bundle_hot = try synth_fixtures_mod.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .moe_inter = 64,
+        .shared_inter = 64,
+        .num_experts = 24,
+        .top_k = 4,
+        .cold_experts_per_layer = 0,
+        .max_loops = 1,
+        .use_q4_experts = true,
+    });
+    defer bundle_hot.deinit(allocator);
+
+    var bundle = try synth_fixtures_mod.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .moe_inter = 64,
+        .shared_inter = 64,
+        .num_experts = 24,
+        .top_k = 4,
+        .cold_experts_per_layer = 20,
+        .max_loops = 1,
+        .use_q4_experts = true,
+        .tmp_dir = tmp_dir,
+    });
+    defer {
+        if (bundle.amf_file_path) |p| removeTestFile(p);
+        bundle.deinit(allocator);
+    }
+
+    var m_wide_hot = try GraphModel.loadFromBytes(allocator, bundle_hot.amf_bytes, bundle_hot.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 32,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .startup_canary = false,
+    });
+    defer m_wide_hot.deinit(allocator);
+
+    var m_tree_hot = try GraphModel.loadFromBytes(allocator, bundle_hot.amf_bytes, bundle_hot.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 32,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer m_tree_hot.deinit(allocator);
+
+    var m_tree = try GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 32,
+        .gpu_prefill_mode = .tree64,
+        .cold_slot_count = 32,
+        .startup_canary = false,
+    });
+    defer m_tree.deinit(allocator);
+
+    var m_wide_single = try GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 32,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .cold_slot_count = 32,
+        .startup_canary = false,
+    });
+    defer m_wide_single.deinit(allocator);
+
+    // Tight slot pool: `max_tree_nodes = 1, top_k = 4 => cold_min_slots = 4`, request `6` slots
+    // while `M = 32` activates ~20 unique cold experts/layer -> guaranteed multi-window fallback!
+    var m_wide_tight = try GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 1,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .cold_slot_count = 6,
+        .startup_canary = false,
+    });
+    defer m_wide_tight.deinit(allocator);
+
+    try std.testing.expect(!m_tree.usesWideGpuPrefill());
+    try std.testing.expect(m_wide_single.usesWideGpuPrefill());
+    try std.testing.expect(m_wide_tight.usesWideGpuPrefill());
+    try std.testing.expectEqual(@as(u32, 6), m_wide_tight.cold_rt.?.slot_count);
+
+    var prompt: [32]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 11 + 3) % bundle.cfg.vocab_size);
+
+    const t_hot = try m_wide_hot.prefillChunk(&prompt, 0, true);
+    const t_tree_hot = try m_tree_hot.prefillChunk(&prompt, 0, true);
+    const t_tree = try m_tree.prefillChunk(&prompt, 0, true);
+    const t_wide = try m_wide_single.prefillChunk(&prompt, 0, true);
+    const t_tight = try m_wide_tight.prefillChunk(&prompt, 0, true);
+
+    try std.testing.expectEqual(t_hot, t_wide);
+    try std.testing.expectEqual(t_tree_hot, t_tree);
+    try std.testing.expectEqual(t_tree, t_wide);
+    try std.testing.expectEqual(t_tree, t_tight);
+
+    // Zero leaked pins after both wide prefill paths.
+    try std.testing.expect(!m_wide_single.cold_rt.?.pending_frame_pins);
+    try std.testing.expect(!m_wide_tight.cold_rt.?.pending_frame_pins);
+    try std.testing.expectEqual(@as(usize, 0), m_wide_single.cold_rt.?.expert_cache.pinned_slot_count);
+    try std.testing.expectEqual(@as(usize, 0), m_wide_tight.cold_rt.?.expert_cache.pinned_slot_count);
+
+    const v = bundle.cfg.vocab_size;
+    var f_hot: [128]f32 = undefined;
+    var f_tree_hot: [128]f32 = undefined;
+    var f_tree: [128]f32 = undefined;
+    var f_wide: [128]f32 = undefined;
+    var f_tight: [128]f32 = undefined;
+    const l_hot = m_wide_hot.readLastLogitsF16();
+    const l_tree_hot = m_tree_hot.readLastLogitsF16();
+    const l_tree = m_tree.readLastLogitsF16();
+    const l_wide = m_wide_single.readLastLogitsF16();
+    const l_tight = m_wide_tight.readLastLogitsF16();
+    for (0..v) |i| {
+        f_hot[i] = @floatCast(l_hot[i]);
+        f_tree_hot[i] = @floatCast(l_tree_hot[i]);
+        f_tree[i] = @floatCast(l_tree[i]);
+        f_wide[i] = @floatCast(l_wide[i]);
+        f_tight[i] = @floatCast(l_tight[i]);
+        // Single-window and multi-window cold wide prefill are bit-identical!
+        try std.testing.expectEqual(@as(u16, @bitCast(l_wide[i])), @as(u16, @bitCast(l_tight[i])));
+    }
+    try std.testing.expect(cosSimF32(f_tree_hot[0..v], f_tree[0..v]) >= 0.9999);
+    try std.testing.expect(cosSimF32(f_hot[0..v], f_wide[0..v]) >= 0.9999);
+    try std.testing.expect(cosSimF32(f_tree[0..v], f_wide[0..v]) >= 0.9999);
+    try std.testing.expect(cosSimF32(f_tree[0..v], f_tight[0..v]) >= 0.9999);
+
+    // Follow-up decode steps stay aligned across all three models.
+    var cur = t_tree;
+    for (0..2) |s| {
+        const pos: u32 = @intCast(prompt.len + s);
+        const dt = try m_tree.stepDecode(cur, pos);
+        const dw = try m_wide_single.stepDecode(cur, pos);
+        const dq = try m_wide_tight.stepDecode(cur, pos);
+        try std.testing.expectEqual(dt, dw);
+        try std.testing.expectEqual(dt, dq);
+        cur = dt;
+    }
+}
+
+test "Wave 2 P5.4 + P3.2: verifySingleAndCommit bit-exact parity vs verifyTree(M=1) + commitTreeKv" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "wave2_p54_single_commit");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures_mod.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .moe_inter = 64,
+        .shared_inter = 64,
+        .num_experts = 8,
+        .top_k = 2,
+        .cold_experts_per_layer = 4,
+        .max_loops = 1,
+        .use_q4_experts = true,
+        .tmp_dir = tmp_dir,
+    });
+    defer {
+        if (bundle.amf_file_path) |p| removeTestFile(p);
+        bundle.deinit(allocator);
+    }
+
+    var m_ref = try GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .cold_slot_count = 16,
+        .enable_feature_taps = true,
+        .enable_dflare_taps = true,
+        .startup_canary = false,
+    });
+    defer m_ref.deinit(allocator);
+
+    var m_fast = try GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .cold_slot_count = 16,
+        .enable_feature_taps = true,
+        .enable_dflare_taps = true,
+        .startup_canary = false,
+    });
+    defer m_fast.deinit(allocator);
+
+    const prompt = [_]u32{ 4, 15, 29, 42, 63, 77, 91, 105 };
+    const t0_ref = try m_ref.prefillChunk(&prompt, 0, true);
+    const t0_fast = try m_fast.prefillChunk(&prompt, 0, true);
+    try std.testing.expectEqual(t0_ref, t0_fast);
+
+    m_fast.resetLoopIsolationStats();
+    var cur = t0_ref;
+    for (0..4) |s| {
+        const pos: u32 = @intCast(prompt.len + s);
+        const vr_ref = try m_ref.verifyTree(&.{cur}, &.{pos}, &.{1}, pos);
+        try m_ref.commitTreeKv(pos, &.{0});
+
+        const vr_fast = try m_fast.verifySingleAndCommit(cur, pos);
+
+        try std.testing.expectEqual(vr_ref.num_nodes, vr_fast.num_nodes);
+        try std.testing.expectEqual(vr_ref.argmax_tokens[0], vr_fast.argmax_tokens[0]);
+        for (vr_ref.logits_f16, vr_fast.logits_f16) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        try std.testing.expectEqual(m_ref.seq_len, m_fast.seq_len);
+        try std.testing.expectEqual(m_ref.mrope_next_pos, m_fast.mrope_next_pos);
+        try std.testing.expectEqual(m_ref.token_history[pos], m_fast.token_history[pos]);
+        try std.testing.expectEqual(m_ref.dflare_ctx_hist_len, m_fast.dflare_ctx_hist_len);
+
+        // Verify feature taps match bit-identically.
+        for (m_ref.readTopHiddenF16(1), m_fast.readTopHiddenF16(1)) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        for (m_ref.readAuxConcatF16(1), m_fast.readAuxConcatF16(1)) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+
+        // Verify committed GDN state `S_t` matches bit-identically across all 3 GDN layers!
+        const ga_ref = &(m_ref.gdn_arena.?);
+        const ga_fast = &(m_fast.gdn_arena.?);
+        for (0..3) |gi| {
+            const off_r: usize = @intCast(try ga_ref.committedOffset(@intCast(gi)));
+            const off_f: usize = @intCast(try ga_fast.committedOffset(@intCast(gi)));
+            const sz: usize = ga_ref.layer_state_elems * @sizeOf(f32);
+            const b_ref = m_ref.scratch_arena.bytes()[off_r .. off_r + sz];
+            const b_fast = m_fast.scratch_arena.bytes()[off_f .. off_f + sz];
+            try std.testing.expectEqualSlices(u8, b_ref, b_fast);
+        }
+
+        cur = vr_fast.argmax_tokens[0];
+    }
+
+    // Confirm in-place `m=1` GDN final commits executed.
+    try std.testing.expect(m_fast.loopIsolationStats().gdn_final_commits >= 12);
+
+    // Subsequent `stepDecode` token + logits match bit-identically!
+    const next_pos: u32 = @intCast(prompt.len + 4);
+    const tok_ref = try m_ref.stepDecode(cur, next_pos);
+    const tok_fast = try m_fast.stepDecode(cur, next_pos);
+    try std.testing.expectEqual(tok_ref, tok_fast);
+    for (m_ref.readLastLogitsF16(), m_fast.readLastLogitsF16()) |a, b| {
+        try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+    }
+}
+
+test "Wave 2 P2.1 + P3.1: multi-class Q3+Q4+Q6 cold ExpertSlotPool reduces wired bytes with bit-exact decode & tight wide prefill" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "wave2_p21_multiclass");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    // `h = 256, moe_inter = 256` produces 3 distinct 16 KiB-aligned cold expert triple sizes:
+    //   Q3_affine: 96 KiB (6 pages), Q4_affine: 144 KiB (9 pages), Q6_affine: 192 KiB (12 pages)!
+    var b_hot = try synth_fixtures_mod.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 256,
+        .vocab_size = 128,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .gdn_kh = 4,
+        .gdn_vh = 4,
+        .gdn_kd = 64,
+        .gdn_vd = 64,
+        .moe_inter = 256,
+        .shared_inter = 256,
+        .num_experts = 12,
+        .top_k = 2,
+        .cold_experts_per_layer = 0,
+        .max_loops = 1,
+        .mixed_q3_q4_q6_experts = true,
+    });
+    defer b_hot.deinit(allocator);
+
+    var b_cold = try synth_fixtures_mod.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 256,
+        .vocab_size = 128,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .gdn_kh = 4,
+        .gdn_vh = 4,
+        .gdn_kd = 64,
+        .gdn_vd = 64,
+        .moe_inter = 256,
+        .shared_inter = 256,
+        .num_experts = 12,
+        .top_k = 2,
+        .cold_experts_per_layer = 10,
+        .max_loops = 1,
+        .mixed_q3_q4_q6_experts = true,
+        .tmp_dir = tmp_dir,
+    });
+    defer {
+        if (b_cold.amf_file_path) |p| removeTestFile(p);
+        b_cold.deinit(allocator);
+    }
+
+    var m_hot = try GraphModel.loadFromBytes(allocator, b_hot.amf_bytes, b_hot.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 4,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .startup_canary = false,
+    });
+    defer m_hot.deinit(allocator);
+
+    var m_cold = try GraphModel.loadFromFile(allocator, b_cold.amf_file_path.?, b_cold.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 4,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .cold_slot_count = 36,
+        .startup_canary = false,
+    });
+    defer m_cold.deinit(allocator);
+
+    // Also test a tight 3-class pool (8 slots < 10 cold experts/layer) forcing heterogeneous sub-windowing!
+    var m_cold_tight = try GraphModel.loadFromFile(allocator, b_cold.amf_file_path.?, b_cold.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 1,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .cold_slot_count = 8,
+        .startup_canary = false,
+    });
+    defer m_cold_tight.deinit(allocator);
+
+    const crt = m_cold.cold_rt.?;
+    try std.testing.expect(crt.pool.is_multi_class);
+    try std.testing.expectEqual(@as(u8, 3), crt.pool.class_count);
+    try std.testing.expect(crt.pool.class_specs[0].slot_bytes < crt.pool.class_specs[1].slot_bytes);
+    try std.testing.expect(crt.pool.class_specs[1].slot_bytes < crt.pool.class_specs[2].slot_bytes);
+    try std.testing.expect(crt.pool.class_specs[2].num_slots <= 16);
+    // Multi-class pool uses strictly fewer wired bytes than uniform worst-case Q6 sizing!
+    const uniform_q6_bytes = @as(usize, crt.slot_count) * crt.pool.class_specs[2].slot_bytes;
+    try std.testing.expect(crt.pool.backing.len < uniform_q6_bytes);
+
+    var prompt: [32]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7 + 5) % b_hot.cfg.vocab_size);
+
+    const t_hot = try m_hot.prefillChunk(&prompt, 0, true);
+    const t_cold = try m_cold.prefillChunk(&prompt, 0, true);
+    const t_tight = try m_cold_tight.prefillChunk(&prompt, 0, true);
+    try std.testing.expectEqual(t_hot, t_cold);
+    try std.testing.expectEqual(t_hot, t_tight);
+
+    var cur = t_hot;
+    for (0..3) |s| {
+        const pos: u32 = @intCast(prompt.len + s);
+        const dh = try m_hot.stepDecode(cur, pos);
+        const dc = try m_cold.stepDecode(cur, pos);
+        const dt = try m_cold_tight.stepDecode(cur, pos);
+        try std.testing.expectEqual(dh, dc);
+        try std.testing.expectEqual(dh, dt);
+        for (m_hot.readLastLogitsF16(), m_cold.readLastLogitsF16()) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        for (m_hot.readLastLogitsF16(), m_cold_tight.readLastLogitsF16()) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        cur = dh;
+    }
+
+    try std.testing.expect(!crt.pending_frame_pins);
+    try std.testing.expectEqual(@as(usize, 0), crt.expert_cache.pinned_slot_count);
+    try std.testing.expect(!m_cold_tight.cold_rt.?.pending_frame_pins);
+    try std.testing.expectEqual(@as(usize, 0), m_cold_tight.cold_rt.?.expert_cache.pinned_slot_count);
+}

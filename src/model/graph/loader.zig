@@ -122,6 +122,10 @@ pub fn deinit(self: *GraphModel, allocator: std.mem.Allocator) void {
         self.adapter_rt = null;
     }
     if (self.cold_rt) |crt| {
+        if (crt.pending_frame_pins) {
+            crt.expert_cache.releasePins();
+            crt.pending_frame_pins = false;
+        }
         allocator.free(crt.r0_selected);
         crt.expert_cache.deinit(allocator);
         crt.reader.deinit(allocator);
@@ -321,6 +325,8 @@ pub fn loadInternal(
     var max_cold_up_bytes: usize = 0;
     var max_cold_down_bytes: usize = 0;
     var inline_loop_adapters: usize = 0;
+    var cold_triple_bytes: ?[]u64 = null;
+    defer if (cold_triple_bytes) |ctb| allocator.free(ctb);
 
     const effective_cluster_plan: ?expert_parallel.ExpertPartitionPlan = options.cluster_plan orelse
         (if (options.cluster_coordinator) |cc| cc.config.plan else null);
@@ -354,6 +360,15 @@ pub fn loadInternal(
             {
                 max_cold_down_bytes = @max(max_cold_down_bytes, aligned);
             }
+            if (e.layer < config.num_hidden_layers and e.expert < config.num_experts) {
+                if (cold_triple_bytes == null) {
+                    const ctb = try allocator.alloc(u64, @as(usize, config.num_hidden_layers) * config.num_experts);
+                    @memset(ctb, 0);
+                    cold_triple_bytes = ctb;
+                }
+                const cidx = @as(usize, e.layer) * @as(usize, config.num_experts) + @as(usize, e.expert);
+                cold_triple_bytes.?[cidx] += aligned;
+            }
             continue;
         }
         if (kind == .hot_expert) {
@@ -377,54 +392,88 @@ pub fn loadInternal(
     // Ensure shard 0 has room for at least 1 page even for empty edge cases.
     if (shard_sizes.items[0] == 0) shard_sizes.items[0] = page.APPLE_PAGE_SIZE;
 
-    // If cold experts exist, reserve `ExpertSlotPool` space at the end of shard 0 so
-    // hot experts and pinned cold experts share shard 0's `MTLBuffer` zero-copy!
-    // P1-B (`R9`, ADR-0020): auto-scale optional extra cold-expert slots and PLE
-    // page-cache pages against live non-anonymous Mach RAM minus safety margin.
+    // If cold experts exist, reserve upward-spillover multi-class `ExpertSlotPool`
+    // space at the end of shard 0 (`P2.1`) so hot experts and pinned cold experts
+    // share shard 0's `MTLBuffer` zero-copy!
+    // P1-B / P2.3 / P3.3: full-ledger zero-swap auto-sizing with PLE allocated FIRST.
     var cold_slot_count: u32 = 0;
     var cold_min_slots: u32 = 0;
-    var cold_pool_spec: cache_mod.PoolSpec = undefined;
+    var cold_multi_spec: cache_mod.MultiClassPoolSpec = .{ .class_count = 1 };
     var cold_pool_bytes: usize = 0;
     var cold_min_pool_bytes: u64 = 0;
-    var cold_slot_stride_bytes: usize = 0;
+    var cold_class_summary: ColdClassSummary = .{};
+    const shard0_cap_bytes: u64 = @min(@as(u64, MAX_SHARD_BYTES), dev_info.maxBufferLength());
+    const shard0_avail_bytes: u64 = shard0_cap_bytes -| (try page.alignUp(shard_sizes.items[0]));
     if (has_any_cold) {
         if (source == .bytes) return error.InvalidConfig; // Cold experts require file fd
-        cold_min_slots = @max(config.num_experts_per_tok, @min(config.num_experts, options.max_tree_nodes * config.num_experts_per_tok));
-        cold_slot_count = if (options.cold_slot_count > 0)
-            @max(options.cold_slot_count, cold_min_slots)
-        else
-            @max(@max(config.num_experts_per_tok * 2, 32), cold_min_slots);
-        cold_pool_spec = .{
-            .num_slots = cold_slot_count,
-            .gate_blob_bytes = max_cold_gate_bytes,
-            .up_blob_bytes = max_cold_up_bytes,
-            .down_blob_bytes = max_cold_down_bytes,
-        };
-        cold_pool_bytes = try cold_pool_spec.totalBytes();
-        const min_spec: cache_mod.PoolSpec = .{
-            .num_slots = cold_min_slots,
-            .gate_blob_bytes = max_cold_gate_bytes,
-            .up_blob_bytes = max_cold_up_bytes,
-            .down_blob_bytes = max_cold_down_bytes,
-        };
-        cold_min_pool_bytes = try min_spec.totalBytes();
-        cold_slot_stride_bytes = try cold_pool_spec.slotBytes();
+        cold_class_summary = try classifyColdExperts(
+            cold_triple_bytes,
+            config.num_hidden_layers,
+            config.num_experts,
+            max_cold_triple_bytes,
+            cold_entry_count,
+        );
+        const top_k_max: u32 = config.maxLayerTopK();
+        cold_min_slots = @max(
+            @as(u32, cold_class_summary.class_count),
+            @max(config.num_experts_per_tok, @min(config.num_experts, options.max_tree_nodes * config.num_experts_per_tok)),
+        );
+        if (options.cold_slot_count > 0) {
+            cold_slot_count = @max(options.cold_slot_count, cold_min_slots);
+        } else if (options.live_reclaimable_override == null and !options.strict_live_ram) {
+            const auto_target: u32 = @min(@as(u32, @intCast(@max(cold_class_summary.total_cold_experts, 1))), 4096);
+            cold_slot_count = @max(cold_min_slots, auto_target);
+        } else {
+            cold_slot_count = @max(@max(config.num_experts_per_tok * 2, 32), cold_min_slots);
+        }
+
+        const min_multi_spec = buildMultiClassSpec(cold_min_slots, cold_min_slots, cold_class_summary, top_k_max);
+        cold_min_pool_bytes = try min_multi_spec.totalBytes();
+
+        // Respect single-MTLBuffer / shard-0 cap before requesting optional RAM.
+        if (cold_slot_count > cold_min_slots and shard0_avail_bytes >= cold_min_pool_bytes) {
+            cold_slot_count = fitMultiClassSlotsToBudget(
+                cold_min_slots,
+                cold_slot_count,
+                shard0_avail_bytes,
+                cold_class_summary,
+                top_k_max,
+            );
+        } else if (cold_slot_count > cold_min_slots and shard0_avail_bytes < cold_min_pool_bytes) {
+            cold_slot_count = cold_min_slots;
+        }
+        cold_multi_spec = buildMultiClassSpec(cold_slot_count, cold_min_slots, cold_class_summary, top_k_max);
+        cold_pool_bytes = try cold_multi_spec.totalBytes();
     }
 
     var hot_shards_bytes: u64 = 0;
     for (shard_sizes.items) |sz| hot_shards_bytes += try page.alignUp(sz);
-    const ple_min_pages: usize = if (options.ple_paths.len > 0 and options.ple_cache_pages > 0) 1 else 0;
+    const max_m_early: u32 = options.max_tree_nodes;
+    const ple_min_pages: usize = if (options.ple_paths.len > 0 and options.ple_cache_pages > 0)
+        @min(options.ple_cache_pages, @max(@as(usize, 256), @as(usize, max_m_early) * 16))
+    else
+        0;
     const ple_req_extra_pages: usize = if (options.ple_paths.len > 0 and options.ple_cache_pages > ple_min_pages)
         options.ple_cache_pages - ple_min_pages
     else
         0;
     const optional_cold_bytes: u64 = @as(u64, cold_pool_bytes) -| cold_min_pool_bytes;
     const optional_ple_bytes: u64 = @as(u64, ple_req_extra_pages) * page.APPLE_PAGE_SIZE;
-    const live_reclaimable_bytes: u64 = options.live_reclaimable_override orelse
-        (try vmstat.Snapshot.capture()).liveZeroSwapReclaimableBytes();
+    const estimated_runtime_arenas_bytes: u64 = estimateRuntimeArenasBytes(config, options);
+    const required_wired_plan_bytes: u64 = hot_shards_bytes +|
+        cold_min_pool_bytes +|
+        (@as(u64, ple_min_pages) * page.APPLE_PAGE_SIZE) +|
+        vis_sidecar_bytes +|
+        vis_scratch_bytes +|
+        estimated_runtime_arenas_bytes +|
+        options.external_wired_reserve_bytes;
+    const live_reclaimable_bytes: u64 = if (options.live_reclaimable_override != null or options.strict_live_ram)
+        (options.live_reclaimable_override orelse (try vmstat.Snapshot.capture()).liveZeroSwapReclaimableBytes())
+    else
+        (try vmstat.Snapshot.capture()).safeZeroSwapProcessBytes();
     var live_admission = try wired_budget.planWithLiveRam(
-        hot_shards_bytes + cold_min_pool_bytes + @as(u64, ple_min_pages) * page.APPLE_PAGE_SIZE,
-        optional_cold_bytes + optional_ple_bytes,
+        required_wired_plan_bytes,
+        optional_cold_bytes +| optional_ple_bytes,
         live_reclaimable_bytes,
         .{
             .live_safety_margin_bytes = options.live_safety_margin_bytes,
@@ -434,17 +483,23 @@ pub fn loadInternal(
     var eff_ple_cache_pages: usize = options.ple_cache_pages;
     if (live_admission.cache_scaled_down) {
         var rem_grant: u64 = live_admission.granted_optional_cache_bytes;
-        if (has_any_cold and cold_slot_count > cold_min_slots) {
-            const extra_req: usize = cold_slot_count - cold_min_slots;
-            const granted_extra: usize = budget_mod.scaleOptionalCount(extra_req, cold_slot_stride_bytes, rem_grant, 0);
-            cold_slot_count = cold_min_slots + @as(u32, @intCast(granted_extra));
-            cold_pool_spec.num_slots = cold_slot_count;
-            cold_pool_bytes = try cold_pool_spec.totalBytes();
-            rem_grant -|= @as(u64, granted_extra) * cold_slot_stride_bytes;
-        }
+        // P3.3: Allocate `PlePageCache` FIRST so `cold_slot_count` never starves PLE!
         if (ple_req_extra_pages > 0) {
             const granted_ple_extra: usize = budget_mod.scaleOptionalCount(ple_req_extra_pages, page.APPLE_PAGE_SIZE, rem_grant, 0);
             eff_ple_cache_pages = ple_min_pages + granted_ple_extra;
+            rem_grant -|= @as(u64, granted_ple_extra) * page.APPLE_PAGE_SIZE;
+        }
+        if (has_any_cold and cold_slot_count > cold_min_slots) {
+            const max_cold_bytes: u64 = @min(cold_min_pool_bytes +| rem_grant, @max(cold_min_pool_bytes, shard0_avail_bytes));
+            cold_slot_count = fitMultiClassSlotsToBudget(
+                cold_min_slots,
+                cold_slot_count,
+                max_cold_bytes,
+                cold_class_summary,
+                config.maxLayerTopK(),
+            );
+            cold_multi_spec = buildMultiClassSpec(cold_slot_count, cold_min_slots, cold_class_summary, config.maxLayerTopK());
+            cold_pool_bytes = try cold_multi_spec.totalBytes();
         }
     }
     if (has_any_cold) {
@@ -957,8 +1012,12 @@ pub fn loadInternal(
         @max(@as(u32, 1), @min(req_wide_cap, @as(u32, 8 * 1024 * 1024) / dsa_max_cand))
     else
         req_wide_cap;
+    const ple_wide_cap: u32 = if (num_qwen4_ple_layers > 4)
+        64
+    else
+        @as(u32, ple_mod.MAX_BATCH_TOKENS);
     const ple_limited_wide: u32 = if (options.ple_paths.len > 0)
-        @min(dsa_limited_wide, @as(u32, ple_mod.MAX_BATCH_TOKENS))
+        @min(dsa_limited_wide, ple_wide_cap)
     else
         dsa_limited_wide;
     const wide_prefill_max_tokens: u32 = if (options.gpu_prefill_mode == .wide and supports_wide_prefill)
@@ -2571,13 +2630,18 @@ pub fn loadInternal(
     if (has_any_cold) {
         const crt = try allocator.create(ColdRuntime);
         errdefer allocator.destroy(crt);
-        var pool = try cache_mod.ExpertSlotPool.initFromArena(&weight_shards[0].arena, weight_shards[0].buffer, cold_pool_spec);
+        var pool = try cache_mod.ExpertSlotPool.initMultiClassFromArena(&weight_shards[0].arena, weight_shards[0].buffer, cold_multi_spec);
         errdefer pool.deinit();
-        var reader = try aio.AsyncExpertReader.init(allocator, .{ .max_inflight = 16 });
+        var reader = try aio.AsyncExpertReader.init(allocator, .{
+            .backend = options.io_backend,
+            .max_inflight = aio.MAX_INFLIGHT,
+            .worker_count = aio.defaultEcoreWorkers(),
+        });
         errdefer reader.deinit(allocator);
         var cold_amf = try amf.AmfFile.open(allocator, source.file.path);
         errdefer cold_amf.close(allocator);
-        const r0_len: usize = @as(usize, config.num_hidden_layers) * max_m * config.num_experts_per_tok;
+        const r0_max_m: usize = @max(@as(usize, max_m), @as(usize, wide_prefill_max_tokens));
+        const r0_len: usize = @as(usize, config.num_hidden_layers) * r0_max_m * config.maxLayerTopK();
         const r0_selected = try allocator.alloc(u16, r0_len);
         errdefer allocator.free(r0_selected);
         @memset(r0_selected, 0);
@@ -2587,11 +2651,17 @@ pub fn loadInternal(
             .expert_cache = undefined,
             .amf_file = cold_amf,
             .slot_count = cold_slot_count,
+            .pending_frame_pins = false,
             .r0_selected = r0_selected,
         };
+        const decay_interval: u64 = @max(
+            @as(u64, 1024),
+            @as(u64, config.num_hidden_layers) * @as(u64, config.maxLayerTopK()) * 64,
+        );
         crt.expert_cache = try cache_mod.ExpertCache.init(allocator, &crt.pool, &crt.reader, .{
             .num_layers = @intCast(config.num_hidden_layers),
             .num_experts = @intCast(config.num_experts),
+            .decay_interval = decay_interval,
             .min_probation_slots = config.maxLayerTopK(),
         });
         cold_rt = crt;
@@ -4677,6 +4747,9 @@ pub fn loadInternal(
             .table_kind = if (use_hy4_engram or has_qwen4_ple) .ple_ngram else if (config.axes.memory_lookup_kind == .engram) .engram_conditional else null,
             .cache = .{
                 .cache_pages = eff_ple_cache_pages,
+                .max_inflight = ple_mod.DEFAULT_MAX_INFLIGHT,
+                .io_backend = options.io_backend,
+                .worker_count = aio.defaultEcoreWorkers(),
                 .budget_override = wired_budget,
             },
         });
@@ -5315,4 +5388,302 @@ pub fn loadStepLoraAdapters(
     };
     ext_arena = null; // ownership transferred
     return art;
+}
+
+const ColdClassSummary = struct {
+    class_count: u8 = 1,
+    class_bytes: [cache_mod.MAX_SLOT_CLASSES]usize = @splat(0),
+    class_expert_counts: [cache_mod.MAX_SLOT_CLASSES]u32 = @splat(0),
+    max_class_in_layer: [cache_mod.MAX_SLOT_CLASSES]u32 = @splat(0),
+    total_cold_experts: usize = 0,
+};
+
+fn classifyColdExperts(
+    cold_triple_bytes_opt: ?[]const u64,
+    num_layers: u32,
+    num_experts: u32,
+    max_cold_triple_bytes: usize,
+    cold_entry_count: usize,
+) GraphLoadError!ColdClassSummary {
+    var out: ColdClassSummary = .{};
+    var distinct: [64]usize = @splat(0);
+    var distinct_len: usize = 0;
+
+    if (cold_triple_bytes_opt) |ctb| {
+        for (ctb) |raw_b| {
+            if (raw_b == 0) continue;
+            const aligned: usize = try page.alignUp(@intCast(raw_b));
+            var found = false;
+            for (distinct[0..distinct_len]) |d| {
+                if (d == aligned) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (distinct_len < distinct.len) {
+                    distinct[distinct_len] = aligned;
+                    distinct_len += 1;
+                } else {
+                    distinct[distinct.len - 1] = @max(distinct[distinct.len - 1], aligned);
+                }
+            }
+        }
+    }
+
+    if (distinct_len == 0) {
+        const fb_bytes = try page.alignUp(@max(max_cold_triple_bytes, page.APPLE_PAGE_SIZE));
+        const fb_cnt: u32 = @intCast(@max(@as(usize, 1), cold_entry_count / 3));
+        out.class_count = 1;
+        out.class_bytes[0] = fb_bytes;
+        out.class_expert_counts[0] = fb_cnt;
+        out.max_class_in_layer[0] = @max(@as(u32, 1), @min(num_experts, fb_cnt));
+        out.total_cold_experts = fb_cnt;
+        return out;
+    }
+
+    // Sort distinct 16 KiB-aligned sizes ascending.
+    if (distinct_len > 1) {
+        for (1..distinct_len) |i| {
+            const key = distinct[i];
+            var j: usize = i;
+            while (j > 0 and distinct[j - 1] > key) : (j -= 1) {
+                distinct[j] = distinct[j - 1];
+            }
+            distinct[j] = key;
+        }
+    }
+
+    if (distinct_len <= cache_mod.MAX_SLOT_CLASSES) {
+        out.class_count = @intCast(distinct_len);
+        for (0..distinct_len) |ci| out.class_bytes[ci] = distinct[ci];
+    } else {
+        const cand = [cache_mod.MAX_SLOT_CLASSES]usize{
+            distinct[distinct_len / 3],
+            distinct[(distinct_len * 2) / 3],
+            distinct[distinct_len - 1],
+        };
+        var cc: u8 = 0;
+        for (cand) |sz| {
+            if (cc == 0 or sz > out.class_bytes[cc - 1]) {
+                out.class_bytes[cc] = sz;
+                cc += 1;
+            }
+        }
+        out.class_count = cc;
+    }
+
+    const ctb = cold_triple_bytes_opt.?;
+    for (0..num_layers) |l| {
+        var layer_cnts: [cache_mod.MAX_SLOT_CLASSES]u32 = @splat(0);
+        const row_base = l * @as(usize, num_experts);
+        for (0..num_experts) |e| {
+            const raw_b = ctb[row_base + e];
+            if (raw_b == 0) continue;
+            const aligned: usize = try page.alignUp(@intCast(raw_b));
+            var assigned: usize = out.class_count - 1;
+            for (0..out.class_count) |ci| {
+                if (out.class_bytes[ci] >= aligned) {
+                    assigned = ci;
+                    break;
+                }
+            }
+            out.class_expert_counts[assigned] += 1;
+            layer_cnts[assigned] += 1;
+            out.total_cold_experts += 1;
+        }
+        for (0..out.class_count) |ci| {
+            out.max_class_in_layer[ci] = @max(out.max_class_in_layer[ci], layer_cnts[ci]);
+        }
+    }
+
+    // Compact out any empty class (defensive for >3 clustered distinct sizes).
+    var write_ci: u8 = 0;
+    for (0..out.class_count) |ci| {
+        if (out.class_expert_counts[ci] == 0) continue;
+        out.class_bytes[write_ci] = out.class_bytes[ci];
+        out.class_expert_counts[write_ci] = out.class_expert_counts[ci];
+        out.max_class_in_layer[write_ci] = out.max_class_in_layer[ci];
+        write_ci += 1;
+    }
+    out.class_count = @max(@as(u8, 1), write_ci);
+    return out;
+}
+
+fn buildMultiClassSpec(
+    total_slots: u32,
+    cold_min_slots: u32,
+    summary: ColdClassSummary,
+    top_k: u32,
+) cache_mod.MultiClassPoolSpec {
+    var spec: cache_mod.MultiClassPoolSpec = .{ .class_count = summary.class_count };
+    const eff_total: u32 = @max(total_slots, @as(u32, summary.class_count));
+    if (summary.class_count == 1) {
+        spec.classes[0] = .{ .num_slots = eff_total, .slot_bytes = summary.class_bytes[0] };
+        return spec;
+    }
+    if (summary.class_count == 2) {
+        const c0_cnt: u64 = @max(@as(u64, 1), summary.class_expert_counts[0]);
+        const c1_cnt: u64 = @max(@as(u64, 1), summary.class_expert_counts[1]);
+        const prop_s1: u32 = @intCast((@as(u64, eff_total) * c1_cnt + (c0_cnt + c1_cnt) / 2) / (c0_cnt + c1_cnt));
+        const c1_layer_need: u32 = @min(summary.class_expert_counts[1], @min(cold_min_slots, summary.max_class_in_layer[1]));
+        const c1_decode_need: u32 = @min(summary.class_expert_counts[1], @min(summary.max_class_in_layer[1], top_k));
+        const c1_floor: u32 = @max(@as(u32, 1), @min(eff_total - 1, @max(c1_layer_need, c1_decode_need)));
+        const s1: u32 = @min(eff_total - 1, @max(c1_floor, prop_s1));
+        const s0: u32 = eff_total - s1;
+        spec.classes[0] = .{ .num_slots = s0, .slot_bytes = summary.class_bytes[0] };
+        spec.classes[1] = .{ .num_slots = s1, .slot_bytes = summary.class_bytes[1] };
+        return spec;
+    }
+
+    // 3 ascending classes (e.g. Q3 / Q4 / Q6): cap jumbo Class 2 so Q6 never inflates
+    // the whole pool, and flow freed RAM into Class 0 & Class 1 proportionally.
+    const c2_cap_raw: u32 = @min(summary.class_expert_counts[2], @max(summary.max_class_in_layer[2], @as(u32, 8)));
+    const c2_cap: u32 = @max(@as(u32, 1), @min(c2_cap_raw, @as(u32, 16)));
+    const s2_max: u32 = @min(c2_cap, eff_total - 2);
+    const s2_decode_floor: u32 = @min(summary.class_expert_counts[2], @min(summary.max_class_in_layer[2], top_k));
+    const s2_floor: u32 = @max(@as(u32, 1), @min(s2_max, s2_decode_floor));
+    const total_cnt: u64 = @max(@as(u64, 1), summary.total_cold_experts);
+    const s2: u32 = if (eff_total > 32)
+        s2_max
+    else blk_s2: {
+        const prop_s2: u32 = @intCast((@as(u64, eff_total) * @as(u64, summary.class_expert_counts[2]) + total_cnt / 2) / total_cnt);
+        break :blk_s2 @min(s2_max, @max(s2_floor, prop_s2));
+    };
+
+    const rem: u32 = eff_total - s2;
+    const c0_cnt: u64 = @max(@as(u64, 1), summary.class_expert_counts[0]);
+    const c1_cnt: u64 = @max(@as(u64, 1), summary.class_expert_counts[1]);
+    const prop_s1: u32 = @intCast((@as(u64, rem) * c1_cnt + (c0_cnt + c1_cnt) / 2) / (c0_cnt + c1_cnt));
+    const c12_layer_need: u32 = @min(cold_min_slots, summary.max_class_in_layer[1] +| summary.max_class_in_layer[2]);
+    const s1_pigeon_floor: u32 = c12_layer_need -| s2;
+    const s1_decode_floor: u32 = @min(summary.class_expert_counts[1], @min(summary.max_class_in_layer[1], top_k));
+    const s1_floor: u32 = @max(@as(u32, 1), @min(rem - 1, @max(s1_pigeon_floor, s1_decode_floor)));
+    const s1: u32 = @min(rem - 1, @max(s1_floor, prop_s1));
+    const s0: u32 = rem - s1;
+
+    spec.classes[0] = .{ .num_slots = s0, .slot_bytes = summary.class_bytes[0] };
+    spec.classes[1] = .{ .num_slots = s1, .slot_bytes = summary.class_bytes[1] };
+    spec.classes[2] = .{ .num_slots = s2, .slot_bytes = summary.class_bytes[2] };
+    return spec;
+}
+
+fn fitMultiClassSlotsToBudget(
+    min_slots: u32,
+    max_slots: u32,
+    max_bytes: u64,
+    summary: ColdClassSummary,
+    top_k: u32,
+) u32 {
+    if (max_slots <= min_slots) return min_slots;
+    const hi_spec = buildMultiClassSpec(max_slots, min_slots, summary, top_k);
+    if ((hi_spec.totalBytes() catch std.math.maxInt(usize)) <= max_bytes) return max_slots;
+    const lo_spec = buildMultiClassSpec(min_slots, min_slots, summary, top_k);
+    if ((lo_spec.totalBytes() catch std.math.maxInt(usize)) > max_bytes) return min_slots;
+
+    var lo: u32 = min_slots;
+    var hi: u32 = max_slots;
+    while (lo + 1 < hi) {
+        const mid: u32 = lo + (hi - lo) / 2;
+        const spec = buildMultiClassSpec(mid, min_slots, summary, top_k);
+        const bytes = spec.totalBytes() catch std.math.maxInt(usize);
+        if (bytes <= max_bytes) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn estimateRuntimeArenasBytes(config: GraphConfig, options: GraphLoadOptions) u64 {
+    if (config.m82_family != .none) return 0;
+
+    var num_gdn: u64 = 0;
+    var num_gqa: u64 = 0;
+    var num_qsa: u64 = 0;
+    var num_swa: u64 = 0;
+    var num_kda: u64 = 0;
+    for (0..config.num_hidden_layers) |li| {
+        switch (config.axes.layer_attention_kinds[li]) {
+            .gated_deltanet => num_gdn += 1,
+            .gqa_full => num_gqa += 1,
+            .qsa_sparse => num_qsa += 1,
+            .swa_ring => num_swa += 1,
+            .kda_linear => num_kda += 1,
+            else => {},
+        }
+    }
+
+    var total: u64 = 0;
+    if (num_gdn > 0) {
+        const gdn_layer: u64 = 2 *|
+            @as(u64, config.linear_num_value_heads) *|
+            @as(u64, config.linear_key_head_dim) *|
+            @as(u64, config.linear_value_head_dim) *|
+            @sizeOf(f32);
+        total +|= num_gdn *| gdn_layer;
+    }
+    if (num_kda > 0) {
+        const kda_layer: u64 = 2 *|
+            @as(u64, config.kda_num_heads) *|
+            @as(u64, config.kda_head_dim) *|
+            @as(u64, config.kda_head_dim) *|
+            @sizeOf(f32);
+        total +|= num_kda *| kda_layer;
+    }
+
+    if (!options.continuous_batch_only) {
+        const retire_after = options.kv_retire_q8_after_chunks;
+        if (num_gqa > 0) {
+            const total_chunks: u64 = (options.max_seq_len + options.chunk_tokens - 1) / options.chunk_tokens;
+            const active_chunks: u64 = if (retire_after > 0 and total_chunks > retire_after)
+                @min(total_chunks, if (options.max_tree_nodes > 1) @max(@as(u64, retire_after), 2) else @as(u64, retire_after))
+            else
+                total_chunks;
+            const gqa_bytes = num_gqa *| active_chunks *| 2 *|
+                @as(u64, options.chunk_tokens) *|
+                @as(u64, config.num_key_value_heads) *|
+                @as(u64, config.head_dim) *| 2;
+            total +|= gqa_bytes;
+        }
+        if (num_qsa > 0) {
+            const qsa_tokens: u64 = if (config.qsa_window_size > 0 and config.qsa_window_size <= hybrid.QSA_SWA_WINDOW_TOKENS)
+                hybrid.QSA_SWA_WINDOW_TOKENS
+            else
+                options.max_seq_len;
+            const qsa_bytes = num_qsa *| 2 *| qsa_tokens *|
+                @as(u64, config.num_key_value_heads) *|
+                @as(u64, config.head_dim) *| 2;
+            total +|= qsa_bytes;
+        }
+        if (num_swa > 0) {
+            const swa_tokens: u64 = if (config.sliding_window > 0)
+                @min(@as(u64, options.max_seq_len), @as(u64, config.sliding_window))
+            else
+                @as(u64, options.max_seq_len);
+            const swa_dim: u64 = @max(config.swaKHeadDim(), config.swaVHeadDim());
+            const swa_bytes = num_swa *| 2 *| swa_tokens *|
+                @as(u64, config.swaKvHeads()) *| swa_dim *| 2;
+            total +|= swa_bytes;
+        }
+    }
+
+    // Core scratch lower-bound: logits + primary activations + MoE workspace.
+    const supports_wide = (num_gqa == 0) or (config.head_dim <= hybrid.MAX_QSA_HEAD_DIM and config.globalVHeadDim() <= hybrid.MAX_QSA_HEAD_DIM);
+    const wide_cap: u32 = if (options.gpu_prefill_mode == .wide and supports_wide) blk_w: {
+        var wc = @min(attention.MAX_WIDE_PREFILL_TOKENS, @max(@as(u32, 1), options.wide_prefill_chunk_tokens));
+        if (options.ple_paths.len > 0) wc = @min(wc, @as(u32, ple_mod.MAX_BATCH_TOKENS));
+        break :blk_w @min(wc, options.max_seq_len);
+    } else 0;
+    const tok_cap: u64 = @max(@as(u64, options.max_tree_nodes), @as(u64, wide_cap));
+    const logits_bytes: u64 = @as(u64, options.max_tree_nodes) *| @as(u64, config.vocab_size) *| 2;
+    const hidden_bytes: u64 = tok_cap *| @as(u64, config.hidden_size) *| 4 *| 2;
+    const moe_bytes: u64 = if (config.hasMoeFfn())
+        tok_cap *| @as(u64, config.maxLayerTopK()) *|
+            (@as(u64, config.moe_intermediate_size) *| 2 +| @as(u64, config.hidden_size) *| 4)
+    else
+        0;
+    total +|= logits_bytes +| hidden_bytes +| moe_bytes;
+    return total;
 }

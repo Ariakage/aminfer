@@ -76,6 +76,11 @@ pub const GraphLoadOptions = struct {
     /// Opt-in `C27` approximate cold-tail skipping threshold (`0.0` default = `100%` lossless;
     /// when `> 0.0`, skips only uncached NVMe-miss cold experts with normalized routing weight `< threshold`).
     cold_expert_min_weight: f32 = 0.0,
+    /// Async direct-I/O backend for cold-expert and PLE NVMe reads (`P1.2`).
+    io_backend: aio.IoBackend = .auto,
+    /// External wired RAM reserved for companion models (e.g. draft model) during
+    /// full-ledger zero-swap auto-sizing (`P2.3`).
+    external_wired_reserve_bytes: u64 = 0,
     ple_cache_pages: usize = ple_mod.DEFAULT_CACHE_PAGES,
     /// M6.5 R5: When `> 0`, keep at most `N` active `RGBA16Float` IOSurface KV chunks
     /// per full-context `GQA` / `QSA` layer and retire older completed chunks on GPU
@@ -856,6 +861,9 @@ pub const ColdRuntime = struct {
     expert_cache: cache_mod.ExpertCache,
     amf_file: ?amf.AmfFile,
     slot_count: u32,
+    /// True while cold-expert cache slots remain pinned for the currently open
+    /// Metal 4 `Frame` (`P3.1` single-flush deferred pin release).
+    pending_frame_pins: bool = false,
     /// Per-layer, per-node `r = 0` selected top-k expert IDs:
     /// flat `[num_layers * max_tree_nodes * top_k]`, preallocated at load time
     /// so `r >= 1` routing never sees speculative sibling cold-cache entries.
@@ -1644,6 +1652,7 @@ pub const GraphModel = struct {
     pub const wpPleLayerBinding = exec_wide_mod.wpPleLayerBinding;
     pub const prefillWideChunk = exec_wide_mod.prefillWideChunk;
     pub const execLayerWide = exec_wide_mod.execLayerWide;
+    pub const execWideColdMoeFfn = exec_wide_mod.execWideColdMoeFfn;
 
     // --- Single-request execution, stats, LoopCD & commits (exec_core.zig) ---
     pub const sharedMtpSparseIndices = exec_core_mod.sharedMtpSparseIndices;
@@ -1732,6 +1741,7 @@ pub const GraphModel = struct {
     pub const encodeResidualThenRmsNorm = exec_core_mod.encodeResidualThenRmsNorm;
     pub const prefillToken = exec_core_mod.prefillToken;
     pub const stepDecode = exec_core_mod.stepDecode;
+    pub const verifySingleAndCommit = exec_core_mod.verifySingleAndCommit;
     pub const verifyTree = exec_core_mod.verifyTree;
     pub const verifyTreeWithLoops = exec_core_mod.verifyTreeWithLoops;
     pub const commitTree = exec_core_mod.commitTree;
@@ -1750,10 +1760,13 @@ pub const GraphModel = struct {
     pub const encodeEmbedLookupUnified = exec_core_mod.encodeEmbedLookupUnified;
     pub const encodeMoESigmoidDispatch = exec_core_mod.encodeMoESigmoidDispatch;
     pub const encodeOneBucketGateUpAfterRoute = exec_core_mod.encodeOneBucketGateUpAfterRoute;
+    pub const encodeMoERoutedDownOnlyDispatch = exec_core_mod.encodeMoERoutedDownOnlyDispatch;
     pub const mapQuantOrHybridErr = exec_core_mod.mapQuantOrHybridErr;
     pub const encodeMoEFfnOnlyDispatch = exec_core_mod.encodeMoEFfnOnlyDispatch;
     pub const hasActiveStepLora = exec_core_mod.hasActiveStepLora;
     pub const execLinearWithOptionalStepLora = exec_core_mod.execLinearWithOptionalStepLora;
+    pub const fillPleNgramRowIds = exec_core_mod.fillPleNgramRowIds;
+    pub const prefetchInitialPleLayers = exec_core_mod.prefetchInitialPleLayers;
     pub const preparePleLayer = exec_core_mod.preparePleLayer;
     pub const pleLayerBinding = exec_core_mod.pleLayerBinding;
     pub const flushAndReopenWideFrame = exec_core_mod.flushAndReopenWideFrame;
@@ -1766,6 +1779,7 @@ pub const GraphModel = struct {
     pub const gqaTilePair = exec_core_mod.gqaTilePair;
     pub const commitFeatureTaps = exec_core_mod.commitFeatureTaps;
     pub const encodeCommitFeatureTaps = exec_core_mod.encodeCommitFeatureTaps;
+    pub const releasePendingColdPins = exec_core_mod.releasePendingColdPins;
     pub const ensureFrame = exec_core_mod.ensureFrame;
     pub const flushFrame = exec_core_mod.flushFrame;
 
@@ -1784,6 +1798,7 @@ pub const GraphModel = struct {
     pub const encodeQwen4HcPost = hybrid_families_mod.encodeQwen4HcPost;
     pub const resolvePleStoreLayer = hybrid_families_mod.resolvePleStoreLayer;
     pub const buildNodeCausalContext = hybrid_families_mod.buildNodeCausalContext;
+    pub const fillQwen4PleRowIds = hybrid_families_mod.fillQwen4PleRowIds;
     pub const prepareQwen4PleLayer = hybrid_families_mod.prepareQwen4PleLayer;
     pub const execQwen4PleLayer = hybrid_families_mod.execQwen4PleLayer;
     pub const qsaIdxMrope = hybrid_families_mod.qsaIdxMrope;
