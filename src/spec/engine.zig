@@ -41,11 +41,18 @@ const sme = @import("../cpu/sme.zig");
 const grammar_mod = @import("grammar.zig");
 const sampling_mod = @import("sampling.zig");
 const gpu_sampler_mod = @import("../gpu/sampler.zig");
+const cache_mod = @import("../storage/cache.zig");
 
 pub const MAX_TREE_NODES: u16 = tree_mod.MAX_SUPPORTED_NODES;
 pub const LoopCdConfig = loop_cd_mod.LoopCdConfig;
 pub const LoopCdThinkTracker = loop_cd_mod.LoopCdThinkTracker;
 const MAX_PRED_LAYERS: usize = qwen3.MAX_EXPERT_PRED_LAYERS;
+/// Conservative cold-NVMe bandwidth prior (`0.95 GB/s`) and clamp bounds for
+/// `P5.1` m-independent `PruneCostModel.cold_expert_io_us`.
+const COLD_PRIOR_BW_BYTES_PER_SEC: f64 = 0.95e9;
+const COLD_IO_MIN_US: f64 = 250.0;
+const COLD_IO_MAX_US: f64 = 20_000.0;
+const COLD_CALIB_MIN_MISSES: u64 = 4;
 /// Maximum speculated `(prefix_len, bonus_token)` root hypotheses pre-drafted
 /// concurrently by D8 PEARL while `target.verifyTree(T_r)` runs on GPU.
 const PEARL_MAX_BONUS_ROOTS: usize = 4;
@@ -185,6 +192,8 @@ pub const SpecStats = struct {
     // D17 LoopCD speculative verification telemetry (`M9.8`)
     loop_cd_active_rows: u64 = 0,
     loop_cd_skipped_thinking_rows: u64 = 0,
+    // P5.4 single-node verify-and-commit fast path count
+    single_commit_rounds: u64 = 0,
 
     pub fn meanAcceptanceLength(self: *const SpecStats) f64 {
         if (self.rounds == 0) return 0.0;
@@ -889,6 +898,40 @@ pub const TargetModel = union(enum) {
         };
     }
 
+    pub fn hasColdExperts(self: TargetModel) bool {
+        return switch (self) {
+            .qwen3 => |m| m.hasColdExperts(),
+            .graph => |g| g.hasColdExperts(),
+        };
+    }
+
+    pub fn coldCacheTelemetry(self: TargetModel) ?cache_mod.Telemetry {
+        return switch (self) {
+            .qwen3 => |m| if (m.cold_rt) |crt| crt.expert_cache.telemetry() else null,
+            .graph => |g| if (g.cold_rt) |crt| crt.expert_cache.telemetry() else null,
+        };
+    }
+
+    pub fn totalMoeLayers(self: TargetModel) u32 {
+        return switch (self) {
+            .qwen3 => |m| if (m.config.arch == .qwen3_moe) m.config.num_hidden_layers else 0,
+            .graph => |g| blk: {
+                var moe_layers: u32 = 0;
+                for (g.layers) |l| {
+                    if (l.expert_table_host.len > 0) moe_layers += 1;
+                }
+                break :blk moe_layers;
+            },
+        };
+    }
+
+    pub fn singleExpertBytes(self: TargetModel) u64 {
+        return switch (self) {
+            .qwen3 => |m| m.singleExpertBytes(),
+            .graph => |g| g.singleExpertBytes(),
+        };
+    }
+
     pub fn hiddenSize(self: TargetModel) u32 {
         return switch (self) {
             .qwen3 => |m| m.config.hidden_size,
@@ -1019,6 +1062,34 @@ pub const TargetModel = union(enum) {
         };
     }
 
+    pub fn supportsVerifySingleAndCommit(self: TargetModel) bool {
+        return switch (self) {
+            .qwen3 => false,
+            .graph => true,
+        };
+    }
+
+    /// Single-node verify-and-commit fast path (`P5.4`): on `.graph` targets,
+    /// invokes `GraphModel.verifySingleAndCommit` so root node `0` is verified
+    /// and committed in one forward pass without a redundant `commitTreeKv`.
+    pub fn verifySingleAndCommit(
+        self: TargetModel,
+        token_id: u32,
+        base_pos: u32,
+    ) RunError!qwen3.VerifyTreeResult {
+        return switch (self) {
+            .qwen3 => |m| blk: {
+                const tok = [_]u32{token_id};
+                const pos = [_]u32{base_pos};
+                const mask = [_]u64{1};
+                const vr = try m.verifyTree(&tok, &pos, &mask, base_pos, true);
+                try m.commitTreeKv(base_pos, &.{0});
+                break :blk vr;
+            },
+            .graph => |g| try g.verifySingleAndCommit(token_id, base_pos),
+        };
+    }
+
     pub fn commitTreeKv(self: TargetModel, base_pos: u32, accepted_nodes: []const u16) RunError!void {
         return switch (self) {
             .qwen3 => |m| try m.commitTreeKv(base_pos, accepted_nodes),
@@ -1076,6 +1147,15 @@ pub const TargetModel = union(enum) {
     }
 };
 
+/// Conservative per-sampled-layer cold-NVMe I/O prior (`P5.1`): computes
+/// `mean_cold_expert_bytes / 0.95e9 * 1e6` clamped to `[250, 20000]` us per
+/// cold expert miss, scaled by `layer_scale` (`total_moe_layers / sampled_layers`).
+fn priorColdExpertIoUs(mean_cold_expert_bytes: u64, layer_scale: f64) f32 {
+    const raw_us: f64 = (@as(f64, @floatFromInt(@max(mean_cold_expert_bytes, 1))) / COLD_PRIOR_BW_BYTES_PER_SEC) * 1.0e6;
+    const per_miss_us: f64 = std.math.clamp(raw_us, COLD_IO_MIN_US, COLD_IO_MAX_US);
+    return @floatCast(per_miss_us * layer_scale);
+}
+
 pub fn defaultCostModelForGraph(g: *const graph.GraphModel) tree_mod.PruneCostModel {
     if (g.config.axes.ffn_kind == .moe_swiglu and
         g.config.num_experts > 0 and
@@ -1120,12 +1200,14 @@ pub fn defaultCostModelForGraph(g: *const graph.GraphModel) tree_mod.PruneCostMo
                 else
                     42.0;
             }
-            const cold_penalty: f32 = if (g.hasColdExperts()) scaled_expert_bytes * 10.0 else 0.0;
+            const mean_cold_bytes: u64 = if (g.singleExpertBytes() > 0) g.singleExpertBytes() else single_expert_bytes;
+            const cold_io_us: f32 = if (g.hasColdExperts()) priorColdExpertIoUs(mean_cold_bytes, layer_scale) else 0.0;
             return .{
                 .t_fixed_us = t_fixed_us,
                 .c_tok_us = 160.0,
                 .expert_bytes = scaled_expert_bytes,
-                .cold_penalty_bytes = cold_penalty,
+                .cold_penalty_bytes = 0.0,
+                .cold_expert_io_us = cold_io_us,
                 .beta_gbs_by_m = beta,
                 .num_layers = sampled,
                 .num_experts = g.config.num_experts,
@@ -1181,12 +1263,13 @@ pub fn defaultCostModelForTarget(target: *const qwen3.Qwen3Model) tree_mod.Prune
             else
                 42.0;
         }
-        const cold_penalty: f32 = if (target.hasColdExperts()) scaled_expert_bytes * 10.0 else 0.0;
+        const cold_io_us: f32 = if (target.hasColdExperts()) priorColdExpertIoUs(target.singleExpertBytes(), layer_scale) else 0.0;
         return .{
             .t_fixed_us = t_fixed_us,
             .c_tok_us = 160.0,
             .expert_bytes = scaled_expert_bytes,
-            .cold_penalty_bytes = cold_penalty,
+            .cold_penalty_bytes = 0.0,
+            .cold_expert_io_us = cold_io_us,
             .beta_gbs_by_m = beta,
             .num_layers = sampled,
             .num_experts = target.config.num_experts,
@@ -3130,6 +3213,25 @@ pub const SpecEngine = struct {
         return null;
     }
 
+    /// Computes the pre-prune candidate tree cap (`P5.3`): when D7 pruning is enabled,
+    /// decouples candidate tree generation from `target.maxTreeNodes()` (allowing up to
+    /// `min(32, draft_slot_cap)` pre-prune candidates while `pruneTreeInPlace` still
+    /// enforces `hard_cap <= target.maxTreeNodes()` before `target.verifyTree`).
+    fn prePruneCandidateCap(self: *const SpecEngine, hard_cap: u16) u16 {
+        if (!self.config.enable_pruning) return hard_cap;
+        const draft_slot_cap: u16 = if (self.draft_head) |dh|
+            @intCast(@min(dh.max_tree_slots, MAX_TREE_NODES))
+        else if (self.small_draft) |sd|
+            @intCast(@min(sd.maxTreeSlots(), MAX_TREE_NODES))
+        else if (self.config.mode == .self_recurrent)
+            @intCast(@min(self.target.maxTreeNodes(), MAX_TREE_NODES))
+        else if (self.dflare_proposer) |dfp|
+            @intCast(@min(dfp.config.max_tree_nodes, MAX_TREE_NODES))
+        else
+            MAX_TREE_NODES;
+        return @min(MAX_TREE_NODES, @max(hard_cap, @min(@as(u16, 32), draft_slot_cap)));
+    }
+
     /// Executes one full speculative decode round with zero dynamic heap allocation:
     /// 1) L1 Suffix Automaton (`D1`, `D6`) + optional C6 NVMe `.ang` query when SAM `< 4`,
     /// 2) L2 dynamic EAGLE-2/3/MTP / SmallDraft expansion (or zero-wait D8 PEARL reuse),
@@ -3168,10 +3270,7 @@ pub const SpecEngine = struct {
             self.config.max_tree_nodes,
             @as(u16, @intCast(@min(max_emit, @as(usize, self.target.maxTreeNodes())))),
         );
-        const candidate_cap: u16 = if (self.config.enable_pruning)
-            @min(@as(u16, @intCast(self.target.maxTreeNodes())), MAX_TREE_NODES)
-        else
-            hard_cap;
+        const candidate_cap: u16 = self.prePruneCandidateCap(hard_cap);
 
         const t_draft_start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
 
@@ -3208,6 +3307,14 @@ pub const SpecEngine = struct {
             if (valid_sam == 0) sam_q.match_len = 0;
         }
 
+        // P5.2: On cold-expert NVMe MoE targets in `.l1_only` mode, suppress short
+        // `< SEED_MIN_MATCH_LEN` (`< 4`) SAM and N-gram continuation branches so prose
+        // and `<think>` stay at `verified_nodes == 1` (0% cold-I/O downside) while
+        // `>= 4`-token code/boilerplate seed repeats still expand at full burst length.
+        const cold_l1_seed_only = (self.config.mode == .l1_only and self.target.hasColdExperts());
+        const allow_sam_insert = sam_q.draft_len > 0 and
+            (!cold_l1_seed_only or (sam_q.is_seed and sam_q.match_len >= sam_mod.SEED_MIN_MATCH_LEN));
+
         var effective_l1_match_len: u32 = sam_q.match_len;
         var ngram_match_len: u32 = 0;
         var l1_res: tree_mod.InsertL1Result = .{
@@ -3236,7 +3343,10 @@ pub const SpecEngine = struct {
                 if (valid_ng == 0) nq.match_len = 0;
             }
 
-            if (nq.draft_len > 0) {
+            const allow_ngram_insert = nq.draft_len > 0 and
+                (!cold_l1_seed_only or (nq.is_seed and nq.match_len >= sam_mod.SEED_MIN_MATCH_LEN));
+
+            if (allow_ngram_insert) {
                 ngram_match_len = nq.match_len;
                 self.stats.ngram_hits += 1;
                 if (nq.is_seed) self.stats.ngram_seed_hits += 1;
@@ -3247,7 +3357,7 @@ pub const SpecEngine = struct {
                 );
                 const ngram_branch_prob: f32 = self.config.l1_branch_step_prob * @max(@as(f32, 0.5), nq.step_prob);
 
-                if (nq.match_len > sam_q.match_len) {
+                if (!allow_sam_insert or nq.match_len > sam_q.match_len) {
                     l1_res = self.draft_tree.insertL1Continuation(
                         nq.match_len,
                         self.ngram_buf[0..nq.draft_len],
@@ -3255,7 +3365,7 @@ pub const SpecEngine = struct {
                         ngram_branch_prob,
                     );
                     effective_l1_match_len = nq.match_len;
-                    if (sam_q.draft_len > 0) {
+                    if (allow_sam_insert) {
                         _ = self.draft_tree.insertL1Continuation(
                             sam_q.match_len,
                             self.l1_buf[0..sam_q.draft_len],
@@ -3277,7 +3387,7 @@ pub const SpecEngine = struct {
                         ngram_branch_prob,
                     );
                 }
-            } else if (sam_q.draft_len > 0) {
+            } else if (allow_sam_insert) {
                 l1_res = self.draft_tree.insertL1Continuation(
                     sam_q.match_len,
                     self.l1_buf[0..sam_q.draft_len],
@@ -3285,7 +3395,7 @@ pub const SpecEngine = struct {
                     self.config.l1_branch_step_prob,
                 );
             }
-        } else if (sam_q.draft_len > 0) {
+        } else if (allow_sam_insert) {
             l1_res = self.draft_tree.insertL1Continuation(
                 sam_q.match_len,
                 self.l1_buf[0..sam_q.draft_len],
@@ -3633,12 +3743,25 @@ pub const SpecEngine = struct {
             self.target.graph.setLoopCdRowMaskOverride(null, null);
         };
 
-        const vr = try self.target.verifyTree(
-            self.verify_tokens[0..verified_nodes],
-            self.verify_positions[0..verified_nodes],
-            self.verify_masks[0..verified_nodes],
-            base_pos,
-        );
+        // P5.4: When the pruned tree has only root node `0` (`verified_nodes == 1`) on
+        // `.graph` targets without grammar/logit-bias rejection errors, verify and commit
+        // in one pass via `GraphModel.verifySingleAndCommit`, skipping `commitTreeKv`.
+        const single_committed = (verified_nodes == 1) and
+            self.target.supportsVerifySingleAndCommit() and
+            !grammar_active and
+            !self.sampling_params.hasLogitBiasBans();
+        const vr = if (single_committed)
+            try self.target.verifySingleAndCommit(self.verify_tokens[0], base_pos)
+        else
+            try self.target.verifyTree(
+                self.verify_tokens[0..verified_nodes],
+                self.verify_positions[0..verified_nodes],
+                self.verify_masks[0..verified_nodes],
+                base_pos,
+            );
+        if (single_committed) {
+            self.stats.single_commit_rounds += 1;
+        }
         if (loop_cd_verify_active) {
             const act_cnt: u64 = @popCount(loop_cd_row_mask);
             self.stats.loop_cd_active_rows += act_cnt;
@@ -3709,7 +3832,11 @@ pub const SpecEngine = struct {
         const t_commit_start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
         const emitted = out_tokens[0..acc.emitted_token_count];
 
-        try self.target.commitTreeKv(base_pos, self.accepted_nodes[0..acc.accepted_node_count]);
+        if (!single_committed) {
+            try self.target.commitTreeKv(base_pos, self.accepted_nodes[0..acc.accepted_node_count]);
+        } else {
+            std.debug.assert(acc.accepted_node_count == 1 and self.accepted_nodes[0] == 0);
+        }
         self.dspark_last_tap_row = if (acc.accepted_node_count > 0)
             @as(u32, acc.accepted_node_count) - 1
         else
@@ -4686,6 +4813,97 @@ pub const SpecEngine = struct {
         return 1;
     }
 
+    /// Computes live per-sampled-layer `cold_expert_io_us` from `ExpertCache.Telemetry`
+    /// once `sync_misses + prefetch_hits >= 4` with nonzero wait time and bytes read (`P5.1`).
+    fn calibratedColdExpertIoUsFromTelemetry(
+        tel: cache_mod.Telemetry,
+        total_moe_layers: u32,
+        sampled_layers: u32,
+    ) ?f32 {
+        const misses: u64 = tel.sync_misses + tel.prefetch_hits;
+        const wait_ns: u64 = tel.sync_miss_wait_ns + tel.prefetch_wait_ns;
+        if (misses < COLD_CALIB_MIN_MISSES or wait_ns == 0 or tel.bytes_read == 0) return null;
+        const total_wait_us: f64 = @as(f64, @floatFromInt(wait_ns)) / 1000.0;
+        const measured_per_miss_us: f64 = std.math.clamp(
+            total_wait_us / @as(f64, @floatFromInt(misses)),
+            COLD_IO_MIN_US,
+            COLD_IO_MAX_US,
+        );
+        const eff_sampled: u32 = @max(sampled_layers, 1);
+        const eff_total: u32 = @max(total_moe_layers, eff_sampled);
+        const layer_scale: f64 = @as(f64, @floatFromInt(eff_total)) / @as(f64, @floatFromInt(eff_sampled));
+        return @floatCast(measured_per_miss_us * layer_scale);
+    }
+
+    /// Populates `self.cold_masks[0..mtp_sampled]` for the MTP-router fallback path
+    /// from the deepest cold/remote target MoE layer(s) so D7 accurately prices cold
+    /// SSD reads when target routers are unavailable in float format (`P5.1`).
+    fn fillMtpFallbackColdMasks(
+        self: *SpecEngine,
+        g: *const graph.GraphModel,
+        mtp_num_experts: u32,
+        mtp_sampled: u32,
+    ) bool {
+        if (mtp_sampled == 0 or mtp_sampled > self.cold_masks.len) return false;
+        const n_exp: usize = @min(
+            @as(usize, mtp_num_experts),
+            @min(@as(usize, g.config.num_experts), tree_mod.ExpertBitset.MAX_EXPERTS),
+        );
+        if (n_exp == 0) return false;
+
+        var cold_layers: [256]usize = undefined;
+        var cold_count: usize = 0;
+        for (g.layers, 0..) |layer, li| {
+            if (layer.expert_table_host.len == 0) continue;
+            if (!layer.has_cold_experts and !layer.has_remote_experts) continue;
+            if (cold_count < cold_layers.len) {
+                cold_layers[cold_count] = li;
+                cold_count += 1;
+            }
+        }
+        if (cold_count == 0) return false;
+
+        var has_cold = false;
+        for (0..mtp_sampled) |s| {
+            const pick_pos: usize = if (mtp_sampled == 1)
+                cold_count - 1
+            else if (mtp_sampled >= cold_count)
+                @min(s, cold_count - 1)
+            else
+                (s * (cold_count - 1)) / (mtp_sampled - 1);
+            const li = cold_layers[pick_pos];
+            const layer = g.layers[li];
+            var cm = tree_mod.ExpertBitset.empty();
+            if (layer.has_cold_experts) {
+                if (g.cold_rt) |crt| {
+                    for (0..n_exp) |e| {
+                        const st = crt.expert_cache.residencyState(@intCast(li), @intCast(e));
+                        if (st == .cold_nvme or st == .remote_peer) {
+                            cm.set(@intCast(e));
+                            has_cold = true;
+                        }
+                    }
+                } else if (layer.expert_sources.len >= n_exp) {
+                    for (0..n_exp) |e| {
+                        if (layer.expert_sources[e] != .local_wired_ram) {
+                            cm.set(@intCast(e));
+                            has_cold = true;
+                        }
+                    }
+                }
+            } else if (layer.has_remote_experts and layer.expert_sources.len >= n_exp) {
+                for (0..n_exp) |e| {
+                    if (layer.expert_sources[e] != .local_wired_ram) {
+                        cm.set(@intCast(e));
+                        has_cold = true;
+                    }
+                }
+            }
+            self.cold_masks[s] = cm;
+        }
+        return has_cold;
+    }
+
     fn pruneTreeInPlace(
         self: *SpecEngine,
         t: *tree_mod.DraftTree(MAX_TREE_NODES),
@@ -4694,6 +4912,20 @@ pub const SpecEngine = struct {
     ) RunError!tree_mod.DraftTree(MAX_TREE_NODES).PruneSummary {
         var cost = self.cost_model;
         cost.t_fixed_us += draft_us;
+
+        if (self.config.cost_model == null and self.target.hasColdExperts() and cost.isMoe()) {
+            if (self.target.coldCacheTelemetry()) |tel| {
+                if (calibratedColdExpertIoUsFromTelemetry(tel, self.target.totalMoeLayers(), cost.num_layers)) |live_io_us| {
+                    cost.cold_expert_io_us = live_io_us;
+                    self.cost_model.cold_expert_io_us = live_io_us;
+                    cost.cold_penalty_bytes = 0.0;
+                    self.cost_model.cold_penalty_bytes = 0.0;
+                }
+            }
+        }
+        if (cost.cold_expert_io_us > 0.0) {
+            cost.cold_penalty_bytes = 0.0;
+        }
 
         var bitset_opt: ?[]const tree_mod.ExpertBitset = null;
         var cold_opt: ?[]const tree_mod.ExpertBitset = null;
@@ -4716,8 +4948,16 @@ pub const SpecEngine = struct {
                 },
                 .graph => |g| {
                     t.fillTokenIds(self.verify_tokens[0..m]);
+                    const orig_layers = cost.num_layers;
                     const pred = try self.predictGraphMoEExpertsForTokens(g, self.verify_tokens[0..m]);
                     if (pred.sampled > 0) {
+                        if (orig_layers > 0 and pred.sampled != orig_layers) {
+                            const layer_rescale: f32 = @as(f32, @floatFromInt(orig_layers)) /
+                                @as(f32, @floatFromInt(pred.sampled));
+                            cost.expert_bytes *= layer_rescale;
+                            cost.cold_expert_io_us *= layer_rescale;
+                            cost.cold_penalty_bytes *= layer_rescale;
+                        }
                         cost.num_layers = pred.sampled;
                         bitset_opt = self.node_experts[0 .. @as(usize, m) * pred.sampled];
                         if (pred.has_cold) cold_opt = self.cold_masks[0..pred.sampled];
@@ -4726,9 +4966,17 @@ pub const SpecEngine = struct {
                         // when target MoE routers are quantized or unavailable in float format.
                         const mtp_sampled = try self.predictMtpRouterExpertsForTokens(dh, g, self.verify_tokens[0..m]);
                         if (mtp_sampled > 0) {
+                            const layer_rescale: f32 = @as(f32, @floatFromInt(@max(orig_layers, 1))) /
+                                @as(f32, @floatFromInt(@max(mtp_sampled, 1)));
+                            cost.expert_bytes *= layer_rescale;
+                            cost.cold_expert_io_us *= layer_rescale;
+                            cost.cold_penalty_bytes *= layer_rescale;
                             cost.num_layers = mtp_sampled;
                             cost.num_experts = dh.config.num_experts;
                             bitset_opt = self.node_experts[0 .. @as(usize, m) * mtp_sampled];
+                            if (self.fillMtpFallbackColdMasks(g, dh.config.num_experts, mtp_sampled)) {
+                                cold_opt = self.cold_masks[0..mtp_sampled];
+                            }
                         }
                     }
                 },
@@ -5185,7 +5433,8 @@ test "M4 SpecEngine on cold-expert NVMe MoE target applies D7 cold penalty and m
         .temperature = 0.0,
     });
     defer eng.deinit(allocator);
-    try std.testing.expect(eng.cost_model.cold_penalty_bytes > 0.0);
+    try std.testing.expect(eng.cost_model.cold_expert_io_us > 0.0);
+    try std.testing.expectEqual(@as(f32, 0.0), eng.cost_model.cold_penalty_bytes);
 
     var actual: [10]u32 = undefined;
     actual[0] = try eng.prefill(&prompt, null);
@@ -6633,7 +6882,8 @@ test "M9.1 D15 SpecEngine 8-16 tok DFlash block-diffusion on cold-expert NVMe Mo
     try std.testing.expect(ref_model.hasColdExperts());
     const graph_cost = defaultCostModelForGraph(&ref_model);
     try std.testing.expect(graph_cost.isMoe());
-    try std.testing.expect(graph_cost.cold_penalty_bytes > 0.0);
+    try std.testing.expect(graph_cost.cold_expert_io_us > 0.0);
+    try std.testing.expectEqual(@as(f32, 0.0), graph_cost.cold_penalty_bytes);
 
     var ref_tokens: [gen_steps]u32 = undefined;
     ref_tokens[0] = try ref_model.prefillChunk(&prompt, 0, true);
@@ -6790,7 +7040,8 @@ test "M9.1 D15 SpecEngine 8-16 tok DFlash block-diffusion on cold-expert NVMe Mo
             });
             defer eng.deinit(allocator);
             try std.testing.expect(eng.cost_model.isMoe());
-            try std.testing.expect(eng.cost_model.cold_penalty_bytes > 0.0);
+            try std.testing.expect(eng.cost_model.cold_expert_io_us > 0.0);
+            try std.testing.expectEqual(@as(f32, 0.0), eng.cost_model.cold_penalty_bytes);
 
             // On B=16 + enable_pruning=true, explicitly verify D7 GraphModel router prediction
             // detects unwarmed NVMe cold experts and trims cold-expert tail slots from a full
@@ -6819,7 +7070,8 @@ test "M9.1 D15 SpecEngine 8-16 tok DFlash block-diffusion on cold-expert NVMe Mo
                 // Apply heavy cold NVMe penalty to confirm D7 prunes cold tail slots cleanly.
                 const saved_cost = eng.cost_model;
                 eng.cost_model.expert_bytes = 500_000.0;
-                eng.cost_model.cold_penalty_bytes = 10_000_000.0;
+                eng.cost_model.cold_expert_io_us = 2500.0;
+                eng.cost_model.cold_penalty_bytes = 0.0;
                 const ps = try eng.pruneTreeInPlace(&eng.draft_tree, 50.0, 16);
                 eng.cost_model = saved_cost;
                 try std.testing.expect(ps.kept_nodes < before_n);
@@ -7569,7 +7821,8 @@ test "M9.3 D15 SpecEngine Ling-3.1 bailing_hybrid Gated-MLA 1L MTP + 512E n_grou
 
                 const saved_cost = eng.cost_model;
                 eng.cost_model.expert_bytes = 500_000.0;
-                eng.cost_model.cold_penalty_bytes = 10_000_000.0;
+                eng.cost_model.cold_expert_io_us = 2500.0;
+                eng.cost_model.cold_penalty_bytes = 0.0;
                 const ps = try eng.pruneTreeInPlace(&eng.draft_tree, 50.0, 16);
                 eng.cost_model = saved_cost;
                 try std.testing.expect(ps.kept_nodes < before_n);
@@ -8214,5 +8467,494 @@ test "D17 SpecEngine DFlare + LoopCD matches single-token Inkling2 LoopCD decode
     try std.testing.expect(srs.emitted_count >= 1);
     for (stoch_buf[0..srs.emitted_count]) |tid| {
         try std.testing.expect(tid < v);
+    }
+}
+
+test "Wave 3 P5.1: live cold_expert_io_us prior, telemetry calibration, and MTP fallback cold masks" {
+    const allocator = std.testing.allocator;
+
+    // 1. Conservative cold-SSD prior (`mean_cold_expert_bytes / 0.95e9 * 1e6`, clamped `[250, 20000]`).
+    try std.testing.expectApproxEqRel(@as(f32, 2631.5789), priorColdExpertIoUs(2_500_000, 1.0), 1e-4);
+    try std.testing.expectApproxEqRel(@as(f32, 250.0), priorColdExpertIoUs(16_384, 1.0), 1e-6);
+    try std.testing.expectApproxEqRel(@as(f32, 20_000.0), priorColdExpertIoUs(40_000_000, 1.0), 1e-6);
+    // 48L target sampled at 8 layers (`layer_scale = 6.0`).
+    try std.testing.expectApproxEqRel(@as(f32, 2631.5789 * 6.0), priorColdExpertIoUs(2_500_000, 6.0), 1e-4);
+
+    // 2. Live telemetry calibration threshold (`misses >= 4`, nonzero wait & bytes) and clamps.
+    try std.testing.expectEqual(
+        @as(?f32, null),
+        SpecEngine.calibratedColdExpertIoUsFromTelemetry(.{
+            .sync_misses = 3,
+            .sync_miss_wait_ns = 9_000_000,
+            .bytes_read = 7_500_000,
+        }, 48, 8),
+    );
+    try std.testing.expectEqual(
+        @as(?f32, null),
+        SpecEngine.calibratedColdExpertIoUsFromTelemetry(.{
+            .sync_misses = 4,
+            .sync_miss_wait_ns = 0,
+            .bytes_read = 10_000_000,
+        }, 48, 8),
+    );
+    try std.testing.expectEqual(
+        @as(?f32, null),
+        SpecEngine.calibratedColdExpertIoUsFromTelemetry(.{
+            .sync_misses = 4,
+            .sync_miss_wait_ns = 12_000_000,
+            .bytes_read = 0,
+        }, 48, 8),
+    );
+    // 3 sync misses + 1 prefetch hit = 4 misses, total wait = 6.0 ms -> 1500 us/miss * 6.0 = 9000 us.
+    const mid = SpecEngine.calibratedColdExpertIoUsFromTelemetry(.{
+        .sync_misses = 3,
+        .prefetch_hits = 1,
+        .sync_miss_wait_ns = 5_000_000,
+        .prefetch_wait_ns = 1_000_000,
+        .bytes_read = 10_000_000,
+    }, 48, 8);
+    try std.testing.expect(mid != null);
+    try std.testing.expectApproxEqRel(@as(f32, 9000.0), mid.?, 1e-5);
+    // Lower clamp (250 us/miss) and upper clamp (20000 us/miss).
+    const lo = SpecEngine.calibratedColdExpertIoUsFromTelemetry(.{
+        .sync_misses = 8,
+        .sync_miss_wait_ns = 80_000,
+        .bytes_read = 200_000,
+    }, 4, 4);
+    try std.testing.expectApproxEqRel(@as(f32, 250.0), lo.?, 1e-6);
+    const hi = SpecEngine.calibratedColdExpertIoUsFromTelemetry(.{
+        .sync_misses = 4,
+        .sync_miss_wait_ns = 400_000_000,
+        .bytes_read = 10_000_000,
+    }, 4, 4);
+    try std.testing.expectApproxEqRel(@as(f32, 20_000.0), hi.?, 1e-6);
+
+    // 3. End-to-end GraphModel cold vs full-wired cost model + live telemetry update + MTP cold mask.
+    const tmp_dir_hot = try graph.makeTestTempDir(allocator, "wave3_p51_hot");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir_hot);
+        allocator.free(tmp_dir_hot);
+    }
+    const tmp_dir_cold = try graph.makeTestTempDir(allocator, "wave3_p51_cold");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir_cold);
+        allocator.free(tmp_dir_cold);
+    }
+
+    var hot_bundle = try graph.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .moe_inter = 64,
+        .shared_inter = 64,
+        .num_experts = 8,
+        .top_k = 2,
+        .cold_experts_per_layer = 0,
+        .max_loops = 1,
+        .use_q4_experts = true,
+        .tmp_dir = tmp_dir_hot,
+    });
+    defer {
+        if (hot_bundle.amf_file_path) |p| graph.removeTestFile(p);
+        for (hot_bundle.ple_paths) |p| graph.removeTestFile(p);
+        hot_bundle.deinit(allocator);
+    }
+    var hot_model = try graph.GraphModel.loadFromFile(allocator, hot_bundle.amf_file_path.?, hot_bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .startup_canary = false,
+    });
+    defer hot_model.deinit(allocator);
+    try std.testing.expect(!hot_model.hasColdExperts());
+    const hot_cost = defaultCostModelForGraph(&hot_model);
+    try std.testing.expectEqual(@as(f32, 0.0), hot_cost.cold_expert_io_us);
+    try std.testing.expectEqual(@as(f32, 0.0), hot_cost.cold_penalty_bytes);
+
+    var cold_bundle = try graph.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .moe_inter = 64,
+        .shared_inter = 64,
+        .num_experts = 8,
+        .top_k = 2,
+        .cold_experts_per_layer = 4,
+        .max_loops = 1,
+        .use_q4_experts = true,
+        .tmp_dir = tmp_dir_cold,
+    });
+    defer {
+        if (cold_bundle.amf_file_path) |p| graph.removeTestFile(p);
+        for (cold_bundle.ple_paths) |p| graph.removeTestFile(p);
+        cold_bundle.deinit(allocator);
+    }
+    var cold_model = try graph.GraphModel.loadFromFile(allocator, cold_bundle.amf_file_path.?, cold_bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .cold_slot_count = 16,
+        .startup_canary = false,
+    });
+    defer cold_model.deinit(allocator);
+    try std.testing.expect(cold_model.hasColdExperts());
+
+    var eng = try SpecEngine.initWithGraph(allocator, &cold_model, null, .{
+        .mode = .l1_only,
+        .max_tree_nodes = 16,
+        .enable_pruning = true,
+        .temperature = 0.0,
+    });
+    defer eng.deinit(allocator);
+    try std.testing.expect(eng.cost_model.cold_expert_io_us >= 250.0);
+    try std.testing.expectEqual(@as(f32, 0.0), eng.cost_model.cold_penalty_bytes);
+    // MTP fallback cold-mask builder detects unwarmed cold experts on cold target.
+    try std.testing.expect(eng.fillMtpFallbackColdMasks(&cold_model, cold_bundle.cfg.num_experts, 1));
+    try std.testing.expect(eng.cold_masks[0].count() > 0);
+    try std.testing.expect(!eng.fillMtpFallbackColdMasks(&hot_model, hot_bundle.cfg.num_experts, 1));
+
+    // Warm cold cache via prefill + decode so `sync_misses >= 4`, then verify live calibration.
+    const prompt = [_]u32{ 3, 17, 31, 45, 59, 73, 87, 101 };
+    _ = try eng.prefill(&prompt, null);
+    eng.cost_model.cold_expert_io_us = 1234.0;
+    eng.cost_model.cold_penalty_bytes = 99_999.0;
+    eng.draft_tree.reset(eng.last_token);
+    _ = eng.draft_tree.insertChild(0, (eng.last_token + 1) % cold_bundle.cfg.vocab_size, 0.9, .l1_seed);
+    _ = try eng.pruneTreeInPlace(&eng.draft_tree, 10.0, 16);
+    const tel = eng.target.coldCacheTelemetry().?;
+    try std.testing.expect(tel.sync_misses + tel.prefetch_hits >= COLD_CALIB_MIN_MISSES);
+    try std.testing.expect((tel.sync_miss_wait_ns + tel.prefetch_wait_ns) > 0);
+    try std.testing.expect(tel.bytes_read > 0);
+    try std.testing.expect(eng.cost_model.cold_expert_io_us >= 250.0);
+    try std.testing.expect(eng.cost_model.cold_expert_io_us <= 20_000.0);
+    try std.testing.expectEqual(@as(f32, 0.0), eng.cost_model.cold_penalty_bytes);
+}
+
+test "Wave 3 P5.2: cold-target l1_only suppresses match_len < 4 branches and expands match_len >= 4 seeds with 100% greedy parity" {
+    const allocator = std.testing.allocator;
+    const tmp_dir_cold = try graph.makeTestTempDir(allocator, "wave3_p52_cold");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir_cold);
+        allocator.free(tmp_dir_cold);
+    }
+    const tmp_dir_hot = try graph.makeTestTempDir(allocator, "wave3_p52_hot");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir_hot);
+        allocator.free(tmp_dir_hot);
+    }
+
+    var cold_bundle = try graph.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .moe_inter = 64,
+        .shared_inter = 64,
+        .num_experts = 8,
+        .top_k = 2,
+        .cold_experts_per_layer = 4,
+        .max_loops = 1,
+        .use_q4_experts = true,
+        .tmp_dir = tmp_dir_cold,
+    });
+    defer {
+        if (cold_bundle.amf_file_path) |p| graph.removeTestFile(p);
+        for (cold_bundle.ple_paths) |p| graph.removeTestFile(p);
+        cold_bundle.deinit(allocator);
+    }
+
+    var hot_bundle = try graph.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .moe_inter = 64,
+        .shared_inter = 64,
+        .num_experts = 8,
+        .top_k = 2,
+        .cold_experts_per_layer = 0,
+        .max_loops = 1,
+        .use_q4_experts = true,
+        .tmp_dir = tmp_dir_hot,
+    });
+    defer {
+        if (hot_bundle.amf_file_path) |p| graph.removeTestFile(p);
+        for (hot_bundle.ple_paths) |p| graph.removeTestFile(p);
+        hot_bundle.deinit(allocator);
+    }
+
+    const prompt = [_]u32{ 5, 11, 23, 37, 51, 65, 79, 93 };
+    const gen_steps: usize = 10;
+
+    // 1. Sequential greedy reference decode on cold GraphModel.
+    var ref_model = try graph.GraphModel.loadFromFile(allocator, cold_bundle.amf_file_path.?, cold_bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .cold_slot_count = 16,
+        .startup_canary = false,
+    });
+    defer ref_model.deinit(allocator);
+    var expected: [gen_steps]u32 = undefined;
+    expected[0] = try ref_model.prefillChunk(&prompt, 0, true);
+    for (1..gen_steps) |s| {
+        expected[s] = try ref_model.stepDecode(expected[s - 1], @intCast(prompt.len + s - 1));
+    }
+
+    // 2. Non-cold (`cold == 0`) target MUST keep short `match_len == 2` branch expansion unchanged.
+    var hot_model = try graph.GraphModel.loadFromFile(allocator, hot_bundle.amf_file_path.?, hot_bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .startup_canary = false,
+    });
+    defer hot_model.deinit(allocator);
+    var hot_eng = try SpecEngine.initWithGraph(allocator, &hot_model, null, .{
+        .mode = .l1_only,
+        .max_tree_nodes = 16,
+        .l1_max_draft = 8,
+        .enable_pruning = false,
+        .temperature = 0.0,
+    });
+    defer hot_eng.deinit(allocator);
+    const hot_t0 = try hot_eng.prefill(&prompt, null);
+    const v = cold_bundle.cfg.vocab_size;
+    {
+        const a = (hot_t0 + 1) % v;
+        const b = (hot_t0 + 2) % v;
+        const c = (hot_t0 + 3) % v;
+        const d = (hot_t0 + 4) % v;
+        const e = (hot_t0 + 5) % v;
+        const f = (hot_t0 + 6) % v;
+        hot_eng.sam.reset();
+        try hot_eng.sam.appendSlice(&.{ a, b, hot_t0, c, d, e, f, b, hot_t0 });
+        var hot_out: [8]u32 = undefined;
+        const hrs = try hot_eng.stepRound(null, &hot_out);
+        try std.testing.expectEqual(@as(u32, 2), hrs.l1_match_len);
+        try std.testing.expect(!hrs.l1_is_seed);
+        try std.testing.expect(hrs.drafted_nodes > 1);
+        try std.testing.expectEqual(@as(u64, 1), hot_eng.stats.l1_branch_rounds);
+    }
+
+    // 3. Cold (`cold > 0`) target in `.l1_only` mode:
+    //    - Round 0 with `match_len == 2 < 4` MUST suppress short branch (`verified_nodes == 1`);
+    //    - Round 1 with `match_len == 4 >= 4` MUST expand seed chain (`drafted_nodes > 1`, `l1_is_seed == true`);
+    //    - Full sequence MUST match `ref_model.stepDecode` 100% bit-for-bit!
+    var cold_model = try graph.GraphModel.loadFromFile(allocator, cold_bundle.amf_file_path.?, cold_bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .cold_slot_count = 16,
+        .startup_canary = false,
+    });
+    defer cold_model.deinit(allocator);
+    try std.testing.expect(cold_model.hasColdExperts());
+    var cold_eng = try SpecEngine.initWithGraph(allocator, &cold_model, null, .{
+        .mode = .l1_only,
+        .max_tree_nodes = 16,
+        .l1_max_draft = 8,
+        .enable_pruning = true,
+        .temperature = 0.0,
+    });
+    defer cold_eng.deinit(allocator);
+
+    var actual: [gen_steps]u32 = undefined;
+    actual[0] = try cold_eng.prefill(&prompt, null);
+    try std.testing.expectEqual(expected[0], actual[0]);
+
+    // Round 0: deterministic `match_len == 2` (`< SEED_MIN_MATCH_LEN`) -> suppressed!
+    {
+        const t0 = actual[0];
+        const a = (t0 + 1) % v;
+        const b = (t0 + 2) % v;
+        const c = (t0 + 3) % v;
+        const d = (t0 + 4) % v;
+        const e = (t0 + 5) % v;
+        const f = (t0 + 6) % v;
+        cold_eng.sam.reset();
+        try cold_eng.sam.appendSlice(&.{ a, b, t0, c, d, e, f, b, t0 });
+    }
+    var prod: usize = 1;
+    const rs0 = try cold_eng.stepRound(null, actual[prod..]);
+    try std.testing.expectEqual(@as(u32, 2), rs0.l1_match_len);
+    try std.testing.expect(!rs0.l1_is_seed);
+    try std.testing.expectEqual(@as(u16, 1), rs0.drafted_nodes);
+    try std.testing.expectEqual(@as(u16, 1), rs0.verified_nodes);
+    try std.testing.expectEqual(@as(u16, 1), rs0.emitted_count);
+    try std.testing.expectEqual(@as(u64, 0), cold_eng.stats.l1_branch_rounds);
+    try std.testing.expectEqual(@as(u64, 1), cold_eng.stats.single_commit_rounds);
+    prod += rs0.emitted_count;
+
+    // Round 1: deterministic `match_len == 4` (`>= SEED_MIN_MATCH_LEN`) -> expanded!
+    {
+        const t1 = actual[prod - 1];
+        const k1 = (t1 + 10) % v;
+        const k2 = (t1 + 11) % v;
+        const k3 = (t1 + 12) % v;
+        const p1 = (t1 + 20) % v;
+        const p2 = (t1 + 21) % v;
+        const p3 = (t1 + 22) % v;
+        const p4 = (t1 + 23) % v;
+        cold_eng.sam.reset();
+        try cold_eng.sam.appendSlice(&.{ k1, k2, k3, t1, p1, p2, p3, p4, k1, k2, k3, t1 });
+    }
+    const rs1 = try cold_eng.stepRound(null, actual[prod..]);
+    try std.testing.expectEqual(@as(u32, 4), rs1.l1_match_len);
+    try std.testing.expect(rs1.l1_is_seed);
+    try std.testing.expect(rs1.drafted_nodes >= 5);
+    try std.testing.expectEqual(@as(u64, 1), cold_eng.stats.l1_seed_rounds);
+    prod += rs1.emitted_count;
+
+    while (prod < gen_steps) {
+        const rs = try cold_eng.stepRound(null, actual[prod..]);
+        try std.testing.expect(rs.emitted_count >= 1);
+        prod += rs.emitted_count;
+    }
+    try std.testing.expectEqualSlices(u32, &expected, &actual);
+}
+
+test "Wave 3 P5.3 + P5.4: M=1 verifySingleAndCommit fast path and candidate_cap=32 on target max_tree_nodes=16 match stepDecode KV/GDN bit-for-bit" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try graph.makeTestTempDir(allocator, "wave3_p53_p54_parity");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    var bundle = try graph.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .moe_inter = 64,
+        .shared_inter = 64,
+        .num_experts = 8,
+        .top_k = 2,
+        .cold_experts_per_layer = 4,
+        .max_loops = 1,
+        .use_q4_experts = true,
+        .tmp_dir = tmp_dir,
+    });
+    defer {
+        if (bundle.amf_file_path) |p| graph.removeTestFile(p);
+        for (bundle.ple_paths) |p| graph.removeTestFile(p);
+        bundle.deinit(allocator);
+    }
+
+    const prompt = [_]u32{ 4, 15, 29, 42, 63, 77, 91, 105 };
+    const gen_steps: usize = 10;
+
+    // 1. Reference sequential `stepDecode` GraphModel with feature + DFlare taps enabled.
+    var ref_model = try graph.GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .cold_slot_count = 16,
+        .enable_feature_taps = true,
+        .enable_dflare_taps = true,
+        .startup_canary = false,
+    });
+    defer ref_model.deinit(allocator);
+
+    var expected: [gen_steps]u32 = undefined;
+    expected[0] = try ref_model.prefillChunk(&prompt, 0, true);
+    for (1..gen_steps) |s| {
+        expected[s] = try ref_model.stepDecode(expected[s - 1], @intCast(prompt.len + s - 1));
+    }
+
+    // 2. SpecEngine with `target.maxTreeNodes() == 16` and decoupled pre-prune `candidate_cap == 32`.
+    var spec_model = try graph.GraphModel.loadFromFile(allocator, bundle.amf_file_path.?, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .cold_slot_count = 16,
+        .enable_feature_taps = true,
+        .enable_dflare_taps = true,
+        .startup_canary = false,
+    });
+    defer spec_model.deinit(allocator);
+
+    var eng = try SpecEngine.initWithGraph(allocator, &spec_model, null, .{
+        .mode = .l1_only,
+        .max_tree_nodes = 16,
+        .l1_max_draft = 28,
+        .enable_pruning = true,
+        .temperature = 0.0,
+    });
+    defer eng.deinit(allocator);
+
+    // P5.3 check: `target.maxTreeNodes() == 16`, yet pre-prune `candidate_cap == 32`!
+    try std.testing.expectEqual(@as(u32, 16), eng.target.maxTreeNodes());
+    try std.testing.expectEqual(@as(u16, 32), eng.prePruneCandidateCap(16));
+
+    var actual_buf: [32]u32 = @splat(0);
+    actual_buf[0] = try eng.prefill(&prompt, null);
+    try std.testing.expectEqual(expected[0], actual_buf[0]);
+
+    var prod: usize = 1;
+    // Run 4 rounds with `verified_nodes == 1` to exercise multi-round `verifySingleAndCommit`.
+    for (0..4) |_| {
+        eng.sam.reset();
+        try eng.sam.append(eng.last_token);
+        const rs = try eng.stepRound(null, actual_buf[prod..gen_steps]);
+        try std.testing.expectEqual(@as(u16, 1), rs.verified_nodes);
+        try std.testing.expectEqual(@as(u16, 1), rs.emitted_count);
+        prod += rs.emitted_count;
+    }
+    try std.testing.expectEqual(@as(u64, 4), eng.stats.single_commit_rounds);
+
+    // Run one round with a 24-token L1 seed repeat (`drafted_nodes > 16`, `verified_nodes <= 16`)
+    // to exercise pre-prune `candidate_cap == 32` pruned down to `hard_cap <= 16` before `verifyTree`.
+    if (prod < gen_steps) {
+        const cur_tok = eng.last_token;
+        const v = bundle.cfg.vocab_size;
+        const k1 = (cur_tok + 1) % v;
+        const k2 = (cur_tok + 2) % v;
+        const k3 = (cur_tok + 3) % v;
+        eng.sam.reset();
+        try eng.sam.appendSlice(&.{ k1, k2, k3, cur_tok });
+        for (0..24) |j| {
+            try eng.sam.append(@intCast((cur_tok + 10 + j) % v));
+        }
+        try eng.sam.appendSlice(&.{ k1, k2, k3, cur_tok });
+        // Provide a large output slice (28 slots) so `max_allowed_depth >= 24`, then check `<= 16` verified!
+        const rs_burst = try eng.stepRound(null, actual_buf[prod..]);
+        try std.testing.expect(rs_burst.drafted_nodes > 16);
+        try std.testing.expect(rs_burst.drafted_nodes <= 32);
+        try std.testing.expect(rs_burst.verified_nodes <= 16);
+        prod += rs_burst.emitted_count;
+    }
+
+    // Finish up to `gen_steps` with exact remaining budget (`verified_nodes == 1` when no SAM repeat).
+    while (prod < gen_steps) {
+        eng.sam.reset();
+        try eng.sam.append(eng.last_token);
+        const rs = try eng.stepRound(null, actual_buf[prod..gen_steps]);
+        try std.testing.expect(rs.emitted_count >= 1);
+        prod += rs.emitted_count;
+    }
+
+    // Wait: if `rs_burst` accepted extra tokens beyond `gen_steps`, truncate reference comparison to `gen_steps`
+    // and ensure `ref_model` advances to match `prod` so KV/GDN state is compared at the exact same `seq_len`!
+    try std.testing.expectEqualSlices(u32, &expected, actual_buf[0..gen_steps]);
+    var ref_cur = expected[gen_steps - 1];
+    var ref_pos: u32 = @intCast(prompt.len + gen_steps - 1);
+    while (ref_pos < spec_model.seq_len) {
+        ref_cur = try ref_model.stepDecode(ref_cur, ref_pos);
+        ref_pos += 1;
+    }
+
+    // Verify full host + KV/GDN state parity between `ref_model` (`stepDecode`) and `spec_model` (`SpecEngine`).
+    try std.testing.expectEqual(ref_model.seq_len, spec_model.seq_len);
+    try std.testing.expectEqual(ref_model.mrope_next_pos, spec_model.mrope_next_pos);
+    try std.testing.expectEqual(ref_model.dflare_ctx_hist_len, spec_model.dflare_ctx_hist_len);
+    try std.testing.expectEqualSlices(
+        u32,
+        ref_model.token_history[0..ref_model.seq_len],
+        spec_model.token_history[0..spec_model.seq_len],
+    );
+
+    const ga_ref = &(ref_model.gdn_arena.?);
+    const ga_spec = &(spec_model.gdn_arena.?);
+    for (0..3) |gi| {
+        const off_r: usize = @intCast(try ga_ref.committedOffset(@intCast(gi)));
+        const off_s: usize = @intCast(try ga_spec.committedOffset(@intCast(gi)));
+        const sz: usize = ga_ref.layer_state_elems * @sizeOf(f32);
+        const b_ref = ref_model.scratch_arena.bytes()[off_r .. off_r + sz];
+        const b_spec = spec_model.scratch_arena.bytes()[off_s .. off_s + sz];
+        try std.testing.expectEqualSlices(u8, b_ref, b_spec);
+    }
+
+    // Final decode step on both models proves KV cache + GDN + PLE state produce bit-identical f16 logits!
+    const next_ref = try ref_model.stepDecode(actual_buf[prod - 1], spec_model.seq_len);
+    const next_spec = try spec_model.stepDecode(actual_buf[prod - 1], spec_model.seq_len);
+    try std.testing.expectEqual(next_ref, next_spec);
+    for (ref_model.readLastLogitsF16(), spec_model.readLastLogitsF16()) |a, b| {
+        try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
     }
 }
