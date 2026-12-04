@@ -1390,6 +1390,41 @@ Update this before the context window runs out or when handing off.
     `ikat sync` after every commit
 - Planned on M4:
   - **Planned (`M9.11`, `W32`)**: `Qwen4-35B-A3B` (`qwen4_moe`) end-to-end recognition (`GraphConfig.isGraphModelJson` + `is_qwen4`, `MtpArch.qwen4_exp` + `detectSpecFormat`, `qwen4_exp.py`/`amf.py` explicit `rmsnorm_unit_offset: true` + `tokenizer-compat/` fallback), `G18`-safe 4-bit floor `GSQ-RCO v2` (`--min-bits 4 --uniform-moe-bits 4` homogeneous `q4_g64` MoE + `bf16` sensitive fused `QSA QKV`/`shared_expert`), volume-adaptive `24gb-m4` `160/256` hot default / `96/256` busy-desktop `retag-cold` (`cold = 0` on `32 GB+`), and `--batch-mode serial` enforcement.
+  - **In progress (`M9.11`, `W32`, offline toolchain + recognition landed, live run pending)**:
+    - Implemented: `qwen4_moe` / `qwen4_moe_text` / `qwen4_moe_mtp` recognition in
+      `src/model/graph/config.zig` (`isGraphConfigJson` + `is_qwen4`) and
+      `src/spec/draft.zig` (`MtpArch.parse` + `detectFormat`); Python-side
+      `is_qwen4_config` extension, explicit `rmsnorm_unit_offset` emission at root +
+      `text_config`, and `tokenizer-compat/` fallback for `tokenizer.json` +
+      `chat_template.jinja` (compiled `META_CHAT_TEMPLATE_JSON` embedding) in
+      `tools/src/aminfer_tools/qwen4_exp.py` + `chat_template.py`.
+    - Implemented: `G18`-safe 4-bit floor in `tools/src/aminfer_tools/gsq_rco.py` +
+      `cli.py` (`--min-bits` / `--uniform-moe-bits` / `--promote-fusable-to-bf16`):
+      homogeneous `q4_affine (g64)` across all routed experts (`max_moe_scheme_buckets == 1`
+      surfaced in manifest + `stats_out`), direct `bf16` promotion of fusable
+      `QSA QKV` + `q_gate_proj` (sigmoid output gate half) + `shared_expert` groups,
+      unfused `o_proj` / GDN `out_proj` / `in_proj_z` / `lm_head` q4-q8/bf16 ladder,
+      and tier-default `target_bits` auto-raise to `floor_bits + 0.75` when the floor
+      is active (explicit `--target-bits` is honored as-is).
+    - Implemented: volume-adaptive `24gb-m4` hot-expert quota
+      (`_resolve_default_cold_experts_per_layer` in `qwen4_exp.py`): `Qwen4-35B-A3B`
+      (`256E`) resolves `160/256` hot (cold `96`, `~13.8 GiB` hot experts + `~1 GiB`
+      backbone/runtime reserve) while `Qwen3.8-Flash-Next` (`512E`) keeps the
+      calibrated `80/512` legacy sizing; `96/256` busy-desktop stays available via
+      `retag-cold --cold-experts-per-layer 160`.
+    - Confirmed (no code change needed): `--batch-mode serial` enforcement already
+      covers `qwen4_moe` because `unsupported_batch_arch` tests `gcfg.is_qwen4_exp`
+      (`src/main.zig`); PLE layer indexing is self-consistent (HF `ple_layer_ids`
+      is 1-indexed: config `[2]` = weights at `layers.1.ple.*`; the Zig loader binds
+      PLE purely by scanning tensor names, never by `ple_layer_ids`).
+    - Verified: `zig build test -j1` Debug + `ReleaseSafe` exit 0 (`M9.11 W32`
+      GraphConfig test + `qwen4_moe_mtp` MtpArch test added), `zig fmt --check`
+      clean, `201/201` `tools/tests` (`5` new `TestM911Qwen4MoeW32` cases) with only
+      the pre-existing `test_m99` self-test flake (fails identically on clean `main`).
+    - Pending: checkpoint `Qwen/Qwen4-35B-A3B` download (`105.84 GiB` `33` shards,
+      ModelScope mirror to `/Volumes/AriDisk/models/Qwen4-35B-A3B/`, ~`3.6 MiB/s`,
+      ~`22 GiB` done at last check) — blocks real conversion, `verify-amf`, live
+      ReleaseFast validation, and benchmark numbers.
 - Completed on M4: **`Qwen3.8-Flash-Next` `P1–P5` zero-regression cold-streaming optimization** (`W10`, `C3`–`C5`, `C10`, `D7`, `G7`; `a1b1a59`, `516f276`, `f650a9b`, `b4d7d22`, `7891176`, `32a1a60`: `719/727` Debug & `ReleaseSafe`, `0` fail, `MTL_DEBUG_LAYER=1` clean, `13/13` `python/tests`, `196` `tools/tests` OK; live `ReleaseFast` A/B vs `d2d0410` at `swapouts_delta = 0` and `100%` bit-exact `token_ids`: `decode` prefill `1.56x` & decode `+14.8%`, `MTP` `+7.2%` & `-590 MiB`, `L1` prefill `-15.0%` & decode `+4.7%` & `-594 MiB`, `27L` ViT `TTFT -15.3% / -16.8%`), **Full-scale `Qwen/Qwen3.8-Flash-Next-FP8` (`125B/A6B + 51B PLE + 4B MTP + 27L ViT`, `173.36 GiB` across `145` files) hybrid multimodal `GSQ-RCO v2` conversion & `24 GB` M4 zero-swap live execution** (`W10`, `W14`, `W20`, `G13`, `G20`, `G22`, `C10`, `D3`; `cc9086d`, `cba3ada`, + runtime/vision parity: `58,202.34 MiB` `3.85 bpw` `0% q2` `model.amf` + `479.95 MiB` `vision.amf` + `128` `FP8` PLE shards + `1,206.34 MiB` `GSQ-RCO` `mtp.amf`, `verify-amf` OK, live `decode` + `24/24` bit-exact `SME2 MTP` `spec-decode` `tau = 1.533–1.769` + `chat --vision-sidecar` 2-half & 4-quadrant PNG accuracy, all at `swapouts_delta = 0`), **M9.10** (`F10`, review `A1` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`, `21c8c1b0` — `src/model/graph.zig` `83` + `11` sub-modules = `33,418`, `src/server/http_sse.zig` `161` + `7` sub-modules = `19,984`, `src/model/qwen3.zig` `81` + `5` sub-modules + `504`-line `src/model/batch_slot_common.zig` = `17,635` lines, `0` files `> 5,500`, `682/690` Debug & `ReleaseSafe` tests passing with `0` failures), **M9.9** (`W31`, `W8`, `W14`, `W24` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `13d9995`, `6e543c8`, + Wave 2 M4 archival: `bench-m99` `MTL_DEBUG_LAYER=1` clean & `all_passed = true`, `90`-prompt corpus + `54`-prompt `9`-lang `Inkling-2-Mini` router trace -> `818` `specialist_experts` & `128/128` expert IDs/lang, `Qwen3-0.6B` `--coding-priority --fine-rungs` `-46.4%` `mean_kl` & streaming `qwen4-exp` zero-`q2`, `eval-coding-suite --self-test` `10/10`, live `Inkling-2-Mini` `1/10` strict `ZIG_OK` + `METAL_OK`), **M9.8** (`G30`, `D17`, `C30` per
   [ADR-0027](decisions/0027-m98-loopcd-short-chunk-expert-mma-and-long-context-split-kv.md);
   commits `87759cf`, `c80c378`, `65017c9`, `3ed2bef`, `d533bca`, + `m98.zig`
