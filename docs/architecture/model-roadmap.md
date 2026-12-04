@@ -35,6 +35,7 @@ matching M1/M2 `.amf` packing).
 | --- | --- | --- | --- | --- |
 | **Tier 1** (M2–M5, M2.5 FP16/BF16, M9.1 `qwen3_5`) | `Qwen3-30B-A3B` (3-bit / BF16), `Qwen3-14B` (4-bit / BF16), `Qwen3-0.6B`–`8B` (BF16 / FP16), **`MiMo-V2.6-Distill-Qwen-9B`** (`9.41B` `qwen3_5` GDN+GQA+ViT); extensible to Llama 3/4, Mistral, Gemma, DeepSeek-V2/V3 | 0.6B–30.5B (3B active MoE; 0.6B–14B dense) | ~12.4 GiB (30B-3bit), ~7.5 GiB (14B-4bit), `4.29 GiB` + `873 MiB` ViT (`Distill-9B` `GSQ-RCO`), ~1.2–17.5 GiB (0.6B–9B BF16) | **24 GB M4 baseline** (30B-3bit, 14B-4bit, `Distill-9B` `4.00 bpw` + `27L` ViT sidecar verified at `0` swap, ≤8B BF16/FP16 fully wired) · **36–128 GB+ Macs** (14B/30B BF16/FP16 fully wired, [ADR-0016](../decisions/0016-native-fp16-bf16-and-multishard-import.md)) |
 | **Tier 2** (M6) | **`Qwen3.8-Flash-Next`** (`qwen4_exp`) | 125B backbone (6B active/tok; `2.36B` routed/tok) + 51B PLE + 4B MTP | ~54.7 GiB `3.5b` / ~36.3 GiB `GSQ-RCO` + NVMe PLE | **128 GB+ Max / Ultra** (full backbone wired) · **24 GB M4** (`~11.2–11.6 GiB` hot experts wired + NVMe cold experts & PLE) |
+| **Tier 2** (M9.11, planned) | **`Qwen4-35B-A3B`** (`qwen4_moe`, `40L` `3:1` `30` GDN + `10` QSA, `256E` top-8 + shared) | `35.02B` backbone (`32.212B` routed + `2.804B` non-expert) + `20.48B` PLE (`128`-shard `BF16`, `38.15 GiB`) + `0.86B` `1L` MTP + `0.45B` `27L` ViT | `~18.34 GiB` pure `q4_affine (g64)` / `~18.5–18.7 GiB` `G18`-safe 4-bit floor hybrid (`105.84 GiB` native `BF16` incl. PLE) + NVMe PLE | **32 GB+ / 64 GB / 128 GB Macs** (`cold = 0` fully wired, `~20–21.5 GiB` total incl. MTP + ViT + runtime) · **24 GB M4** (`160/256` hot default `--cold-experts-per-layer 96`, `~14.0–15.0 GiB` total wired; `96/256` busy-desktop `retag-cold --cold-experts-per-layer 160`, `~8.0–9.0 GiB` total wired, `--batch-mode serial`, `0` swap) |
 | **Tier 2B** (M8.2) | **`Inkling-2-Mini`** (`inkling2_loop`, 24L × 3 core passes = 48 eff. steps, 128E top-8) | ~26.4B params (`~5.7B` eff. active; `NVFP4`/`MXFP8` + `0.59 GiB` ViT + `0.59 GiB` `3L` DFlare) | `18.78 GiB` native (`17.60 GiB` excl. ViT); `10.9 GiB` (`UD-IQ3_XXS`) / `16.4 GiB` (`UD-Q4_K_XL`) | **24 GB M4 baseline** (`W20` ViT sidecar stripped + `~10%` cold-expert `F_NOCACHE` spill or `GSQ-RCO`/`UD-Q4`, `40/48` `1024`-token SWA ring unlocking `128K–256K` context, `SME2` `gate_rank=64` controllers + `3L` `DFlare`) |
 | **Tier 2C** (M8.2 & M9.1–M9.3) | **`MiMo-V2.6-Flash`** (`309B`, `mimo_v2` `39/48` SWA `192/128`), **`GLM-5.3-Flash`** (`320B`, `glm5_next`), **`Inkling-2-Small`** (`~597B`, `inkling2`), **`Ling-3.1-flash-1019`** (`572B`, `bailing_hybrid`) | `309B–597B` total (`7.96B–24.51B` always-active; `8.46B–12.23B` routed/tok) | `GSQ-RCO`: `~92–94 GiB` (`MiMo`/`GLM` Flash), `~155–172 GiB` (`Inkling-Small`/`Ling-3.1`); native `155.8–533 GiB` | **`128 GB` Max** (`MiMo`/`GLM` Flash `GSQ-RCO` 100% wired; `Inkling-Small` hybrid) · **`256 GB` Studio** (`MiMo`/`GLM` native 4-bit, `Inkling-Small` & `Ling-3.1` `GSQ-RCO` 100% wired) · **`24 GB` M4 internal/TB NVMe** (`3.4–12.1 GiB` wired hot pool + `Q2`/`IQ1_S` cold NVMe + `DFlash`/`DFlare`/`MTP` + `D7`, [ADR-0025](../decisions/0025-staged-frontier-deep-optimization-inkling2-mimo-glm5-ling3.md)) |
 | **Tier 3** (M7 & M9.4 HF alignment) | **`DeepSeek-V4.1-Flash-1017`** (`deepseek41`) | 552B CED MoE (pre-release est. 8B/16B; actual published HF `hidden=5120`, `384E`, `top_k=6`, 20L Enc + 20L Dec -> `4.25B` Decoder routed/tok) + 196B Engram (~748B total) | ~241.5 GiB backbone + ~86 GiB Engram (>330 GiB on disk; actual HF `224.8 GiB` `q3_affine` est.) | **512 GB Ultra** (full backbone wired on 800 GB/s bus) · **Multi-Mac 128–256 GB Thunderbolt 5 RDMA cluster** (`thunderbolt_peer`) · **24 GB M4 internal/TB4 PCIe NVMe (`3.2–3.8 GB/s`)** supported for cold-NVMe Decoder tiering (`~11.7–13.3 GiB` hot cache, `~2.5–3.0 tok/s` FP4 / `~6–9 tok/s` `Q2_K` + spec dedup, aligned in `M9.4` `W28`; full `552B + 196B` checkpoint remains storage/HW-gated) ([ADR-0015](../decisions/0015-tiered-frontier-model-roadmap.md)) |
@@ -65,6 +66,17 @@ and NVMe footprint across MoE tiers:
   while compressing the long tail of cold routed experts to `q3_affine` /
   `q2_affine`, shrinking both the 128 GB+ wired footprint and per-expert NVMe
   direct-I/O bytes (`b_{l,e}`) streamed on 24 GB M4.
+- **Tier 2 (`Qwen4-35B-A3B`, 256 routed experts + `shared_expert`, planned `M9.11`)**:
+  apply a **`G18`-safe 4-bit floor** policy (`--min-bits 4 --uniform-moe-bits 4`):
+  keep all `256` routed MoE experts homogeneous in `q4_affine (g64)` so
+  `num_scheme_buckets == 1` preserves `M = 1` direct static dispatch (avoiding
+  `G20` multi-bucket indirect overhead) and single-class `1.69 MiB` cold slots;
+  promote sensitive fusable non-expert groups (`QSA QKV`, `shared_expert`)
+  directly from `q4_affine (g64)` to `bf16` (`~+0.25–0.30 GiB`) because
+  `dequant.usesQuantFormats` disqualifies `Q5`/`Q6`/`Q8_AFFINE` and `g32` rungs
+  from `G18` `ami_fused_qkv` and fused `SharedExpert`; assign unfused standalone
+  projections (`o_proj`, `GDN out_proj`/`in_proj_z`, `lm_head`) freely to
+  `q5`/`q6`/`q8_affine` or `bf16` by sensitivity.
 - **Tier 3 (`DeepSeek-V4.1-Flash-1017`, 552B CED MoE)**: lower total backbone
   wired footprint on 512 GB Ultra nodes and reduce per-expert bytes transferred
   across Thunderbolt 5 RDMA clusters (24 GB M4 remains out of scope per
@@ -153,6 +165,51 @@ domain `.ang` switching (`C14`), shared prefix `KvTile` / `GDN` state caching
 (`R8`), GPU-side group-64 `q8` retired 32K+ KV compression (`R5`), and zero-copy
 `VideoToolbox → IOSurface → MTLTexture / MLMultiArray` vision/video ingress into
 interleaved MRoPE (`G14`).
+
+### Companion Tier 2 target: `Qwen4-35B-A3B` (`qwen4_moe`, planned `M9.11`)
+
+Tracked as `W32` (`Confirmed`, planned for `M9.11` in
+[../status.md](../status.md) and [../process.md](../process.md#milestones)),
+**`Qwen4-35B-A3B`** (`33` native `BF16` shards, `105.84 GiB`, `1,466` keys)
+shares the `qwen4_exp` hybrid backbone at compact `35B` scale (`40L` `3:1` =
+`30` GDN `16QK/32V/128d` `conv1d=4` + `10` QSA `16Q/2KV/256d` `64d` MRoPE
+`[11,11,10]` + MQA indexer `4Q/1KV/128d/budget=2048`, `hidden=2048`,
+`hc_count=4`/`hc_lowrank=256`, `256` experts `top-8` `moe_inter=512`,
+`shared_expert(512)+gate`, `vocab=248320` untied) plus `20.48B` (`128`-shard
+`BF16` `[1250028, 128]`, `38.15 GiB`) NVMe PLE, `0.858B` `1L` MTP, and
+`0.446B` `27L` ViT (`1152 -> 2048`, `48x48` `pos_embed`, `[0.5, 0.5, 0.5]`).
+Four confirmed design rules govern its `M9.11` alignment:
+
+1. **Complete `qwen4_moe` recognition**: recognize `qwen4_moe` /
+   `qwen4_moe_text` / `qwen4_moe_mtp` across `GraphConfig.isGraphModelJson` and
+   `is_qwen4` (`src/model/graph/config.zig`), `MtpArch.qwen4_exp` and
+   `detectSpecFormat` (`src/spec/draft.zig`), and `qwen4_exp.py` / `amf.py`
+   (emitting explicit `rmsnorm_unit_offset: true` and falling back to
+   `tokenizer-compat/tokenizer.json` / `chat_template.jinja`).
+2. **`G18`-safe 4-bit floor quantization**: enforce `--min-bits 4` and
+   `--uniform-moe-bits 4` (homogeneous `q4_affine (g64)` across all `256` routed
+   experts for `num_scheme_buckets == 1` direct `M = 1` dispatch and uniform
+   `1.69 MiB` cold slots); promote only sensitive fusable `QSA QKV` /
+   `shared_expert` groups directly to `bf16` (preserving `G18`
+   `dequant.usesQuantFormats == false` fusion); allow `q5`/`q6`/`q8_affine` or
+   `bf16` on unfused standalone projections (`o_proj`, `GDN out_proj`/`in_proj_z`,
+   `lm_head`). Optional `BF16 -> FP8_E4M3_TENSOR` PLE export halves NVMe PLE
+   storage from `38.15 GiB` to `~19.08 GiB`.
+3. **Full-ledger wired-budget thresholds (`q4_g64`, `67.50 MiB`/expert across
+   `40L`, `~2.9–3.1 GiB` non-expert + runtime + MTP + ViT)**:
+   - **`32 GB+ / 64 GB / 128 GB` Macs**: `cold = 0` fully wired
+     (`~18.34 GiB` pure `q4_g64` / `~18.5–18.7 GiB` hybrid backbone;
+     `~20–21.5 GiB` total with MTP + ViT + runtime).
+   - **`24 GB` M4 default export (`24gb-m4`)**: replace the hardcoded `80`-hot
+     threshold in `qwen4_exp.py` with a volume-adaptive hot quota retaining
+     **`160/256` hot experts** (`--cold-experts-per-layer 96`, `10.55 GiB` hot
+     experts, `~14.0–15.0 GiB` total wired incl. MTP + ViT + auto cold slots).
+   - **`24 GB` M4 busy-desktop profile (`8–9 GiB` host GUI)**: `0.2 s` in-place
+     `retag-cold --cold-experts-per-layer 160` (`96/256` hot experts,
+     `~8.0–9.0 GiB` total wired, strict `swapouts_delta = 0`).
+4. **Serving mode constraint**: `--batch-mode continuous` remains explicitly
+   disabled for `Qwen4`/`PLE` (`unsupported_batch_arch` in `src/main.zig`),
+   automatically resolving to `--batch-mode serial`.
 
 ## Tier 3: `DeepSeek-V4.1-Flash-1017` (`deepseek41`) shared blocks and unique additions
 
