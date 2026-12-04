@@ -2240,6 +2240,46 @@ _STRICT_Q4_FLOOR_ROLES = frozenset(
     }
 )
 
+# M9.11 (`W32`) `G18`-safe 4-bit floor for `Qwen4-35B-A3B` (`qwen4_moe`):
+# the `G18` fused barriers in `src/model/graph/exec_core.zig` require
+# `dequant.usesQuantFormats(q|k|v) == false` and
+# `dequant.usesQuantFormats(shared_expert gate|up|down) == false`, so those
+# fusable groups are promoted straight to `bf16` instead of a mixed q4/q5/q6 ladder.
+# `q_gate_proj` (the sigmoid output gate half split out of the doubled QSA
+# `q_proj`) rides the same bf16 class: its activations modulate attention output
+# multiplicatively, so quantizing it degrades disproportionately.
+_G18_FUSABLE_BF16_MARKERS: tuple[str, ...] = (
+    ".self_attn.q_gate_proj",
+    ".self_attn.q_proj",
+    ".self_attn.k_proj",
+    ".self_attn.v_proj",
+    ".shared_expert.gate_proj",
+    ".shared_expert.up_proj",
+    ".shared_expert.down_proj",
+)
+
+# Standalone (unfused) projections that may freely take q5/q6/q8_affine or bf16:
+# `self_attn.o_proj`, GDN `out_proj` (-> compact `.linear_attn.o_proj.`),
+# GDN `in_proj_z` (-> compact `.linear_attn.g_proj.`), and `lm_head`.
+_UNFUSED_HIGH_PRECISION_MARKERS: tuple[str, ...] = (
+    ".self_attn.o_proj",
+    ".linear_attn.o_proj",
+    ".linear_attn.g_proj",
+    "lm_head",
+)
+
+
+def _is_g18_fusable_group(name: str) -> bool:
+    """Return True when `name` belongs to a `G18`-fusable QKV / shared-expert group."""
+    lower = name.lower()
+    return any(marker in lower for marker in _G18_FUSABLE_BF16_MARKERS)
+
+
+def _is_unfused_high_precision(name: str) -> bool:
+    """Return True for standalone projections excluded from every `G18` fusion gate."""
+    lower = name.lower()
+    return any(marker in lower for marker in _UNFUSED_HIGH_PRECISION_MARKERS)
+
 
 _INKLING2_IMATRIX_BLK_RE = re.compile(r"^blk\.(\d+)\.(.+)$")
 _INKLING2_LOOP_MARKER_RE = re.compile(r"(?:^|\.)(?:loop_|controllers\.|.*_message_gate\.)")
@@ -2774,6 +2814,7 @@ class GsqAllocationReport:
     units: tuple[QuantUnitPlan, ...]
     dtype_counts: dict[str, int]
     dtype_weight_share: dict[str, float]
+    max_moe_scheme_buckets: int = 0
 
 
 def _best_hull_step(
@@ -3069,6 +3110,16 @@ def solve_gsq_allocation(
         dtype_counts[key] = dtype_counts.get(key, 0) + len(u.tensor_names)
         dtype_weights[key] = dtype_weights.get(key, 0) + u.numel
 
+    # M9.11: per-layer distinct routed-expert `(dtype, group_size)` schemes; the Zig
+    # runtime forces GPU indirect dispatch when `num_scheme_buckets > 1`
+    # (`src/gpu/moe.zig` `shouldUseIndirectDispatch`).
+    moe_schemes_by_layer: dict[int, set[tuple[str, int]]] = {}
+    for u, c in zip(units, (u.candidates[chosen_idx[i]] for i, u in enumerate(units))):
+        if u.role != "moe_expert" or u.layer == NO_LAYER:
+            continue
+        moe_schemes_by_layer.setdefault(u.layer, set()).add((c.dtype.name.lower(), c.group_size))
+    max_scheme_buckets = max((len(v) for v in moe_schemes_by_layer.values()), default=0)
+
     eff_bits = (8.0 * cur_bytes) / total_weights
     weight_share = {k: v / total_weights for k, v in sorted(dtype_weights.items())}
     return GsqAllocationReport(
@@ -3081,6 +3132,7 @@ def solve_gsq_allocation(
         units=tuple(plans),
         dtype_counts=dict(sorted(dtype_counts.items())),
         dtype_weight_share=weight_share,
+        max_moe_scheme_buckets=max_scheme_buckets,
     )
 
 
@@ -4690,6 +4742,7 @@ class GsqConvertReport:
             "mean_quant_mse": self.mean_quant_mse,
             "dtype_counts": self.allocation.dtype_counts,
             "dtype_weight_share": {k: round(v, 5) for k, v in self.allocation.dtype_weight_share.items()},
+            "max_moe_scheme_buckets": self.allocation.max_moe_scheme_buckets,
             "units": [
                 {
                     "unit_id": u.unit_id,
@@ -4805,6 +4858,9 @@ def gsq_convert(
     qwen4_mtp_standalone: bool = False,
     split_stacked_gate_up: bool | None = None,
     prepacked_records: Sequence[tuple] = (),
+    min_bits: int | None = None,
+    uniform_moe_bits: int | None = None,
+    promote_fusable_to_bf16: bool = False,
 ) -> GsqConvertReport:
     """Convert a float/quantized safetensors checkpoint or `.amf` into a GSQ+RCO `.amf` v0.
 
@@ -4812,6 +4868,15 @@ def gsq_convert(
     per-tensor and per-MoE-expert uniform `QuantScheme` (ADR-0017), writes 16 KiB
     page-aligned blobs with IEEE CRC-32 atomically, and optionally emits a JSON
     allocation manifest (`manifest_path`).
+
+    M9.11 (`W32`) `G18`-safe 4-bit floor knobs:
+    - `min_bits`: global candidate floor; rejects any quant dtype whose bit rank is
+      below `min_bits` unless the source tensor is already at lower precision.
+    - `uniform_moe_bits`: pins every routed MoE expert unit to a single homogeneous
+      `qN_affine (g64)` scheme so the Zig runtime keeps `num_scheme_buckets == 1`
+      (direct `M = 1` dispatch, no GPU indirect dispatch, uniform cold slots).
+    - `promote_fusable_to_bf16`: promotes `G18`-fusable QSA QKV and `shared_expert`
+      groups straight to `bf16` to keep `dequant.usesQuantFormats == false`.
     """
     if group_size not in AFFINE_GROUP_SIZES:
         raise ValueError(f"aminfer GSQ requires group_size in {AFFINE_GROUP_SIZES}, got {group_size}")
@@ -4831,6 +4896,14 @@ def gsq_convert(
         if max_q2_share is not None and max_q2_share > 0.0:
             raise ValueError(f"coding_priority=True requires max_q2_share == 0.0, got {max_q2_share}")
         max_q2_share = 0.0
+    if min_bits is not None and min_bits not in _SUPPORTED_AFFINE_BITS:
+        raise ValueError(f"min_bits must be one of {_SUPPORTED_AFFINE_BITS}, got {min_bits!r}")
+    if uniform_moe_bits is not None and uniform_moe_bits not in _SUPPORTED_AFFINE_BITS:
+        raise ValueError(f"uniform_moe_bits must be one of {_SUPPORTED_AFFINE_BITS}, got {uniform_moe_bits!r}")
+    if uniform_moe_bits is not None and min_bits is not None and uniform_moe_bits < min_bits:
+        raise ValueError(f"uniform_moe_bits={uniform_moe_bits} must be >= min_bits={min_bits}")
+    if promote_fusable_to_bf16 and dtype_mode == "f16":
+        raise ValueError("promote_fusable_to_bf16=True is incompatible with dtype_mode='f16'")
 
     imatrix_raw: dict[str, list[float]] = {}
     imatrix_mults: dict[str, float] = {}
@@ -5106,6 +5179,29 @@ def gsq_convert(
             cand_specs: list[tuple[DType, int]] = []
             seen_specs: set[tuple[DType, int]] = set()
 
+            # M9.11 (`W32`) G18-safe 4-bit floor: pin every routed MoE expert unit to a
+            # single homogeneous `qN_affine (g64)` scheme so the Zig runtime keeps
+            # `num_scheme_buckets == 1` (direct `M = 1` dispatch, no GPU indirect
+            # dispatch, uniform cold-slot size classes).
+            is_uniform_moe_unit = uniform_moe_bits is not None and role == "moe_expert"
+            uniform_moe_dtype: DType | None = None
+            if is_uniform_moe_unit:
+                uniform_moe_dtype = {
+                    2: DType.Q2_AFFINE,
+                    3: DType.Q3_AFFINE,
+                    4: DType.Q4_AFFINE,
+                    5: DType.Q5_AFFINE,
+                    6: DType.Q6_AFFINE,
+                    8: DType.Q8_AFFINE,
+                }[int(uniform_moe_bits)]
+            # M9.11: promote G18-fusable QSA QKV / shared_expert groups straight to bf16 so
+            # `dequant.usesQuantFormats(...) == false` keeps the fused barriers intact.
+            promote_bf16_unit = promote_fusable_to_bf16 and all(
+                _is_g18_fusable_group(m.name) for m in members
+            )
+            if promote_bf16_unit:
+                f_target = DType.BF16
+
             def _add_spec(cdt: DType, gs: int) -> None:
                 if (cdt, gs) in seen_specs:
                     return
@@ -5113,6 +5209,18 @@ def gsq_convert(
                     return
                 if cdt in _QUANT_DTYPES and any(m.shape[1] % gs != 0 for m in members):
                     return
+                if is_uniform_moe_unit:
+                    # Homogeneous MoE ladder: only the pinned scheme survives.
+                    if cdt != uniform_moe_dtype or gs != SME2_GROUP_K:
+                        return
+                if min_bits is not None and cdt in _QUANT_DTYPES and cdt != src_dt:
+                    # Global floor; never applies to a source already below the floor.
+                    if _DTYPE_BITS_RANK.get(cdt, 16) < min_bits:
+                        return
+                if promote_bf16_unit:
+                    # G18 fusable group: only the bf16 float target survives.
+                    if cdt != DType.BF16:
+                        return
                 if coding_priority and cdt != src_dt:
                     # Coding-priority mode enforces >= q3_affine across ALL units (0% Q2) and keeps
                     # backbone roles at >= q4_affine / bf16 whenever source precision allows.
@@ -5145,7 +5253,38 @@ def gsq_convert(
                 seen_specs.add((cdt, gs))
                 cand_specs.append((cdt, gs))
 
-            if not strip_vision and role == "vision" and vision_block_dtype == "q4_affine" and max_bits >= 4 and all(
+            if is_uniform_moe_unit:
+                # M9.11: single homogeneous MoE scheme (`num_scheme_buckets == 1`).
+                _add_spec(uniform_moe_dtype, SME2_GROUP_K)
+                if not cand_specs and all_same_src and not is_float_src:
+                    _add_spec(src_dt, members[0].group_size or SME2_GROUP_K)
+            elif promote_bf16_unit:
+                # M9.11: G18-fusable QSA QKV / shared_expert group pinned to bf16.
+                if is_float_src:
+                    _add_spec(DType.BF16, 0)
+                elif all_same_src:
+                    _add_spec(src_dt, members[0].group_size or group_size)
+            elif (
+                promote_fusable_to_bf16
+                and not is_uniform_moe_unit
+                and all(_is_unfused_high_precision(m.name) for m in members)
+                and max_bits >= 4
+            ):
+                # M9.11: unfused standalone projections (`o_proj`, GDN `out_proj` /
+                # `in_proj_z`, `lm_head`) may take q4/q5/q6/q8_affine or bf16 even
+                # without `--fine-rungs`.
+                for cdt, gs in (
+                    (DType.Q4_AFFINE, group_size),
+                    (DType.Q5_AFFINE, 64),
+                    (DType.Q6_AFFINE, 64),
+                    (DType.Q8_AFFINE, 64),
+                ):
+                    _add_spec(cdt, gs)
+                if is_float_src:
+                    _add_spec(f_target, 0)
+                elif all_same_src:
+                    _add_spec(src_dt, members[0].group_size or group_size)
+            elif not strip_vision and role == "vision" and vision_block_dtype == "q4_affine" and max_bits >= 4 and all(
                 m.shape[1] % group_size == 0 for m in members
             ):
                 _add_spec(DType.Q4_AFFINE, group_size)
@@ -5907,6 +6046,11 @@ def gsq_convert(
             lut16_sme2=lut16_sme2,
             lut16_tensor_count=lut16_tensor_count,
         )
+        if stats_out is not None:
+            stats_out["max_moe_scheme_buckets"] = alloc.max_moe_scheme_buckets
+            stats_out["min_bits_floor"] = int(min_bits or 0)
+            stats_out["uniform_moe_bits"] = int(uniform_moe_bits or 0)
+            stats_out["promote_fusable_to_bf16"] = int(bool(promote_fusable_to_bf16))
         if manifest_path is not None:
             m_path = pathlib.Path(manifest_path)
             m_path.parent.mkdir(parents=True, exist_ok=True)

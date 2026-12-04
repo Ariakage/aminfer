@@ -211,6 +211,35 @@ def _add_gsq_safety_args(subparser: argparse.ArgumentParser) -> None:
             ">= q4_affine/bf16 on backbone roles) and boosts niche-language specialist_experts from --heat-profile"
         ),
     )
+    subparser.add_argument(
+        "--min-bits",
+        type=int,
+        choices=(2, 3, 4, 5, 6, 8),
+        default=None,
+        help=(
+            "Global candidate bits/weight floor (M9.11 G18-safe 4-bit floor): rejects every quant dtype below "
+            "this rank unless the source tensor is already at lower precision"
+        ),
+    )
+    subparser.add_argument(
+        "--uniform-moe-bits",
+        type=int,
+        choices=(2, 3, 4, 5, 6, 8),
+        default=None,
+        help=(
+            "Pin ALL routed MoE experts to one homogeneous qN_affine (g64) scheme so the runtime keeps "
+            "num_scheme_buckets == 1 (direct M=1 dispatch, uniform cold slots)"
+        ),
+    )
+    subparser.add_argument(
+        "--promote-fusable-to-bf16",
+        action="store_true",
+        help=(
+            "Promote G18-fusable QSA QKV and shared_expert groups directly to bf16 to preserve "
+            "dequant.usesQuantFormats == false fusion; unfused o_proj / GDN out_proj / in_proj_z / lm_head "
+            "may still take q4/q5/q6/q8_affine or bf16"
+        ),
+    )
 
 
 def _is_moe_checkpoint_input(path: pathlib.Path) -> bool:
@@ -273,6 +302,21 @@ def _resolve_cli_gsq_safety_flags(
         bool(args.allow_retranscode_lowbit),
         bool(args.fine_rungs),
     )
+
+
+def _resolve_cli_m911_floor_flags(
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+) -> tuple[int | None, int | None, bool]:
+    """Return `(min_bits, uniform_moe_bits, promote_fusable_to_bf16)` for the M9.11 4-bit floor."""
+    min_bits = getattr(args, "min_bits", None)
+    uniform_moe_bits = getattr(args, "uniform_moe_bits", None)
+    promote = bool(getattr(args, "promote_fusable_to_bf16", False))
+    if uniform_moe_bits is not None and min_bits is not None and uniform_moe_bits < min_bits:
+        parser.error(f"--uniform-moe-bits {uniform_moe_bits} must be >= --min-bits {min_bits}")
+    if promote and getattr(args, "dtype", "auto") == "f16":
+        parser.error("--promote-fusable-to-bf16 cannot be combined with --dtype f16")
+    return min_bits, uniform_moe_bits, promote
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -1981,6 +2025,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             else:
                 enforce_floor, max_q2, allow_lowbit, fine_rungs = True, None, True, False
+            m911_min_bits, m911_uniform_moe_bits, m911_promote_bf16 = _resolve_cli_m911_floor_flags(
+                parser, args
+            )
             rep_q4 = pack_qwen4_checkpoint(
                 args.input,
                 args.output,
@@ -2021,6 +2068,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 embed_metadata=bool(args.embed_metadata),
                 config_override=args.config,
                 tokenizer_override=args.tokenizer,
+                min_bits=m911_min_bits,
+                uniform_moe_bits=m911_uniform_moe_bits,
+                promote_fusable_to_bf16=m911_promote_bf16,
             )
             metas = rep_q4.metas
             stripped_vision = rep_q4.stripped_vision_tensors
@@ -2099,6 +2149,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     dense_kda_rco_q3=args.dense_kda_rco_q3,
                     coding_priority=True,
                     stats_out=stats_map,
+                    min_bits=_resolve_cli_m911_floor_flags(parser, args)[0],
+                    uniform_moe_bits=_resolve_cli_m911_floor_flags(parser, args)[1],
+                    promote_fusable_to_bf16=_resolve_cli_m911_floor_flags(parser, args)[2],
                 )
                 metas = rep_cp.metas
                 if (
@@ -2314,6 +2367,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=args.dense_kda_rco_q3,
             coding_priority=bool(args.coding_priority),
+            min_bits=_resolve_cli_m911_floor_flags(parser, args)[0],
+            uniform_moe_bits=_resolve_cli_m911_floor_flags(parser, args)[1],
+            promote_fusable_to_bf16=_resolve_cli_m911_floor_flags(parser, args)[2],
         )
         elapsed = time.monotonic() - started
         total_bytes = args.output.stat().st_size
@@ -2322,10 +2378,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             by_dtype[m.dtype.name.lower()] = by_dtype.get(m.dtype.name.lower(), 0) + 1
         dtype_summary = ", ".join(f"{k}={v}" for k, v in sorted(by_dtype.items()))
         lut_note = f", lut16_codebook={rep.lut16_tensor_count}" if rep.lut16_tensor_count > 0 else ""
+        bucket_note = f", moe_scheme_buckets={rep.allocation.max_moe_scheme_buckets}"
         print(
             f"gsq-converted {len(rep.metas)} tensors into {args.output} ({total_bytes} bytes, "
             f"target={rep.target_bits:.2f}b, effective={rep.effective_bits:.3f}b, "
-            f"rco={'on' if rep.use_rco else 'off'}{lut_note}) in {elapsed:.1f} s [{dtype_summary}]"
+            f"rco={'on' if rep.use_rco else 'off'}{lut_note}{bucket_note}) in {elapsed:.1f} s [{dtype_summary}]"
         )
         return 0
 
