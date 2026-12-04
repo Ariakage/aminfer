@@ -1651,6 +1651,81 @@ fn readFileAllocPosix(allocator: std.mem.Allocator, path: [:0]const u8, max_byte
     return buf;
 }
 
+/// Estimates wired memory needed by an external draft `.amf` plus SME2/GPU draft
+/// workspace (`file_bytes + 96 MiB`, or `256 MiB + 96 MiB` if `stat` fails) so
+/// `GraphModel`'s auto-sized `ExpertSlotPool` never overshoots zero-swap RAM.
+fn estimateExternalDraftReserveBytes(draft_path_opt: ?[]const u8) u64 {
+    const raw_path = draft_path_opt orelse return 0;
+    if (raw_path.len == 0) return 0;
+    const fallback_bytes: u64 = 256 * 1024 * 1024;
+    const workspace_bytes: u64 = 96 * 1024 * 1024;
+    if (raw_path.len >= 4096) return fallback_bytes +| workspace_bytes;
+    var path_buf: [4096]u8 = undefined;
+    @memcpy(path_buf[0..raw_path.len], raw_path);
+    path_buf[raw_path.len] = 0;
+    const path_z: [*:0]const u8 = path_buf[0..raw_path.len :0];
+    const fd = std.c.open(path_z, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return fallback_bytes +| workspace_bytes;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0 or st.size < 0 or (st.mode & std.c.S.IFMT) != std.c.S.IFREG) {
+        return fallback_bytes +| workspace_bytes;
+    }
+    const file_bytes: u64 = @intCast(st.size);
+    return file_bytes +| workspace_bytes;
+}
+
+fn isSafeSiblingLeaf(leaf: []const u8) bool {
+    if (leaf.len == 0 or leaf[0] == '/') return false;
+    var it = std.mem.splitScalar(u8, leaf, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return false;
+    }
+    return true;
+}
+
+fn resolveSdkSiblingDraftAmfAlloc(
+    allocator: std.mem.Allocator,
+    amf_path: []const u8,
+    gcfg: *const graph.GraphConfig,
+) error{OutOfMemory}!?[:0]u8 {
+    if (gcfg.m82_family.isInkling2()) {
+        const sib = try buildSiblingPathZ(allocator, amf_path, "dflare.amf");
+        if (fileExistsPosix(sib)) return sib;
+        allocator.free(sib);
+        return null;
+    }
+    if (gcfg.is_mimo_v2 or gcfg.is_glm5_next) {
+        for ([_][]const u8{ "dflash2.amf", "dflash.amf", "dflare.amf" }) |stem| {
+            const sib = try buildSiblingPathZ(allocator, amf_path, stem);
+            if (fileExistsPosix(sib)) return sib;
+            allocator.free(sib);
+        }
+        return null;
+    }
+    if (gcfg.m82_family.isHy4()) {
+        const sib = try buildSiblingPathZ(allocator, amf_path, "dfly2.amf");
+        if (fileExistsPosix(sib)) return sib;
+        allocator.free(sib);
+        return null;
+    }
+    if (gcfg.mtp_amf_file) |mf| {
+        if (isSafeSiblingLeaf(mf)) {
+            const sib = try buildSiblingPathZ(allocator, amf_path, mf);
+            if (fileExistsPosix(sib)) return sib;
+            allocator.free(sib);
+        }
+    }
+    if (gcfg.dspark_amf_file) |df| {
+        if (isSafeSiblingLeaf(df)) {
+            const sib = try buildSiblingPathZ(allocator, amf_path, df);
+            if (fileExistsPosix(sib)) return sib;
+            allocator.free(sib);
+        }
+    }
+    return null;
+}
+
 fn buildSiblingPathZ(
     allocator: std.mem.Allocator,
     amf_path: []const u8,
@@ -2548,11 +2623,18 @@ pub export fn ami_sdk_engine_create(
             }
         }
 
+        var auto_draft_owned: ?[:0]u8 = null;
+        defer if (auto_draft_owned) |p| gpa.free(p);
+        auto_draft_owned = resolveSdkSiblingDraftAmfAlloc(gpa, amf_path, &maybe_gcfg.?) catch
+            return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "draft path alloc failed");
+        const draft_reserve_bytes = estimateExternalDraftReserveBytes(auto_draft_owned);
+
         const gmodel = graph.GraphModel.loadFromFile(gpa, amf_path, maybe_gcfg.?, .{
             .max_seq_len = max_seq_len,
             .max_tree_nodes = tree_nodes,
             .enable_feature_taps = true,
             .wired_budget_override = rem_budget,
+            .external_wired_reserve_bytes = draft_reserve_bytes,
             .startup_canary = opts.startup_canary != 0,
             .strict_live_ram = strict_live,
             .live_safety_margin_bytes = safety_margin,
@@ -8549,4 +8631,58 @@ test "sdk.c_api: H2 re-entrant ami_sdk_engine_destroy inside stream_cb, SdkVisio
     try std.testing.expect(ds_cls.feed(ds_stream, &dscap, DsCap.emit));
     try std.testing.expect(ds_cls.saw_tool_call);
     try std.testing.expect(dscap.saw_reasoning and dscap.saw_tool and dscap.saw_tool_end);
+}
+
+test "sdk.c_api: P2.3 estimateExternalDraftReserveBytes and sibling draft discovery" {
+    const ta = std.testing.allocator;
+    const ws_overhead: u64 = 96 * 1024 * 1024;
+    const fallback_size: u64 = 256 * 1024 * 1024;
+
+    try std.testing.expectEqual(@as(u64, 0), estimateExternalDraftReserveBytes(null));
+    try std.testing.expectEqual(@as(u64, 0), estimateExternalDraftReserveBytes(""));
+
+    const tmp_root_z = std.c.getenv("TMPDIR") orelse "/tmp";
+    const tmp_root = std.mem.trimEnd(u8, std.mem.span(tmp_root_z), "/");
+    const pid: u32 = @bitCast(std.c.getpid());
+
+    const base_amf = try std.fmt.allocPrintSentinel(ta, "{s}/ami_sdk_p23_base_{d}.amf", .{ tmp_root, pid }, 0);
+    defer ta.free(base_amf);
+
+    const sib_dflare = try buildSiblingPathZ(ta, base_amf, "dflare.amf");
+    defer {
+        _ = std.c.unlink(sib_dflare.ptr);
+        ta.free(sib_dflare);
+    }
+    _ = std.c.unlink(sib_dflare.ptr);
+
+    try std.testing.expectEqual(fallback_size + ws_overhead, estimateExternalDraftReserveBytes(sib_dflare));
+
+    const ink_json =
+        \\{"model_type":"inkling2","vocab_size":256,"hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"num_experts":8,"num_experts_per_tok":2}
+    ;
+    var ink_cfg = try graph.GraphConfig.fromJson(ta, ink_json);
+    defer ink_cfg.deinit(ta);
+
+    // No sibling file yet -> null.
+    try std.testing.expect((try resolveSdkSiblingDraftAmfAlloc(ta, base_amf, &ink_cfg)) == null);
+
+    // Create sibling `dflare.amf` -> resolved path + exact size + 96 MiB reserve.
+    const draft_bytes = "SDK_DFLARE_RESERVE_PROBE";
+    {
+        const fd = std.c.open(sib_dflare.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        var written: usize = 0;
+        while (written < draft_bytes.len) {
+            const rc = std.c.write(fd, draft_bytes.ptr + written, draft_bytes.len - written);
+            try std.testing.expect(rc > 0);
+            written += @intCast(rc);
+        }
+    }
+
+    const found_opt = try resolveSdkSiblingDraftAmfAlloc(ta, base_amf, &ink_cfg);
+    try std.testing.expect(found_opt != null);
+    defer ta.free(found_opt.?);
+    try std.testing.expectEqualStrings(sib_dflare, found_opt.?);
+    try std.testing.expectEqual(@as(u64, draft_bytes.len) + ws_overhead, estimateExternalDraftReserveBytes(found_opt));
 }

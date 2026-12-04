@@ -59,7 +59,7 @@ const usage =
     \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking] [--max-loops N]
     \\                    [--seed N] [--image <path>] [--video <path>]
     \\                    [--max-seq-len N] [--prefix-cache-chunks N] [-D|--disk-prefix-cache <dir>]
-    \\                    [--cold-slots N] [--cold-expert-min-weight <float>]
+    \\                    [--cold-slots N] [--cold-expert-min-weight <float>] [--io-backend auto|aio|pread]
     \\                    [-W|--wired-cap-mib N] [-S|--strict-live-ram] [-V|--no-verify-crc]
     \\  verify-amf <path> validate an .amf v0 file's alignment, CRCs and wired budget fit
     \\  quality-gate      run W24 f64 KL divergence, top-1 agreement and greedy rollout parity gate vs BF16/FP16 reference
@@ -867,6 +867,30 @@ fn readFileAllocPosix(allocator: std.mem.Allocator, path: [:0]const u8, max_byte
         done += @intCast(rc);
     }
     return buf;
+}
+
+/// Estimates wired memory needed by an external draft `.amf` plus SME2/GPU draft
+/// workspace (`file_bytes + 96 MiB`, or `256 MiB + 96 MiB` if `stat` fails) so
+/// `GraphModel`'s auto-sized `ExpertSlotPool` never overshoots zero-swap RAM.
+fn estimateExternalDraftReserveBytes(draft_path_opt: ?[]const u8) u64 {
+    const raw_path = draft_path_opt orelse return 0;
+    if (raw_path.len == 0) return 0;
+    const fallback_bytes: u64 = 256 * 1024 * 1024;
+    const workspace_bytes: u64 = 96 * 1024 * 1024;
+    if (raw_path.len >= 4096) return fallback_bytes +| workspace_bytes;
+    var path_buf: [4096]u8 = undefined;
+    @memcpy(path_buf[0..raw_path.len], raw_path);
+    path_buf[raw_path.len] = 0;
+    const path_z: [*:0]const u8 = path_buf[0..raw_path.len :0];
+    const fd = std.c.open(path_z, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return fallback_bytes +| workspace_bytes;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0 or st.size < 0 or (st.mode & std.c.S.IFMT) != std.c.S.IFREG) {
+        return fallback_bytes +| workspace_bytes;
+    }
+    const file_bytes: u64 = @intCast(st.size);
+    return file_bytes +| workspace_bytes;
 }
 
 const M6GraphCliFlags = struct {
@@ -2214,7 +2238,7 @@ const DecodeCliArgs = struct {
     verify_crcs: bool = true,
     cold_experts_per_layer: u32 = 0,
     heat_profile_path: ?[:0]const u8 = null,
-    cold_slots: u32 = 64,
+    cold_slots: u32 = 0,
     cold_expert_min_weight: f32 = 0.0,
     wired_cap_mib: ?u64 = null,
     io_backend: aminfer.aio.IoBackend = .auto,
@@ -2251,7 +2275,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
     var verify_crcs = true;
     var cold_experts_per_layer: u32 = 0;
     var heat_profile_path: ?[:0]const u8 = null;
-    var cold_slots: u32 = 64;
+    var cold_slots: u32 = 0;
     var cold_expert_min_weight: f32 = 0.0;
     var wired_cap_mib: ?u64 = null;
     var io_backend: aminfer.aio.IoBackend = .auto;
@@ -2463,7 +2487,7 @@ const BenchDecodeCliArgs = struct {
     verify_crcs: bool = true,
     cold_experts_per_layer: u32 = 0,
     heat_profile_path: ?[:0]const u8 = null,
-    cold_slots: u32 = 64,
+    cold_slots: u32 = 0,
     cold_expert_min_weight: f32 = 0.0,
     wired_cap_mib: ?u64 = null,
     io_backend: aminfer.aio.IoBackend = .auto,
@@ -2488,7 +2512,7 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
     var verify_crcs = true;
     var cold_experts_per_layer: u32 = 0;
     var heat_profile_path: ?[:0]const u8 = null;
-    var cold_slots: u32 = 64;
+    var cold_slots: u32 = 0;
     var cold_expert_min_weight: f32 = 0.0;
     var wired_cap_mib: ?u64 = null;
     var io_backend: aminfer.aio.IoBackend = .auto;
@@ -2786,6 +2810,7 @@ fn runDecodeGraph(
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
+        .io_backend = cli.io_backend,
         .kv_retire_q8_after_chunks = cli.kv_retire_q8_after_chunks,
         .gpu_prefill_mode = cli.gpu_prefill_mode,
         .strict_live_ram = cli.strict_live_ram,
@@ -4373,7 +4398,7 @@ const SpecDecodeCliArgs = struct {
     verify_crcs: bool = true,
     cold_experts_per_layer: u32 = 0,
     heat_profile_path: ?[:0]const u8 = null,
-    cold_slots: u32 = 64,
+    cold_slots: u32 = 0,
     cold_expert_min_weight: f32 = 0.0,
     wired_cap_mib: ?u64 = null,
     io_backend: aminfer.aio.IoBackend = .auto,
@@ -4417,7 +4442,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
     var verify_crcs = true;
     var cold_experts_per_layer: u32 = 0;
     var heat_profile_path: ?[:0]const u8 = null;
-    var cold_slots: u32 = 64;
+    var cold_slots: u32 = 0;
     var cold_expert_min_weight: f32 = 0.0;
     var wired_cap_mib: ?u64 = null;
     var io_backend: aminfer.aio.IoBackend = .auto;
@@ -4735,10 +4760,8 @@ fn runSpecDecodeGraph(
 
     const needed_seq: u32 = @intCast(prompt_ids.len + cli.max_tokens + cli.max_tree_nodes + 32);
     const max_seq_len: u32 = @min(gcfg.max_position_embeddings, @max(@as(u32, 512), needed_seq));
-    const target_tree_cap: u32 = if (cli.enable_pruning and mode != .dflare and mode != .dfly2)
-        @min(@as(u32, aminfer.engine.MAX_TREE_NODES), @max(@as(u32, cli.max_tree_nodes) * 2, 24))
-    else
-        @as(u32, cli.max_tree_nodes);
+    const target_tree_cap: u32 = @as(u32, cli.max_tree_nodes);
+    const draft_tree_slots: u32 = @min(@as(u32, 64), @max(@as(u32, cli.max_tree_nodes), 32));
     const budget_override = try buildBudgetOverride(cli.wired_cap_mib);
     const aux_ids: ?[3]u32 = if (draft_cfg_opt) |dc|
         dc.aux_layer_ids
@@ -4748,6 +4771,14 @@ fn runSpecDecodeGraph(
         null;
     const needs_taps = (mode != .l1_only and mode != .self_recurrent and mode != .dspark and mode != .dflare and mode != .dfly2);
     const enable_feature_taps = needs_taps or (dspark_spec != null and dspark_spec.?.needs_taps);
+    const ext_draft_amf_path: ?[]const u8 = if (needs_taps)
+        resolved_std_draft_amf
+    else if (dspark_spec) |ds|
+        ds.amf_path
+    else if (mode == .dflare or mode == .dfly2)
+        (if (m82_draft) |d| d.amf_path else cli.draft_amf_path)
+    else
+        null;
 
     if (!cli.m7.hasPeers() and cli.m7.effectiveTransport() == .tb5_rdma) {
         _ = try aminfer.transport.selectTransport(.tb5_rdma);
@@ -4773,6 +4804,7 @@ fn runSpecDecodeGraph(
         .aux_layer_ids = aux_ids,
         .dflare_target_layers = explicit_dflash_taps,
         .wired_budget_override = budget_override,
+        .external_wired_reserve_bytes = estimateExternalDraftReserveBytes(ext_draft_amf_path),
         .ple_paths = ple_paths,
         .loop_adapter_amf_path = cli.m6.loop_adapter_amf_path,
         .vision_amf_path = cli.m6.vision_sidecar_path,
@@ -4780,6 +4812,7 @@ fn runSpecDecodeGraph(
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
+        .io_backend = cli.io_backend,
         .kv_retire_q8_after_chunks = cli.kv_retire_q8_after_chunks,
         .gpu_prefill_mode = cli.gpu_prefill_mode,
         .strict_live_ram = cli.strict_live_ram,
@@ -4812,7 +4845,7 @@ fn runSpecDecodeGraph(
             .{
                 .placement = cli.placement,
                 .max_seq_len = max_seq_len,
-                .max_tree_slots = target_tree_cap,
+                .max_tree_slots = draft_tree_slots,
                 .verify_crcs = cli.verify_crcs,
             },
         );
@@ -4829,7 +4862,7 @@ fn runSpecDecodeGraph(
             null,
             .{
                 .verify_crcs = cli.verify_crcs,
-                .cold_slot_pool_slots = cli.cold_slots,
+                .cold_slot_pool_slots = if (cli.cold_slots > 0) cli.cold_slots else null,
                 .cold_expert_min_weight = cli.cold_expert_min_weight,
             },
             budget_override,
@@ -5230,10 +5263,8 @@ fn runSpecDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, o
 
     const needed_seq: u32 = @intCast(prompt_ids.len + cli.max_tokens + 64);
     const max_seq_len: u32 = @min(cfg.max_position_embeddings, @max(@as(u32, 512), needed_seq));
-    const target_tree_cap: u32 = if (cli.enable_pruning and mode != .dflare and mode != .dfly2)
-        @min(@as(u32, aminfer.engine.MAX_TREE_NODES), @max(@as(u32, cli.max_tree_nodes) * 2, 24))
-    else
-        @as(u32, cli.max_tree_nodes);
+    const target_tree_cap: u32 = @as(u32, cli.max_tree_nodes);
+    const draft_tree_slots: u32 = @min(@as(u32, 64), @max(@as(u32, cli.max_tree_nodes), 32));
 
     const budget_override = try buildBudgetOverride(cli.wired_cap_mib);
     const aux_ids: ?[3]u32 = if (draft_cfg_opt) |dc| dc.aux_layer_ids else null;
@@ -5300,7 +5331,7 @@ fn runSpecDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, o
             .{
                 .placement = cli.placement,
                 .max_seq_len = max_seq_len,
-                .max_tree_slots = @min(aminfer.attention.MAX_TREE_NODES, @max(@as(u32, 32), target_tree_cap)),
+                .max_tree_slots = draft_tree_slots,
                 .verify_crcs = cli.verify_crcs,
                 .own_compute_queue = (cli.pearl_mode != .off),
             },
@@ -5315,7 +5346,7 @@ fn runSpecDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, o
             .{
                 .placement = cli.placement,
                 .max_seq_len = max_seq_len,
-                .max_tree_slots = @min(aminfer.attention.MAX_TREE_NODES, @max(@as(u32, 32), target_tree_cap)),
+                .max_tree_slots = draft_tree_slots,
                 .verify_crcs = cli.verify_crcs,
             },
         );
@@ -5683,7 +5714,7 @@ const ServeCliArgs = struct {
     verify_crcs: bool = true,
     cold_experts_per_layer: u32 = 0,
     heat_profile_path: ?[:0]const u8 = null,
-    cold_slots: u32 = 64,
+    cold_slots: u32 = 0,
     cold_expert_min_weight: f32 = 0.0,
     wired_cap_mib: ?u64 = null,
     io_backend: aminfer.aio.IoBackend = .auto,
@@ -5747,7 +5778,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     var verify_crcs = true;
     var cold_experts_per_layer: u32 = 0;
     var heat_profile_path: ?[:0]const u8 = null;
-    var cold_slots: u32 = 64;
+    var cold_slots: u32 = 0;
     var cold_expert_min_weight: f32 = 0.0;
     var wired_cap_mib: ?u64 = null;
     var io_backend: aminfer.aio.IoBackend = .auto;
@@ -8773,10 +8804,9 @@ fn runServeGraph(
         @min(@as(u32, aminfer.engine.MAX_TREE_NODES), @max(@as(u32, @intCast(batch_slots)), 32))
     else if (!use_spec)
         16
-    else if (cli.enable_pruning)
-        @min(@as(u32, aminfer.engine.MAX_TREE_NODES), @max(@as(u32, cli.max_tree_nodes) * 2, 24))
     else
         @as(u32, cli.max_tree_nodes);
+    const draft_tree_slots: u32 = @min(@as(u32, 64), @max(@as(u32, cli.max_tree_nodes), 32));
     const budget_override = try buildBudgetOverride(cli.wired_cap_mib);
     const aux_ids: ?[3]u32 = if (draft_cfg_opt) |dc|
         dc.aux_layer_ids
@@ -8786,6 +8816,16 @@ fn runServeGraph(
         null;
     const needs_taps = use_spec and mode != .l1_only and mode != .self_recurrent and mode != .dspark and mode != .dflare and mode != .dfly2;
     const enable_feature_taps = needs_taps or (dspark_spec != null and dspark_spec.?.needs_taps);
+    const ext_draft_amf_path: ?[]const u8 = if (!use_spec)
+        null
+    else if (needs_taps)
+        resolved_std_draft_amf
+    else if (dspark_spec) |ds|
+        ds.amf_path
+    else if (mode == .dflare or mode == .dfly2)
+        (if (m82_draft) |d| d.amf_path else cli.draft_amf_path)
+    else
+        null;
 
     var model = try aminfer.graph.GraphModel.loadFromFile(allocator, cli.amf_path, gcfg, .{
         .max_seq_len = max_seq_len,
@@ -8795,6 +8835,7 @@ fn runServeGraph(
         .aux_layer_ids = aux_ids,
         .dflare_target_layers = explicit_dflash_taps,
         .wired_budget_override = budget_override,
+        .external_wired_reserve_bytes = estimateExternalDraftReserveBytes(ext_draft_amf_path),
         .ple_paths = ple_paths,
         .loop_adapter_amf_path = cli.m6.loop_adapter_amf_path,
         .vision_amf_path = cli.m6.vision_sidecar_path,
@@ -8802,6 +8843,7 @@ fn runServeGraph(
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
+        .io_backend = cli.io_backend,
         .kv_retire_q8_after_chunks = cli.kv_retire_q8_after_chunks,
         .gpu_prefill_mode = cli.gpu_prefill_mode,
         .strict_live_ram = cli.strict_live_ram,
@@ -8905,7 +8947,7 @@ fn runServeGraph(
                 .{
                     .placement = cli.placement,
                     .max_seq_len = max_seq_len,
-                    .max_tree_slots = target_tree_cap,
+                    .max_tree_slots = draft_tree_slots,
                     .verify_crcs = cli.verify_crcs,
                 },
             );
@@ -8918,7 +8960,7 @@ fn runServeGraph(
                 null,
                 .{
                     .verify_crcs = cli.verify_crcs,
-                    .cold_slot_pool_slots = cli.cold_slots,
+                    .cold_slot_pool_slots = if (cli.cold_slots > 0) cli.cold_slots else null,
                     .cold_expert_min_weight = cli.cold_expert_min_weight,
                 },
                 budget_override,
@@ -9306,10 +9348,9 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         @min(@as(u32, aminfer.engine.MAX_TREE_NODES), @max(@as(u32, @intCast(batch_slots)), 32))
     else if (!use_spec)
         1
-    else if (cli.enable_pruning)
-        @min(@as(u32, aminfer.engine.MAX_TREE_NODES), @max(@as(u32, cli.max_tree_nodes) * 2, 24))
     else
         @as(u32, cli.max_tree_nodes);
+    const draft_tree_slots: u32 = @min(aminfer.attention.MAX_TREE_NODES, @max(@as(u32, cli.max_tree_nodes), 32));
 
     const budget_override = try buildBudgetOverride(cli.wired_cap_mib);
     const aux_ids: ?[3]u32 = if (draft_cfg_opt) |dc| dc.aux_layer_ids else null;
@@ -9404,7 +9445,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
                 .{
                     .placement = cli.placement,
                     .max_seq_len = max_seq_len,
-                    .max_tree_slots = target_tree_cap,
+                    .max_tree_slots = draft_tree_slots,
                     .verify_crcs = cli.verify_crcs,
                     .own_compute_queue = (cli.pearl_mode != .off),
                 },
@@ -9419,7 +9460,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
                 .{
                     .placement = cli.placement,
                     .max_seq_len = max_seq_len,
-                    .max_tree_slots = target_tree_cap,
+                    .max_tree_slots = draft_tree_slots,
                     .verify_crcs = cli.verify_crcs,
                 },
             );
@@ -9964,8 +10005,9 @@ const ChatCliArgs = struct {
     draft_mode: ?aminfer.draft.DraftMode = null,
     draft_amf_path: ?[:0]const u8 = null,
     draft_config_path: ?[:0]const u8 = null,
-    cold_slots: u32 = 64,
+    cold_slots: u32 = 0,
     cold_expert_min_weight: f32 = 0.0,
+    io_backend: aminfer.aio.IoBackend = .auto,
     m6: M6GraphCliFlags = .{},
     chat_cfg: aminfer.chat_repl.ChatConfig = .{},
 };
@@ -10011,6 +10053,10 @@ fn parseChatCliArgs(args: []const [:0]const u8) !ChatCliArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             out.cold_slots = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, flag, "--io-backend")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.io_backend = try parseIoBackend(args[i]);
         } else if (std.mem.eql(u8, flag, "--cold-expert-min-weight")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -11108,6 +11154,14 @@ fn runChatGraph(
 
     const max_seq_len: u32 = @min(gcfg.max_position_embeddings, @max(@as(u32, 512), cli.max_seq_len));
     const budget_override = try buildBudgetOverride(cli.wired_cap_mib);
+    const ext_draft_amf_path: ?[]const u8 = if (m82_draft) |d|
+        d.amf_path
+    else if (dspark_spec) |ds|
+        ds.amf_path
+    else if (std_draft) |sd|
+        sd.amf_path
+    else
+        null;
 
     var model = try aminfer.graph.GraphModel.loadFromFile(allocator, amf_path, gcfg, .{
         .max_seq_len = max_seq_len,
@@ -11116,6 +11170,7 @@ fn runChatGraph(
         .aux_layer_ids = chat_aux_ids,
         .dflare_target_layers = chat_dflash_taps,
         .wired_budget_override = budget_override,
+        .external_wired_reserve_bytes = estimateExternalDraftReserveBytes(ext_draft_amf_path),
         .ple_paths = ple_paths,
         .loop_adapter_amf_path = cli.m6.loop_adapter_amf_path,
         .vision_amf_path = cli.m6.vision_sidecar_path,
@@ -11123,6 +11178,7 @@ fn runChatGraph(
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
+        .io_backend = cli.io_backend,
         .strict_live_ram = cli.strict_live_ram,
         .act_quant_policy = cli.act_quant_policy,
     });
@@ -11203,7 +11259,7 @@ fn runChatGraph(
             null,
             .{
                 .verify_crcs = cli.verify_crcs,
-                .cold_slot_pool_slots = cli.cold_slots,
+                .cold_slot_pool_slots = if (cli.cold_slots > 0) cli.cold_slots else null,
                 .cold_expert_min_weight = cli.cold_expert_min_weight,
             },
             budget_override,
@@ -11284,7 +11340,9 @@ fn runChat(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !void {
         .verify_crcs = cli.verify_crcs,
         .budget_override = budget_override,
         .strict_live_ram = cli.strict_live_ram,
+        .cold_slot_count = cli.cold_slots,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
+        .io_backend = cli.io_backend,
         .act_quant_policy = cli.act_quant_policy,
         .continuous_batch_only = true,
     });
@@ -14435,4 +14493,94 @@ test "H1, H4 & M4 Batch LoopSchedule/LoopCD bit-exact parity, admission guards, 
         try std.testing.expectError(error.BackendFailed, ChatEngineRunner.loadAttachmentCallback(&dummy, .image, "test.png"));
         try std.testing.expectError(error.BackendFailed, ChatEngineRunner.loadAttachmentCallback(&dummy, .video, "test.mp4"));
     }
+}
+
+test "P1.2 & P2.3 CLI parsers default --cold-slots=0, parse --io-backend on chat/decode/spec-decode/serve, and estimateExternalDraftReserveBytes" {
+    const alloc = std.testing.allocator;
+
+    // 1. Default `--cold-slots` is `0` (`auto`) and `--io-backend` defaults to `.auto` across all subcommands.
+    const dec_def = try parseDecodeArgs(&.{ "--amf", "m.amf" });
+    try std.testing.expectEqual(@as(u32, 0), dec_def.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.auto, dec_def.io_backend);
+
+    const bdec_def = try parseBenchDecodeArgs(&.{ "--amf", "m.amf" });
+    try std.testing.expectEqual(@as(u32, 0), bdec_def.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.auto, bdec_def.io_backend);
+
+    const spec_def = try parseSpecDecodeArgs(&.{ "--amf", "m.amf" });
+    try std.testing.expectEqual(@as(u32, 0), spec_def.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.auto, spec_def.io_backend);
+
+    const srv_def = try parseServeArgs(&.{ "--amf", "m.amf" });
+    try std.testing.expectEqual(@as(u32, 0), srv_def.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.auto, srv_def.io_backend);
+
+    const chat_def = try parseChatCliArgs(&.{ "--model", "m.amf" });
+    try std.testing.expectEqual(@as(u32, 0), chat_def.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.auto, chat_def.io_backend);
+
+    // 2. Explicit `--cold-slots 256` and `--io-backend` overrides work across subcommands including `chat`.
+    const dec_exp = try parseDecodeArgs(&.{ "--amf", "m.amf", "--cold-slots", "256", "--io-backend", "aio" });
+    try std.testing.expectEqual(@as(u32, 256), dec_exp.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.kqueue_aio, dec_exp.io_backend);
+
+    const bdec_exp = try parseBenchDecodeArgs(&.{ "--amf", "m.amf", "--cold-slots", "256", "--io-backend", "pread" });
+    try std.testing.expectEqual(@as(u32, 256), bdec_exp.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.ecore_pread, bdec_exp.io_backend);
+
+    const spec_exp = try parseSpecDecodeArgs(&.{ "--amf", "m.amf", "--cold-slots", "256", "--io-backend", "pread" });
+    try std.testing.expectEqual(@as(u32, 256), spec_exp.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.ecore_pread, spec_exp.io_backend);
+
+    const srv_exp = try parseServeArgs(&.{ "--amf", "m.amf", "--cold-slots", "256", "--io-backend", "aio" });
+    try std.testing.expectEqual(@as(u32, 256), srv_exp.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.kqueue_aio, srv_exp.io_backend);
+
+    const chat_aio = try parseChatCliArgs(&.{ "-m", "m.amf", "--cold-slots", "256", "--io-backend", "aio" });
+    try std.testing.expectEqual(@as(u32, 256), chat_aio.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.kqueue_aio, chat_aio.io_backend);
+
+    const chat_pread = try parseChatCliArgs(&.{ "-m", "m.amf", "--io-backend", "pread" });
+    try std.testing.expectEqual(aminfer.aio.IoBackend.ecore_pread, chat_pread.io_backend);
+
+    const chat_auto = try parseChatCliArgs(&.{ "-m", "m.amf", "--io-backend", "auto" });
+    try std.testing.expectEqual(aminfer.aio.IoBackend.auto, chat_auto.io_backend);
+
+    try std.testing.expectError(error.InvalidIoBackend, parseChatCliArgs(&.{ "-m", "m.amf", "--io-backend", "uring" }));
+    try std.testing.expectError(error.MissingFlagValue, parseChatCliArgs(&.{ "-m", "m.amf", "--io-backend" }));
+
+    // 3. `estimateExternalDraftReserveBytes` returns `0` when null/empty, `256 MiB + 96 MiB` on stat failure,
+    //    and `file_size + 96 MiB` on an existing temp file.
+    const ws_overhead: u64 = 96 * 1024 * 1024;
+    const fallback_size: u64 = 256 * 1024 * 1024;
+    try std.testing.expectEqual(@as(u64, 0), estimateExternalDraftReserveBytes(null));
+    try std.testing.expectEqual(@as(u64, 0), estimateExternalDraftReserveBytes(""));
+
+    const tmp_dir = try aminfer.graph.makeTestTempDir(alloc, "p23_draft_reserve");
+    defer {
+        aminfer.graph.removeTestDir(alloc, tmp_dir);
+        alloc.free(tmp_dir);
+    }
+    const missing_path = try std.fmt.allocPrintSentinel(alloc, "{s}/missing_draft.amf", .{tmp_dir}, 0);
+    defer alloc.free(missing_path);
+    try std.testing.expectEqual(fallback_size + ws_overhead, estimateExternalDraftReserveBytes(missing_path));
+
+    const draft_path = try std.fmt.allocPrintSentinel(alloc, "{s}/test_draft.amf", .{tmp_dir}, 0);
+    defer {
+        aminfer.graph.removeTestFile(draft_path);
+        alloc.free(draft_path);
+    }
+    const payload = "AMINFER_DRAFT_PROBE_PAYLOAD_BYTES_123456";
+    {
+        const fd = std.c.open(draft_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        var written: usize = 0;
+        while (written < payload.len) {
+            const rc = std.c.write(fd, payload.ptr + written, payload.len - written);
+            try std.testing.expect(rc > 0);
+            written += @intCast(rc);
+        }
+    }
+    try std.testing.expectEqual(@as(u64, payload.len) + ws_overhead, estimateExternalDraftReserveBytes(draft_path));
 }
