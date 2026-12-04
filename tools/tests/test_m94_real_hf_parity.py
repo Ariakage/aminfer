@@ -33,11 +33,13 @@ from aminfer_tools.deepseek41 import validate_hf_metadata_dir as validate_ds_dir
 from aminfer_tools.gsq_rco import _role_of_tensor, resolve_gsq_arch_tier_profile
 from aminfer_tools.mimo_v2 import dequantize_hf_mxfp4_row_f32
 from aminfer_tools.qwen4_exp import (
+    _resolve_default_cold_experts_per_layer,
     generate_real_hf_qwen4_synth_bundle,
     is_dense_ple_tensor,
     is_ple_tensor,
     normalize_qwen4_tensor_name,
     pack_qwen4_checkpoint,
+    validate_hf_metadata_dir as validate_qwen4_metadata_dir,
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -698,6 +700,357 @@ class TestQwen4RealHfParity(unittest.TestCase):
                 _role_of_tensor("layers.0.mlp.shared_expert.gate_proj", TensorKind.SHARED_EXPERT),
                 "shared_expert",
             )
+
+
+class TestM911Qwen4MoeW32(unittest.TestCase):
+    """M9.11 (`W32`) `Qwen4-35B-A3B` (`qwen4_moe`) recognition + G18-safe 4-bit floor policy tests."""
+
+    def _write_qwen4_moe_fixture(
+        self,
+        sf_dir: pathlib.Path,
+        *,
+        h: int = 128,
+        qh: int = 2,
+        hd: int = 64,
+        n_exp: int = 8,
+        moe_i: int = 64,
+        vocab: int = 64,
+    ) -> None:
+        """Minimal real-HF-schema `qwen4_moe` checkpoint: 1 QSA layer + stacked 3D routed experts."""
+        tensors = {
+            "model.language_model.embed_tokens.weight": ("BF16", (vocab, h), _bf16_list([0.05] * (vocab * h))),
+            "lm_head.weight": ("BF16", (vocab, h), _bf16_list([0.05] * (vocab * h))),
+            "model.language_model.norm.weight": ("BF16", (h,), _bf16_list([1.0] * h)),
+            "model.language_model.layers.0.input_layernorm.weight": ("BF16", (h,), _bf16_list([1.0] * h)),
+            "model.language_model.layers.0.post_attention_layernorm.weight": ("BF16", (h,), _bf16_list([1.0] * h)),
+            "model.language_model.layers.0.self_attn.q_proj.weight": (
+                "BF16",
+                (2 * qh * hd, h),
+                _bf16_list([0.11] * (2 * qh * hd * h)),
+            ),
+            "model.language_model.layers.0.self_attn.k_proj.weight": (
+                "BF16",
+                (hd, h),
+                _bf16_list([0.12] * (hd * h)),
+            ),
+            "model.language_model.layers.0.self_attn.v_proj.weight": (
+                "BF16",
+                (hd, h),
+                _bf16_list([0.13] * (hd * h)),
+            ),
+            "model.language_model.layers.0.self_attn.o_proj.weight": (
+                "BF16",
+                (h, qh * hd),
+                _bf16_list([0.14] * (h * qh * hd)),
+            ),
+            "model.language_model.layers.0.self_attn.indexer.index_qk_proj.weight": (
+                "BF16",
+                (128, h),
+                _bf16_list([0.1] * (128 * h)),
+            ),
+            "model.language_model.layers.0.mlp.experts.gate_up_proj": (
+                "BF16",
+                (n_exp, 2 * moe_i, h),
+                _bf16_list([0.2] * (n_exp * 2 * moe_i * h)),
+            ),
+            "model.language_model.layers.0.mlp.experts.down_proj": (
+                "BF16",
+                (n_exp, h, moe_i),
+                _bf16_list([0.25] * (n_exp * h * moe_i)),
+            ),
+            "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight": (
+                "BF16",
+                (moe_i, h),
+                _bf16_list([0.3] * (moe_i * h)),
+            ),
+            "model.language_model.layers.0.mlp.shared_expert.up_proj.weight": (
+                "BF16",
+                (moe_i, h),
+                _bf16_list([0.3] * (moe_i * h)),
+            ),
+            "model.language_model.layers.0.mlp.shared_expert.down_proj.weight": (
+                "BF16",
+                (h, moe_i),
+                _bf16_list([0.3] * (h * moe_i)),
+            ),
+            "model.language_model.layers.0.mlp.shared_expert_gate.weight": (
+                "BF16",
+                (1, h),
+                _bf16_list([0.3] * h),
+            ),
+        }
+        cfg = {
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "num_hidden_layers": 1,
+                "layer_types": ["full_attention"],
+                "hidden_size": h,
+                "vocab_size": vocab,
+                "num_attention_heads": qh,
+                "num_key_value_heads": 1,
+                "head_dim": hd,
+                "output_gate_type": "sigmoid",
+                "num_experts": n_exp,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": moe_i,
+                "shared_expert_intermediate_size": moe_i,
+                "hc_count": 4,
+                "hc_lowrank": 16,
+                "tie_word_embeddings": False,
+            },
+        }
+        _write_safetensors(sf_dir / "model.safetensors", tensors)
+        (sf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    def test_qwen4_moe_metadata_recognition_nested_text_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            cfg = {
+                "model_type": "qwen4_moe",
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "num_hidden_layers": 40,
+                    "layer_types": (
+                        ["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 10
+                    ),
+                    "hidden_size": 2048,
+                    "vocab_size": 248320,
+                    "num_attention_heads": 16,
+                    "num_key_value_heads": 2,
+                    "head_dim": 256,
+                    "partial_rotary_factor": 0.25,
+                    "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 32,
+                    "linear_key_head_dim": 128,
+                    "linear_value_head_dim": 128,
+                    "indexer_n_heads": 4,
+                    "num_experts": 256,
+                    "num_experts_per_tok": 8,
+                    "moe_intermediate_size": 512,
+                    "shared_expert_intermediate_size": 512,
+                    "hc_count": 4,
+                    "hc_lowrank": 256,
+                    "ple_layer_ids": [2],
+                    "split_ngram_parts": 4,
+                    "mtp_num_hidden_layers": 1,
+                },
+            }
+            wm = {
+                "model.language_model.embed_tokens.weight": "model-00001.safetensors",
+                "lm_head.weight": "model-00001.safetensors",
+                "model.language_model.layers.0.linear_attn.A_log": "model-00001.safetensors",
+                "model.language_model.layers.0.mlp.experts.gate_up_proj": "model-00001.safetensors",
+                "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "model-00002.safetensors",
+                "model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight": "model-00001.safetensors",
+                "mtp.fc_embedding.weight": "model-00001.safetensors",
+            }
+            (d / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            (d / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {"total_size": 111_000_000_000}, "weight_map": wm}),
+                encoding="utf-8",
+            )
+
+            rep = validate_qwen4_metadata_dir(d)
+            self.assertEqual(rep.model_type, "qwen4_moe")
+            self.assertEqual(rep.num_hidden_layers, 40)
+            self.assertEqual(rep.gdn_layers, 30)
+            self.assertEqual(rep.qsa_layers, 10)
+            self.assertEqual(rep.num_experts, 256)
+            self.assertEqual(rep.operator_axes.attention_kind, "hybrid_gdn_qsa")
+            self.assertEqual(rep.operator_axes.residual_kind, "gated_4branch")
+            self.assertEqual(rep.ple_shards_detected, 1)
+            self.assertEqual(rep.stacked_expert_tensor_count, 1)
+            self.assertEqual(len(rep.long_backbone_names), 0)
+
+    def test_qwen4_moe_volume_adaptive_cold_expert_sizing(self) -> None:
+        # `Qwen4-35B-A3B` (`256E`, hidden 2048, moe_i 512, 40L) must resolve the confirmed
+        # `24gb-m4` default `160/256` hot (cold 96) instead of the legacy 512E `80`-hot quota.
+        cfg_35b = {
+            "num_experts": 256,
+            "hidden_size": 2048,
+            "moe_intermediate_size": 512,
+            "num_hidden_layers": 40,
+        }
+        cold_35b = _resolve_default_cold_experts_per_layer(cfg_35b, 256)
+        self.assertEqual(cold_35b, 96)
+        self.assertEqual(256 - cold_35b, 160)
+
+        # `Qwen3.8-Flash-Next` (`512E`) keeps the calibrated legacy `80/512` hot sizing.
+        cfg_38 = {
+            "num_experts": 512,
+            "hidden_size": 2560,
+            "moe_intermediate_size": 640,
+            "num_hidden_layers": 48,
+        }
+        cold_38 = _resolve_default_cold_experts_per_layer(cfg_38, 512)
+        self.assertEqual(cold_38, 432)
+        self.assertEqual(512 - cold_38, 80)
+
+        # Degenerate configs fall back to the 256E default band, never below `96` hot.
+        self.assertEqual(_resolve_default_cold_experts_per_layer({}, 256), 96)
+        self.assertEqual(_resolve_default_cold_experts_per_layer({}, 0), 0)
+
+    def test_qwen4_moe_gsq_rco_g18_safe_4bit_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_dir = pathlib.Path(tmp) / "sf"
+            self._write_qwen4_moe_fixture(sf_dir, h=256, hd=128, moe_i=128, n_exp=32, vocab=256)
+            out_dir = pathlib.Path(tmp) / "out"
+            manifest = out_dir / "manifest.json"
+            rep = pack_qwen4_checkpoint(
+                sf_dir,
+                out_dir / "model.amf",
+                model_id="qwen4-moe-m911",
+                quant_profile="gsq-rco",
+                target_bits=5.6,
+                manifest_path=manifest,
+                config_output=out_dir / "config.json",
+                embed_metadata=True,
+                min_bits=4,
+                uniform_moe_bits=4,
+                promote_fusable_to_bf16=True,
+            )
+            self.assertTrue((out_dir / "model.amf").is_file())
+
+            # 1. Homogeneous routed experts: single `q4_affine@g64` scheme everywhere.
+            low_bits = {DType.Q2_AFFINE, DType.Q3_AFFINE}
+            with AmfReader(out_dir / "model.amf", verify_header_crc=True, verify_dir_crc=True) as r:
+                expert_dtypes = {
+                    m.dtype
+                    for m in r.entries
+                    if ".mlp.experts." in m.name and m.kind in (TensorKind.HOT_EXPERT, TensorKind.COLD_EXPERT)
+                }
+                self.assertEqual(expert_dtypes, {DType.Q4_AFFINE}, f"got {expert_dtypes}")
+                for m in r.entries:
+                    self.assertNotIn(m.dtype, low_bits, f"{m.name} quantized below the 4-bit floor")
+
+                # 2. G18-fusable QSA Q/K/V (+ sigmoid `q_gate_proj`) and shared_expert groups
+                #    promoted to bf16 so `dequant.usesQuantFormats == false` keeps fusion legal.
+                for probe in (
+                    "layers.0.self_attn.q_proj.weight",
+                    "layers.0.self_attn.q_gate_proj.weight",
+                    "layers.0.self_attn.k_proj.weight",
+                    "layers.0.self_attn.v_proj.weight",
+                    "layers.0.mlp.shared_expert.gate_proj.weight",
+                    "layers.0.mlp.shared_expert.up_proj.weight",
+                    "layers.0.mlp.shared_expert.down_proj.weight",
+                ):
+                    self.assertIn(probe, r.by_name, f"missing {probe}")
+                    self.assertEqual(
+                        r.by_name[probe].dtype,
+                        DType.BF16,
+                        f"{probe} must stay bf16 for G18 dequant fusion",
+                    )
+
+            # 3. Manifest pins `max_moe_scheme_buckets == 1` (direct `M = 1` dispatch, no indirect).
+            man = json.loads(manifest.read_text(encoding="utf-8"))
+            self.assertEqual(man["max_moe_scheme_buckets"], 1, man.get("dtype_counts"))
+            expert_units = [u for u in man["units"] if u["role"] == "moe_expert"]
+            self.assertTrue(expert_units)
+            self.assertTrue(all(u["dtype"] == "q4_affine" for u in expert_units))
+            # The sigmoid gate half rides the same bf16 class as the fused QKV inputs.
+            gate_units = [u for u in man["units"] if any("q_gate_proj" in t for t in u["tensors"])]
+            self.assertTrue(gate_units)
+            self.assertTrue(all(u["dtype"] == "bf16" for u in gate_units))
+
+            # 4. Packer forwards the explicit `rmsnorm_unit_offset` (mirroring the Zig default).
+            out_cfg = json.loads((out_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertTrue(out_cfg["rmsnorm_unit_offset"])
+            tc_out = out_cfg.get("text_config")
+            if isinstance(tc_out, dict):
+                self.assertTrue(tc_out["rmsnorm_unit_offset"])
+
+            self.assertTrue(rep.metas)
+
+    def test_qwen4_moe_gsq_floor_flag_validation(self) -> None:
+        from aminfer_tools.gsq_rco import gsq_convert
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_dir = pathlib.Path(tmp) / "sf"
+            self._write_qwen4_moe_fixture(sf_dir, h=256, hd=128, moe_i=128, n_exp=32, vocab=256)
+            # `uniform_moe_bits` must be >= `min_bits`.
+            with self.assertRaises(ValueError):
+                gsq_convert(
+                    sf_dir,
+                    pathlib.Path(tmp) / "bad.amf",
+                    target_bits=5.6,
+                    min_bits=4,
+                    uniform_moe_bits=3,
+                )
+            # Invalid bit ranks are rejected.
+            with self.assertRaises(ValueError):
+                gsq_convert(sf_dir, pathlib.Path(tmp) / "bad2.amf", target_bits=5.6, min_bits=7)
+            # Baseline (no floor) at a low target must quantize some unit below 4 bits,
+            # so the floor test below is not vacuous.
+            rep_lo = gsq_convert(
+                sf_dir,
+                pathlib.Path(tmp) / "lo.amf",
+                target_bits=2.8,
+                model_id="qwen4-moe-lo",
+                manifest_path=pathlib.Path(tmp) / "lo_manifest.json",
+            )
+            del rep_lo
+            man_lo = json.loads((pathlib.Path(tmp) / "lo_manifest.json").read_text(encoding="utf-8"))
+            q23 = {"q2_affine", "q3_affine"}
+            dtypes_lo = {u["dtype"] for u in man_lo["units"]}
+            self.assertTrue(dtypes_lo & q23, f"baseline low-bit conversion unexpectedly quantized nothing below 4 bits: {dtypes_lo}")
+
+            # The same low target with `min_bits=4` is unsatisfiable and must fail loudly
+            # rather than silently dropping the floor.
+            with self.assertRaises(ValueError):
+                gsq_convert(
+                    sf_dir,
+                    pathlib.Path(tmp) / "floor_bad.amf",
+                    target_bits=2.8,
+                    min_bits=4,
+                    uniform_moe_bits=4,
+                )
+
+            # With a reachable target the floor holds: nothing below q4 anywhere.
+            gsq_convert(
+                sf_dir,
+                pathlib.Path(tmp) / "floor.amf",
+                target_bits=4.7,
+                model_id="qwen4-moe-floor",
+                manifest_path=pathlib.Path(tmp) / "floor_manifest.json",
+                min_bits=4,
+                uniform_moe_bits=4,
+            )
+            man_f = json.loads((pathlib.Path(tmp) / "floor_manifest.json").read_text(encoding="utf-8"))
+            dtypes_f = {u["dtype"] for u in man_f["units"]}
+            self.assertFalse(dtypes_f & q23, f"4-bit floor violated: {dtypes_f}")
+            self.assertEqual(man_f["max_moe_scheme_buckets"], 1)
+
+    def test_qwen4_moe_tier_default_target_raised_under_floor(self) -> None:
+        # `24gb-m4` tier default (3.25 bpw) is unreachable under the 4-bit floor; the packer
+        # must raise tier-defaulted targets to `floor_bits + 0.75` instead of erroring.
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_dir = pathlib.Path(tmp) / "sf"
+            self._write_qwen4_moe_fixture(sf_dir, h=256, hd=128, moe_i=128, n_exp=32, vocab=256)
+            out_dir = pathlib.Path(tmp) / "out"
+            manifest = out_dir / "manifest.json"
+            rep = pack_qwen4_checkpoint(
+                sf_dir,
+                out_dir / "model.amf",
+                model_id="qwen4-moe-tier",
+                quant_profile="gsq-rco",
+                target_tier="24gb-m4",
+                manifest_path=manifest,
+                min_bits=4,
+                uniform_moe_bits=4,
+                promote_fusable_to_bf16=False,
+            )
+            self.assertTrue(rep.metas)
+            man = json.loads(manifest.read_text(encoding="utf-8"))
+            # Without the floor-aware bump the 3.25 bpw tier default would error out; the
+            # bumped 4.75 bpw budget lands the fixture at the homogeneous `q4_affine` hull.
+            self.assertGreaterEqual(man["effective_bits"], 4.5)
+            self.assertLessEqual(man["effective_bits"], 5.0)
+            self.assertEqual(man["max_moe_scheme_buckets"], 1)
+            moe_dtypes = {u["dtype"] for u in man["units"] if u["role"] == "moe_expert"}
+            self.assertEqual(moe_dtypes, {"q4_affine"})
 
 
 class TestDeepSeek41RealHfParity(unittest.TestCase):

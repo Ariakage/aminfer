@@ -41,6 +41,7 @@ from aminfer_tools.amf import (
     ENTRY_STRUCT,
     META_CONFIG_JSON,
     META_TOKENIZER_JSON,
+    META_CHAT_TEMPLATE_JSON,
     NO_EXPERT,
     QUANT_PROFILES,
     SME2_GROUP_K,
@@ -87,6 +88,7 @@ from aminfer_tools.amf import (
     resolve_vision_mode,
     sme2_panel64_data_bytes,
 )
+from aminfer_tools.chat_template import compile_chat_template_bytes
 
 _PLE_LAYER_RE = re.compile(r"(?:^|\.)(?:ple\.layers|layers)\.(\d+)\.")
 _PLE_SHARD_RE = re.compile(r"\.shard[._](\d+)(?:\.|$)")
@@ -234,19 +236,78 @@ _DENSE_PLE_MARKERS: tuple[str, ...] = (
 )
 
 
+QWEN4_MODEL_TYPES: tuple[str, ...] = (
+    "qwen4_exp",
+    "qwen4_exp_text",
+    # `Qwen4-35B-A3B` (`W32`, M9.11): same hybrid GDN/QSA + HC + PLE backbone at 35B scale.
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_moe_mtp",
+)
+
+QWEN4_ARCH_MARKERS: tuple[str, ...] = ("qwen4exp", "qwen4moe")
+
+
 def is_qwen4_config(config: Mapping[str, object] | None) -> bool:
-    """Return True if `config` describes a `qwen4_exp` (`Qwen3.8-Flash-Next`) checkpoint."""
+    """Return True if `config` describes a `qwen4_exp` / `qwen4_moe` hybrid checkpoint."""
     if not isinstance(config, Mapping):
         return False
     mt = str(config.get("model_type") or "").lower()
     tc = config.get("text_config")
     tc_mt = str(tc.get("model_type") or "").lower() if isinstance(tc, Mapping) else ""
-    if mt in ("qwen4_exp", "qwen4_exp_text") or tc_mt in ("qwen4_exp", "qwen4_exp_text"):
+    if mt in QWEN4_MODEL_TYPES or tc_mt in QWEN4_MODEL_TYPES:
         return True
     archs = config.get("architectures")
-    if isinstance(archs, list) and any("qwen4exp" in str(a).lower() for a in archs):
+    if isinstance(archs, list) and any(
+        any(marker in str(a).lower() for marker in QWEN4_ARCH_MARKERS) for a in archs
+    ):
         return True
     return False
+
+
+def _resolve_qwen4_tokenizer(base_dir: pathlib.Path) -> pathlib.Path | None:
+    """Locate `tokenizer.json`, falling back to `tokenizer-compat/tokenizer.json` (M9.11 `W32`).
+
+    `Qwen4-35B-A3B` ships the HF tokenizer under `tokenizer-compat/` (the repo root only carries
+    `tiktoken.model` + `tokenization_qwen4.py`).
+    """
+    for rel in ("tokenizer.json", pathlib.Path("tokenizer-compat") / "tokenizer.json"):
+        cand = base_dir / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_qwen4_chat_template(base_dir: pathlib.Path) -> pathlib.Path | None:
+    """Locate `chat_template.jinja`, falling back to `tokenizer-compat/chat_template.jinja` (M9.11)."""
+    for rel in ("chat_template.jinja", pathlib.Path("tokenizer-compat") / "chat_template.jinja"):
+        cand = base_dir / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _qwen4_rmsnorm_unit_offset(raw_config: Mapping[str, object] | None, eff_cfg: Mapping[str, object]) -> bool:
+    """Mirror the Zig `GraphConfig.fromJson` `rmsnorm_unit_offset` default for `qwen4_exp` / `qwen4_moe`.
+
+    `src/model/graph/config.zig` resolves the flag as
+    `jsonBool(root, "rmsnorm_unit_offset") orelse (is_qwen3_5 or is_qwen4_real_hf)` with
+    `is_qwen4_real_hf = is_qwen4 and (hc_lowrank > 0 or gdn_output_gate_sigmoid)`.
+    HF `config.json` for `Qwen3.8-Flash-Next` and `Qwen4-35B-A3B` omits the flag, so the
+    offline packer must emit it explicitly to keep both scopes in agreement.
+    """
+    if isinstance(raw_config, Mapping):
+        explicit = raw_config.get("rmsnorm_unit_offset")
+        if isinstance(explicit, bool):
+            return explicit
+        tc = raw_config.get("text_config")
+        if isinstance(tc, Mapping) and isinstance(tc.get("rmsnorm_unit_offset"), bool):
+            return bool(tc["rmsnorm_unit_offset"])
+    hc_lowrank = int(eff_cfg.get("hc_lowrank", 0) or 0)
+    og_sigmoid = str(eff_cfg.get("output_gate_type") or "").lower() == "sigmoid" or bool(
+        eff_cfg.get("attn_output_gate", False)
+    )
+    return hc_lowrank > 0 or og_sigmoid
 
 
 def is_dense_ple_tensor(raw_name: str) -> bool:
@@ -1494,6 +1555,41 @@ def _write_backbone_with_adapters(
     return metas
 
 
+def _resolve_default_cold_experts_per_layer(eff_cfg: Mapping[str, object] | None, n_experts: int) -> int:
+    """Return the default `24gb-m4` cold-expert quota per layer (M9.11 volume-adaptive sizing).
+
+    The legacy hardcoded `80`-hot threshold was calibrated for `Qwen3.8-Flash-Next` (`512E`).
+    Reusing it verbatim for `Qwen4-35B-A3B` (`256E`) would strand `176/256` experts on NVMe, so
+    the quota is derived from the real per-expert byte volume against the `24 GB` M4 wired budget.
+
+    For `256E` this resolves the confirmed `24gb-m4` default of **`160/256` hot**
+    (`--cold-experts-per-layer 96`, `10.55 GiB` hot experts, `~14.0-15.0 GiB` total wired incl.
+    MTP + ViT + auto cold slots). The busy-desktop `96/256` profile stays available through
+    `retag-cold --cold-experts-per-layer 160`.
+    """
+    if n_experts <= 0:
+        return 0
+    if n_experts >= 512:
+        # `Qwen3.8-Flash-Next` (`512E`): preserve the calibrated `80/512` hot sizing.
+        return n_experts - 80
+    # Derive per-expert volume from the real geometry (q4_affine g64 = 4.5 bpw).
+    cfg = eff_cfg or {}
+    h = int(cfg.get("hidden_size", 0) or 0)
+    moe_i = int(cfg.get("moe_intermediate_size", 0) or 0)
+    n_layers = int(cfg.get("num_hidden_layers", 0) or 0)
+    if h <= 0 or moe_i <= 0 or n_layers <= 0:
+        return n_experts - 160
+    per_expert_bytes = (3 * moe_i * h) * 4.5 / 8.0
+    # `24gb-m4` default wired target and the non-expert / MTP / ViT / runtime reserve.
+    target_wired_bytes = 15.0 * (1024**3)
+    reserve_bytes = 4.45 * (1024**3)
+    hot_budget = max(0.0, target_wired_bytes - reserve_bytes)
+    hot = int(hot_budget // (per_expert_bytes * n_layers))
+    # Clamp into the confirmed `24gb-m4` band: `160/256` hot default, `96/256` busy-desktop floor.
+    hot = max(min(n_experts, 96), min(n_experts, hot, 160))
+    return n_experts - hot
+
+
 def pack_qwen4_checkpoint(
     input_path: pathlib.Path,
     output_path: pathlib.Path,
@@ -1537,6 +1633,9 @@ def pack_qwen4_checkpoint(
     embed_metadata: bool = False,
     config_override: pathlib.Path | None = None,
     tokenizer_override: pathlib.Path | None = None,
+    min_bits: int | None = None,
+    uniform_moe_bits: int | None = None,
+    promote_fusable_to_bf16: bool = False,
 ) -> Qwen4PackReport:
     """Import a `qwen4_exp` / `Qwen3.8` / `Qwen3-VL` or native/adapter-extended `LoopLM` safetensors checkpoint.
 
@@ -1596,6 +1695,7 @@ def pack_qwen4_checkpoint(
     eff_target_bits = target_bits
     eff_cold_per_layer = cold_experts_per_layer
     if quant_profile == "gsq-rco":
+        tier_defaulted_bits = False
         if eff_target_bits is None and not coding_priority and target_tier != "auto":
             tier_bits_map = {
                 "24gb-m4": 3.25,
@@ -1604,6 +1704,19 @@ def pack_qwen4_checkpoint(
             }
             if target_tier in tier_bits_map:
                 eff_target_bits = tier_bits_map[target_tier]
+                tier_defaulted_bits = True
+        if tier_defaulted_bits and (min_bits is not None or uniform_moe_bits is not None):
+            # M9.11 (`W32`): the `G18`-safe floor makes every quantizable unit cost at least
+            # `qN_affine (g64) = bits + 0.5` bpw (4-bit payload + f16 scale/bias per 64-group),
+            # plus `bf16`-pinned norm/gate/SSM-class tensors and (under `--promote-fusable-to-bf16`)
+            # the QSA QKV / shared_expert groups. Tier defaults tuned for the pre-floor mixed
+            # q2/q3 ladder (`24gb-m4` = 3.25 bpw) can never satisfy that, so the tier-defaulted
+            # target is raised to `floor_bits + 0.75` (a documented heuristic covering the pinned
+            # overhead share on real 256E+ checkpoints). Explicit `--target-bits` values are
+            # honored as-is and surface the solver's own error when truly unreachable.
+            floor_bits = max((b for b in (min_bits, uniform_moe_bits) if b is not None), default=0)
+            if floor_bits > 0:
+                eff_target_bits = max(eff_target_bits or 0.0, floor_bits + 0.75)
         if (
             eff_cold_per_layer is None
             and not effective_cold
@@ -1613,9 +1726,12 @@ def pack_qwen4_checkpoint(
         ):
             n_exp_cfg = int((eff_qwen4_cfg or {}).get("num_experts", 0) or 0)
             if n_exp_cfg >= 256:
-                # Size hot experts (`80/512` per layer -> ~8.9 GiB) so `model.amf` + `vision.amf`
-                # + `mtp.amf` + KV/GDN/PLE/cold-slot arenas fit within 24 GB M4's 17.76 GiB wired cap.
-                eff_cold_per_layer = n_exp_cfg - 80
+                # M9.11 (`W32`): volume-adaptive hot-expert quota instead of the hardcoded
+                # `80`-hot threshold. `Qwen3.8-Flash-Next` (`512E`) keeps the legacy `80/512`
+                # sizing; `Qwen4-35B-A3B` (`256E`) resolves `160/256` hot by default
+                # (`--cold-experts-per-layer 96`, `~13.8 GiB` wired incl. MTP + ViT), with the
+                # busy-desktop `96/256` profile available via `retag-cold --cold-experts-per-layer 160`.
+                eff_cold_per_layer = _resolve_default_cold_experts_per_layer(eff_qwen4_cfg, n_exp_cfg)
                 if heat_profile is not None:
                     effective_cold.update(
                         load_cold_experts_from_heat_profile(
@@ -1742,6 +1858,9 @@ def pack_qwen4_checkpoint(
                 qwen4_config=eff_qwen4_cfg,
                 qwen4_mtp_standalone=True,
                 split_stacked_gate_up=eff_split_gate_up,
+                min_bits=min_bits,
+                uniform_moe_bits=uniform_moe_bits,
+                promote_fusable_to_bf16=promote_fusable_to_bf16,
             )
             mtp_metas = rep_mtp.metas
         else:
@@ -1879,6 +1998,14 @@ def pack_qwen4_checkpoint(
                 out_cfg.setdefault("hc_lowrank", eff_qwen4_cfg["hc_lowrank"])
             if eff_qwen4_cfg.get("mamba_ssm_dtype") is not None:
                 out_cfg.setdefault("mamba_ssm_dtype", eff_qwen4_cfg["mamba_ssm_dtype"])
+            # `Qwen3.8-Flash-Next` / `Qwen4-35B-A3B` (`W10` / `W32`) RMSNorm uses the
+            # `x * (1 + w)` unit-offset form; HF `config.json` omits the flag, so emit it
+            # explicitly at both the root and the flattened `text_config` scope.
+            if not isinstance(out_cfg.get("rmsnorm_unit_offset"), bool):
+                out_cfg["rmsnorm_unit_offset"] = _qwen4_rmsnorm_unit_offset(src_config, eff_qwen4_cfg)
+            tc_out = out_cfg.get("text_config")
+            if isinstance(tc_out, dict) and not isinstance(tc_out.get("rmsnorm_unit_offset"), bool):
+                tc_out["rmsnorm_unit_offset"] = out_cfg["rmsnorm_unit_offset"]
         if mtp_path is not None:
             mtp_entry_cfg: dict[str, object] = {
                 "amf_file": mtp_path.name,
@@ -1901,9 +2028,18 @@ def pack_qwen4_checkpoint(
                 inline_meta_blobs.append((META_CONFIG_JSON, pathlib.Path(config_override).read_bytes()))
             else:
                 inline_meta_blobs.append((META_CONFIG_JSON, (json.dumps(out_cfg, indent=2) + "\n").encode("utf-8")))
-            tok_cand = pathlib.Path(tokenizer_override) if tokenizer_override is not None else (base_dir / "tokenizer.json")
-            if tok_cand.is_file():
+            tok_cand = (
+                pathlib.Path(tokenizer_override)
+                if tokenizer_override is not None
+                else _resolve_qwen4_tokenizer(base_dir)
+            )
+            if tok_cand is not None and tok_cand.is_file():
                 inline_meta_blobs.append((META_TOKENIZER_JSON, tok_cand.read_bytes()))
+            tpl_cand = _resolve_qwen4_chat_template(base_dir)
+            if tpl_cand is not None and tpl_cand.is_file():
+                ct_bytes = compile_chat_template_bytes(tpl_cand)
+                if ct_bytes is not None:
+                    inline_meta_blobs.append((META_CHAT_TEMPLATE_JSON, ct_bytes))
 
         if quant_profile == "gsq-rco":
             from aminfer_tools.gsq_rco import gsq_convert
@@ -1941,6 +2077,9 @@ def pack_qwen4_checkpoint(
                 qwen4_config=eff_qwen4_cfg,
                 split_stacked_gate_up=eff_split_gate_up,
                 prepacked_records=adapter_records,
+                min_bits=min_bits,
+                uniform_moe_bits=uniform_moe_bits,
+                promote_fusable_to_bf16=promote_fusable_to_bf16,
             )
             metas = rep_gsq.metas
             if vision_mode == "strip":

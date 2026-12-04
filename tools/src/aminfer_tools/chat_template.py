@@ -583,8 +583,21 @@ def compile_chat_template_from_dir(
     target = pathlib.Path(model_dir_or_file)
     base_dir = target if target.is_dir() else target.parent
 
-    jinja_p = pathlib.Path(chat_template_path) if chat_template_path is not None else base_dir / "chat_template.jinja"
-    tok_cfg_p = pathlib.Path(tokenizer_config_path) if tokenizer_config_path is not None else base_dir / "tokenizer_config.json"
+    if chat_template_path is not None:
+        jinja_p = pathlib.Path(chat_template_path)
+    elif (base_dir / "chat_template.jinja").is_file():
+        jinja_p = base_dir / "chat_template.jinja"
+    else:
+        # `Qwen4-35B-A3B` (`W32`, M9.11) ships the HF template under `tokenizer-compat/`.
+        jinja_p = base_dir / "tokenizer-compat" / "chat_template.jinja"
+
+    if tokenizer_config_path is not None:
+        tok_cfg_p = pathlib.Path(tokenizer_config_path)
+    elif (base_dir / "tokenizer_config.json").is_file():
+        tok_cfg_p = base_dir / "tokenizer_config.json"
+    else:
+        tok_cfg_p = base_dir / "tokenizer-compat" / "tokenizer_config.json"
+
     cfg_p = pathlib.Path(config_path) if config_path is not None else base_dir / "config.json"
 
     jinja_text: str | None = None
