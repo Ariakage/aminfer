@@ -1690,10 +1690,7 @@ pub const ExpertCache = struct {
                 const pump_budget = @min(remaining, @min(@as(usize, eligible), avail_io));
                 if (pump_budget == 0 or avail_io < m.needed_io_blobs) break;
 
-                const victim_idx = self.selectBatchVictim(
-                    m.total_bytes,
-                    misses[next_to_submit + 1 .. miss_count],
-                ) orelse break;
+                const victim_idx = self.selectBatchVictim(m.total_bytes) orelse break;
 
                 self.evictIfReady(victim_idx);
                 m.submit_ns = monotonicNowNs();
@@ -2011,34 +2008,17 @@ pub const ExpertCache = struct {
         return null;
     }
 
-    fn selectBatchVictim(
-        self: *const ExpertCache,
-        needed_bytes: usize,
-        remaining_misses: anytype,
-    ) ?u32 {
+    /// Provably deadlock-free multi-class batch victim selection: picks an
+    /// unpinned slot from the smallest class `c >= c0` that has any unpinned
+    /// slot (preferring empty/probation over working-set within class `c`).
+    /// Once the upfront per-class suffix pigeonhole check passes, choosing the
+    /// smallest non-empty class `c >= c0` preserves the Hall/suffix-sum
+    /// invariant for every remaining larger miss in the batch.
+    fn selectBatchVictim(self: *const ExpertCache, needed_bytes: usize) ?u32 {
         const c0 = self.pool.classForBytes(needed_bytes) orelse return null;
-        if (self.findEmptyOrProbationInClass(c0)) |v| return v;
-
-        // Check upward spillover classes, guarding slots needed by larger remaining misses.
-        var c: u8 = c0 + 1;
+        var c: u8 = c0;
         while (c < self.pool.class_count) : (c += 1) {
-            if (self.findEmptyOrProbationInClass(c)) |v| {
-                var rem_ge: u32 = 0;
-                for (remaining_misses) |rm| {
-                    const mc = self.pool.classForBytes(rm.total_bytes) orelse continue;
-                    if (mc >= c) rem_ge += 1;
-                }
-                if (self.countUnpinnedEligibleAtOrAboveClass(c) > rem_ge) {
-                    return v;
-                }
-                // Larger remaining misses need this higher class; evict `c0` working set first if available.
-                if (self.findWorkingSetVictimInClass(c0)) |ws_v| return ws_v;
-                return v;
-            }
-        }
-
-        c = c0;
-        while (c < self.pool.class_count) : (c += 1) {
+            if (self.findEmptyOrProbationInClass(c)) |v| return v;
             if (self.findWorkingSetVictimInClass(c)) |v| return v;
         }
         return null;
@@ -3585,5 +3565,82 @@ test "P1.3 & P2.2 acquireLayerBatchPinned sorts LBAs, protects Pass 1 hits, and 
     for (batch2) |eid| {
         const s = cache2.records[eid].slot;
         try std.testing.expectEqual(pool2.slotArenaOffset(s), out_w2[eid].gate_qweight_offset);
+    }
+}
+
+test "P2.1 acquireLayerBatchPinned evicts own-class working set before spilling into scarce larger class" {
+    const gpa = std.testing.allocator;
+    const ps = page.APPLE_PAGE_SIZE;
+    // 3 ascending classes matching Qwen3.8 heterogeneous MoE geometry:
+    // C0 = 1 slot (3p), C1 = 4 slots (6p, working_set cap = 3, probation = 1), C2 = 1 slot (9p).
+    var pack_c0 = try SyntheticColdPack.create("p21_ws_c0", 1, 2, 1 * ps);
+    defer pack_c0.deinit();
+    var pack_c1 = try SyntheticColdPack.create("p21_ws_c1", 2, 8, 2 * ps);
+    defer pack_c1.deinit();
+    var pack_c2 = try SyntheticColdPack.create("p21_ws_c2", 1, 12, 3 * ps);
+    defer pack_c2.deinit();
+
+    const multi_spec: MultiClassPoolSpec = .{
+        .class_count = 3,
+        .classes = .{
+            .{ .num_slots = 1, .slot_bytes = 3 * ps },
+            .{ .num_slots = 4, .slot_bytes = 6 * ps },
+            .{ .num_slots = 1, .slot_bytes = 9 * ps },
+        },
+    };
+    var pool = try ExpertSlotPool.initMultiClassOwned(testBudget(try multi_spec.totalBytes()), null, multi_spec);
+    defer pool.deinit();
+
+    var reader = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = 16,
+        .worker_count = 2,
+    });
+    defer reader.deinit(gpa);
+
+    var cache = try ExpertCache.init(gpa, &pool, &reader, .{
+        .num_layers = 2,
+        .num_experts = 10,
+        .working_set_ratio_pct = 95,
+        .min_probation_slots = 1,
+    });
+    defer cache.deinit(gpa);
+
+    // Layer 0: 4 C1 experts filling C1 (3 promoted into lfu_working_set, 1 in probation).
+    for (0..4) |e| {
+        try cache.registerCold(0, @intCast(e), try pack_c1.tripleFor(0, @intCast(e)));
+    }
+    // Layer 1: 2 C0 experts (e0..e1, lowest LBAs), 2 C1 misses (e2..e3), and 1 C2 miss (e4, highest LBA).
+    // When e0 pins C0's sole slot and e1 spills upward while C1's probation slot is taken,
+    // e1 MUST evict a C1 working-set slot rather than stealing C2's sole empty slot and
+    // starving e4 with `error.NoEvictableSlot`.
+    try cache.registerCold(1, 0, try pack_c0.tripleFor(0, 0));
+    try cache.registerCold(1, 1, try pack_c0.tripleFor(0, 1));
+    try cache.registerCold(1, 2, try pack_c1.tripleFor(1, 0));
+    try cache.registerCold(1, 3, try pack_c1.tripleFor(1, 1));
+    try cache.registerCold(1, 4, try pack_c2.tripleFor(0, 11));
+
+    var out_w: [10]moe.ExpertWeights = @splat(std.mem.zeroes(moe.ExpertWeights));
+    const l0_batch = [_]u32{ 0, 1, 2, 3 };
+    const l0_csr = [_]u32{ 0, 3, 6, 9, 12 };
+    try cache.acquireLayerBatchPinned(0, &l0_batch, &l0_csr, &out_w);
+    cache.releasePins();
+    var ws_promoted: u32 = 0;
+    for (l0_batch) |eid| {
+        if (cache.slotTier(0, @intCast(eid)) == .lfu_working_set) ws_promoted += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 3), ws_promoted);
+
+    const l1_batch = [_]u32{ 0, 1, 2, 3, 4 };
+    const l1_csr = [_]u32{ 0, 1, 2, 3, 4, 5 };
+    try cache.acquireLayerBatchPinned(1, &l1_batch, &l1_csr, &out_w);
+    defer cache.releasePins();
+
+    try std.testing.expectEqual(@as(usize, 5), cache.pinnedCount());
+    const c2_slot = cache.records[1 * 10 + 4].slot;
+    try std.testing.expectEqual(@as(u8, 2), pool.classOfSlot(c2_slot));
+    for ([_]u32{ 2, 3 }) |eid| {
+        const s = cache.records[1 * 10 + eid].slot;
+        try std.testing.expectEqual(@as(u8, 1), pool.classOfSlot(s));
     }
 }

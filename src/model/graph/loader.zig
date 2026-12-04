@@ -457,7 +457,6 @@ pub fn loadInternal(
         options.ple_cache_pages - ple_min_pages
     else
         0;
-    const optional_cold_bytes: u64 = @as(u64, cold_pool_bytes) -| cold_min_pool_bytes;
     const optional_ple_bytes: u64 = @as(u64, ple_req_extra_pages) * page.APPLE_PAGE_SIZE;
     const estimated_runtime_arenas_bytes: u64 = estimateRuntimeArenasBytes(config, options);
     const required_wired_plan_bytes: u64 = hot_shards_bytes +|
@@ -467,10 +466,35 @@ pub fn loadInternal(
         vis_scratch_bytes +|
         estimated_runtime_arenas_bytes +|
         options.external_wired_reserve_bytes;
-    const live_reclaimable_bytes: u64 = if (options.live_reclaimable_override != null or options.strict_live_ram)
-        (options.live_reclaimable_override orelse (try vmstat.Snapshot.capture()).liveZeroSwapReclaimableBytes())
+    // R9: admit optional cold-slot / PLE cache bytes only against non-anonymous
+    // reclaimable RAM (`free + speculative + purgeable + external`).
+    // For opportunistic auto cold-slot expansion (`cold_slot_count == 0`), bound
+    // extra slots strictly by `idleZeroSwapBytes()` (`free + speculative + purgeable`)
+    // minus `>= 1 GiB` reserve so unbounded auto-expansion never drains macOS's
+    // active `external` file-backed dylib working set into swap on a live desktop.
+    const is_auto_cold = has_any_cold and options.cold_slot_count == 0 and options.live_reclaimable_override == null and !options.strict_live_ram;
+    const live_snap_opt: ?vmstat.Snapshot = if (options.live_reclaimable_override == null)
+        try vmstat.Snapshot.capture()
     else
-        (try vmstat.Snapshot.capture()).safeZeroSwapProcessBytes();
+        null;
+    const live_reclaimable_bytes: u64 = options.live_reclaimable_override orelse
+        live_snap_opt.?.liveZeroSwapReclaimableBytes();
+    if (is_auto_cold and cold_slot_count > cold_min_slots) {
+        const auto_margin_bytes: u64 = @max(options.live_safety_margin_bytes, 1024 * 1024 * 1024);
+        const auto_idle_budget: u64 = live_snap_opt.?.idleZeroSwapBytes() -| auto_margin_bytes;
+        const auto_extra_cold_cap: u64 = auto_idle_budget -| (required_wired_plan_bytes +| optional_ple_bytes);
+        const max_auto_cold_bytes: u64 = @min(cold_min_pool_bytes +| auto_extra_cold_cap, @max(cold_min_pool_bytes, shard0_avail_bytes));
+        cold_slot_count = fitMultiClassSlotsToBudget(
+            cold_min_slots,
+            cold_slot_count,
+            max_auto_cold_bytes,
+            cold_class_summary,
+            config.maxLayerTopK(),
+        );
+        cold_multi_spec = buildMultiClassSpec(cold_slot_count, cold_min_slots, cold_class_summary, config.maxLayerTopK());
+        cold_pool_bytes = try cold_multi_spec.totalBytes();
+    }
+    const optional_cold_bytes: u64 = @as(u64, cold_pool_bytes) -| cold_min_pool_bytes;
     var live_admission = try wired_budget.planWithLiveRam(
         required_wired_plan_bytes,
         optional_cold_bytes +| optional_ple_bytes,

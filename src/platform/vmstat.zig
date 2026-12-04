@@ -199,20 +199,16 @@ pub const Snapshot = struct {
         return reclaimable_pages *| ps;
     }
 
-    /// Returns resident anonymous/internal memory bytes (`internal_pages * page_size`).
-    pub fn internalBytes(self: Snapshot) u64 {
+    /// Returns strictly idle zero-swap bytes (`(free + speculative + purgeable) * page_size`),
+    /// excluding file-backed `external` executable/dylib pages and anonymous `internal` pages.
+    /// Opportunistic auto-expansion (e.g. `--cold-slots 0` auto cold-slot sizing) uses this
+    /// pool so active macOS desktop binaries are never evicted into swap.
+    pub fn idleZeroSwapBytes(self: Snapshot) u64 {
         const ps: u64 = if (self.page_size > 0) self.page_size else page.APPLE_PAGE_SIZE;
-        return self.internal_pages *| ps;
-    }
-
-    /// Returns live zero-swap reclaimable bytes plus conservative WKdm compressor
-    /// headroom (`55%` of `internalBytes()` above a `1 GiB` reserve) so macOS
-    /// desktops avoid premature cache shrinking without triggering swapouts.
-    /// Strictly `>= self.liveZeroSwapReclaimableBytes()`.
-    pub fn safeZeroSwapProcessBytes(self: Snapshot) u64 {
-        const wkdm_reclaim: u64 = @intCast((@as(u128, self.internalBytes()) * 55) / 100);
-        const reserve: u64 = 1024 * 1024 * 1024;
-        return self.liveZeroSwapReclaimableBytes() +| (wkdm_reclaim -| reserve);
+        const idle_pages: u64 = self.free_pages +|
+            self.speculative_pages +|
+            self.purgeable_pages;
+        return idle_pages *| ps;
     }
 
     pub fn heapDelta(before: Snapshot, after: Snapshot) HeapDelta {
@@ -411,11 +407,9 @@ test "liveZeroSwapReclaimableBytes sums free+speculative+purgeable+external and 
     );
 }
 
-test "safeZeroSwapProcessBytes exposes conservative WKdm headroom above 1 GiB reserve without regressing live pool" {
-    const gib: u64 = 1024 * 1024 * 1024;
-    const pages_per_gib: u64 = gib / page.APPLE_PAGE_SIZE;
-
-    var snap = Snapshot{
+test "idleZeroSwapBytes excludes external file-backed and internal anonymous pages" {
+    const ps = page.APPLE_PAGE_SIZE;
+    const snap = Snapshot{
         .swapouts = 0,
         .pageouts = 0,
         .swap_total_bytes = 0,
@@ -427,24 +421,17 @@ test "safeZeroSwapProcessBytes exposes conservative WKdm headroom above 1 GiB re
             .max_size_in_use = 0,
             .size_allocated = 0,
         },
-        .page_size = page.APPLE_PAGE_SIZE,
-        .free_pages = 1024,
-        .speculative_pages = 256,
-        .purgeable_pages = 128,
-        .external_pages = 64,
-        .internal_pages = pages_per_gib, // 1 GiB internal -> 55% = 0.55 GiB <= 1 GiB reserve
+        .page_size = ps,
+        .free_pages = 100,
+        .speculative_pages = 50,
+        .purgeable_pages = 25,
+        .external_pages = 4096,
+        .internal_pages = 8192,
     };
-    const base_live = snap.liveZeroSwapReclaimableBytes();
-    try std.testing.expectEqual(gib, snap.internalBytes());
-    try std.testing.expectEqual(base_live, snap.safeZeroSwapProcessBytes());
+    try std.testing.expectEqual(@as(u64, 175) * ps, snap.idleZeroSwapBytes());
+    try std.testing.expectEqual(@as(u64, 175 + 4096) * ps, snap.liveZeroSwapReclaimableBytes());
+    try std.testing.expect(snap.idleZeroSwapBytes() < snap.liveZeroSwapReclaimableBytes());
 
-    // At 4 GiB internal: 55% WKdm reclaim = 2.2 GiB -> 1.2 GiB safe headroom above 1 GiB reserve.
-    snap.internal_pages = 4 * pages_per_gib;
-    const expected_wkdm: u64 = ((4 * gib) * 55) / 100;
-    try std.testing.expectEqual(base_live + (expected_wkdm - gib), snap.safeZeroSwapProcessBytes());
-    try std.testing.expect(snap.safeZeroSwapProcessBytes() > base_live);
-
-    // Live host snapshot invariant: safeZeroSwapProcessBytes >= liveZeroSwapReclaimableBytes.
     const live = try Snapshot.capture();
-    try std.testing.expect(live.safeZeroSwapProcessBytes() >= live.liveZeroSwapReclaimableBytes());
+    try std.testing.expect(live.idleZeroSwapBytes() <= live.liveZeroSwapReclaimableBytes());
 }
