@@ -3615,6 +3615,88 @@ test "G30 M82Runtime Inkling2 single-frame GPU LoopCD contrast parity vs CPU and
     }
 }
 
+test "M9.11 W32: Qwen4-35B-A3B (qwen4_moe) GraphConfig recognition, QSA layer_types, rmsnorm_unit_offset & serial batching" {
+    const allocator = std.testing.allocator;
+
+    // Real `Qwen/Qwen4-35B-A3B` `config.json` shape: root `model_type = "qwen4_moe"` with a
+    // nested `text_config` carrying `model_type = "qwen4_moe_text"`.
+    const cfg_json =
+        \\{
+        \\  "architectures": ["Qwen4MoeForConditionalGeneration"],
+        \\  "model_type": "qwen4_moe",
+        \\  "image_token_id": 248056,
+        \\  "text_config": {
+        \\    "model_type": "qwen4_moe_text",
+        \\    "vocab_size": 248320,
+        \\    "hidden_size": 2048,
+        \\    "num_hidden_layers": 8,
+        \\    "num_attention_heads": 16,
+        \\    "num_key_value_heads": 2,
+        \\    "head_dim": 256,
+        \\    "partial_rotary_factor": 0.25,
+        \\    "full_attention_interval": 4,
+        \\    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention", "linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        \\    "linear_num_key_heads": 16,
+        \\    "linear_num_value_heads": 32,
+        \\    "linear_key_head_dim": 128,
+        \\    "linear_value_head_dim": 128,
+        \\    "linear_conv_kernel_dim": 4,
+        \\    "num_experts": 256,
+        \\    "num_experts_per_tok": 8,
+        \\    "moe_intermediate_size": 512,
+        \\    "shared_expert_intermediate_size": 512,
+        \\    "hc_count": 4,
+        \\    "hc_lowrank": 256,
+        \\    "output_gate_type": "sigmoid",
+        \\    "indexer_n_heads": 4,
+        \\    "indexer_kv_heads": 1,
+        \\    "indexer_head_dim": 128,
+        \\    "indexer_budget": 2048,
+        \\    "ple_embed_dim": 2048,
+        \\    "ple_layer_ids": [1],
+        \\    "ngram_size": 3,
+        \\    "heads_per_ngram": 8,
+        \\    "mtp_num_hidden_layers": 1,
+        \\    "rms_norm_eps": 1e-06
+        \\  }
+        \\}
+    ;
+
+    try std.testing.expect(GraphConfig.isGraphConfigJson(cfg_json));
+
+    var gcfg = try GraphConfig.fromJson(allocator, cfg_json);
+    defer gcfg.deinit(allocator);
+
+    // `qwen4_moe` / `qwen4_moe_text` must fold into the `qwen4_exp` hybrid backbone.
+    try std.testing.expect(gcfg.is_qwen4_exp);
+    try std.testing.expectEqual(@as(u32, 4), gcfg.axes.residual_branches);
+    try std.testing.expectEqual(ResidualKind.gated_4branch, gcfg.axes.residual_kind);
+    try std.testing.expectEqual(@as(u32, 256), gcfg.hc_lowrank);
+    // `is_qwen4_real_hf` (`hc_lowrank > 0 or output_gate_type == "sigmoid"`) -> unit-offset RMSNorm.
+    try std.testing.expect(gcfg.rmsnorm_unit_offset);
+    try std.testing.expect(gcfg.gdn_output_gate_sigmoid);
+    // `layer_types` must map `full_attention` -> `.qsa_sparse` (not `.gqa_full`) under `is_qwen4`.
+    try std.testing.expectEqual(AttentionKind.gated_deltanet, gcfg.axes.layer_attention_kinds[0]);
+    try std.testing.expectEqual(AttentionKind.qsa_sparse, gcfg.axes.layer_attention_kinds[3]);
+    try std.testing.expectEqual(AttentionKind.qsa_sparse, gcfg.axes.layer_attention_kinds[7]);
+    try std.testing.expect(gcfg.axes.hasGdn());
+    try std.testing.expect(gcfg.axes.hasQsa());
+    try std.testing.expectEqual(@as(u32, 248056), gcfg.image_token_id);
+    try std.testing.expectEqual(@as(u32, 256), gcfg.num_experts);
+    try std.testing.expectEqual(@as(u32, 8), gcfg.num_experts_per_tok);
+
+    // Bare `qwen4_moe` (no nested `text_config`) must also be recognized.
+    const flat_json =
+        \\{"model_type":"qwen4_moe","vocab_size":512,"hidden_size":128,"intermediate_size":256,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":32,"linear_value_head_dim":32,"linear_conv_kernel_dim":4,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"hc_count":4,"hc_lowrank":16,"output_gate_type":"sigmoid"}
+    ;
+    try std.testing.expect(GraphConfig.isGraphConfigJson(flat_json));
+    var flat = try GraphConfig.fromJson(allocator, flat_json);
+    defer flat.deinit(allocator);
+    try std.testing.expect(flat.is_qwen4_exp);
+    try std.testing.expect(flat.rmsnorm_unit_offset);
+    try std.testing.expectEqual(AttentionKind.qsa_sparse, flat.axes.layer_attention_kinds[3]);
+}
+
 test "Qwen3.8 / Qwen3-VL vision sidecar posemb_grid_size, axial half-split RoPE, and image_token_id config" {
     const allocator = std.testing.allocator;
 

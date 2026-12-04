@@ -114,6 +114,8 @@ pub const MtpArch = enum {
         if (std.mem.eql(u8, s, "glm5_next") or std.mem.eql(u8, s, "glm5_next_mtp")) return .glm5_next;
         if (std.mem.eql(u8, s, "bailing_hybrid") or std.mem.eql(u8, s, "bailing_hybrid_mtp") or std.mem.eql(u8, s, "bailing_moe_v3")) return .bailing_hybrid;
         if (std.mem.eql(u8, s, "qwen4_exp") or std.mem.eql(u8, s, "qwen4_exp_mtp") or std.mem.eql(u8, s, "qwen4_exp_text")) return .qwen4_exp;
+        // M9.11 (`W32`): `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_mtp` / `qwen4_moe_text`).
+        if (std.mem.eql(u8, s, "qwen4_moe") or std.mem.eql(u8, s, "qwen4_moe_mtp") or std.mem.eql(u8, s, "qwen4_moe_text")) return .qwen4_exp;
         return null;
     }
 };
@@ -642,12 +644,12 @@ fn detectFormat(obj: std.json.ObjectMap) ?DraftMode {
     if (jsonOptString(obj, "draft_format")) |s| {
         if (std.mem.eql(u8, s, "eagle3")) return .eagle3;
         if (std.mem.eql(u8, s, "eagle2")) return .eagle2;
-        if (std.mem.eql(u8, s, "mtp") or std.mem.eql(u8, s, "qwen4_exp_mtp") or std.mem.eql(u8, s, "glm_moe_dsa_mtp") or std.mem.eql(u8, s, "glm5_next_mtp") or std.mem.eql(u8, s, "bailing_hybrid_mtp")) return .mtp;
+        if (std.mem.eql(u8, s, "mtp") or std.mem.eql(u8, s, "qwen4_exp_mtp") or std.mem.eql(u8, s, "qwen4_moe_mtp") or std.mem.eql(u8, s, "glm_moe_dsa_mtp") or std.mem.eql(u8, s, "glm5_next_mtp") or std.mem.eql(u8, s, "bailing_hybrid_mtp")) return .mtp;
     }
     if (jsonOptString(obj, "model_type")) |s| {
         if (std.mem.eql(u8, s, "eagle3")) return .eagle3;
         if (std.mem.eql(u8, s, "eagle")) return .eagle2;
-        if (std.mem.eql(u8, s, "mtp") or std.mem.eql(u8, s, "qwen4_exp_mtp") or std.mem.eql(u8, s, "glm_moe_dsa_mtp") or std.mem.eql(u8, s, "glm5_next_mtp") or std.mem.eql(u8, s, "bailing_hybrid_mtp")) return .mtp;
+        if (std.mem.eql(u8, s, "mtp") or std.mem.eql(u8, s, "qwen4_exp_mtp") or std.mem.eql(u8, s, "qwen4_moe_mtp") or std.mem.eql(u8, s, "glm_moe_dsa_mtp") or std.mem.eql(u8, s, "glm5_next_mtp") or std.mem.eql(u8, s, "bailing_hybrid_mtp")) return .mtp;
     }
     if (obj.get("architectures")) |v| {
         if (v == .array and v.array.items.len > 0) {
@@ -7607,6 +7609,46 @@ test "M9.1 D15 chained 3L native MTP (K=192, V=128, rope_dim=64, SWA, v_scale=0.
 
     dh_gpu.reset();
     try std.testing.expectEqual(@as(u32, 0), dh_gpu.seq_len);
+}
+
+test "M9.11 W32: qwen4_moe / qwen4_moe_mtp / qwen4_moe_text MTP arch recognition" {
+    // `Qwen4-35B-A3B` (`W32`) ships `model_type = "qwen4_moe"` (+ `_text` / `_mtp` variants);
+    // all of them must fold into `MtpArch.qwen4_exp` and `DraftMode.mtp` detection.
+    try std.testing.expectEqual(MtpArch.qwen4_exp, MtpArch.parse("qwen4_moe").?);
+    try std.testing.expectEqual(MtpArch.qwen4_exp, MtpArch.parse("qwen4_moe_mtp").?);
+    try std.testing.expectEqual(MtpArch.qwen4_exp, MtpArch.parse("qwen4_moe_text").?);
+    try std.testing.expect(MtpArch.parse("qwen4_dense") == null);
+
+    const allocator = std.testing.allocator;
+    const mtp_json =
+        \\{
+        \\  "draft_format": "qwen4_moe_mtp",
+        \\  "model_type": "qwen4_moe_mtp",
+        \\  "num_hidden_layers": 1,
+        \\  "hidden_size": 2048,
+        \\  "vocab_size": 248320,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 256,
+        \\  "hc_count": 4,
+        \\  "hc_lowrank": 256,
+        \\  "output_gate_type": "sigmoid",
+        \\  "indexer_n_heads": 4,
+        \\  "indexer_kv_heads": 1,
+        \\  "indexer_head_dim": 128,
+        \\  "num_experts": 256,
+        \\  "num_experts_per_tok": 8,
+        \\  "moe_intermediate_size": 512,
+        \\  "shared_expert_intermediate_size": 512
+        \\}
+    ;
+    const cfg = try DraftConfig.fromJson(allocator, mtp_json);
+    try std.testing.expectEqual(DraftMode.mtp, cfg.format);
+    try std.testing.expectEqual(MtpArch.qwen4_exp, cfg.mtp_arch);
+    try std.testing.expect(cfg.isQwen4ExpMtp());
+    try std.testing.expect(cfg.isMoeMtp());
+    try std.testing.expectEqual(@as(u32, 256), cfg.num_experts);
+    try std.testing.expectEqual(@as(u32, 8), cfg.num_experts_per_tok);
 }
 
 test "DraftHead D15 GLM-5.2/5.3 MLA and GLM-5.3-Flash NoPE-MLA zero-reindex 1L MTP + L2 SME2 parity" {

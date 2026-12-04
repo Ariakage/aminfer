@@ -977,6 +977,9 @@ pub const GraphConfig = struct {
         if (std.mem.indexOf(u8, json_bytes, "\"add_swa_attention_sink_bias\"") != null) return true;
         if (std.mem.indexOf(u8, json_bytes, "\"qwen4_exp\"") != null) return true;
         if (std.mem.indexOf(u8, json_bytes, "\"qwen4_exp_text\"") != null) return true;
+        // M9.11 (`W32`): `Qwen4-35B-A3B` ships `model_type = "qwen4_moe"`.
+        if (std.mem.indexOf(u8, json_bytes, "\"qwen4_moe\"") != null) return true;
+        if (std.mem.indexOf(u8, json_bytes, "\"qwen4_moe_text\"") != null) return true;
         if (std.mem.indexOf(u8, json_bytes, "\"qwen_sparse_attention\"") != null) return true;
         if (std.mem.indexOf(u8, json_bytes, "\"deepseek41\"") != null) return true;
         if (std.mem.indexOf(u8, json_bytes, "\"deepseek_v41\"") != null) return true;
@@ -1026,7 +1029,13 @@ pub const GraphConfig = struct {
         const is_qwen4 = std.mem.eql(u8, model_type, "qwen4_exp") or
             std.mem.eql(u8, model_type, "qwen4_exp_text") or
             std.mem.eql(u8, root_model_type, "qwen4_exp") or
-            std.mem.eql(u8, root_model_type, "qwen4_exp_text");
+            std.mem.eql(u8, root_model_type, "qwen4_exp_text") or
+            // M9.11 (`W32`): `Qwen4-35B-A3B` (`qwen4_moe` / `qwen4_moe_text`) shares the
+            // `qwen4_exp` hybrid GDN/QSA + 4-branch GR + PLE backbone at 35B scale.
+            std.mem.eql(u8, model_type, "qwen4_moe") or
+            std.mem.eql(u8, model_type, "qwen4_moe_text") or
+            std.mem.eql(u8, root_model_type, "qwen4_moe") or
+            std.mem.eql(u8, root_model_type, "qwen4_moe_text");
         const is_deepseek41 = std.mem.eql(u8, model_type, "deepseek41") or
             std.mem.eql(u8, model_type, "deepseek_v41") or
             std.mem.eql(u8, model_type, "deepseek_v41_text") or
