@@ -7057,3 +7057,43 @@ Recorded for honest positioning, sourced from published third-party benchmarks (
 
 Verdict: on this probe, quantizing the MTP draft head to `q4_affine` costs **zero acceptance-length regression** (`1.000 = 1.000`) and the drafted/verified token stream is bit-identical either way; q4 spec-decode is `+55%` faster end-to-end (`1.44 -> 2.23 tok/s`, dominated by the draft head's own cold/weight-fetch footprint shrinking `4x`). Single-prompt probe with `accept_len = 1.0` floor — acceptance behavior on longer generations with multi-token draft trees (`R > 1`) remains a quality observation item; a larger acceptance study is queued under ADR-0029 open question 4 alongside the fused-group A/B. Both runs bit-exact vs plain greedy `decode`, so correctness is unaffected regardless of acceptance.
 
+## M9.12: Cold-Expert Media Separation Live A/B (`--cold-media`, ADR-0030) — USB baseline vs NVMe sidecar
+
+Measured on the 24 GB M4 busy desktop, `Qwen4-35B-A3B` max-4bit `96/256` tier,
+identical greedy Rust probe (`-n 24 -t 0`, 27-token prompt), auto cold-slot
+sizing converged to `128` slots in both runs (same desktop memory conditions;
+this is the cache-starved regime of section 6, *not* the quiet-boot `1295`-slot
+configuration). Base checkpoint on the external USB disk; sidecar
+(`~/amf-cold/qwen4-35b-a3b/model.cold.amf`, `10.55 GiB` / `19,200` tensors)
+on internal NVMe. ReleaseFast `e9a88f8`.
+
+| Metric | baseline (USB cold reads) | `--cold-media` (NVMe sidecar) | delta |
+| --- | ---: | ---: | ---: |
+| `decode.token_ids` | `[271, 760, 709, 7620, 10400, ...]` | **bit-identical, `24/24`** | 0 |
+| `decode.prefill_ms` | `4246.7` | `1923.7` | **`-54.7%`** |
+| `decode.decode_ms_per_tok` | `537.9` | `266.0` | **`-50.5%`** |
+| `decode.decode_tok_per_s` | `1.86` | **`3.76`** | **`2.02x`** |
+| `decode.effective_gbs` | — | `7.51` | (bytes/tok is a `~2.0 GB`/tok model constant; effective rate far exceeds the USB disk's `~0.4 GB/s` physical ceiling, evidencing NVMe-sidecar cold reads) |
+| `decode.cold_hit_rate` | `0.244` | `0.244` | `0` (routing-dependent, unaffected by media — as designed) |
+| `decode.cold_sync_misses` | `3,444` | `3,444` | `0` |
+| `decode.cold_bytes_read` | `6,094,061,568` | `6,094,061,568` | `0` (identical cold read volume — same workload, different media) |
+| `decode.cold_sync_miss_wait_us` | `22.54 s` | `9.32 s` | **`-58.7%` (`2.42x` faster)** |
+| `decode.wired_mib` | `8,576` | `8,604` | `+28 MiB` (sidecar fd only; no extra buffers) |
+| `decode.swapouts_delta` | `0` | `0` | `0` |
+
+Interpretation (recorded with the data): in the cache-starved regime the
+workload is dominated by synchronous cold-miss streaming; moving the identical
+`6.09 GB` of cold reads from the USB disk to internal NVMe cuts sync-miss wait
+`2.42x` and doubles end-to-end decode throughput — **without changing a single
+generated token** (bit-exactness confirms the remap is a pure media-level
+substitution, zero numerics impact, consistent with ADR-0030's design: the
+sidecar holds byte-identical copies validated by blob CRC at load). The
+remaining `9.32 s` of sync-miss wait at `0.244` hit rate is the cache-entropy
+problem, not a media problem — the expected next lever is the router-trace
+calibration pending item (real skew -> both smaller working-set entropy and
+higher hit rate at the same slot count), for which the qwen4 trace capture
+extension (`e9a88f8`) unblocked collection. Honest caveat: these numbers are
+single-probe and desktop-load-dependent; they measure the media mechanism,
+not a guaranteed speedup. The `1295`-slot quiet-boot configuration was not
+reachable on this desktop during the measurement window.
+
