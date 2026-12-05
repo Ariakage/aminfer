@@ -7097,6 +7097,133 @@ single-probe and desktop-load-dependent; they measure the media mechanism,
 not a guaranteed speedup. The `1295`-slot quiet-boot configuration was not
 reachable on this desktop during the measurement window.
 
+
+### Raw run records (complete verbatim telemetry)
+
+Full unmodified artifacts archived in
+[raw/2026-12-05-qwen4-m912/](raw/2026-12-05-qwen4-m912/README.md)
+(`m912_ab_decode_usb_baseline.log`, `m912_ab_decode_nvme_sidecar.log`).
+
+`baseline` run (positional split, USB cold reads), complete `-V` output:
+
+```
+decode.arch                      graph (hybrid_gdn_qsa, moe_swiglu, gated_4branch, loop=single_pass R=1)
+decode.temperature               0.00
+decode.seed_used                 0
+decode.seed_source               greedy
+decode.layers                    40
+decode.shards                    1
+decode.wired_mib                 8576
+decode.prompt_tokens             27
+decode.generated_tokens          24
+decode.prefill_ms                4246.701
+decode.decode_ms_per_tok         537.944
+decode.decode_tok_per_s          1.86
+decode.bytes_per_tok             1997854848
+decode.effective_gbs             3.71
+decode.malloc_blocks_delta       1886
+decode.malloc_bytes_delta        120704
+decode.swapouts_delta            0
+decode.loop_total_steps             23
+decode.loop_early_exit_tokens       0
+decode.loop_gdn_scratch_evals       0
+decode.loop_gdn_final_commits       690
+decode.loop_ple_r0_fills            23
+decode.loop_ple_r_ge1_reuses        0
+decode.loop_ple_r_ge1_nvme_reads    0
+decode.loop_qsa_index_computes      230
+decode.loop_qsa_index_reuses        0
+decode.loop_moe_r_ge1_pinned_routes 0
+decode.loop_moe_r_ge1_cold_stalls   0
+decode.loop_steplora_zero_skips     0
+decode.loop_steplora_active_evals   0
+decode.ple_nvme_reads            1595
+decode.ple_cache_hits            802
+decode.cold_experts              6400
+decode.cold_slots                128
+decode.cold_io_backend           ecore_pread
+decode.cold_ane_predictor        off (uses_ne=no, compile_ms=0.0)
+decode.cold_hot_hits             2802
+decode.cold_cache_hits           1114
+decode.cold_prefetch_hits        0
+decode.cold_sync_misses          3444
+decode.cold_prefetch_hit_rate    0.000
+decode.cold_hit_rate             0.244
+decode.cold_bytes_read           6094061568
+decode.cold_evictions            3444
+decode.cold_unused_prefetched    0
+decode.cold_session_promotions   229
+decode.cold_promoted_hits        1114
+decode.cold_probation_evictions  3444
+decode.cold_skipped_min_weight   0
+decode.cold_prefetch_wait_us     0.0
+decode.cold_sync_miss_wait_us    22537395.5
+decode.token_ids                 [271, 760, 709, 7620, 10400, 4829, 264, 10300, 15511, 314, 585, 18, 17, 2663, 321, 264, 2100, 869, 11, 321, 4523, 6743, 87139, 29]
+decode.text                      
+
+The function binary_search takes a sorted slice of i32 values and a target value, and returns Option<usize>
+```
+
+`--cold-media` run (positional split, NVMe sidecar), complete `-V` output:
+
+```
+decode.arch                      graph (hybrid_gdn_qsa, moe_swiglu, gated_4branch, loop=single_pass R=1)
+decode.temperature               0.00
+decode.seed_used                 0
+decode.seed_source               greedy
+decode.layers                    40
+decode.shards                    1
+decode.wired_mib                 8604
+decode.prompt_tokens             27
+decode.generated_tokens          24
+decode.prefill_ms                1923.711
+decode.decode_ms_per_tok         265.970
+decode.decode_tok_per_s          3.76
+decode.bytes_per_tok             1997854848
+decode.effective_gbs             7.51
+decode.malloc_blocks_delta       936
+decode.malloc_bytes_delta        59936
+decode.swapouts_delta            0
+decode.loop_total_steps             23
+decode.loop_early_exit_tokens       0
+decode.loop_gdn_scratch_evals       0
+decode.loop_gdn_final_commits       690
+decode.loop_ple_r0_fills            23
+decode.loop_ple_r_ge1_reuses        0
+decode.loop_ple_r_ge1_nvme_reads    0
+decode.loop_qsa_index_computes      230
+decode.loop_qsa_index_reuses        0
+decode.loop_moe_r_ge1_pinned_routes 0
+decode.loop_moe_r_ge1_cold_stalls   0
+decode.loop_steplora_zero_skips     0
+decode.loop_steplora_active_evals   0
+decode.ple_nvme_reads            1367
+decode.ple_cache_hits            804
+decode.cold_experts              6400
+decode.cold_slots                128
+decode.cold_io_backend           ecore_pread
+decode.cold_ane_predictor        off (uses_ne=no, compile_ms=0.0)
+decode.cold_hot_hits             2802
+decode.cold_cache_hits           1114
+decode.cold_prefetch_hits        0
+decode.cold_sync_misses          3444
+decode.cold_prefetch_hit_rate    0.000
+decode.cold_hit_rate             0.244
+decode.cold_bytes_read           6094061568
+decode.cold_evictions            3444
+decode.cold_unused_prefetched    0
+decode.cold_session_promotions   229
+decode.cold_promoted_hits        1114
+decode.cold_probation_evictions  3444
+decode.cold_skipped_min_weight   0
+decode.cold_prefetch_wait_us     0.0
+decode.cold_sync_miss_wait_us    9318108.9
+decode.token_ids                 [271, 760, 709, 7620, 10400, 4829, 264, 10300, 15511, 314, 585, 18, 17, 2663, 321, 264, 2100, 869, 11, 321, 4523, 6743, 87139, 29]
+decode.text                      
+
+The function binary_search takes a sorted slice of i32 values and a target value, and returns Option<usize>
+```
+
 ## M9.12-followup: Router-Trace Calibration for `Qwen4-35B-A3B` (ADR-0030 pending item 1, data phase)
 
 Measured 2026-12-05 on the 24 GB M4 busy desktop, ReleaseFast `12781cd`.
@@ -7154,6 +7281,114 @@ positional baseline at identical wired cost. Execution ordering constraint:
 the `G18` quality A/B must complete first (the retag rewrites `model.amf`'s
 directory in place, invalidating the sidecar identity binding; both artifacts
 must stay stable during the A/B).
+
+
+### Raw run records
+
+Complete artifacts in [raw/2026-12-05-qwen4-m912/](raw/2026-12-05-qwen4-m912/README.md):
+`router_trace.jsonl` (`87,880` records, `14.9 MB`), `heat_calibrated.json`,
+`heat_eval.json`, `calibration_driver.py` + `calibration_driver.log` (per-prompt
+timings and swap-tolerant acceptance evidence), `analyze_heat.py`.
+`heat_eval.json` verbatim:
+
+```json
+{
+ "prompts": 22,
+ "steps": 2197,
+ "records": 87880,
+ "artifact_split_is_positional": true,
+ "heatjson_placeholder_matches_artifact": false,
+ "hot_set_overlap_per_layer": {
+  "mean": 35.9,
+  "min": 27,
+  "max": 40
+ },
+ "dead_experts_per_layer": {
+  "mean": 11.375,
+  "min": 2,
+  "max": 25
+ },
+ "counterfactual_hot_hit_rate": {
+  "bootstrap_positional": 0.385,
+  "calibrated_in_sample_upper_bound": 0.8565,
+  "calibrated_out_of_sample": 0.786,
+  "uniform_random_expectation": 0.375
+ },
+ "hot_count_sweep": {
+  "48": {
+   "in_sample": 0.6635,
+   "out_of_sample": 0.5836,
+   "wired_expert_gib_approx": 3.23
+  },
+  "64": {
+   "in_sample": 0.7463,
+   "out_of_sample": 0.6667,
+   "wired_expert_gib_approx": 4.3
+  },
+  "80": {
+   "in_sample": 0.8085,
+   "out_of_sample": 0.7312,
+   "wired_expert_gib_approx": 5.38
+  },
+  "96": {
+   "in_sample": 0.8565,
+   "out_of_sample": 0.786,
+   "wired_expert_gib_approx": 6.45
+  },
+  "128": {
+   "in_sample": 0.9222,
+   "out_of_sample": 0.8651,
+   "wired_expert_gib_approx": 8.6
+  },
+  "160": {
+   "in_sample": 0.9618,
+   "out_of_sample": 0.921,
+   "wired_expert_gib_approx": 10.75
+  }
+ },
+ "adaptive_allocation_same_budget": {
+  "in_sample_hit_rate": 0.8615,
+  "uniform96_in_sample": 0.8565,
+  "hot_count_per_layer_min_max": [
+   68,
+   143
+  ],
+  "note": "out-of-sample for adaptive not computed here (in-sample gap size decides whether it is worth engine-policy discussion)"
+ }
+}
+```
+
+`calibration_driver.log` verbatim (per-prompt completion evidence; note the
+`exit=1` rows accepted because the system-wide `SwapOccurred` exit check fires
+after traces are already complete):
+
+```
+[21:59:22] calibration prompts: 22
+[21:59:22] py-direct-01: already complete (4880 lines), skip
+[22:00:54] py-think-01: OK in 92s (attempt 1, exit=1, 4240 lines, stderr_tail='error: SwapOccurred')
+[22:02:28] ts-direct-01: OK in 94s (attempt 1, exit=0, 4240 lines, stderr_tail='')
+[22:03:46] ts-think-01: OK in 78s (attempt 1, exit=0, 3840 lines, stderr_tail='')
+[22:05:19] rs-direct-01: OK in 93s (attempt 1, exit=0, 4840 lines, stderr_tail='')
+[22:06:47] rs-think-01: OK in 87s (attempt 1, exit=0, 4200 lines, stderr_tail='')
+[22:08:09] cpp-direct-01: OK in 82s (attempt 1, exit=0, 4160 lines, stderr_tail='')
+[22:09:24] cpp-think-01: OK in 75s (attempt 1, exit=0, 3760 lines, stderr_tail='')
+[22:10:51] go-direct-01: OK in 87s (attempt 1, exit=0, 4360 lines, stderr_tail='')
+[22:12:16] go-think-01: OK in 86s (attempt 1, exit=0, 3960 lines, stderr_tail='')
+[22:13:40] zig-direct-01: OK in 84s (attempt 1, exit=0, 4240 lines, stderr_tail='')
+[22:15:05] zig-think-01: OK in 85s (attempt 1, exit=0, 4280 lines, stderr_tail='')
+[22:16:30] sql-direct-01: OK in 85s (attempt 1, exit=0, 4960 lines, stderr_tail='')
+[22:17:54] sql-think-01: OK in 84s (attempt 1, exit=0, 4240 lines, stderr_tail='')
+[22:19:15] sh-direct-01: OK in 80s (attempt 1, exit=0, 4440 lines, stderr_tail='')
+[22:20:41] sh-think-01: OK in 86s (attempt 1, exit=0, 4240 lines, stderr_tail='')
+[22:22:01] metal-direct-01: OK in 80s (attempt 1, exit=0, 4720 lines, stderr_tail='')
+[22:23:17] metal-think-01: OK in 76s (attempt 1, exit=0, 3920 lines, stderr_tail='')
+[22:24:12] zh-general-01: OK in 55s (attempt 1, exit=0, 2280 lines, stderr_tail='')
+[22:25:13] zh-think-01: OK in 61s (attempt 1, exit=0, 2680 lines, stderr_tail='')
+[22:26:05] en-general-01: OK in 52s (attempt 1, exit=0, 2600 lines, stderr_tail='')
+[22:27:08] en-think-01: OK in 63s (attempt 1, exit=0, 2800 lines, stderr_tail='')
+[22:27:08] merged 87880 tagged records -> /Volumes/AriDisk/models/amf/qwen4-35b-a3b/calib/router_trace.jsonl
+CALIB_DONE layers=40
+```
 
 ## G18 fused-group q4-vs-bf16 quality A/B verdict (ADR-0029 open item 4, ADR-0030 pending item 3)
 
@@ -7217,6 +7452,41 @@ tasks carry no discriminative information. **Backup retention decision**: the
 retained for now — deletion reconsidered after the calibrated-heat re-measure
 soaks. Reversal path if regression evidence appears later: repack hot-tier
 fused groups to bf16 from the backup + re-split (~2-4 h, mechanical).
+
+
+### Raw run records
+
+Complete artifacts in [raw/2026-12-05-qwen4-m912/](raw/2026-12-05-qwen4-m912/README.md):
+`g18_quality_gate.log` (full output incl. synthetic ladder), the six
+`g18_sem_*.log` semantic probes, `g18_suite_{cand,ref}.json` full per-task
+reports, preflight `verify-amf` logs. The complete `quality-gate` output:
+
+```
+quality_gate.swapouts_delta      0
+quality_gate.synth.fp8_e4m3_block       mean_kl=0.013708 max_kl=0.018387 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.mxfp8_g32            mean_kl=0.017925 max_kl=0.031343 top1=100.0% (8/8) greedy=8/8 act_quant=none finite=yes
+quality_gate.synth.q8_affine_g64        mean_kl=0.000387 max_kl=0.000628 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q6_affine_g64        mean_kl=0.005392 max_kl=0.008049 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q5_affine_g64        mean_kl=0.019284 max_kl=0.024888 top1=75.0% (6/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q4_affine_g32        mean_kl=0.080456 max_kl=0.118350 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.nvfp4_g16            mean_kl=0.252315 max_kl=0.338868 top1=50.0% (4/8) greedy=1/8 act_quant=none finite=yes
+quality_gate.synth.nvfp4_g16_aq46       mean_kl=0.380999 max_kl=0.447204 top1=37.5% (3/8) greedy=0/8 act_quant=fouroversix_mae finite=yes
+quality_gate.synth.gguf_q8_0            mean_kl=0.000356 max_kl=0.000722 top1=100.0% (8/8) greedy=8/8 act_quant=none finite=yes
+quality_gate.synth.gguf_q4_k            mean_kl=0.079079 max_kl=0.134074 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.gguf_q2_0            mean_kl=2.302979 max_kl=4.410398 top1=0.0% (0/8) greedy=0/8 act_quant=none finite=yes
+quality_gate.real.model.amf.m911-hybrid_vs_model status=ok mean_kl=0.910035 max_kl=4.894728 top1=57.4% (62/108) greedy=11/108 math=0/0 code=0/0 reason=0/0 max_4gram=1 loop=no tok=resolved act_quant=none finite=yes
+quality_gate.multilang.python       mean_kl=1.429613 max_kl=4.239069 top1=66.7% (8/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.typescript   mean_kl=1.069381 max_kl=3.450666 top1=33.3% (4/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.rust         mean_kl=0.870711 max_kl=2.262731 top1=25.0% (3/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.cpp          mean_kl=1.043839 max_kl=3.532754 top1=58.3% (7/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.go           mean_kl=1.175810 max_kl=3.662327 top1=66.7% (8/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.zig          mean_kl=0.175516 max_kl=0.598687 top1=83.3% (10/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.sql          mean_kl=0.868479 max_kl=4.894728 top1=58.3% (7/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.shell        mean_kl=0.556298 max_kl=1.458088 top1=58.3% (7/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.metal        mean_kl=1.000671 max_kl=3.378995 top1=66.7% (8/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.aggregate    langs=9 mean_kl=0.910035 max_kl=4.894728 top1=57.4% fail_repetition_loop=false
+quality_gate.policy                zero_q2_passed=true thinking_eval_passed=true fail_repetition_loop=false gate_passed=true
+```
 
 ## M9.12-followup: Calibrated-Heat Retag + Re-split Live Re-measurement (ADR-0030 pending item 1, execution phase)
 
@@ -7283,3 +7553,166 @@ bit-exact `24/24` as tabled above.
   prompt measured `13.98 tok/s` the same hour).
 - Positional-split rollback path preserved: `model.amf.positional-tags.bak`
   (CoW clone) + `model.cold.amf.positional.bak` + coldmap backup retained.
+
+### Raw run records
+
+Complete artifacts in [raw/2026-12-05-qwen4-m912/](raw/2026-12-05-qwen4-m912/README.md)
+(incl. `apply_heat.log` — the full retag/verify/re-split/remap pipeline log).
+Probe 1 exact-prompt run, complete `-V` output:
+
+```
+decode.arch                      graph (hybrid_gdn_qsa, moe_swiglu, gated_4branch, loop=single_pass R=1)
+decode.temperature               0.00
+decode.seed_used                 0
+decode.seed_source               greedy
+decode.layers                    40
+decode.shards                    1
+decode.wired_mib                 8604
+decode.prompt_tokens             27
+decode.generated_tokens          24
+decode.prefill_ms                1070.340
+decode.decode_ms_per_tok         93.028
+decode.decode_tok_per_s          10.75
+decode.bytes_per_tok             1997854848
+decode.effective_gbs             21.48
+decode.malloc_blocks_delta       1824
+decode.malloc_bytes_delta        116768
+decode.swapouts_delta            0
+decode.loop_total_steps             23
+decode.loop_early_exit_tokens       0
+decode.loop_gdn_scratch_evals       0
+decode.loop_gdn_final_commits       690
+decode.loop_ple_r0_fills            23
+decode.loop_ple_r_ge1_reuses        0
+decode.loop_ple_r_ge1_nvme_reads    0
+decode.loop_qsa_index_computes      230
+decode.loop_qsa_index_reuses        0
+decode.loop_moe_r_ge1_pinned_routes 0
+decode.loop_moe_r_ge1_cold_stalls   0
+decode.loop_steplora_zero_skips     0
+decode.loop_steplora_active_evals   0
+decode.ple_nvme_reads            1367
+decode.ple_cache_hits            804
+decode.cold_experts              6400
+decode.cold_slots                128
+decode.cold_io_backend           ecore_pread
+decode.cold_ane_predictor        off (uses_ne=no, compile_ms=0.0)
+decode.cold_hot_hits             6606
+decode.cold_cache_hits           197
+decode.cold_prefetch_hits        0
+decode.cold_sync_misses          557
+decode.cold_prefetch_hit_rate    0.000
+decode.cold_hit_rate             0.261
+decode.cold_bytes_read           985595904
+decode.cold_evictions            557
+decode.cold_unused_prefetched    0
+decode.cold_session_promotions   53
+decode.cold_promoted_hits        150
+decode.cold_probation_evictions  557
+decode.cold_skipped_min_weight   0
+decode.cold_prefetch_wait_us     0.0
+decode.cold_sync_miss_wait_us    578759.1
+decode.token_ids                 [271, 760, 709, 7620, 10400, 4829, 264, 10300, 15511, 314, 585, 18, 17, 2663, 321, 264, 2100, 869, 11, 321, 4523, 6743, 87139, 29]
+decode.text                      
+
+The function binary_search takes a sorted slice of i32 values and a target value, and returns Option<usize>
+```
+
+Probe 3 (`-n 64` English probe), complete `-V` output:
+
+```
+decode.arch                      graph (hybrid_gdn_qsa, moe_swiglu, gated_4branch, loop=single_pass R=1)
+decode.temperature               0.00
+decode.seed_used                 0
+decode.seed_source               greedy
+decode.layers                    40
+decode.shards                    1
+decode.wired_mib                 8576
+decode.prompt_tokens             20
+decode.generated_tokens          64
+decode.prefill_ms                818.240
+decode.decode_ms_per_tok         127.375
+decode.decode_tok_per_s          7.85
+decode.bytes_per_tok             1998530688
+decode.effective_gbs             15.69
+decode.malloc_blocks_delta       1957
+decode.malloc_bytes_delta        125248
+decode.swapouts_delta            0
+decode.loop_total_steps             63
+decode.loop_early_exit_tokens       0
+decode.loop_gdn_scratch_evals       0
+decode.loop_gdn_final_commits       1890
+decode.loop_ple_r0_fills            63
+decode.loop_ple_r_ge1_reuses        0
+decode.loop_ple_r_ge1_nvme_reads    0
+decode.loop_qsa_index_computes      630
+decode.loop_qsa_index_reuses        0
+decode.loop_moe_r_ge1_pinned_routes 0
+decode.loop_moe_r_ge1_cold_stalls   0
+decode.loop_steplora_zero_skips     0
+decode.loop_steplora_active_evals   0
+decode.ple_nvme_reads            2649
+decode.ple_cache_hits            2082
+decode.cold_experts              6400
+decode.cold_slots                128
+decode.cold_io_backend           ecore_pread
+decode.cold_ane_predictor        off (uses_ne=no, compile_ms=0.0)
+decode.cold_hot_hits             16474
+decode.cold_cache_hits           757
+decode.cold_prefetch_hits        0
+decode.cold_sync_misses          2929
+decode.cold_prefetch_hit_rate    0.000
+decode.cold_hit_rate             0.205
+decode.cold_bytes_read           5182783488
+decode.cold_evictions            2929
+decode.cold_unused_prefetched    0
+decode.cold_session_promotions   140
+decode.cold_promoted_hits        666
+decode.cold_probation_evictions  2929
+decode.cold_skipped_min_weight   0
+decode.cold_prefetch_wait_us     0.0
+decode.cold_sync_miss_wait_us    3874273.7
+decode.token_ids                 [8160, 369, 264, 2923, 13909, 28253, 15673, 314, 1204, 20340, 8404, 17830, 15089, 318, 24797, 36, 8, 83871, 5832, 10885, 11, 440, 264, 12654, 7873, 314, 1844, 12283, 70901, 13, 271, 13962, 220, 16, 13, 561, 380, 12370, 8404, 12, 83167, 318, 24797, 36, 8, 60277, 8103, 271, 760, 6007, 4374, 314, 264, 20340, 8404, 17830, 15089, 41163, 369, 310, 8032, 279, 3074, 5227]
+decode.text                      Here is a step-by-step explanation of how mixture-of-experts (MoE) transformers route tokens, with a Python implementation of top-k gating.
+
+### 1. The Mixture-of-Experts (MoE) Transformer Block
+
+The core idea of a mixture-of-experts transformer is to replace the single feed
+```
+
+Probe 4 numerics verdict, complete `quality-gate` real-pair output:
+
+```
+quality_gate.swapouts_delta      0
+quality_gate.synth.fp8_e4m3_block       mean_kl=0.013708 max_kl=0.018387 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.mxfp8_g32            mean_kl=0.017925 max_kl=0.031343 top1=100.0% (8/8) greedy=8/8 act_quant=none finite=yes
+quality_gate.synth.q8_affine_g64        mean_kl=0.000387 max_kl=0.000628 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q6_affine_g64        mean_kl=0.005392 max_kl=0.008049 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q5_affine_g64        mean_kl=0.019284 max_kl=0.024888 top1=75.0% (6/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q4_affine_g32        mean_kl=0.080456 max_kl=0.118350 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.nvfp4_g16            mean_kl=0.252315 max_kl=0.338868 top1=50.0% (4/8) greedy=1/8 act_quant=none finite=yes
+quality_gate.synth.nvfp4_g16_aq46       mean_kl=0.380999 max_kl=0.447204 top1=37.5% (3/8) greedy=0/8 act_quant=fouroversix_mae finite=yes
+quality_gate.synth.gguf_q8_0            mean_kl=0.000356 max_kl=0.000722 top1=100.0% (8/8) greedy=8/8 act_quant=none finite=yes
+quality_gate.synth.gguf_q4_k            mean_kl=0.079079 max_kl=0.134074 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.gguf_q2_0            mean_kl=2.302979 max_kl=4.410398 top1=0.0% (0/8) greedy=0/8 act_quant=none finite=yes
+quality_gate.real.model.amf.positional-tags_vs_model status=ok mean_kl=0.000000 max_kl=0.000000 top1=100.0% (8/8) greedy=8/8 math=3/3 code=3/3 reason=2/2 max_4gram=0 loop=no tok=resolved act_quant=none finite=yes
+```
+
+`apply_heat.log` verbatim:
+
+```
+=== step 0: backup current positional-tagged model.amf (copy-on-write clone) ===
+backup done
+=== step 1: retag cold experts in place from calibrated heat (160 cold/layer = hot 96) ===
+retagged /Volumes/AriDisk/models/amf/qwen4-35b-a3b/model.amf: hot_expert_tensors=11520, cold_expert_tensors=19200 in 0.12 s
+=== step 2: verify-amf after retag ===
+amf.wired_bytes  8416870400
+amf.cold_bytes   11324620800
+amf.meta_bytes   13352960
+=== step 3: re-split cold media (atomic .partial -> rename; old sidecar kept until success) ===
+split-cold-media: 19200 cold tensors, 10.55 GiB -> /Users/ariakage/amf-cold/qwen4-35b-a3b/model.cold.amf (43.6 s); coldmap at /Users/ariakage/amf-cold/qwen4-35b-a3b/model.coldmap.json
+=== step 4: verify remap load (fail-closed proof) — decode 4 tokens with --cold-media ===
+decode.token_ids                 [1042, 374, 283, 220]
+HEAT_APPLY_DONE
+```
+

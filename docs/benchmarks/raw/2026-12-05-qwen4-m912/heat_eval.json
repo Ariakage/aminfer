@@ -1,0 +1,64 @@
+{
+ "prompts": 22,
+ "steps": 2197,
+ "records": 87880,
+ "artifact_split_is_positional": true,
+ "heatjson_placeholder_matches_artifact": false,
+ "hot_set_overlap_per_layer": {
+  "mean": 35.9,
+  "min": 27,
+  "max": 40
+ },
+ "dead_experts_per_layer": {
+  "mean": 11.375,
+  "min": 2,
+  "max": 25
+ },
+ "counterfactual_hot_hit_rate": {
+  "bootstrap_positional": 0.385,
+  "calibrated_in_sample_upper_bound": 0.8565,
+  "calibrated_out_of_sample": 0.786,
+  "uniform_random_expectation": 0.375
+ },
+ "hot_count_sweep": {
+  "48": {
+   "in_sample": 0.6635,
+   "out_of_sample": 0.5836,
+   "wired_expert_gib_approx": 3.23
+  },
+  "64": {
+   "in_sample": 0.7463,
+   "out_of_sample": 0.6667,
+   "wired_expert_gib_approx": 4.3
+  },
+  "80": {
+   "in_sample": 0.8085,
+   "out_of_sample": 0.7312,
+   "wired_expert_gib_approx": 5.38
+  },
+  "96": {
+   "in_sample": 0.8565,
+   "out_of_sample": 0.786,
+   "wired_expert_gib_approx": 6.45
+  },
+  "128": {
+   "in_sample": 0.9222,
+   "out_of_sample": 0.8651,
+   "wired_expert_gib_approx": 8.6
+  },
+  "160": {
+   "in_sample": 0.9618,
+   "out_of_sample": 0.921,
+   "wired_expert_gib_approx": 10.75
+  }
+ },
+ "adaptive_allocation_same_budget": {
+  "in_sample_hit_rate": 0.8615,
+  "uniform96_in_sample": 0.8565,
+  "hot_count_per_layer_min_max": [
+   68,
+   143
+  ],
+  "note": "out-of-sample for adaptive not computed here (in-sample gap size decides whether it is worth engine-policy discussion)"
+ }
+}

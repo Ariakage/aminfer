@@ -1,0 +1,24 @@
+quality_gate.swapouts_delta      0
+quality_gate.synth.fp8_e4m3_block       mean_kl=0.013708 max_kl=0.018387 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.mxfp8_g32            mean_kl=0.017925 max_kl=0.031343 top1=100.0% (8/8) greedy=8/8 act_quant=none finite=yes
+quality_gate.synth.q8_affine_g64        mean_kl=0.000387 max_kl=0.000628 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q6_affine_g64        mean_kl=0.005392 max_kl=0.008049 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q5_affine_g64        mean_kl=0.019284 max_kl=0.024888 top1=75.0% (6/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.q4_affine_g32        mean_kl=0.080456 max_kl=0.118350 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.nvfp4_g16            mean_kl=0.252315 max_kl=0.338868 top1=50.0% (4/8) greedy=1/8 act_quant=none finite=yes
+quality_gate.synth.nvfp4_g16_aq46       mean_kl=0.380999 max_kl=0.447204 top1=37.5% (3/8) greedy=0/8 act_quant=fouroversix_mae finite=yes
+quality_gate.synth.gguf_q8_0            mean_kl=0.000356 max_kl=0.000722 top1=100.0% (8/8) greedy=8/8 act_quant=none finite=yes
+quality_gate.synth.gguf_q4_k            mean_kl=0.079079 max_kl=0.134074 top1=87.5% (7/8) greedy=4/8 act_quant=none finite=yes
+quality_gate.synth.gguf_q2_0            mean_kl=2.302979 max_kl=4.410398 top1=0.0% (0/8) greedy=0/8 act_quant=none finite=yes
+quality_gate.real.model.amf.m911-hybrid_vs_model status=ok mean_kl=0.910035 max_kl=4.894728 top1=57.4% (62/108) greedy=11/108 math=0/0 code=0/0 reason=0/0 max_4gram=1 loop=no tok=resolved act_quant=none finite=yes
+quality_gate.multilang.python       mean_kl=1.429613 max_kl=4.239069 top1=66.7% (8/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.typescript   mean_kl=1.069381 max_kl=3.450666 top1=33.3% (4/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.rust         mean_kl=0.870711 max_kl=2.262731 top1=25.0% (3/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.cpp          mean_kl=1.043839 max_kl=3.532754 top1=58.3% (7/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.go           mean_kl=1.175810 max_kl=3.662327 top1=66.7% (8/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.zig          mean_kl=0.175516 max_kl=0.598687 top1=83.3% (10/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.sql          mean_kl=0.868479 max_kl=4.894728 top1=58.3% (7/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.shell        mean_kl=0.556298 max_kl=1.458088 top1=58.3% (7/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.metal        mean_kl=1.000671 max_kl=3.378995 top1=66.7% (8/12) fail_repetition_loop=false finite=yes
+quality_gate.multilang.aggregate    langs=9 mean_kl=0.910035 max_kl=4.894728 top1=57.4% fail_repetition_loop=false
+quality_gate.policy                zero_q2_passed=true thinking_eval_passed=true fail_repetition_loop=false gate_passed=true

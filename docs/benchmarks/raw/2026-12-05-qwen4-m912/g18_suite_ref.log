@@ -1,0 +1,133 @@
+{
+  "corpus_version": "w31-multilang-v1",
+  "mode": "model_eval",
+  "total_tasks": 10,
+  "passed_tasks": 3,
+  "failed_tasks": 7,
+  "all_passed": false,
+  "swapouts_delta": 0,
+  "no_swap_passed": true,
+  "elapsed_s": 1338.1998,
+  "results": [
+    {
+      "task_id": "py_merge_intervals",
+      "language": "python",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": true,
+      "elapsed_s": 92.994,
+      "swapouts_delta": 0,
+      "error": null,
+      "stdout": "PY_MERGE_OK"
+    },
+    {
+      "task_id": "ts_topo_sort",
+      "language": "typescript",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 254.0517,
+      "swapouts_delta": 0,
+      "error": "1 | The problem requires finding the lexicographically smallest topological ordering of\n        ^\nerror: Expected \";\" but found \"problem\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:5\n\n1 | The problem requires finding the lexicographically smallest topological ordering of a directed graph.\n                         ^\nerror: Expected \";\" but found \"finding\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:22\n\n1 | The problem requires finding the lexicographically smallest topological ordering of a directed graph. This is a c\n                                     ^\nerror: Expected \";\" but found \"lexicographically\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:34\n\n1 |  finding the lexicographically smallest topological ordering of a directed graph. This is a classic application of Kahn'\n                                                                ^\nerror: Expected \";\" but found \"topological\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:61\n\n1 | aphically smallest topological ordering of a directed graph. This is a classic application of Kahn's algorithm modified\n                                                                                     ^\nerror: Expected \";\" but found \"of\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:82\n\n1 | ally smallest topological ordering of a directed graph. This is a classic application of Kahn's algorithm modified with\n                                                                                          ^\nerror: Expected \";\" but found \"directed\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:87\n\n1 | ical ordering of a directed graph. This is a classic application of Kahn's algorithm modified with a min-heap (priority\n                                                                                                               ^\nerror: Expected \";\" but found \"is\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:108\n\n1 | ordering of a directed graph. This is a classic application of Kahn's algorithm modified with a min-heap (priority queue\n                                                                                                                    ^\nerror: Expected \";\" but found \"classic\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:113\n\n1 | ed graph. This is a classic application of Kahn's algorithm modified with a min-heap (priority queue) to always select t\n                                                                                                                                        ^\nerror: Expected \";\" but found \"of\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:133\n\n1 | h. This is a classic application of Kahn's algorithm modified with a min-heap (priority queue) to always select the smal\n                                                                                                                                               ^\nerror: Expected \";\" but found \"'s algorithm modified with a min-heap (priority queue) to always select the smallest available node. First, we construct the adjacency list and compute the in-degree for each node. We then initialize a min-heap with all nodes that have an in-degree of 0. During each iteration, we extract the minimum node from the heap, append it to our result array, and decrement the in-degree of all its neighbors. If a neighbor'\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:140\n\n1 | ts neighbors. If a neighbor's in-degree drops to 0, it is added to the heap. If the final result array does not include\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           ^\nerror: Expected \";\" but found \"drops\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:568\n\n1 | ors. If a neighbor's in-degree drops to 0, it is added to the heap. If the final result array does not include all nodes\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    ^\nerror: Expected \";\" but found \"0\"\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:577\n\n1 | rs. If a neighbor's in-degree drops to 0, it is added to the heap. If the final result array does not include all nodes,\n                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     ^\nerror: Unexpected ,\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_k9a2xo0g/solution.ts:1:578\n\nBun v1.4.5 (macOS arm64)",
+      "stdout": ""
+    },
+    {
+      "task_id": "rs_byte_cursor",
+      "language": "rust",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 128.5146,
+      "swapouts_delta": 0,
+      "error": "error: expected identifier, found `<`\n  --> /var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_rs_byte_cursor_89jbdlqg/solution.rs:24:1\n   |\n24 | <|endoftext|>\n   | ^ expected identifier\n\nerror: aborting due to 1 previous error",
+      "stdout": ""
+    },
+    {
+      "task_id": "cpp_ring_span",
+      "language": "cpp",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": true,
+      "elapsed_s": 133.0147,
+      "swapouts_delta": 0,
+      "error": null,
+      "stdout": "CPP_OK"
+    },
+    {
+      "task_id": "go_worker_pool",
+      "language": "go",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 117.6279,
+      "swapouts_delta": 0,
+      "error": "# command-line-arguments\n./solution.go:59:1: syntax error: non-declaration statement outside function body",
+      "stdout": ""
+    },
+    {
+      "task_id": "zig_comptime_stack",
+      "language": "zig",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 105.5514,
+      "swapouts_delta": 0,
+      "error": "/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_zig_comptime_stack_0o8v9ien/solution.zig:33:2: error: expected type expression, found '<'\n}\n ^",
+      "stdout": "/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_zig_comptime_stack_0o8v9ien/solution.zig:33:2: error: expected type expression, found '<'\n}\n ^"
+    },
+    {
+      "task_id": "sql_window_rollup",
+      "language": "sql",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 62.4239,
+      "swapouts_delta": 0,
+      "error": "Parse error near line 22: near \"<\": syntax error\n  <|endoftext|>;\n  ^--- error here",
+      "stdout": "a|1|10|3\na|2|35|1\na|3|60|2\nb|1|-5|2\nb|2|10|1"
+    },
+    {
+      "task_id": "shell_csv_agg",
+      "language": "shell",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": true,
+      "elapsed_s": 114.4728,
+      "swapouts_delta": 0,
+      "error": null,
+      "stdout": "ane,1,15\ncpu,1,5\ngpu,2,20"
+    },
+    {
+      "task_id": "metal_tiled_kernel",
+      "language": "metal",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 112.2833,
+      "swapouts_delta": 0,
+      "error": "/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_metal_tiled_kernel_jrfmj3dq/kernel.metal:8:20: error: unused parameter 'n' [-Werror,-Wunused-parameter]\n    constant uint& n [[buffer(3)]],\n                   ^\n/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_metal_tiled_kernel_jrfmj3dq/kernel.metal:23:1: error: expected unqualified-id\n<|endoftext|>\n^\n2 errors generated.",
+      "stdout": ""
+    },
+    {
+      "task_id": "py_think_expr_eval",
+      "language": "python",
+      "mode": "think",
+      "temperature": 0.6,
+      "seed": 42,
+      "passed": false,
+      "elapsed_s": 217.2653,
+      "swapouts_delta": 0,
+      "error": "SyntaxError: unterminated string literal (detected at line 5) (<unknown>, line 5)",
+      "stdout": ""
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+[21:59:22] calibration prompts: 22
+[21:59:22] py-direct-01: already complete (4880 lines), skip
+[22:00:54] py-think-01: OK in 92s (attempt 1, exit=1, 4240 lines, stderr_tail='error: SwapOccurred')
+[22:02:28] ts-direct-01: OK in 94s (attempt 1, exit=0, 4240 lines, stderr_tail='')
+[22:03:46] ts-think-01: OK in 78s (attempt 1, exit=0, 3840 lines, stderr_tail='')
+[22:05:19] rs-direct-01: OK in 93s (attempt 1, exit=0, 4840 lines, stderr_tail='')
+[22:06:47] rs-think-01: OK in 87s (attempt 1, exit=0, 4200 lines, stderr_tail='')
+[22:08:09] cpp-direct-01: OK in 82s (attempt 1, exit=0, 4160 lines, stderr_tail='')
+[22:09:24] cpp-think-01: OK in 75s (attempt 1, exit=0, 3760 lines, stderr_tail='')
+[22:10:51] go-direct-01: OK in 87s (attempt 1, exit=0, 4360 lines, stderr_tail='')
+[22:12:16] go-think-01: OK in 86s (attempt 1, exit=0, 3960 lines, stderr_tail='')
+[22:13:40] zig-direct-01: OK in 84s (attempt 1, exit=0, 4240 lines, stderr_tail='')
+[22:15:05] zig-think-01: OK in 85s (attempt 1, exit=0, 4280 lines, stderr_tail='')
+[22:16:30] sql-direct-01: OK in 85s (attempt 1, exit=0, 4960 lines, stderr_tail='')
+[22:17:54] sql-think-01: OK in 84s (attempt 1, exit=0, 4240 lines, stderr_tail='')
+[22:19:15] sh-direct-01: OK in 80s (attempt 1, exit=0, 4440 lines, stderr_tail='')
+[22:20:41] sh-think-01: OK in 86s (attempt 1, exit=0, 4240 lines, stderr_tail='')
+[22:22:01] metal-direct-01: OK in 80s (attempt 1, exit=0, 4720 lines, stderr_tail='')
+[22:23:17] metal-think-01: OK in 76s (attempt 1, exit=0, 3920 lines, stderr_tail='')
+[22:24:12] zh-general-01: OK in 55s (attempt 1, exit=0, 2280 lines, stderr_tail='')
+[22:25:13] zh-think-01: OK in 61s (attempt 1, exit=0, 2680 lines, stderr_tail='')
+[22:26:05] en-general-01: OK in 52s (attempt 1, exit=0, 2600 lines, stderr_tail='')
+[22:27:08] en-think-01: OK in 63s (attempt 1, exit=0, 2800 lines, stderr_tail='')
+[22:27:08] merged 87880 tagged records -> /Volumes/AriDisk/models/amf/qwen4-35b-a3b/calib/router_trace.jsonl
+CALIB_DONE layers=40

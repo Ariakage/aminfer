@@ -1,0 +1,57 @@
+decode.arch                      graph (hybrid_gdn_qsa, moe_swiglu, gated_4branch, loop=single_pass R=1)
+decode.temperature               0.00
+decode.seed_used                 0
+decode.seed_source               greedy
+decode.layers                    40
+decode.shards                    1
+decode.wired_mib                 8604
+decode.prompt_tokens             20
+decode.generated_tokens          64
+decode.prefill_ms                1575.300
+decode.decode_ms_per_tok         288.416
+decode.decode_tok_per_s          3.47
+decode.bytes_per_tok             1998530688
+decode.effective_gbs             6.93
+decode.malloc_blocks_delta       1957
+decode.malloc_bytes_delta        125248
+decode.swapouts_delta            0
+decode.loop_total_steps             63
+decode.loop_early_exit_tokens       0
+decode.loop_gdn_scratch_evals       0
+decode.loop_gdn_final_commits       1890
+decode.loop_ple_r0_fills            63
+decode.loop_ple_r_ge1_reuses        0
+decode.loop_ple_r_ge1_nvme_reads    0
+decode.loop_qsa_index_computes      630
+decode.loop_qsa_index_reuses        0
+decode.loop_moe_r_ge1_pinned_routes 0
+decode.loop_moe_r_ge1_cold_stalls   0
+decode.loop_steplora_zero_skips     0
+decode.loop_steplora_active_evals   0
+decode.ple_nvme_reads            2399
+decode.ple_cache_hits            2082
+decode.cold_experts              6400
+decode.cold_slots                128
+decode.cold_io_backend           ecore_pread
+decode.cold_ane_predictor        off (uses_ne=no, compile_ms=0.0)
+decode.cold_hot_hits             7360
+decode.cold_cache_hits           3324
+decode.cold_prefetch_hits        0
+decode.cold_sync_misses          9476
+decode.cold_prefetch_hit_rate    0.000
+decode.cold_hit_rate             0.260
+decode.cold_bytes_read           16767516672
+decode.cold_evictions            9476
+decode.cold_unused_prefetched    0
+decode.cold_session_promotions   264
+decode.cold_promoted_hits        3321
+decode.cold_probation_evictions  9476
+decode.cold_skipped_min_weight   0
+decode.cold_prefetch_wait_us     0.0
+decode.cold_sync_miss_wait_us    24655554.7
+decode.token_ids                 [13962, 220, 108829, 101742, 98138, 103725, 9616, 24797, 36, 7313, 10992, 271, 101742, 98138, 103725, 98435, 123777, 100900, 3709, 96540, 95753, 114822, 95911, 96402, 98275, 97034, 135539, 96983, 99486, 3709, 101594, 96402, 96125, 2005, 96141, 96327, 828, 97034, 125115, 99130, 2005, 98138, 828, 97034, 9616, 117090, 95990, 99024, 123777, 7313, 97433, 96961, 111723, 99486, 1710, 271, 332, 16, 13, 220, 98144, 97331, 4960, 98138]
+decode.text                      ### 什么是混合专家模型（MoE）？
+
+混合专家模型是一种神经网络架构，它不是一次性使用整个网络来处理所有输入，而是使用一个“门控”网络来决定哪些“专家”网络（通常是前馈神经网络）应该处理特定的输入。
+
+**1. 核心思想：专家

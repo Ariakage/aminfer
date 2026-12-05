@@ -1,0 +1,7 @@
+amf.status       ok
+amf.model_id     qwen4-35b-a3b
+amf.tensors      31687
+amf.file_bytes   19758923776
+amf.wired_bytes  8416870400
+amf.cold_bytes   11324620800
+amf.meta_bytes   13352960

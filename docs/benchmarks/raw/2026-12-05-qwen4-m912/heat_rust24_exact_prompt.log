@@ -1,0 +1,55 @@
+decode.arch                      graph (hybrid_gdn_qsa, moe_swiglu, gated_4branch, loop=single_pass R=1)
+decode.temperature               0.00
+decode.seed_used                 0
+decode.seed_source               greedy
+decode.layers                    40
+decode.shards                    1
+decode.wired_mib                 8604
+decode.prompt_tokens             27
+decode.generated_tokens          24
+decode.prefill_ms                1070.340
+decode.decode_ms_per_tok         93.028
+decode.decode_tok_per_s          10.75
+decode.bytes_per_tok             1997854848
+decode.effective_gbs             21.48
+decode.malloc_blocks_delta       1824
+decode.malloc_bytes_delta        116768
+decode.swapouts_delta            0
+decode.loop_total_steps             23
+decode.loop_early_exit_tokens       0
+decode.loop_gdn_scratch_evals       0
+decode.loop_gdn_final_commits       690
+decode.loop_ple_r0_fills            23
+decode.loop_ple_r_ge1_reuses        0
+decode.loop_ple_r_ge1_nvme_reads    0
+decode.loop_qsa_index_computes      230
+decode.loop_qsa_index_reuses        0
+decode.loop_moe_r_ge1_pinned_routes 0
+decode.loop_moe_r_ge1_cold_stalls   0
+decode.loop_steplora_zero_skips     0
+decode.loop_steplora_active_evals   0
+decode.ple_nvme_reads            1367
+decode.ple_cache_hits            804
+decode.cold_experts              6400
+decode.cold_slots                128
+decode.cold_io_backend           ecore_pread
+decode.cold_ane_predictor        off (uses_ne=no, compile_ms=0.0)
+decode.cold_hot_hits             6606
+decode.cold_cache_hits           197
+decode.cold_prefetch_hits        0
+decode.cold_sync_misses          557
+decode.cold_prefetch_hit_rate    0.000
+decode.cold_hit_rate             0.261
+decode.cold_bytes_read           985595904
+decode.cold_evictions            557
+decode.cold_unused_prefetched    0
+decode.cold_session_promotions   53
+decode.cold_promoted_hits        150
+decode.cold_probation_evictions  557
+decode.cold_skipped_min_weight   0
+decode.cold_prefetch_wait_us     0.0
+decode.cold_sync_miss_wait_us    578759.1
+decode.token_ids                 [271, 760, 709, 7620, 10400, 4829, 264, 10300, 15511, 314, 585, 18, 17, 2663, 321, 264, 2100, 869, 11, 321, 4523, 6743, 87139, 29]
+decode.text                      
+
+The function binary_search takes a sorted slice of i32 values and a target value, and returns Option<usize>

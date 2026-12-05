@@ -1,0 +1,133 @@
+{
+  "corpus_version": "w31-multilang-v1",
+  "mode": "model_eval",
+  "total_tasks": 10,
+  "passed_tasks": 4,
+  "failed_tasks": 6,
+  "all_passed": false,
+  "swapouts_delta": 0,
+  "no_swap_passed": true,
+  "elapsed_s": 1046.3515,
+  "results": [
+    {
+      "task_id": "py_merge_intervals",
+      "language": "python",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": true,
+      "elapsed_s": 60.7075,
+      "swapouts_delta": 0,
+      "error": null,
+      "stdout": "PY_MERGE_OK"
+    },
+    {
+      "task_id": "ts_topo_sort",
+      "language": "typescript",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 132.7792,
+      "swapouts_delta": 0,
+      "error": "1 | ```typescript\n      ^\nerror: Unterminated string literal\n    at /private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_ts_topo_sort_x5x3tjvz/solution.ts:1:3\n\nBun v1.4.5 (macOS arm64)",
+      "stdout": ""
+    },
+    {
+      "task_id": "rs_byte_cursor",
+      "language": "rust",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": true,
+      "elapsed_s": 79.1442,
+      "swapouts_delta": 0,
+      "error": null,
+      "stdout": "RUST_OK"
+    },
+    {
+      "task_id": "cpp_ring_span",
+      "language": "cpp",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": true,
+      "elapsed_s": 129.2926,
+      "swapouts_delta": 0,
+      "error": null,
+      "stdout": "CPP_OK"
+    },
+    {
+      "task_id": "go_worker_pool",
+      "language": "go",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 122.0735,
+      "swapouts_delta": 0,
+      "error": "# command-line-arguments\n./solution.go:65:1: syntax error: non-declaration statement outside function body",
+      "stdout": ""
+    },
+    {
+      "task_id": "zig_comptime_stack",
+      "language": "zig",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 75.1633,
+      "swapouts_delta": 0,
+      "error": "/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_zig_comptime_stack_acovsgz2/solution.zig:21:2: error: expected type expression, found '<'\n}\n ^",
+      "stdout": "/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_zig_comptime_stack_acovsgz2/solution.zig:21:2: error: expected type expression, found '<'\n}\n ^"
+    },
+    {
+      "task_id": "sql_window_rollup",
+      "language": "sql",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": true,
+      "elapsed_s": 137.6318,
+      "swapouts_delta": 0,
+      "error": null,
+      "stdout": "a|1|10|3\na|2|35|1\na|3|60|2\nb|1|-5|2\nb|2|10|1"
+    },
+    {
+      "task_id": "shell_csv_agg",
+      "language": "shell",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 94.138,
+      "swapouts_delta": 0,
+      "error": "/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_shell_csv_agg_rsaw47j1/agg.zsh:33: parse error near `|'",
+      "stdout": "ane,1,15\ncpu,1,5\ngpu,2,20"
+    },
+    {
+      "task_id": "metal_tiled_kernel",
+      "language": "metal",
+      "mode": "greedy",
+      "temperature": 0.0,
+      "seed": null,
+      "passed": false,
+      "elapsed_s": 77.6292,
+      "swapouts_delta": 0,
+      "error": "/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/aminfer_eval_metal_tiled_kernel_4ygus3_2/kernel.metal:24:1: error: expected unqualified-id\n<|endoftext|>\n^\n1 error generated.",
+      "stdout": ""
+    },
+    {
+      "task_id": "py_think_expr_eval",
+      "language": "python",
+      "mode": "think",
+      "temperature": 0.6,
+      "seed": 42,
+      "passed": false,
+      "elapsed_s": 137.7922,
+      "swapouts_delta": 0,
+      "error": "SyntaxError: invalid syntax (<unknown>, line 1)",
+      "stdout": ""
+    }
+  ]
+}

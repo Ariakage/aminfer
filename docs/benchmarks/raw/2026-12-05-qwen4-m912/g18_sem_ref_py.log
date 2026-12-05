@@ -1,0 +1,55 @@
+decode.arch                      graph (hybrid_gdn_qsa, moe_swiglu, gated_4branch, loop=single_pass R=1)
+decode.temperature               0.00
+decode.seed_used                 0
+decode.seed_source               greedy
+decode.layers                    40
+decode.shards                    1
+decode.wired_mib                 9591
+decode.prompt_tokens             16
+decode.generated_tokens          64
+decode.prefill_ms                2960.608
+decode.decode_ms_per_tok         460.000
+decode.decode_tok_per_s          2.17
+decode.bytes_per_tok             3028067456
+decode.effective_gbs             6.58
+decode.malloc_blocks_delta       1956
+decode.malloc_bytes_delta        125152
+decode.swapouts_delta            0
+decode.loop_total_steps             63
+decode.loop_early_exit_tokens       0
+decode.loop_gdn_scratch_evals       0
+decode.loop_gdn_final_commits       1890
+decode.loop_ple_r0_fills            63
+decode.loop_ple_r_ge1_reuses        0
+decode.loop_ple_r_ge1_nvme_reads    0
+decode.loop_qsa_index_computes      630
+decode.loop_qsa_index_reuses        0
+decode.loop_moe_r_ge1_pinned_routes 0
+decode.loop_moe_r_ge1_cold_stalls   0
+decode.loop_steplora_zero_skips     0
+decode.loop_steplora_active_evals   0
+decode.ple_nvme_reads            2526
+decode.ple_cache_hits            2080
+decode.cold_experts              6400
+decode.cold_slots                128
+decode.cold_io_backend           ecore_pread
+decode.cold_ane_predictor        off (uses_ne=no, compile_ms=0.0)
+decode.cold_hot_hits             7375
+decode.cold_cache_hits           3122
+decode.cold_prefetch_hits        0
+decode.cold_sync_misses          9663
+decode.cold_prefetch_hit_rate    0.000
+decode.cold_hit_rate             0.244
+decode.cold_bytes_read           17098407936
+decode.cold_evictions            9663
+decode.cold_unused_prefetched    0
+decode.cold_session_promotions   276
+decode.cold_promoted_hits        3119
+decode.cold_probation_evictions  9663
+decode.cold_skipped_min_weight   0
+decode.cold_prefetch_wait_us     0.0
+decode.cold_sync_miss_wait_us    63414837.2
+decode.token_ids                 [561, 4351, 5821, 369, 4364, 430, 279, 7776, 1324, 314, 3074, 76506, 7289, 318, 4069, 289, 11, 34872, 11, 466, 47326, 8, 2483, 310, 5000, 799, 886, 1083, 2361, 13, 271, 1206, 12204, 279, 4351, 5821, 318, 18092, 3750, 430, 279, 1900, 20450, 53637, 258, 5821, 8, 1881, 1330, 8796, 11, 567, 958, 8476, 15019, 310, 1870, 264, 5979, 1332, 1754, 2691, 10551, 279]
+decode.text                       The edit distance is defined as the minimum number of single-character operations (insertion, deletion, or substitution) required to transform one string into another.
+
+To compute the edit distance (also known as the Levenshtein distance) between two strings, we use dynamic programming to build a matrix where each cell represents the

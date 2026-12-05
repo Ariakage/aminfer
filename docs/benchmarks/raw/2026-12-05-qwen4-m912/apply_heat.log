@@ -1,0 +1,13 @@
+=== step 0: backup current positional-tagged model.amf (copy-on-write clone) ===
+backup done
+=== step 1: retag cold experts in place from calibrated heat (160 cold/layer = hot 96) ===
+retagged /Volumes/AriDisk/models/amf/qwen4-35b-a3b/model.amf: hot_expert_tensors=11520, cold_expert_tensors=19200 in 0.12 s
+=== step 2: verify-amf after retag ===
+amf.wired_bytes  8416870400
+amf.cold_bytes   11324620800
+amf.meta_bytes   13352960
+=== step 3: re-split cold media (atomic .partial -> rename; old sidecar kept until success) ===
+split-cold-media: 19200 cold tensors, 10.55 GiB -> /Users/ariakage/amf-cold/qwen4-35b-a3b/model.cold.amf (43.6 s); coldmap at /Users/ariakage/amf-cold/qwen4-35b-a3b/model.coldmap.json
+=== step 4: verify remap load (fail-closed proof) — decode 4 tokens with --cold-media ===
+decode.token_ids                 [1042, 374, 283, 220]
+HEAT_APPLY_DONE

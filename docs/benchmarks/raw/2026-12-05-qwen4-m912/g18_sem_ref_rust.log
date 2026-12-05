@@ -1,0 +1,55 @@
+decode.arch                      graph (hybrid_gdn_qsa, moe_swiglu, gated_4branch, loop=single_pass R=1)
+decode.temperature               0.00
+decode.seed_used                 0
+decode.seed_source               greedy
+decode.layers                    40
+decode.shards                    1
+decode.wired_mib                 9619
+decode.prompt_tokens             27
+decode.generated_tokens          64
+decode.prefill_ms                3911.130
+decode.decode_ms_per_tok         425.089
+decode.decode_tok_per_s          2.35
+decode.bytes_per_tok             3028292736
+decode.effective_gbs             7.12
+decode.malloc_blocks_delta       1957
+decode.malloc_bytes_delta        125248
+decode.swapouts_delta            0
+decode.loop_total_steps             63
+decode.loop_early_exit_tokens       0
+decode.loop_gdn_scratch_evals       0
+decode.loop_gdn_final_commits       1890
+decode.loop_ple_r0_fills            63
+decode.loop_ple_r_ge1_reuses        0
+decode.loop_ple_r_ge1_nvme_reads    0
+decode.loop_qsa_index_computes      630
+decode.loop_qsa_index_reuses        0
+decode.loop_moe_r_ge1_pinned_routes 0
+decode.loop_moe_r_ge1_cold_stalls   0
+decode.loop_steplora_zero_skips     0
+decode.loop_steplora_active_evals   0
+decode.ple_nvme_reads            2748
+decode.ple_cache_hits            2084
+decode.cold_experts              6400
+decode.cold_slots                128
+decode.cold_io_backend           ecore_pread
+decode.cold_ane_predictor        off (uses_ne=no, compile_ms=0.0)
+decode.cold_hot_hits             8020
+decode.cold_cache_hits           2926
+decode.cold_prefetch_hits        0
+decode.cold_sync_misses          9214
+decode.cold_prefetch_hit_rate    0.000
+decode.cold_hit_rate             0.241
+decode.cold_bytes_read           16303915008
+decode.cold_evictions            9214
+decode.cold_unused_prefetched    0
+decode.cold_session_promotions   259
+decode.cold_promoted_hits        2925
+decode.cold_probation_evictions  9214
+decode.cold_skipped_min_weight   0
+decode.cold_prefetch_wait_us     0.0
+decode.cold_sync_miss_wait_us    59474212.2
+decode.token_ids                 [271, 760, 709, 4829, 264, 10300, 15511, 1510, 1082, 63, 321, 264, 2100, 869, 1510, 5480, 27653, 1049, 55917, 1510, 9997, 63, 310, 220, 15, 321, 1510, 11553, 63, 310, 1510, 1082, 18817, 363, 471, 220, 16, 27653, 5788, 1510, 9997, 2564, 1496, 7561, 424, 45838, 1510, 15632, 63, 430, 47029, 9997, 478, 1496, 8, 593, 220, 17, 27653, 1368, 1510, 1082, 38374, 60]
+decode.text                      
+
+The function takes a sorted slice `arr` and a target value `target`. It initializes `low` to 0 and `high` to `arr.len() - 1`. While `low <= high`, it calculates `mid` as `(low + high) / 2`. If `arr[mid]
