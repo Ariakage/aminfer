@@ -1,0 +1,60 @@
+{
+ "checkpoint": "/Volumes/AriDisk/models/Qwen4-35B-A3B",
+ "row_quant_stats": {
+  "n_rows": 2048,
+  "rel_to_row_maxabs": {
+   "mean": 0.032595751970750354,
+   "p50": 0.033834557784231084,
+   "p99": 0.03571429782443576,
+   "max": 0.03571431777056526
+  },
+  "row_maxabs": {
+   "mean": 0.6944303512573242,
+   "p99": 0.98828125,
+   "max": 1.484375
+  },
+  "row_l2_mean": 2.7738756261073547
+ },
+ "distributions": {
+  "tokenized_text": {
+   "n_seqs": 4,
+   "seq_len": 96,
+   "emb_concat": {
+    "l2_err_over_l2_sig_mean": 0.025726727744331917,
+    "l2_err_over_l2_sig_max": 0.02579567211952577,
+    "max_abs_err_max": 0.04799109697341919
+   },
+   "gate": {
+    "l2_err_over_l2_sig_mean": 0.006241233069660372,
+    "l2_err_over_l2_sig_max": 0.00710951732316636,
+    "max_abs_err_max": 0.12475790828466415
+   },
+   "ple_output": {
+    "l2_err_over_l2_sig_mean": 0.0224398934998086,
+    "l2_err_over_l2_sig_max": 0.024106795641102026,
+    "max_abs_err_max": 0.30691051483154297
+   },
+   "ple_output_abs_err_l2_per_token_mean": 0.298851602640147
+  },
+  "uniform_random": {
+   "n_seqs": 4,
+   "seq_len": 96,
+   "emb_concat": {
+    "l2_err_over_l2_sig_mean": 0.02575283229292673,
+    "l2_err_over_l2_sig_max": 0.025780494910102713,
+    "max_abs_err_max": 0.041294634342193604
+   },
+   "gate": {
+    "l2_err_over_l2_sig_mean": 0.03666598419691045,
+    "l2_err_over_l2_sig_max": 0.042051610177109504,
+    "max_abs_err_max": 0.4317549169063568
+   },
+   "ple_output": {
+    "l2_err_over_l2_sig_mean": 0.03090780380816905,
+    "l2_err_over_l2_sig_max": 0.03236487899547243,
+    "max_abs_err_max": 0.1180124580860138
+   },
+   "ple_output_abs_err_l2_per_token_mean": 0.31799791416160617
+  }
+ }
+}

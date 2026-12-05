@@ -197,6 +197,10 @@ Four confirmed design rules govern its `M9.11` alignment:
    storage from `38.15 GiB` to `~19.71 GiB` (row-wise FP32 scales instead of a
    single tensor scale, strictly better precision than the originally sketched
    `FP8_E4M3_TENSOR`; `fp8_e4m3_row` is the most mature `PleStore` format).
+   **Risk note**: unlike `Qwen3.8` (natively FP8-trained tables, lossless
+   repack), this is a lossy re-quantization of BF16-trained tables — see
+   [ple-fp8-risk-and-validation.md](ple-fp8-risk-and-validation.md) for the
+   risk analysis, validation matrix and BF16 fallback path.
 3. **Full-ledger wired-budget thresholds (`q4_g64`, `67.50 MiB`/expert across
    `40L`, `~2.9–3.1 GiB` non-expert + runtime + MTP + ViT)**:
    - **`32 GB+ / 64 GB / 128 GB` Macs**: `cold = 0` fully wired

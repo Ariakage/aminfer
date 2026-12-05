@@ -1,0 +1,36 @@
+[project]
+name = "aminfer-refcheck"
+version = "0.1.0"
+description = "Offline reference-validation harness for aminfer conversions (never used at inference runtime; see README.md scope rules)"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "torch>=2.2",
+    "tokenizers>=0.15",
+    # Reuses the converter's pure-stdlib quantization functions verbatim
+    # (`quantize_row_f32_to_e4m3_row` etc.) so error studies measure exactly the
+    # codes the real conversion emits. This direction is allowed; the reverse
+    # (converter importing refcheck/numpy/torch) is not.
+    "aminfer-tools",
+]
+
+[tool.uv.sources]
+aminfer-tools = { path = "..", editable = true }
+
+[project.optional-dependencies]
+# V4 reference-fidelity forward pass. Only install when a transformers release
+# shipping `qwen4_moe` support is available.
+reference = [
+    "transformers>=4.48",
+]
+
+[project.scripts]
+refcheck-hash-vectors = "refcheck.gen_hash_vectors:main"
+refcheck-fp8-propagation = "refcheck.fp8_error_propagation:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["refcheck"]

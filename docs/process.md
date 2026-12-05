@@ -1435,9 +1435,30 @@ Update this before the context window runs out or when handing off.
       bit-exact spot rows (`code mismatches 0/128`, scale diff `< 4e-8`) plus Zig
       `verify-amf`; `204` `tools/tests` OK (`8` new `TestM911Qwen4MoeW32` cases),
       `zig build test -j1` Debug + `ReleaseSafe` exit 0.
-    - Pending: single-pass conversion (blocked on disk space until the user freed
-      capacity; now unblocked), `verify-amf`, live ReleaseFast `decode` /
-      `spec-decode -M mtp` / `chat --vision-sidecar` validation, benchmark archival.
+    - Documented: FP8 PLE quantization risk analysis + validation matrix in
+      [architecture/ple-fp8-risk-and-validation.md](architecture/ple-fp8-risk-and-validation.md)
+      (hash/shard/eos semantics verified bit-exact vs the HF reference incl.
+      prime vocab layout; residual risk is numerical quality of the lossy
+      `BF16 -> FP8` re-quantization, with an independent BF16 re-shard fallback
+      that does not require re-running the full conversion).
+    - Done: reference-validation harness `tools/refcheck/` (user-approved
+      `numpy`/`torch` uv env, offline only, own venv, depends on the stdlib-only
+      `aminfer-tools` for converter-verbatim quantization). **V1**: 13 frozen
+      HF-parity hash vectors in `tools/refcheck/vectors/ple_hash_qwen4_35b.json`
+      + Zig regression test in `src/storage/ple.zig` (`@embedFile`, bit-exact
+      parity + prime-layout invariant); overflow analysis confirms torch/Python/
+      Zig integer semantics are exactly equivalent on this domain. **V2**:
+      `fp8_error_propagation.py` on real memory-mapped weights — row error
+      3.26%/3.57% (mean/max, theory bound 3.571%), end-to-end PLE output error
+      2.24% (tokenized rows) / 3.09% (uniform rows) of signal L2, gate error
+      attenuated to 0.62% — no amplification through norm/gate/conv chain;
+      report at `tools/refcheck/vectors/fp8_propagation_report.json`. V4
+      (full-model HF forward) deferred: cost/evidence ratio is poor on 24 GB.
+    - In flight: single-pass conversion on `/Volumes/AriDisk` (PLE FP8 shard
+      export phase, ~21/128 shards at the 53-minute mark, ~151 s/shard on the
+      external disk), then `verify-amf`, live ReleaseFast `decode` /
+      `spec-decode -M mtp` / `chat --vision-sidecar` validation, benchmark
+      archival.
 - Completed on M4: **`Qwen3.8-Flash-Next` `P1–P5` zero-regression cold-streaming optimization** (`W10`, `C3`–`C5`, `C10`, `D7`, `G7`; `a1b1a59`, `516f276`, `f650a9b`, `b4d7d22`, `7891176`, `32a1a60`: `719/727` Debug & `ReleaseSafe`, `0` fail, `MTL_DEBUG_LAYER=1` clean, `13/13` `python/tests`, `196` `tools/tests` OK; live `ReleaseFast` A/B vs `d2d0410` at `swapouts_delta = 0` and `100%` bit-exact `token_ids`: `decode` prefill `1.56x` & decode `+14.8%`, `MTP` `+7.2%` & `-590 MiB`, `L1` prefill `-15.0%` & decode `+4.7%` & `-594 MiB`, `27L` ViT `TTFT -15.3% / -16.8%`), **Full-scale `Qwen/Qwen3.8-Flash-Next-FP8` (`125B/A6B + 51B PLE + 4B MTP + 27L ViT`, `173.36 GiB` across `145` files) hybrid multimodal `GSQ-RCO v2` conversion & `24 GB` M4 zero-swap live execution** (`W10`, `W14`, `W20`, `G13`, `G20`, `G22`, `C10`, `D3`; `cc9086d`, `cba3ada`, + runtime/vision parity: `58,202.34 MiB` `3.85 bpw` `0% q2` `model.amf` + `479.95 MiB` `vision.amf` + `128` `FP8` PLE shards + `1,206.34 MiB` `GSQ-RCO` `mtp.amf`, `verify-amf` OK, live `decode` + `24/24` bit-exact `SME2 MTP` `spec-decode` `tau = 1.533–1.769` + `chat --vision-sidecar` 2-half & 4-quadrant PNG accuracy, all at `swapouts_delta = 0`), **M9.10** (`F10`, review `A1` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`, `21c8c1b0` — `src/model/graph.zig` `83` + `11` sub-modules = `33,418`, `src/server/http_sse.zig` `161` + `7` sub-modules = `19,984`, `src/model/qwen3.zig` `81` + `5` sub-modules + `504`-line `src/model/batch_slot_common.zig` = `17,635` lines, `0` files `> 5,500`, `682/690` Debug & `ReleaseSafe` tests passing with `0` failures), **M9.9** (`W31`, `W8`, `W14`, `W24` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `13d9995`, `6e543c8`, + Wave 2 M4 archival: `bench-m99` `MTL_DEBUG_LAYER=1` clean & `all_passed = true`, `90`-prompt corpus + `54`-prompt `9`-lang `Inkling-2-Mini` router trace -> `818` `specialist_experts` & `128/128` expert IDs/lang, `Qwen3-0.6B` `--coding-priority --fine-rungs` `-46.4%` `mean_kl` & streaming `qwen4-exp` zero-`q2`, `eval-coding-suite --self-test` `10/10`, live `Inkling-2-Mini` `1/10` strict `ZIG_OK` + `METAL_OK`), **M9.8** (`G30`, `D17`, `C30` per
   [ADR-0027](decisions/0027-m98-loopcd-short-chunk-expert-mma-and-long-context-split-kv.md);
   commits `87759cf`, `c80c378`, `65017c9`, `3ed2bef`, `d533bca`, + `m98.zig`
