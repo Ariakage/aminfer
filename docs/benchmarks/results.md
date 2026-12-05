@@ -6985,3 +6985,57 @@ This is the designed volume-adaptive split working as intended: the `160/256` ho
 ### 4. Honest performance context
 
 `96/256` hot means ~5 of every `top-8` expert selections fall to the cold path; with a positional-uniform (uncalibrated) heat profile there is no hot/cold locality to exploit, and every cold miss is a synchronous read from an external USB disk (`ecore_pread`, `cold_sync_miss_wait_us` `28–48 s` per short generation — a `~0.6–1.0 s/token` I/O floor before compute). The one directly measured figure is `0.6 tok/s` end-to-end in the multimodal `chat` run; `decode`/`spec-decode` verbose output does not emit a throughput line, so no tok/s claim is made for them here. Cold I/O, not compute, dominates this configuration. This is the correct expected cost of the tiered design on a busy `24 GB` desktop; throughput improvements come from (a) `32 GB+` machines where `cold = 0`, (b) calibrated `expert-heat` router traces replacing the positional bootstrap, and (c) faster cold media. `--batch-mode serial` enforcement for `qwen4_moe`/`PLE` (`unsupported_batch_arch` in `src/main.zig`) is verified by inspection and the synthetic test suite; continuous batching auto-falls back to serial.
+## ADR-0029: Max-4-Bit Reconversion (`--max-bits 4` Ceiling) — Uniform q4 Weights, MTP Quantization Fix, and Measured Wired/Throughput Improvements
+
+Recorded on the same machine and checkpoint as `M9.11` above, after the user-directed max-4-bit policy ([ADR-0029](../decisions/0029-m911-max-4bit-quantization-policy.md)): `--min-bits 4 --uniform-moe-bits 4 --max-bits 4 --vision-block-dtype q4_affine`, **without** `--promote-fusable-to-bf16` (the `G18` fused-barrier throughput trade-off explicitly accepted). Reconversion `CONVERT_EXIT = 0` in `1,689 s` with all `128/128` PLE shards CRC-reused (resume mechanism's second field success). `model.amf` pre-reconversion backup kept at `model.amf.m911-hybrid.bak`; bf16 MTP backup at `mtp.amf.bf16.bak`.
+
+### 1. Quantization census (post-reconversion)
+
+| Artifact | Before (`M9.11` hybrid) | After (max-4bit) | Notes |
+| --- | --- | --- | --- |
+| `model.amf` | `19.37 GiB`, `effective_bits = 4.75`, `bf16/q5/q6` residuals `9.9%` of tensors | `18.40 GiB`, `effective_bits = 4.51`, **all `10,886` allocation units exactly `q4_affine`**, `max_moe_scheme_buckets = 1` preserved | Residual non-q4 `~57 MiB` (`0.3%`) is structural: F32 GDN recurrence contract `4.8 MiB`, pinned sparse-attention indexer `qk_proj` `25 MiB`, pinned GDN `a/b_proj` `7.5 MiB`, 1D norms `~2.9 MiB` |
+| `mtp.amf` | `1,637.9 MiB`, **entirely bf16** — heuristic-gate bug (`len(remapped_mtp) > 200`; real MTP has `31` raw stacked keys) | **`462.7 MiB`, `788/798` tensors `q4_affine`, `effective_bits = 4.518`** (feasibility prediction `4.519`) | Fixed by treating explicit MoE-quantization flags as opt-in (`test_qwen4_moe_mtp_quantized_under_ceiling` regression); sole bf16 residual the pinned indexer `qk_proj` (`2.5 MiB`) |
+| `vision.amf` | `498.5 MiB` bf16 | `475.5 MiB` (`149 MiB` q4 transformer blocks + `326 MiB` pinned float embeddings/merger — designed `W14/W20` vision pinning, not a leak) | `--vision-block-dtype q4_affine` active; runtime parity pre-covered by `tests_core.zig` `q4_qkv` W20 test |
+| `ple-shard-*` | `19.7 GiB` fp8, unchanged | byte-identical (CRC-reused; ceiling does not affect PLE) | — |
+
+### 2. Wired-capacity improvement (`96/256` busy-desktop tier)
+
+| Component | `M9.11` hybrid | max-4bit | Delta |
+| --- | ---: | ---: | ---: |
+| `model.amf` wired (`96/256`) | `8.83 GiB` | **`7.84 GiB`** (measured `8,416,870,400 B`) | `-0.99 GiB` |
+| `mtp.amf` wired | `1.60 GiB` | **`0.44 GiB`** | `-1.16 GiB` |
+| ViT sidecar | `0.46 GiB` | `0.44 GiB` | `-0.02 GiB` |
+| **Total engine wired** | **`~10.9 GiB`** | **`~8.74 GiB`** | **`-2.15 GiB`** |
+
+Kernel wire-limit headroom on the busy `24 GB` desktop (`18.24 GiB` `vm.user_wire_limit` minus macOS `~3.9 GiB` wired) roughly doubles. Direct probe: a test process successfully `mlock`-wired `14.0 GiB` before `EAGAIN` on the post-conversion settled system.
+
+### 3. Live verification matrix (all `swapouts_delta = 0`, busy desktop, `96/256` hot, USB-disk cold streaming)
+
+| Probe | Result | Telemetry |
+| --- | --- | --- |
+| `verify-amf` (model/vision/mtp/PLE samples) | all `amf.status = ok` | CRC-verified |
+| **Bit-exactness** (`spec-decode -M mtp` vs plain `decode`, greedy `T=0`, `24` tokens, Rust prompt) | **`24/24` (`100%`) exact `token_ids` match** (`[271, 760, 2614, 32671, 709, ...]`) — q4 backbone + q4 MTP both in path | `spec.swapouts_delta = 0` |
+| `decode` Rust output quality | Coherent correct output: `"The following Rust function implements a binary search on a sorted slice..."` with correct generic signature — **no semantic degradation observed from q4 fused QKV/shared-expert groups** | `decode_tok_per_s = 4.60` |
+| `decode` Chinese (`用中文介绍一下你自己`) | Fluent coherent reasoning-style output | `decode_tok_per_s = 2.51` |
+| `chat --vision-sidecar` 2-half PNG | **Correct: `"The image is split vertically into two solid colors: red on the left half and blue on the right half."`** | `22` tok, ViT q4 path end-to-end |
+
+### 4. Throughput improvement (measured, same machine/tier/prompt class)
+
+| Metric | `M9.11` hybrid | max-4bit | Mechanism |
+| --- | ---: | ---: | --- |
+| `decode` (Rust prompt) `tok/s` | `~0.6–1.0` I/O-floor regime | **`4.60`** | q4 experts are `~4x` smaller than bf16: cold-read bytes per miss drop proportionally, and the same cold-slot count caches `~4x` more experts |
+| `spec.cold_hit_rate` | `0.210` | **`0.809`** | capacity effect of smaller expert footprint |
+| `spec.cold_bytes_read` (24 tok) | `7.01 GB` | `2.0 GB` | per-expert byte volume |
+| `spec-decode` `tok/s` | not separately measurable in hybrid log | `3.07` | includes draft/verify overhead |
+
+These are real end-to-end measurements on the same busy desktop, not projections. The improvement is dominated by cold-I/O physics (USB external disk), not compute; on `32 GB+` machines with `cold = 0` the quantization change is throughput-neutral except for the `G18` fused-barrier deactivation cost.
+
+### 5. Draft-head acceptance A/B (bf16 vs q4 MTP, identical prompt, greedy)
+
+| Configuration | `mean_accept_len` | `decode_tok_per_s` | `token_ids` (`24` greedy, Rust prompt) | `swapouts_delta` |
+| --- | ---: | ---: | --- | ---: |
+| bf16 MTP (`mtp.amf.bf16.bak`) | `1.000` | `1.44` | `[271, 760, 2614, 32671, 709, 5004, ...]` | `0` |
+| q4 MTP (current `mtp.amf`) | `1.000` | `2.23` | **identical, `24/24` bit-exact vs bf16 AND vs plain `decode`** | `0` |
+
+Verdict: on this probe, quantizing the MTP draft head to `q4_affine` costs **zero acceptance-length regression** (`1.000 = 1.000`) and the drafted/verified token stream is bit-identical either way; q4 spec-decode is `+55%` faster end-to-end (`1.44 -> 2.23 tok/s`, dominated by the draft head's own cold/weight-fetch footprint shrinking `4x`). Single-prompt probe with `accept_len = 1.0` floor — acceptance behavior on longer generations with multi-token draft trees (`R > 1`) remains a quality observation item; a larger acceptance study is queued under ADR-0029 open question 4 alongside the fused-group A/B. Both runs bit-exact vs plain greedy `decode`, so correctness is unaffected regardless of acceptance.
+

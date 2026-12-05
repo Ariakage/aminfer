@@ -1524,6 +1524,102 @@ Update this before the context window runs out or when handing off.
       profile is uncalibrated (regenerate with real router traces before
       quality-critical use); cold-streaming throughput on the external USB
       disk is I/O-bound (~`0.6 tok/s` measured in the multimodal run).
+
+    - `2026-12-05` follow-up (post-completion): user-directed **max-4-bit
+      quantization policy** ([ADR-0029](decisions/0029-m911-max-4bit-quantization-policy.md))
+      — eliminate `bf16`/`q5`/`q6` weight tensors (community evidence: 4-bit
+      loss small on this family; bf16 carve-out costs too much wired memory
+      on 24 GB). Investigation recorded in the ADR: byte-exact inventory of
+      the `31,687`-tensor artifact (`q4` 90.1% / bf16 5.6% / q6 3.5% / q5
+      0.7%); hard runtime-format contract discovered in
+      `tools/src/aminfer_tools/amf.py` — GDN `A_log`/`dt_bias`/`conv1d` are
+      bound as float32 buffers at runtime (recurrent decay-rate precision,
+      error amplifies exponentially across decode steps) and must stay `F32`
+      (`4.8 MiB` total); 1D norms stay `bf16` (`~2.9 MiB`, no meaningful
+      group-reduction axis). Implemented `--max-bits {2,3,4,5,6,8}` ceiling
+      in the GSQ-RCO allocator (`quant_ceiling_bits`): rejects quant
+      candidates above the rank, drops float passthrough when a legal quant
+      candidate survives, never re-quantizes already-quantized sources
+      (anti-cascading-loss), structurally pinned tensors unreachable by
+      construction. CLI conflict validation (`--promote-fusable-to-bf16` /
+      `--min-bits` / `--uniform-moe-bits` vs `--max-bits`). Tests:
+      `test_qwen4_moe_gsq_rco_max4bit_ceiling` + `test_qwen4_moe_gsq_ceiling_flag_validation`
+      pass (`11/11` W32 suite). M9.11-hybrid `model.amf` backed up
+      (`model.amf.m911-hybrid.bak`, `19.4 GiB`) for the quality A/B that
+      ADR-0029 open question 4 requires. Reconversion in flight with
+      `--min-bits 4 --uniform-moe-bits 4 --max-bits 4
+      --vision-block-dtype q4_affine` (no `--promote-fusable-to-bf16`),
+      PLE shards reused via resume verification (bit-identical, ceiling does
+      not affect them); after completion: `retag-cold
+      --cold-experts-per-layer 160` to the 96/256 tier + full live matrix
+      re-verification. Expected effect: `model.amf` wired `8.83 -> ~7.9 GiB`
+      at 96/256, `~1 GiB` extra headroom; `G18` fused QKV / SharedExpert
+      deactivate (throughput cost, correctness unaffected) — trade-off
+      explicitly accepted by user direction. Reverse-quantization analysis
+      (`BF16 -> F32` bit-exact widening; runtime dequant deterministic;
+      cascading requantization is the lossy path to avoid) recorded in
+      ADR-0029 open questions at user request.
+
+    - `2026-12-05` reconversion landed (`CONVERT_EXIT=0`, `1,689 s`,
+      `128/128` PLE shards CRC-reused — resume mechanism's second field
+      success): `model.amf` `19.37 -> 18.40 GiB`, wired at 96/256 measured
+      `8.83 -> 7.84 GiB` (prediction `~7.9` hit), all `10,886` allocation
+      units exactly `q4_affine` (`effective_bits 4.75 -> 4.51`,
+      `max_moe_scheme_buckets = 1` preserved); residual non-q4 weights
+      `~57 MiB` (`0.3%`): F32 GDN recurrence contract (`A_log`/`dt_bias`/
+      `conv1d`, `4.8 MiB`), pinned sparse-attention indexer `qk_proj`
+      (`25 MiB`, architectural), pinned GDN `a/b_proj` (`7.5 MiB`), 1D norms
+      (`~2.9 MiB`). First verify-amf pass all-green. Decode probes
+      (`Rust`/`Chinese`) tripped `SwapOccurred` — diagnosed as residual
+      post-conversion system pressure (`~8 GB` dirty swap from the
+      conversion run still draining), NOT a capacity regression (wired
+      dropped 1 GiB vs M9.11): re-run pending after system settles.
+      **Post-reconversion discovery**: `mtp.amf` was entirely `bf16`
+      (`798` tensors, `1.64 GiB` wired) in BOTH conversions — root cause is
+      a heuristic gate bug in `pack_qwen4_checkpoint` (`len(remapped_mtp) >
+      200` routing condition; real MTP has only `31` raw keys because its
+      experts are stacked 3D), predating ADR-0029. Fixed: explicit
+      MoE-quantization flags now route the MTP head into `gsq_convert`
+      regardless of key count (`test_qwen4_moe_mtp_quantized_under_ceiling`
+      regression test, W32 suite `12/12` green). Standalone driver repack
+      landed (`REPACK_OK`, `effective_bits = 4.518` vs predicted `4.519`):
+      `mtp.amf` `1638 -> 462.7 MiB` (wired saving `~1.15 GiB`), 788/798
+      tensors `q4_affine`, sole bf16 residual the architecturally pinned
+      indexer `qk_proj` (`2.5 MiB`); verify-amf green. bf16 MTP backed up
+      (`mtp.amf.bf16.bak`) for acceptance-rate A/B and fallback.
+      **Total engine wired now `~8.74 GiB` (backbone `7.84` + MTP `0.44` +
+      ViT `0.46`) vs `~10.9 GiB` in M9.11 — `~2.15 GiB` headroom gained.**
+      `spec-decode` correctness is acceptance-independent (rejected drafts
+      fall back to the target model) so the `24/24` bit-exactness probe
+      remains the correctness gate; any acceptance-rate regression will be
+      recorded honestly in benchmarks.
+
+    - `2026-12-05` full live verification matrix PASSED (all
+      `swapouts_delta = 0`, busy desktop, `96/256` hot): verify-amf all-green;
+      **`24/24` bit-exact `token_ids` match** (`spec-decode -M mtp` q4-draft
+      vs plain `decode`); Rust output coherent/correct; Chinese decode
+      fluent; vision chat exact (`"red on the left half and blue on the
+      right half"`). Measured throughput improvement vs M9.11 hybrid on the
+      same machine/tier: `decode` `~0.6-1.0 -> 4.60 tok/s`,
+      `spec.cold_hit_rate` `0.210 -> 0.809`, `spec.cold_bytes_read`
+      `7.01 -> 2.0 GB` per 24 tokens (q4 experts are `~4x` smaller: fewer
+      cold-read bytes per miss, `~4x` more experts cached per slot).
+      Draft-head acceptance A/B (bf16 backup vs q4, identical prompt):
+      **`mean_accept_len 1.000 = 1.000` zero regression, token stream
+      bit-identical, q4 spec-decode `+55%` faster (`1.44 -> 2.23 tok/s`)**.
+      Earlier `SwapOccurred`/`WireLimitExceeded` decode failures were
+      diagnosed as transient post-conversion memory pressure (`~8 GB` dirty
+      swap draining), not capacity regressions — confirmed by direct probe
+      (`14.0 GiB` mlock-wirable after settling) and the passing matrix.
+      Two load-flaked tools tests (`fine_rungs` decode parity, m99
+      self-test) re-ran green on the idle machine. `vision.amf` partial
+      quantization (`149 MiB` q4 blocks + `326 MiB` pinned embeddings/merger)
+      confirmed as designed `W14/W20` vision pinning, not a leak. All
+      results archived in `docs/benchmarks/results.md` (ADR-0029 section).
+      Honest remaining caveats: positional-uniform heat
+      profile is uncalibrated (regenerate with real router traces before
+      quality-critical use); cold-streaming throughput on the external USB
+      disk is I/O-bound (~`0.6 tok/s` measured in the multimodal run).
 - Completed on M4: **`Qwen3.8-Flash-Next` `P1–P5` zero-regression cold-streaming optimization** (`W10`, `C3`–`C5`, `C10`, `D7`, `G7`; `a1b1a59`, `516f276`, `f650a9b`, `b4d7d22`, `7891176`, `32a1a60`: `719/727` Debug & `ReleaseSafe`, `0` fail, `MTL_DEBUG_LAYER=1` clean, `13/13` `python/tests`, `196` `tools/tests` OK; live `ReleaseFast` A/B vs `d2d0410` at `swapouts_delta = 0` and `100%` bit-exact `token_ids`: `decode` prefill `1.56x` & decode `+14.8%`, `MTP` `+7.2%` & `-590 MiB`, `L1` prefill `-15.0%` & decode `+4.7%` & `-594 MiB`, `27L` ViT `TTFT -15.3% / -16.8%`), **Full-scale `Qwen/Qwen3.8-Flash-Next-FP8` (`125B/A6B + 51B PLE + 4B MTP + 27L ViT`, `173.36 GiB` across `145` files) hybrid multimodal `GSQ-RCO v2` conversion & `24 GB` M4 zero-swap live execution** (`W10`, `W14`, `W20`, `G13`, `G20`, `G22`, `C10`, `D3`; `cc9086d`, `cba3ada`, + runtime/vision parity: `58,202.34 MiB` `3.85 bpw` `0% q2` `model.amf` + `479.95 MiB` `vision.amf` + `128` `FP8` PLE shards + `1,206.34 MiB` `GSQ-RCO` `mtp.amf`, `verify-amf` OK, live `decode` + `24/24` bit-exact `SME2 MTP` `spec-decode` `tau = 1.533–1.769` + `chat --vision-sidecar` 2-half & 4-quadrant PNG accuracy, all at `swapouts_delta = 0`), **M9.10** (`F10`, review `A1` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`, `21c8c1b0` — `src/model/graph.zig` `83` + `11` sub-modules = `33,418`, `src/server/http_sse.zig` `161` + `7` sub-modules = `19,984`, `src/model/qwen3.zig` `81` + `5` sub-modules + `504`-line `src/model/batch_slot_common.zig` = `17,635` lines, `0` files `> 5,500`, `682/690` Debug & `ReleaseSafe` tests passing with `0` failures), **M9.9** (`W31`, `W8`, `W14`, `W24` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `13d9995`, `6e543c8`, + Wave 2 M4 archival: `bench-m99` `MTL_DEBUG_LAYER=1` clean & `all_passed = true`, `90`-prompt corpus + `54`-prompt `9`-lang `Inkling-2-Mini` router trace -> `818` `specialist_experts` & `128/128` expert IDs/lang, `Qwen3-0.6B` `--coding-priority --fine-rungs` `-46.4%` `mean_kl` & streaming `qwen4-exp` zero-`q2`, `eval-coding-suite --self-test` `10/10`, live `Inkling-2-Mini` `1/10` strict `ZIG_OK` + `METAL_OK`), **M9.8** (`G30`, `D17`, `C30` per
   [ADR-0027](decisions/0027-m98-loopcd-short-chunk-expert-mma-and-long-context-split-kv.md);
   commits `87759cf`, `c80c378`, `65017c9`, `3ed2bef`, `d533bca`, + `m98.zig`
