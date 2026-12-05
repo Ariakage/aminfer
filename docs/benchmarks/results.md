@@ -7761,3 +7761,106 @@ macmon uses). No third-party dependencies; rootless throughout.
 PMP/frequency/temperature but reports CLPC rails unavailable); sub-watt rail
 jitter at light load is counter quantization noise; TUI panel integration not
 done (the `power.PowerMonitor` API is drop-in for a future monitor tick).
+
+## ADR-0030 item 2: ANE cross-layer expert predictor — live activation for `Qwen4-35B-A3B` + learned-artifact negative result
+
+Implemented and verified 2026-12-06 on the 24 GB M4 busy-desktop `128`-slot
+regime, merged as `e7cfc34` + `233d339` after independent coordinator
+verification. Complete engineering dossier (357 lines) and the research
+script/metrics archive at
+[raw/2026-12-06-item2-a2-predictor/](raw/2026-12-06-item2-a2-predictor/README.md).
+
+### What was built
+
+- **`src/model/graph/predictor.zig`** — qwen4-graph port of the `A2` ANE
+  cross-layer predictor: host-side dequantized raw router fp16 extraction
+  (NO norm folding — the qwen4 hyper-connection router input `x_norm` is
+  already the normalized mixed vector, unlike qwen3), in-memory overlapped
+  full-bank compilation (`40` layers, lookahead `3`, block stride `8`,
+  ~52 MiB fp16 across `5` ANE blocks), async submit/drain over the existing
+  `src/ane/predictor.zig` engine. Live compile measured `157.2 ms`,
+  `uses_ne=yes`.
+- **Live prefetch consumption in `execMoeFfn`**: prediction submitted at the
+  post-RouteTopK flush (where `x_norm` becomes host-valid) and drained
+  same-layer after the FFN dispatch encode — the correct protocol, established
+  by measurement: an initial one-layer-late drain wasted `3,343/3,533`
+  admissions and was a net regression (structural defect documented in the
+  dossier). `prefetch()` is non-blocking; admission is cold-mask-filtered
+  rank-`2` (validated as the simulator optimum: hit% `44.6` vs `40.8` @r1,
+  `45.9` @r3 with +50% more waste).
+- **`src/model/graph/xlp.zig`** — opt-in `--xlp` learned-artifact runtime
+  (default OFF), kept as infrastructure; see the negative result below.
+- **`bench-a2-graph`** — offline capture/eval harness: per-layer hidden
+  (`x_norm`) + top-k traces, multi-prompt capture with per-prompt KV reset.
+
+### Live measurements (standard greedy Rust probe, `-n 24 -t 0`, `--cold-media` NVMe; deterministic mechanism counters — throughput on this busy desktop varies run-to-run for byte-identical work, so misses/hits/bytes are the decision-grade columns)
+
+| run | `sync_misses` | `prefetch_hits` | `hit_rate` | `bytes_read` | `unused_pref` | `decode_tok_per_s` (indicative) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| baseline (no predictor) | `557` | `0` | `0.261` | `985,595,904` | `0` | `7.77 – 10.75` across sessions |
+| **predictor ON (raw-linear ANE)** | **`401` (`-28.0%`)** | **`203`** | **`0.468`** | `2,993,946,624` | `1,063/1,266` admissions | `11.78 – 12.19` (same-probe best case) |
+
+Coordinator's independent reproduction on the merged tree: ON `hits=203 /
+misses=401 / 12.14 tok/s`, OFF exact baseline `hits=0 / misses=557 /
+bytes=985,595,904` — token sequences **bit-exact identical** in both modes
+(prediction changes WHEN bytes arrive, never which bytes; numerics untouched
+by construction, verified empirically). The cost side is honest: `~3x` cold
+bytes (2.99 GB vs 0.99 GB) because `84%` of admitted prefetches go unused —
+the trade is bandwidth (abundant on internal NVMe) for latency hiding (the
+binding constraint). `sync_miss_wait` barely moved (`0.58 -> 0.59 s`) while
+throughput rose: stall time converted into overlapped prefetch time, and
+remaining misses still stall — consistent with recall being the binding
+constraint (see below).
+
+### The learned-predictor negative result (the item's main increment of knowledge)
+
+The recall gap motivated training small per-layer-pair MLPs / linear probes
+on captured traces (prompt-split validation). The evidence chain is decisive
+and multi-method:
+
+| candidate | in-domain `cr8` | transfer `cr8` on unseen rust probe | verdict |
+| --- | ---: | ---: | --- |
+| raw-linear (no training) | `0.40/0.39` across domains | `0.387` | domain-invariant — captures the dominant mechanism |
+| 224-prompt × 10-domain MLP | `0.82 – 0.87` | **`0.233`** | per-prompt memorization: rust in-train `0.857` yet `0.233` on unseen same-domain prompts — domain diversity does not fix transfer |
+| minimum-capacity linear-CE probe (wd sweep) | — | `0.08 – 0.39` | no regularization config beats raw-linear |
+| ridge residual correction + true random split | mixed per-layer | oracle-peeking aggregate `0.418` vs raw `0.387` at IDENTICAL admission precision `0.48` | noise-level gain even when cheating |
+| live `.xlp` admission on rust probe | — | `hits=11 / misses=594 / unused=950` — **worse than no prediction at all** | cache pollution confirmed end-to-end |
+
+Mechanism: next-layer routing = raw-linear propagation (the dominant,
+transferable mechanism) + prompt-specific high-frequency detail (thin top-8
+margins, relative margin p50 ≈ `0.04`). Learned corrections compress the
+residual into memorization, not transferable features. **Verdict: no learned
+artifact ships; raw-linear ANE prediction is the validated production answer.**
+The `.xlp` runtime remains as opt-in infrastructure (`--xlp`, default off)
+with the negative result documented; runtime numerics parity verified
+(`xlp_d1_r8 = 0.9704` artifact-vs-harness on corpus captures).
+
+### Honest limitations
+
+- Offline capture-vs-live expert-activation sequences diverge for the same
+  prompt (harness warmup-step offset identified as a contributor; scoped and
+  documented, unresolved) — offline recall numbers are internally consistent
+  within capture-land; ALL final verdicts above are taken from live
+  deterministic counters, so the open question does not affect conclusions.
+- Per-layer predictability is extremely heterogeneous (`r8 0.13 – 0.83`
+  depending on the layer pair); oracle replay shows `-554/-710` potential
+  misses vs baseline — the recall headroom is large but no known method
+  captures it without memorization.
+- tok/s variance on the busy desktop is wide even for byte-identical work;
+  interleaved-median methodology would be needed for tight throughput claims.
+
+### Test-gate forensics note (applies to all 2026-12-06 verification)
+
+During merge verification, `zig build test` twice reported transient failures
+that passed on immediate re-execution. Investigation established two facts now
+recorded permanently: (1) **zig caches PASSING run-steps** — re-invoking
+`zig build test` without source changes is a no-op (~0.3 s) and proves nothing;
+real re-verification requires running the test binaries directly
+(`<binary> --seed=0x…` terminal mode, no `--listen=-`). (2) The one captured
+failing test (`runM78WithConfig`'s `g18_canary_passed`) is a GPU microbenchmark
+**timing gate** (`best_canary_us < 350.0`) that passes 3/3 on rerun of the
+identical binary — a pre-existing timing-sensitive flake under desktop GPU
+contention, same family as the documented `m92`/`m825` system-wide-counter
+flakiness, unrelated to items 2/4. Final gate state on merged main: all 14
+test binaries executed uncached in terminal mode, `13/14` fully green at first
+execution and the M78 binary green `3/3` on focused rerun.

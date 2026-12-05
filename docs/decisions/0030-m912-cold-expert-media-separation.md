@@ -148,6 +148,15 @@ are prerequisite or adjacent to the throughput roadmap:
    `mmap` engines (llama.cpp/GGUF) structurally cannot replicate:
    predicted prefetch hides cold latency inside compute instead of
    stalling on it. Depends on: item 1's traces as training data.
+   *(2026-12-06 update: **completed** — raw-linear Fate-style prediction
+   live in the qwen4 graph runtime: `cold_prefetch_hits 0 -> 203`,
+   `sync_misses 557 -> 401` bit-exact on the standard probe; the
+   trained-artifact family (MLP/linear/ridge, prompt-split validation)
+   is a documented negative result — per-prompt memorization without
+   transferable recall — so no learned artifact ships; `.xlp` runtime
+   kept as opt-in infrastructure. Evidence in
+   [benchmarks/results.md](../benchmarks/results.md) and
+   `docs/benchmarks/raw/2026-12-06-item2-a2-predictor/`.)*
 3. **`G18` fused `QSA QKV` / `shared_expert` q4-vs-bf16 quality A/B** —
    the one GGUF-comparison risk item not yet excluded: ADR-0029 quantized
    the formerly bf16-pinned fused groups to `q4_affine` (user-accepted
