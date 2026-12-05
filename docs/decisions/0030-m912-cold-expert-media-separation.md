@@ -137,6 +137,10 @@ are prerequisite or adjacent to the throughput roadmap:
    `96/256` is achieved *despite* uniform heat, purely through session
    promotion churn). Cost: reduced-corpus run `~2–4 h` or full-corpus
    overnight; fully offline/background, no user time. Depends on: nothing.
+   *(2026-12-05 update: the collection blocker — `--dump-router-trace`
+   being `inkling2`-only — is resolved in the same wave by extending
+   per-layer scratch-slot redirection capture to `qwen4` hybrids in
+   `GraphModel.execMoeFfn`; calibration itself is still pending.)*
 2. **ANE cross-layer expert predictor artifact training** — train and
    validate (recall/lead-time via `bench-a2`) the artifact that activates
    the `A2` cross-layer prefetch pipeline (`cold_prefetch_hits` is `0`
@@ -154,6 +158,57 @@ are prerequisite or adjacent to the throughput roadmap:
    `mtp.amf.bf16.bak`); outcome decides keep vs targeted repack, and when
    the `~21 GiB` of backups may be deleted. Depends on: nothing
    (backups already retained).
+
+4. **macmon-style thermal/power/frequency telemetry** (user direction
+   2026-12-05) — extend the rootless `C19` telemetry surface
+   (`src/platform/telemetry.zig`, currently per-core CPU ticks, IOKit GPU
+   utilization, `thermalState`, NVMe bytes) with macmon-class channels:
+   per-unit power rails (CPU P/E clusters, GPU, ANE, AMX/tensor units,
+   DRAM where the PMU exposes them) and total package power, plus CPU/GPU
+   operating frequencies and CPU/GPU temperatures. Reference
+   implementation: `vladkens/macmon` — on macOS 27 the classic
+   `IOReport` Energy Model channels require the private
+   `com.apple.private.pmgr.nrg.reporting` entitlement, so the rootless
+   path reads hidden AppleCLPC driver energy reports whose opaque
+   counter IDs must be identified and unit-verified per chip (see
+   macmon `docs/clpc-discovery.md`; zero CPU/ANE readings mean
+   unavailable counters, not zero consumption). Motivation: honest
+   benchmark attribution — cold-streaming decode is power/thermal
+   sensitive, and `decode_tok_per_s` numbers in `benchmarks/results.md`
+   currently carry no thermal/power context; also operator visibility
+   into ANE utilization once the predictor pipeline (item 2) is live.
+   Implementation constraints: must stay rootless (no sudo), zero
+   dependencies, zero hot-path allocation (sample on a monitor thread),
+   expose through the `C19` C ABI + serve monitor endpoint; per-chip
+   counter mapping validation on the M4 target first. Depends on:
+   nothing.
+
+## Implementation refinements (recorded during M9.12 implementation)
+
+These are faithful refinements of the decision above, not deviations:
+
+1. **Remap granularity is the expert triple, not the individual tensor.**
+   The runtime unit of cold I/O is the `(gate, up, down)` `ColdExpertTriple`
+   sharing one fd. All three projections of an expert present in the sidecar
+   with blob CRCs matching the base directory -> the triple is remapped onto
+   the sidecar fd; all absent -> unchanged base-file fallback; a partial hit
+   or CRC mismatch is hard `ColdMediaMismatch` corruption, never degraded
+   fallback. This preserves the ADR's per-tensor-hit/miss semantics exactly,
+   because tensor sets per expert move together through both `retag-cold` and
+   `split-cold-media` in practice.
+2. **The sidecar's own CRC'd directory is the runtime lookup source.** The
+   coldmap manifest is fully validated at load (schema, `tensor_count` vs
+   entries cardinality, `total_blob_bytes` vs sidecar file size) and is the
+   identity binding, but per-tensor offsets are read from the sidecar
+   directory rather than duplicated through JSON. Both encode the same
+   offsets by construction; the CRC'd binary copy is authoritative.
+3. **Identity binding couples the sidecar to the exact base-file header.**
+   `retag-cold` rewrites the base directory and therefore its header CRC, so
+   a retag invalidates the binding even when the cold set itself is
+   unchanged — by design (fail-closed). The documented workflow stays
+   retag-then-split; retagging after a split requires re-running the split.
+4. `--cold-media` on a model with no cold experts is a hard `InvalidConfig`
+   error rather than a silent no-op, consistent with the fail-closed rule.
 
 ## Consequences
 
