@@ -3827,8 +3827,32 @@ pub fn execMoeFfn(
         // attention phase before that layer's expert demand. Decode-only
         // (`m == 1`, `loop_step == 0`): prefill chunks and pinned-routing
         // loop steps neither need nor support prediction.
+        //
+        // When the learned `.xlp` artifact is active the prediction is
+        // instead computed synchronously here on the CPU (~40 µs/layer
+        // measured at bottleneck 128 / hidden 2048): the input is already
+        // host-valid at this rendezvous, so inline execution maximizes the
+        // NVMe prefetch lead time at negligible cost, and no drain is needed.
         if (loop_step == 0 and m == 1) {
-            try graph_predictor.submitAnePrediction(crt, self.x_norm_host[0..h], l, self.config.num_hidden_layers, m);
+            if (crt.xlp != null) {
+                // The trained artifact consumes the GPU-copied per-layer
+                // snapshot of the exact pre-routing `x_norm` — the same
+                // tensor the capture harness trains on — rather than
+                // `x_norm_host` row 0 at this flush point. `x_norm` may be
+                // overwritten in-place by post-routing work inside the still
+                // open frame (the raw-linear ANE path tolerates this because
+                // cross-layer hidden similarity dominates its scoring; a
+                // trained per-layer MLP does not). The copy is encoded before
+                // the router kernel in the same frame, so the flush below
+                // makes it host-valid by the same completion guarantee.
+                const xlp_in: []const f16 = if (self.hidden_capture_enabled)
+                    self.hidden_capture_host[l * h ..][0..h]
+                else
+                    self.x_norm_host[0..h];
+                try graph_predictor.runXlpAdmission(crt, xlp_in, l, self.config.num_hidden_layers);
+            } else {
+                try graph_predictor.submitAnePrediction(crt, self.x_norm_host[0..h], l, self.config.num_hidden_layers, m);
+            }
         }
 
         if (loop_step == 0) {
@@ -3914,7 +3938,10 @@ pub fn execMoeFfn(
         // resolution + acquisition + dispatch encode path (~ms scale), so the
         // ANE wait is effectively free. Admitted delta-1 candidates still get
         // the next layer's attention phase as NVMe prefetch lead time.
-        if (loop_step == 0 and m == 1) {
+        // Skipped entirely when the `.xlp` artifact drives admission — its
+        // prefetch issues happen synchronously at the router-input capture
+        // point above and no ANE request is ever in flight.
+        if (loop_step == 0 and m == 1 and crt.xlp == null) {
             try graph_predictor.drainAnePrefetch(crt, l, m);
         }
     } else {

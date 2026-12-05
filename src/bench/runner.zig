@@ -34,6 +34,7 @@ const rng_mod = @import("../runtime/rng.zig");
 const ple = @import("../storage/ple.zig");
 const graph = @import("../model/graph.zig");
 const graph_predictor_mod = @import("../model/graph/predictor.zig");
+const xlp_mod = @import("../model/graph/xlp.zig");
 const tokenizer = @import("../model/tokenizer.zig");
 const prefix_cache = @import("../mem/prefix_cache.zig");
 const dspark = @import("../spec/dspark.zig");
@@ -3923,6 +3924,11 @@ pub const GraphA2Options = struct {
     /// training-data captures must subsample the eval rather than iterate
     /// everything. 0 = evaluate every captured step.
     eval_steps: u32 = 32,
+    /// Optional trained `.xlp` artifact: when present, delta-1 recall is
+    /// additionally measured through the runtime artifact code path itself
+    /// (fp16 weights, input standardization, SiLU MLP), validating parity
+    /// against the offline training metrics.
+    xlp_path: ?[:0]const u8 = null,
 };
 
 pub const GraphA2DeltaMetrics = struct {
@@ -3950,6 +3956,8 @@ pub const GraphA2Report = struct {
     inmem_ane_us: f64,
     inmem_uses_ne: bool,
     inmem_zero_copy: bool,
+    xlp_d1_r8: f64 = 0.0,
+    xlp_d1_samples: u64 = 0,
     deltas: [predictor_mod.MAX_LOOKAHEAD]GraphA2DeltaMetrics,
     swapouts_delta: u64,
     pageouts_delta: u64,
@@ -3993,6 +4001,12 @@ pub const GraphA2Report = struct {
                 d.ane_inmem_r12,
                 d.ane_inmem_r16,
             });
+        }
+        if (self.xlp_d1_samples > 0) {
+            try out.print(
+                \\graph_a2.xlp_d1_r8                 {d:.4} (artifact-path delta-1 recall@8, n={d})
+                \\
+            , .{ self.xlp_d1_r8, self.xlp_d1_samples });
         }
         try out.print(
             \\graph_a2.swapouts_delta           {d}
@@ -4204,12 +4218,11 @@ pub fn runGraphA2EvalMulti(
             for (prompts, 0..) |pids, pi| {
                 if (write_step >= total_steps) break;
                 if (pi > 0) model.resetKvCache();
-                var pos: u32 = 0;
-                var next_tok: u32 = 0;
-                for (pids) |ptid| {
-                    next_tok = try model.stepDecode(ptid, pos);
-                    pos += 1;
-                }
+                // Chunked prefill (production-faithful driver, same as decode):
+                // much faster than per-token stepping and exercises the real
+                // prefill path; capture only starts with decode steps anyway.
+                var pos: u32 = @intCast(pids.len);
+                var next_tok: u32 = try model.prefillChunk(pids, 0, true);
 
                 // Measure true per-layer decode latency once (first prompt only).
                 if (pi == 0) {
@@ -4392,6 +4405,35 @@ pub fn runGraphA2EvalMulti(
     swapouts_total += vmstat.Snapshot.swapoutDelta(vm_ane_before, vm_ane_after);
     pageouts_total += vmstat.Snapshot.pageoutDelta(vm_ane_before, vm_ane_after);
 
+    // Optional `.xlp` artifact parity evaluation: delta-1 recall@8 measured
+    // through the exact runtime artifact inference path (fp16 weights, input
+    // standardization, bottleneck SiLU MLP) over the same captured traces.
+    var xlp_d1_sum: f64 = 0.0;
+    var xlp_d1_samples: u64 = 0;
+    if (opts.xlp_path) |xp| {
+        if (xlp_mod.XlpPredictor.initFromFile(allocator, xp)) |xlp| {
+            defer xlp.deinit(allocator);
+            if (xlp.num_layers == n_layers and xlp.num_experts == n_exp and xlp.hidden_in == h) {
+                for (0..eval_n) |s_idx| {
+                    for (0..n_layers - 1) |cur_l| {
+                        const x_cur = hidden_trace[(s_idx * n_layers + cur_l) * h ..][0..h];
+                        const logits = xlp.inferDelta1(@intCast(cur_l), x_cur, null);
+                        const gt = topk_trace[(s_idx * n_layers + cur_l + 1) * top_k ..][0..top_k];
+                        xlp_d1_sum += predictor_mod.computeRecallAtK(logits, gt, 8);
+                        xlp_d1_samples += 1;
+                    }
+                }
+            } else {
+                std.debug.print("bench-a2-graph: xlp artifact dims ({d}/{d}/{d}) do not match capture ({d}/{d}/{d}) — skipping\n", .{
+                    xlp.num_layers, xlp.num_experts, xlp.hidden_in, n_layers, n_exp, h,
+                });
+            }
+        } else |_| {
+            std.debug.print("bench-a2-graph: failed to load xlp artifact — skipping parity eval\n", .{});
+        }
+    }
+    const xlp_d1_r8 = xlp_d1_sum / @as(f64, @floatFromInt(@max(xlp_d1_samples, 1)));
+
     return .{
         .num_layers = @intCast(n_layers),
         .num_experts = @intCast(n_exp),
@@ -4406,6 +4448,8 @@ pub fn runGraphA2EvalMulti(
         .inmem_ane_us = inmem_ane_us,
         .inmem_uses_ne = inmem_pred.usesNeuralEngine(),
         .inmem_zero_copy = inmem_zc,
+        .xlp_d1_r8 = xlp_d1_r8,
+        .xlp_d1_samples = xlp_d1_samples,
         .deltas = deltas,
         .swapouts_delta = swapouts_total,
         .pageouts_delta = pageouts_total,
@@ -6550,6 +6594,7 @@ pub const GraphDecodeBenchOptions = struct {
     strict_nax: bool = false,
     bus_bandwidth_gbs_override: ?f64 = null,
     cold_expert_min_weight: f32 = 0.0,
+    xlp_path: ?[:0]const u8 = null,
     cluster_coordinator: ?*expert_parallel.ExpertParallelCoordinator = null,
 };
 
@@ -6732,6 +6777,7 @@ pub fn runGraphDecodeBenchFromFile(
         .strict_nax = opts.strict_nax,
         .bus_bandwidth_gbs_override = opts.bus_bandwidth_gbs_override,
         .cold_expert_min_weight = opts.cold_expert_min_weight,
+        .xlp_path = opts.xlp_path,
         .cluster_coordinator = opts.cluster_coordinator,
     });
     defer model.deinit(allocator);

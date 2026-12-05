@@ -2262,6 +2262,7 @@ const DecodeCliArgs = struct {
     strict_live_ram: bool = false,
     ane_predictor_path: ?[:0]const u8 = null,
     enable_ane_predictor: bool = true,
+    xlp_path: ?[:0]const u8 = null,
     kv_retire_q8_after_chunks: u32 = 0,
     image_path: ?[:0]const u8 = null,
     vt_test_video: ?aminfer.metal.VtCodec = null,
@@ -2300,6 +2301,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
     var strict_live_ram = false;
     var ane_predictor_path: ?[:0]const u8 = null;
     var enable_ane_predictor = true;
+    var xlp_path: ?[:0]const u8 = null;
     var kv_retire_q8_after_chunks: u32 = 0;
     var image_path: ?[:0]const u8 = null;
     var vt_test_video: ?aminfer.metal.VtCodec = null;
@@ -2405,6 +2407,10 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
             ane_predictor_path = args[i];
         } else if (std.mem.eql(u8, flag, "--no-ane-predictor")) {
             enable_ane_predictor = false;
+        } else if (std.mem.eql(u8, flag, "--xlp")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            xlp_path = args[i];
         } else if (std.mem.eql(u8, flag, "--kv-retire-q8-after-chunks")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -2483,6 +2489,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         .strict_live_ram = strict_live_ram,
         .ane_predictor_path = ane_predictor_path,
         .enable_ane_predictor = enable_ane_predictor,
+        .xlp_path = xlp_path,
         .kv_retire_q8_after_chunks = kv_retire_q8_after_chunks,
         .image_path = image_path,
         .vt_test_video = vt_test_video,
@@ -2517,6 +2524,7 @@ const BenchDecodeCliArgs = struct {
     strict_live_ram: bool = false,
     ane_predictor_path: ?[:0]const u8 = null,
     enable_ane_predictor: bool = true,
+    xlp_path: ?[:0]const u8 = null,
     kv_retire_q8_after_chunks: u32 = 0,
     use_sme2_controllers: bool = false,
     m6: M6GraphCliFlags = .{},
@@ -2542,6 +2550,7 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
     var strict_live_ram = false;
     var ane_predictor_path: ?[:0]const u8 = null;
     var enable_ane_predictor = true;
+    var xlp_path: ?[:0]const u8 = null;
     var kv_retire_q8_after_chunks: u32 = 0;
     var use_sme2_controllers = false;
     var m6: M6GraphCliFlags = .{};
@@ -2618,6 +2627,10 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
             ane_predictor_path = args[i];
         } else if (std.mem.eql(u8, flag, "--no-ane-predictor")) {
             enable_ane_predictor = false;
+        } else if (std.mem.eql(u8, flag, "--xlp")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            xlp_path = args[i];
         } else if (std.mem.eql(u8, flag, "--kv-retire-q8-after-chunks")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -2661,6 +2674,7 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
         .strict_live_ram = strict_live_ram,
         .ane_predictor_path = ane_predictor_path,
         .enable_ane_predictor = enable_ane_predictor,
+        .xlp_path = xlp_path,
         .kv_retire_q8_after_chunks = kv_retire_q8_after_chunks,
         .use_sme2_controllers = use_sme2_controllers,
         .m6 = m6,
@@ -2674,11 +2688,15 @@ const BenchA2GraphCliArgs = struct {
     config_path: ?[:0]const u8 = null,
     tokenizer_path: ?[:0]const u8 = null,
     prompt: []const u8 = "Write a Rust function that implements binary search on a sorted slice of i32 values, returning Option<usize>. Explain each step briefly.",
+    /// JSONL file of `{"prompt": "..."}` lines; when set, every line is
+    /// captured for `capture_steps` decode steps each (training-data capture).
+    prompt_file: ?[:0]const u8 = null,
     capture_steps: u32 = 16,
     lookahead: u32 = 3,
     cold_media_path: ?[:0]const u8 = null,
     capture_out: ?[:0]const u8 = null,
     capture_in: ?[:0]const u8 = null,
+    xlp_path: ?[:0]const u8 = null,
     verify_crcs: bool = true,
 };
 
@@ -2687,11 +2705,13 @@ fn parseBenchA2GraphArgs(args: []const [:0]const u8) !BenchA2GraphCliArgs {
     var config_path: ?[:0]const u8 = null;
     var tokenizer_path: ?[:0]const u8 = null;
     var prompt: []const u8 = "Write a Rust function that implements binary search on a sorted slice of i32 values, returning Option<usize>. Explain each step briefly.";
+    var prompt_file: ?[:0]const u8 = null;
     var capture_steps: u32 = 16;
     var lookahead: u32 = 3;
     var cold_media_path: ?[:0]const u8 = null;
     var capture_out: ?[:0]const u8 = null;
     var capture_in: ?[:0]const u8 = null;
+    var xlp_path: ?[:0]const u8 = null;
     var verify_crcs = true;
 
     var i: usize = 0;
@@ -2713,6 +2733,10 @@ fn parseBenchA2GraphArgs(args: []const [:0]const u8) !BenchA2GraphCliArgs {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             prompt = args[i];
+        } else if (std.mem.eql(u8, flag, "--prompt-file")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            prompt_file = args[i];
         } else if (std.mem.eql(u8, flag, "--capture-steps")) {
             i += 1;
             if (i >= args.len) return error.MissingValue;
@@ -2733,6 +2757,10 @@ fn parseBenchA2GraphArgs(args: []const [:0]const u8) !BenchA2GraphCliArgs {
             i += 1;
             if (i >= args.len) return error.MissingValue;
             capture_in = args[i];
+        } else if (std.mem.eql(u8, flag, "--xlp")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            xlp_path = args[i];
         } else if (std.mem.eql(u8, flag, "--no-verify-crc") or std.mem.eql(u8, flag, "-V")) {
             verify_crcs = false;
         } else return error.UnknownFlag;
@@ -2742,11 +2770,13 @@ fn parseBenchA2GraphArgs(args: []const [:0]const u8) !BenchA2GraphCliArgs {
         .config_path = config_path,
         .tokenizer_path = tokenizer_path,
         .prompt = prompt,
+        .prompt_file = prompt_file,
         .capture_steps = capture_steps,
         .lookahead = lookahead,
         .cold_media_path = cold_media_path,
         .capture_out = capture_out,
         .capture_in = capture_in,
+        .xlp_path = xlp_path,
         .verify_crcs = verify_crcs,
     };
 }
@@ -2762,6 +2792,61 @@ fn runBenchA2Graph(allocator: std.mem.Allocator, raw_args: []const [:0]const u8,
     var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(allocator, meta.tokenizer.bytes);
     defer tok.deinit(allocator);
 
+    if (cli.prompt_file) |pf| {
+        // Multi-prompt training-data capture: JSONL with a string "prompt"
+        // field per line (or raw text per line as fallback). Every prompt is
+        // captured for `capture_steps` decode steps.
+        const raw = try readFileAllocPosix(allocator, pf, 64 * 1024 * 1024);
+        defer allocator.free(raw);
+        var prompt_list: std.ArrayListUnmanaged([]const u32) = .empty;
+        defer {
+            for (prompt_list.items) |ids| allocator.free(ids);
+            prompt_list.deinit(allocator);
+        }
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r");
+            if (trimmed.len == 0) continue;
+            // Extract the "prompt" JSON string field with a minimal scan; the
+            // corpus writer emits compact single-line objects. Fallback: raw line.
+            var text: []const u8 = trimmed;
+            if (std.mem.indexOf(u8, trimmed, "\"prompt\":\"")) |pp| {
+                const start = pp + "\"prompt\":\"".len;
+                var end = start;
+                var esc = false;
+                while (end < trimmed.len) : (end += 1) {
+                    const ch = trimmed[end];
+                    if (esc) {
+                        esc = false;
+                    } else if (ch == '\\') {
+                        esc = true;
+                    } else if (ch == '\"') {
+                        break;
+                    }
+                }
+                text = trimmed[start..end];
+            }
+            const ids = try tok.encodeAlloc(allocator, text);
+            if (ids.len == 0) {
+                allocator.free(ids);
+                continue;
+            }
+            try prompt_list.append(allocator, ids);
+        }
+        if (prompt_list.items.len == 0) return error.InvalidConfig;
+        const report = try aminfer.bench.runGraphA2EvalMulti(allocator, cli.amf_path, gcfg, prompt_list.items, .{
+            .capture_steps = cli.capture_steps,
+            .max_lookahead = cli.lookahead,
+            .cold_media_path = cli.cold_media_path,
+            .capture_out = cli.capture_out,
+            .capture_in = cli.capture_in,
+            .xlp_path = cli.xlp_path,
+            .verify_crcs = cli.verify_crcs,
+        });
+        try report.write(out);
+        return;
+    }
+
     var prompt_ids = try tok.encodeAlloc(allocator, cli.prompt);
     defer allocator.free(prompt_ids);
     if (prompt_ids.len == 0) {
@@ -2776,6 +2861,7 @@ fn runBenchA2Graph(allocator: std.mem.Allocator, raw_args: []const [:0]const u8,
         .cold_media_path = cli.cold_media_path,
         .capture_out = cli.capture_out,
         .capture_in = cli.capture_in,
+        .xlp_path = cli.xlp_path,
         .verify_crcs = cli.verify_crcs,
     });
     try report.write(out);
@@ -2955,6 +3041,7 @@ fn runDecodeGraph(
         .use_sme2_controllers = cli.use_sme2_controllers,
         .enable_router_trace = (cli.dump_router_trace_path != null),
         .enable_ane_predictor = cli.enable_ane_predictor,
+        .xlp_path = cli.xlp_path,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
     });
     defer model.deinit(allocator);
@@ -4555,6 +4642,7 @@ const SpecDecodeCliArgs = struct {
     strict_live_ram: bool = false,
     ane_predictor_path: ?[:0]const u8 = null,
     enable_ane_predictor: bool = true,
+    xlp_path: ?[:0]const u8 = null,
     kv_retire_q8_after_chunks: u32 = 0,
     use_sme2_controllers: bool = false,
     m6: M6GraphCliFlags = .{},
@@ -4600,6 +4688,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
     var strict_live_ram = false;
     var ane_predictor_path: ?[:0]const u8 = null;
     var enable_ane_predictor = true;
+    var xlp_path: ?[:0]const u8 = null;
     var kv_retire_q8_after_chunks: u32 = 0;
     var use_sme2_controllers = false;
     var m6: M6GraphCliFlags = .{};
@@ -4750,6 +4839,10 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
             ane_predictor_path = args[i];
         } else if (std.mem.eql(u8, flag, "--no-ane-predictor")) {
             enable_ane_predictor = false;
+        } else if (std.mem.eql(u8, flag, "--xlp")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            xlp_path = args[i];
         } else if (std.mem.eql(u8, flag, "--kv-retire-q8-after-chunks")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -4813,6 +4906,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
         .strict_live_ram = strict_live_ram,
         .ane_predictor_path = ane_predictor_path,
         .enable_ane_predictor = enable_ane_predictor,
+        .xlp_path = xlp_path,
         .kv_retire_q8_after_chunks = kv_retire_q8_after_chunks,
         .use_sme2_controllers = use_sme2_controllers,
         .m6 = m6,
@@ -5879,6 +5973,7 @@ const ServeCliArgs = struct {
     strict_live_ram: bool = false,
     ane_predictor_path: ?[:0]const u8 = null,
     enable_ane_predictor: bool = true,
+    xlp_path: ?[:0]const u8 = null,
     m6: M6GraphCliFlags = .{},
     m69: M69CliFlags = .{},
     m81: M81CliFlags = .{},
@@ -5944,6 +6039,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     var strict_live_ram = false;
     var ane_predictor_path: ?[:0]const u8 = null;
     var enable_ane_predictor = true;
+    var xlp_path: ?[:0]const u8 = null;
     var m6: M6GraphCliFlags = .{};
     var m69: M69CliFlags = .{};
     var m81: M81CliFlags = .{};
@@ -6129,6 +6225,10 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
             ane_predictor_path = args[i];
         } else if (std.mem.eql(u8, flag, "--no-ane-predictor")) {
             enable_ane_predictor = false;
+        } else if (std.mem.eql(u8, flag, "--xlp")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            xlp_path = args[i];
         } else if (std.mem.eql(u8, flag, "--api-key") or std.mem.eql(u8, flag, "-a")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -6270,6 +6370,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
         .strict_live_ram = strict_live_ram,
         .ane_predictor_path = ane_predictor_path,
         .enable_ane_predictor = enable_ane_predictor,
+        .xlp_path = xlp_path,
         .m6 = m6,
         .m69 = m69,
         .m81 = m81,
@@ -9014,6 +9115,7 @@ fn runServeGraph(
         .strict_nax = cli.m69.strict_nax,
         .bus_bandwidth_gbs_override = cli.m69.bus_bandwidth_gbs,
         .act_quant_policy = cli.m81.act_quant_policy,
+        .xlp_path = cli.xlp_path,
         .continuous_batch_only = use_continuous,
     });
     defer model.deinit(allocator);

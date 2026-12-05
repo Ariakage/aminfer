@@ -34,6 +34,7 @@ const dflare_dfly = @import("../../spec/dflare_dfly.zig");
 const loop_cd_mod = @import("../../spec/loop_cd.zig");
 const tree_mod = @import("../../spec/tree.zig");
 const predictor_mod = @import("../../ane/predictor.zig");
+const xlp_mod = @import("xlp.zig");
 const m82_rt = @import("../m82_runtime.zig");
 
 const config_mod = @import("config.zig");
@@ -90,6 +91,14 @@ pub const GraphLoadOptions = struct {
     /// async NVMe cold-expert prefetch inside `execMoeFfn`'s cold path.
     /// `--no-ane-predictor` disables for A/B measurement.
     enable_ane_predictor: bool = true,
+    /// Learned cross-layer expert predictor (ADR-0030 item 2 continuation):
+    /// optional path to a trained `.xlp` artifact (per-layer-pair bottleneck
+    /// MLPs). When present and valid, prefetch admission is driven by
+    /// synchronous CPU inference at the post-RouteTopK rendezvous instead of
+    /// the raw-linear ANE router bank, whose in-memory compilation is skipped
+    /// (saving several hundred ms of load time). Invalid or dimension-
+    /// mismatched artifacts fail the load — no silent fallback.
+    xlp_path: ?[:0]const u8 = null,
     /// Async direct-I/O backend for cold-expert and PLE NVMe reads (`P1.2`).
     io_backend: aio.IoBackend = .auto,
     /// External wired RAM reserved for companion models (e.g. draft model) during
@@ -253,7 +262,7 @@ pub const GraphLoadError = error{
     attention.RetiredKvQ8PoolError ||
     moe.WorkspaceError || ple_mod.Error || sme.WiredScratchError || vision_mod.Error ||
     cache_mod.PoolError || cache_mod.CacheError || aio.EcorePoolError ||
-    predictor_mod.AneExpertPredictor.Error ||
+    predictor_mod.AneExpertPredictor.Error || xlp_mod.XlpError ||
     ink_gpu.EncodeError || ink_gpu.ArenaError || ink_gpu.DeinterleaveError || ink_ctrl.Error;
 
 pub const GraphStepError = error{
@@ -907,6 +916,9 @@ pub const ColdRuntime = struct {
     // `cold_masks_by_layer` holds the static cold-identity bitsets captured at
     // expert registration (prefetch candidates are intersected against these).
     ane_predictor: ?*predictor_mod.AneExpertPredictor = null,
+    /// Trained `.xlp` artifact (when loaded, replaces raw-linear ANE-driven
+    /// admission; see `GraphLoadOptions.xlp_path`).
+    xlp: ?*xlp_mod.XlpPredictor = null,
     cold_masks_by_layer: []tree_mod.ExpertBitset = &.{},
     pred_bitsets: [predictor_mod.MAX_LOOKAHEAD]tree_mod.ExpertBitset = undefined,
     pred_cands: [predictor_mod.MAX_LOOKAHEAD * predictor_mod.MAX_EXPERTS]predictor_mod.PrefetchCandidate = undefined,

@@ -325,3 +325,76 @@ pub fn settleAneInflight(crt: anytype) void {
     }
     crt.ane_inflight = false;
 }
+
+/// Rank depth admitted per layer from the learned `.xlp` predictor. Offline
+/// cache-replay simulation on the 90-prompt calibration corpus (1440 steps ×
+/// 40 layers, 128 cache slots) ranks the admission policies:
+///
+///   - rank-1: misses −28% at 13.5 MB/tok NVMe (0.95 miss-saved per admission)
+///   - rank-2: misses −51% at 24.9 MB/tok (0.93) — within 3 pts of oracle-r2
+///   - rank-3: misses −67% at 33.3 MB/tok (0.91)
+///   - rank-4: misses −77% at 38.8 MB/tok (0.90)
+///
+/// Rank-2 is the conservative default: recall at ranks 1–2 is near-oracle
+/// while deeper ranks increasingly admit cache-thrashing noise. The constant
+/// is deliberately module-level like the raw-linear policy above; the
+/// `--xlp-ranks` experiment knob is a follow-up if live A/B disagrees.
+pub const XLP_ADMIT_RANKS: u32 = 2;
+
+/// Runs the learned `.xlp` predictor for layer `l` synchronously on the CPU
+/// and admits the top-ranked predicted cold experts of layer `l + 1` for
+/// non-blocking NVMe prefetch. Called at the post-RouteTopK rendezvous where
+/// the input (`x_norm` row 0) is host-valid; synchronous execution (~40 µs
+/// measured) is correct-by-construction w.r.t. prediction freshness and
+/// maximizes NVMe lead time (the remainder of layer `l` plus the attention
+/// phase of `l + 1`). Backpressure is absorbed exactly like the ANE path:
+/// `QueueFull`/`NoEvictableSlot` stop further admissions for this layer.
+pub fn runXlpAdmission(
+    crt: anytype,
+    x_norm_row0: []const f16,
+    l: usize,
+    num_layers: usize,
+) cache_mod.CacheError!void {
+    const xp = crt.xlp orelse return;
+    if (l + 1 >= num_layers) return;
+    if (l >= xp.pairs.len) return;
+    const target: u32 = @intCast(l + 1);
+    if (target >= crt.cold_masks_by_layer.len) return;
+
+    const logits = xp.inferDelta1(@intCast(l), x_norm_row0, null);
+    const mask = crt.cold_masks_by_layer[target];
+
+    // Partial-selection top-8 pass over expert logits (insertion into a small
+    // sorted array is far cheaper than a full sort at ne = 256).
+    const TOPN = 8;
+    var top_idx: [TOPN]u32 = @splat(0);
+    var top_val: [TOPN]f32 = @splat(-std.math.inf(f32));
+    var n_top: u32 = 0;
+    for (logits, 0..) |v, e| {
+        if (n_top < TOPN or v > top_val[n_top - 1]) {
+            const lim: u32 = if (n_top < TOPN) n_top else TOPN - 1;
+            var pos: u32 = 0;
+            while (pos < lim and top_val[pos] >= v) pos += 1;
+            var j: u32 = lim;
+            while (j > pos) : (j -= 1) {
+                top_val[j] = top_val[j - 1];
+                top_idx[j] = top_idx[j - 1];
+            }
+            top_val[pos] = v;
+            top_idx[pos] = @intCast(e);
+            if (n_top < TOPN) n_top += 1;
+        }
+    }
+
+    var admitted: u32 = 0;
+    for (0..n_top) |ri| {
+        if (admitted >= XLP_ADMIT_RANKS) break;
+        const e = top_idx[ri];
+        if (!mask.contains(e)) continue;
+        _ = crt.expert_cache.prefetch(@intCast(target), @intCast(e)) catch |err| switch (err) {
+            error.QueueFull, error.NoEvictableSlot => break,
+            else => return err,
+        };
+        admitted += 1;
+    }
+}

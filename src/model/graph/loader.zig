@@ -29,6 +29,7 @@ const expert_parallel = @import("../../cluster/expert_parallel.zig");
 const dflare_dfly = @import("../../spec/dflare_dfly.zig");
 const tree_mod = @import("../../spec/tree.zig");
 const predictor_mod = @import("../../ane/predictor.zig");
+const xlp_mod = @import("xlp.zig");
 const graph_predictor = @import("predictor.zig");
 const m82_rt = @import("../m82_runtime.zig");
 
@@ -134,6 +135,10 @@ pub fn deinit(self: *GraphModel, allocator: std.mem.Allocator) void {
         if (crt.ane_predictor) |pred| {
             pred.deinit(allocator);
             crt.ane_predictor = null;
+        }
+        if (crt.xlp) |xp| {
+            xp.deinit(allocator);
+            crt.xlp = null;
         }
         if (crt.cold_masks_by_layer.len > 0) allocator.free(crt.cold_masks_by_layer);
         allocator.free(crt.r0_selected);
@@ -1761,7 +1766,7 @@ pub fn loadInternal(
     if (options.enable_router_trace) {
         addAligned(&persist_bytes, @as(usize, config.num_hidden_layers) * 64); // per-layer router-trace top-k slots
     }
-    if (options.enable_hidden_capture) {
+    if (options.enable_hidden_capture or options.xlp_path != null) {
         addAligned(&persist_bytes, @as(usize, config.num_hidden_layers) * @as(usize, h) * @sizeOf(f16)); // per-layer router-input capture slots
     }
     if (has_moe_ffn) {
@@ -2660,7 +2665,7 @@ pub fn loadInternal(
     var hidden_capture_host: []f16 = &.{};
     var hidden_capture_valid: []bool = &.{};
     errdefer if (hidden_capture_valid.len > 0) allocator.free(hidden_capture_valid);
-    if (options.enable_hidden_capture and config.num_experts > 0) {
+    if ((options.enable_hidden_capture or options.xlp_path != null) and config.num_experts > 0) {
         const cap_bytes: usize = @as(usize, config.num_hidden_layers) * @as(usize, h) * @sizeOf(f16);
         const cap_raw = try scratch_arena.allocAligned(cap_bytes, 64);
         @memset(cap_raw, 0);
@@ -2707,6 +2712,10 @@ pub fn loadInternal(
         if (crt.ane_predictor) |pred| {
             pred.deinit(allocator);
             crt.ane_predictor = null;
+        }
+        if (crt.xlp) |xp| {
+            xp.deinit(allocator);
+            crt.xlp = null;
         }
         if (crt.cold_masks_by_layer.len > 0) allocator.free(crt.cold_masks_by_layer);
         allocator.free(crt.r0_selected);
@@ -5071,7 +5080,23 @@ pub fn loadInternal(
     // memory (~40 MiB fp16 for 40 layers) is transient and freed immediately
     // after compilation.
     if (cold_rt) |crt| {
-        if (options.enable_ane_predictor and config.num_experts > 0 and
+        // Learned `.xlp` artifact (ADR-0030 item 2 continuation): when a path
+        // is supplied the artifact is loaded and validated against the model
+        // dimensions BEFORE any predictor compilation. Failure is fatal to
+        // the load — a mismatched artifact would silently degrade admission
+        // quality, which is exactly the failure mode prefetch counters exist
+        // to surface.
+        if (options.xlp_path) |xp| {
+            const loaded = try xlp_mod.XlpPredictor.initFromFile(allocator, xp);
+            if (!loaded.matchesConfig(config.num_hidden_layers, h, config.num_experts)) {
+                loaded.deinit(allocator);
+                return error.InvalidConfig;
+            }
+            crt.xlp = loaded;
+        }
+        // The raw-linear ANE router bank is skipped when the learned artifact
+        // is active: it would be compiled and never consulted.
+        if (options.enable_ane_predictor and crt.xlp == null and config.num_experts > 0 and
             config.num_hidden_layers >= 2 and config.num_experts <= predictor_mod.MAX_EXPERTS)
         {
             const n_exp_us: usize = @intCast(config.num_experts);
