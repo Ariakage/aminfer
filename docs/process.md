@@ -7,6 +7,19 @@ lives in [status.md](status.md); decisions live in
 
 ## Current focus
 
+**2026-12-06: calibrated-heat retag + re-split executed and re-measured — the
+largest single throughput lever landed** ([results.md](benchmarks/results.md#m912-followup-calibrated-heat-retag--re-split-live-re-measurement-adr-0030-pending-item-1-execution-phase)):
+identical-probe `3.76 -> 10.75 tok/s` (`2.86x` over positional+NVMe, `5.78x`
+cumulative over the original USB baseline), cold bytes `-83.8%`, sync-miss
+wait `-93.8%`, prefill `-44.4%`, **bit-exact `24/24` tokens + `KL = 0.000000`
+quality-gate numerics verdict** (retag proven numerically inert). G18 verdict
+same day: keep q4 (evidence chain in results.md). Remaining ADR-0030 queue:
+ANE predictor training (item 2, calibration traces ready as training data),
+macmon-class telemetry (item 4). Backup inventory retained pending soak:
+`model.amf.m911-hybrid.bak` + `mtp.amf.bf16.bak` (~21 GiB), positional-tag
+clones (`model.amf.positional-tags.bak`, `model.cold.amf.positional.bak`).
+
+
 **M9.12 cold-expert media separation — Completed (ADR-0030, `W33`)**: all four
 milestone items verified — split tool (`cbaa896`), runtime `--cold-media`
 fail-closed per-triple remap (`b8c5696`), Debug & ReleaseSafe `zig build

@@ -7217,3 +7217,69 @@ tasks carry no discriminative information. **Backup retention decision**: the
 retained for now — deletion reconsidered after the calibrated-heat re-measure
 soaks. Reversal path if regression evidence appears later: repack hot-tier
 fused groups to bf16 from the backup + re-split (~2-4 h, mechanical).
+
+## M9.12-followup: Calibrated-Heat Retag + Re-split Live Re-measurement (ADR-0030 pending item 1, execution phase)
+
+Measured 2026-12-06 on the 24 GB M4 desktop, ReleaseFast `12781cd`/`40dc736`,
+same `128`-slot cache-starved regime class as the M9.12 A/B, greedy `-t 0`,
+`--cold-media` NVMe sidecar in all calibrated runs. Pipeline: in-place retag
+(`160` cold/layer = calibrated top-`96` hot per layer, `0.12 s` metadata-only,
+`11,520` hot / `19,200` cold tensors) → `verify-amf` (wired bytes unchanged
+`8,416,870,400`) → re-split (`19,200` cold tensors `10.55 GiB` in `43.6 s`,
+atomic) → fail-closed remap verification (identity binding intact, decode ok).
+Baseline column repeats the M9.12 `--cold-media` (NVMe, positional split)
+numbers measured 2026-12-05.
+
+### Probe 1 — identical greedy Rust probe as the M9.12 A/B (`-n 24 -t 0`, exact same prompt)
+
+| Metric | positional split + NVMe (baseline) | **calibrated split + NVMe** | delta |
+| --- | ---: | ---: | ---: |
+| `decode.token_ids` | `[271, 760, 709, 7620, 10400, ...]` | **bit-identical `24/24`** | `0` — retag is a pure residency-policy change, zero numerics impact (corroborated by probe 4) |
+| `decode.prefill_ms` | `1923.7` | `1070.3` | **`-44.4%`** |
+| `decode.decode_tok_per_s` | `3.76` | **`10.75`** | **`2.86x`** (vs the original USB positional baseline `1.86`: **`5.78x` cumulative**) |
+| `decode.cold_bytes_read` | `6,094,061,568` | **`985,595,904`** | **`-83.8%` (`6.19x` less cold traffic)** |
+| `decode.cold_sync_misses` | `3,444` | **`557`** | **`-83.8%`** |
+| `decode.cold_sync_miss_wait_us` | `9.32 s` | **`0.579 s`** | **`-93.8%` (`16.1x` less miss stall)** |
+| `decode.cold_hit_rate` | `0.244` | `0.261` | not comparable — see semantics note below |
+| `decode.swapouts_delta` | `0` | `0` | `0` |
+
+### Probe 3 — longer steady-state probe (English MoE explanation, `-n 64 -t 0`)
+
+`7.85 tok/s` (`127.4 ms/tok`), `cold_bytes_read = 5.18 GB`, `sync_misses = 2,929`,
+`sync_miss_wait = 3.87 s`, `swapouts_delta = 0`. This prompt's routing is more
+uniform than the Rust probe's (English explanatory text uses a broader expert
+mix), so its cold-traffic-per-token is higher — included as a routing-difficulty
+contrast, NOT directly comparable to probe 1's baseline.
+
+### Probe 4 — numerics verdict (`quality-gate`, positional-tagged backup vs calibrated live artifact)
+
+`mean_kl = 0.000000`, `max_kl = 0.000000`, `top1 = 100.0% (8/8)`,
+`greedy = 8/8`, `math/code/reason = 3/3, 3/3, 2/2`, `max_4gram = 0` — the
+hot/cold compute paths are **bit-exact identical** (expert bytes unchanged,
+same kernel, deterministic MoE accumulation order). An initial probe-1 token
+mismatch was root-caused to a harness prompt-text drift (missing `"Explain
+each step briefly."` suffix), NOT numerics; the exact-prompt rerun is
+bit-exact `24/24` as tabled above.
+
+### Interpretation and honest caveats (recorded with the data)
+
+- The two composition multipliers are now both measured: media separation
+  alone gave `2.02x` (M9.12 A/B); calibrated heat on top gives another
+  `2.86x` on the identical probe — cumulative **`5.78x`** over the original
+  USB positional baseline (`1.86 -> 10.75 tok/s`), with cold read volume
+  reduced `6.19x` and sync-miss stall reduced `16.1x` versus the positional
+  NVMe baseline. The `0.786` out-of-sample counterfactual hit-rate estimate
+  translated into an `83.8%` cold-traffic reduction on this probe — the
+  calibration transferred to live routing as designed.
+- `cold_hit_rate` semantics changed: its denominator now contains only
+  true-cold-expert activations (far fewer after retag), so `0.261` vs `0.244`
+  is NOT evidence of anything; the decision-grade metrics are per-token
+  `sync_misses` / `bytes_read` / `sync_miss_wait`.
+- Caveats: the calibration corpus is coding-heavy (plus 4 zh/en general
+  prompts) — non-coding workloads (probe 3) show smaller but still large
+  gains; numbers are single-probe, single-day, `128`-slot cache-starved
+  desktop regime — quiet-boot `1295`-slot configurations will differ;
+  run-to-run variance is visible (a variant probe with a slightly different
+  prompt measured `13.98 tok/s` the same hour).
+- Positional-split rollback path preserved: `model.amf.positional-tags.bak`
+  (CoW clone) + `model.cold.amf.positional.bak` + coldmap backup retained.
