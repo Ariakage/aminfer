@@ -1138,6 +1138,69 @@ class TestM911Qwen4MoeW32(unittest.TestCase):
             for p in paths:
                 _verify_amf_cli(self, p)
 
+    def test_ple_pack_resume_reuses_verified_shards_and_rewrites_corrupted(self) -> None:
+        """Resume: a fully-committed shard is reused after CRC verification; corrupted/short files are rewritten."""
+        from aminfer_tools.amf import AmfReader, DType, _collect_tensors
+        from aminfer_tools.qwen4_exp import pack_ple_shards_from_safetensors
+
+        rows, dim = 32, 64
+        rng = random.Random(99)
+        vals = [rng.uniform(-2.0, 2.0) for _ in range(rows * dim)]
+        raw = _bf16_list(vals)
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = pathlib.Path(tmp) / "ple_src.safetensors"
+            tname = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+            _write_safetensors(sf, {tname: ("BF16", (rows, dim), raw)})
+            ple_tensors = _collect_tensors([sf])
+            out_base = pathlib.Path(tmp) / "ple.amf"
+
+            paths1, metas1 = pack_ple_shards_from_safetensors(
+                ple_tensors, out_base, num_shards=2, model_id="t-ple", fp8_export=True, fp8_workers=1
+            )
+            self.assertEqual(len(paths1), 2)
+            blob1 = [p.read_bytes() for p in paths1]
+            mtime1 = [p.stat().st_mtime_ns for p in paths1]
+
+            # 1. Unmodified rerun: verified shards must be reused byte-identically
+            #    (no rewrite => mtimes unchanged), with equal metadata.
+            paths2, metas2 = pack_ple_shards_from_safetensors(
+                ple_tensors, out_base, num_shards=2, model_id="t-ple", fp8_export=True, fp8_workers=1
+            )
+            self.assertEqual([p.stat().st_mtime_ns for p in paths2], mtime1)
+            self.assertEqual([p.read_bytes() for p in paths2], blob1)
+            for sm1, sm2 in zip(metas1, metas2):
+                self.assertEqual(len(sm1), len(sm2))
+                for a, b in zip(sm1, sm2):
+                    self.assertEqual(a.blob_crc32, b.blob_crc32)
+                    self.assertEqual(a.shape, b.shape)
+                    self.assertEqual(a.dtype, b.dtype)
+
+            # 2. Corrupt one byte inside the first shard's blob: CRC verification must
+            #    fail and the shard must be rewritten (content restored, mtime bumps).
+            victim = paths1[0]
+            corrupted = bytearray(blob1[0])
+            # Flip a byte well inside the blob region (past the 32 KiB header+dir).
+            corrupted[32768 + 128] ^= 0xFF
+            victim.write_bytes(bytes(corrupted))
+            with AmfReader(victim) as rdr:
+                self.assertEqual(len(rdr.entries), 1)  # directory itself still parses
+            paths3, metas3 = pack_ple_shards_from_safetensors(
+                ple_tensors, out_base, num_shards=2, model_id="t-ple", fp8_export=True, fp8_workers=1
+            )
+            self.assertEqual(paths3[0].read_bytes(), blob1[0])  # rewritten to original content
+            self.assertGreaterEqual(paths3[0].stat().st_mtime_ns, mtime1[0])
+            self.assertEqual(paths3[1].read_bytes(), blob1[1])  # untouched shard still reused
+
+            # 3. resume=False forces a rewrite even for valid shards.
+            before = [p.stat().st_mtime_ns for p in paths3]
+            import time
+
+            time.sleep(0.01)
+            paths4, _metas4 = pack_ple_shards_from_safetensors(
+                ple_tensors, out_base, num_shards=2, model_id="t-ple", fp8_export=True, fp8_workers=1, resume=False
+            )
+            self.assertTrue(any(p.stat().st_mtime_ns > b for p, b in zip(paths4, before)))
+
     def test_ple_fp8_export_disabled_preserves_bf16_passthrough(self) -> None:
         """Default (`fp8_export=False`) behavior is unchanged: BF16 tables pass through bit-exact."""
         from aminfer_tools.qwen4_exp import pack_ple_shards_from_safetensors

@@ -31,6 +31,7 @@ import random
 import re
 import struct
 import tempfile
+import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -48,6 +49,7 @@ from aminfer_tools.amf import (
     SME2_PACK_MODES,
     SME2_PANEL_COLS,
     VISION_BLOCK_DTYPES,
+    AmfReader,
     DType,
     PackedTensorMeta,
     QuantParamKind,
@@ -668,6 +670,7 @@ def pack_ple_shards_from_safetensors(
     dtype_mode: str = "auto",
     fp8_export: bool = False,
     fp8_workers: int = 1,
+    resume: bool = True,
 ) -> tuple[list[pathlib.Path], list[list[PackedTensorMeta]]]:
     """Stream PLE tables from safetensors into 1 or `num_shards` 16 KiB-aligned `.amf` files.
 
@@ -1149,6 +1152,99 @@ def pack_ple_shards_from_safetensors(
 
     readers = _ShardReaders()
     all_metas: list[list[PackedTensorMeta]] = []
+    resumed_shards = 0
+
+    def _verify_completed_shard(shard_path: pathlib.Path, plan: list[_PlannedEntry]) -> list[PackedTensorMeta] | None:
+        """Validate an atomically-completed shard from an interrupted previous run.
+
+        Shards are committed with fsync + atomic `os.replace`, so a file whose size
+        matches the deterministic plan is very likely intact — but external-drive
+        dropouts can corrupt in-flight page cache, so every blob region is
+        re-verified against the CRC stored in the shard's own directory before
+        reuse. Returns reconstructed per-entry metadata on success, `None` when the
+        shard must be rewritten. CRCs are re-verified per entry with a small
+        worker pool so a resumed 128-shard layout costs seconds, not minutes.
+        """
+        if not shard_path.is_file():
+            return None
+        try:
+            with AmfReader(shard_path) as reader:
+                entries = list(reader.entries)
+        except Exception:
+            return None
+        if len(entries) != len(plan):
+            return None
+        by_name = {e.name: e for e in entries}
+        try:
+            infos: list[tuple[int, int, int, int]] = []
+            for e in plan:
+                disk = by_name.get(e.name)
+                if disk is None:
+                    return None
+                if (
+                    disk.dtype != e.dtype
+                    or tuple(disk.shape) != tuple(e.shape)
+                    or disk.blob_bytes != e.blob_bytes
+                    or disk.data_bytes != e.data_bytes
+                ):
+                    return None
+                infos.append((int(disk.blob_offset), int(disk.blob_bytes), int(disk.blob_crc32), 0))
+        except Exception:
+            return None
+
+        # Serial per-entry CRC verification: zlib crc32 sustains ~1-2 GB/s/core,
+        # so even a fully-resumed 128-shard layout (~21 GB) costs tens of seconds —
+        # far below one re-quantized shard. Multi-process verification adds spawn
+        # fragility (the failure mode this resume path exists for) for no real win.
+        for blob_offset, blob_bytes, want_crc, _pad in infos:
+            crc = 0
+            try:
+                fd = os.open(shard_path, os.O_RDONLY)
+                try:
+                    _set_nocache(fd)
+                    remaining = blob_bytes
+                    pos = blob_offset
+                    while remaining > 0:
+                        chunk = os.pread(fd, min(remaining, 8 << 20), pos)
+                        if not chunk:
+                            break
+                        crc = zlib.crc32(chunk, crc)
+                        pos += len(chunk)
+                        remaining -= len(chunk)
+                finally:
+                    os.close(fd)
+            except OSError:
+                return None
+            if remaining != 0 or (crc & 0xFFFFFFFF) != want_crc:
+                return None
+
+        # Reconstruct in-memory metadata from the plan + verified on-disk CRCs.
+        entries_by_name = {e.name: e for e in entries}
+        rebuilt: list[PackedTensorMeta] = []
+        for e in plan:
+            disk = entries_by_name[e.name]
+            rebuilt.append(
+                PackedTensorMeta(
+                    name=e.name,
+                    kind=e.kind,
+                    dtype=e.dtype,
+                    quant_bits=e.quant_bits,
+                    group_size=e.group_size,
+                    layer=e.layer,
+                    expert=e.expert,
+                    shape=e.shape,
+                    blob_offset=int(disk.blob_offset),
+                    blob_bytes=e.blob_bytes,
+                    data_bytes=e.data_bytes,
+                    params_offset=e.params_offset,
+                    params_bytes=e.params_bytes,
+                    blob_crc32=int(disk.blob_crc32),
+                    layout=e.layout,
+                    quant_param_kind=e.quant_param_kind,
+                )
+            )
+        return rebuilt
+
     try:
         for s_idx, (shard_path, plan) in enumerate(zip(shard_files, per_shard_entries)):
             shard_id = f"{model_id}-s{s_idx}" if num_shards > 1 else model_id
@@ -1166,6 +1262,22 @@ def pack_ple_shards_from_safetensors(
             shard_path.parent.mkdir(parents=True, exist_ok=True)
             partial = shard_path.with_name(shard_path.name + ".partial")
             metas: list[PackedTensorMeta] = []
+
+            # Resume support: a fully-committed shard from an interrupted run is
+            # reused after header/shape/size checks plus per-entry CRC verification
+            # against the shard's own directory. Anything failing validation is
+            # rewritten from scratch below.
+            if shard_path.is_file() and resume:
+                verified = _verify_completed_shard(shard_path, plan)
+                if verified is not None:
+                    resumed_shards += 1
+                    print(f"[ple-pack] resume: reusing verified shard {shard_path.name}", flush=True)
+                    all_metas.append(verified)
+                    continue
+                print(f"[ple-pack] resume: shard {shard_path.name} failed verification, rewriting", flush=True)
+                shard_path.unlink()
+            partial.unlink(missing_ok=True)
+
             try:
                 with partial.open("wb") as out:
                     _set_nocache(out.fileno())
@@ -1225,6 +1337,8 @@ def pack_ple_shards_from_safetensors(
             all_metas.append(metas)
     finally:
         readers.close()
+    if resumed_shards:
+        print(f"[ple-pack] resume: reused {resumed_shards}/{num_shards} verified shard(s)", flush=True)
     return shard_files, all_metas
 
 

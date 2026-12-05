@@ -1454,9 +1454,21 @@ Update this before the context window runs out or when handing off.
       attenuated to 0.62% — no amplification through norm/gate/conv chain;
       report at `tools/refcheck/vectors/fp8_propagation_report.json`. V4
       (full-model HF forward) deferred: cost/evidence ratio is poor on 24 GB.
-    - In flight: single-pass conversion on `/Volumes/AriDisk` (PLE FP8 shard
-      export phase, ~21/128 shards at the 53-minute mark, ~151 s/shard on the
-      external disk), then `verify-amf`, live ReleaseFast `decode` /
+    - Incident (2026-12-05 ~16:50): the external drive enclosure dropped out
+      mid-conversion at PLE shard 82/128; multiprocessing spawn then died with
+      `FileNotFoundError` in `os.getcwd()`. Shards 000-081 verified intact
+      afterward (per-blob CRC re-verified against their own directories —
+      the atomic `.partial` + fsync + `os.replace` commit pattern held).
+    - Done: packer resume support in `pack_ple_shards_from_safetensors`
+      (`resume=True` default): completed shards are validated (header+dir CRC
+      via `AmfReader`, entry name/dtype/shape/blob geometry match against the
+      deterministic plan, per-entry streaming crc32 re-verification) and reused
+      byte-identically; anything failing validation is rewritten from scratch.
+      Unit test covers reuse/corruption-rewrite/`resume=False`. Conversion
+      restarted with cwd pinned to internal-SSD `$TMPDIR` (the spawn crash
+      vector) — the remaining 46 shards continue where the first run stopped.
+    - In flight: resumed conversion on `/Volumes/AriDisk` (PLE FP8 shard export
+      phase), then `verify-amf`, live ReleaseFast `decode` /
       `spec-decode -M mtp` / `chat --vision-sidecar` validation, benchmark
       archival.
 - Completed on M4: **`Qwen3.8-Flash-Next` `P1–P5` zero-regression cold-streaming optimization** (`W10`, `C3`–`C5`, `C10`, `D7`, `G7`; `a1b1a59`, `516f276`, `f650a9b`, `b4d7d22`, `7891176`, `32a1a60`: `719/727` Debug & `ReleaseSafe`, `0` fail, `MTL_DEBUG_LAYER=1` clean, `13/13` `python/tests`, `196` `tools/tests` OK; live `ReleaseFast` A/B vs `d2d0410` at `swapouts_delta = 0` and `100%` bit-exact `token_ids`: `decode` prefill `1.56x` & decode `+14.8%`, `MTP` `+7.2%` & `-590 MiB`, `L1` prefill `-15.0%` & decode `+4.7%` & `-594 MiB`, `27L` ViT `TTFT -15.3% / -16.8%`), **Full-scale `Qwen/Qwen3.8-Flash-Next-FP8` (`125B/A6B + 51B PLE + 4B MTP + 27L ViT`, `173.36 GiB` across `145` files) hybrid multimodal `GSQ-RCO v2` conversion & `24 GB` M4 zero-swap live execution** (`W10`, `W14`, `W20`, `G13`, `G20`, `G22`, `C10`, `D3`; `cc9086d`, `cba3ada`, + runtime/vision parity: `58,202.34 MiB` `3.85 bpw` `0% q2` `model.amf` + `479.95 MiB` `vision.amf` + `128` `FP8` PLE shards + `1,206.34 MiB` `GSQ-RCO` `mtp.amf`, `verify-amf` OK, live `decode` + `24/24` bit-exact `SME2 MTP` `spec-decode` `tau = 1.533–1.769` + `chat --vision-sidecar` 2-half & 4-quadrant PNG accuracy, all at `swapouts_delta = 0`), **M9.10** (`F10`, review `A1` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`, `21c8c1b0` — `src/model/graph.zig` `83` + `11` sub-modules = `33,418`, `src/server/http_sse.zig` `161` + `7` sub-modules = `19,984`, `src/model/qwen3.zig` `81` + `5` sub-modules + `504`-line `src/model/batch_slot_common.zig` = `17,635` lines, `0` files `> 5,500`, `682/690` Debug & `ReleaseSafe` tests passing with `0` failures), **M9.9** (`W31`, `W8`, `W14`, `W24` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `13d9995`, `6e543c8`, + Wave 2 M4 archival: `bench-m99` `MTL_DEBUG_LAYER=1` clean & `all_passed = true`, `90`-prompt corpus + `54`-prompt `9`-lang `Inkling-2-Mini` router trace -> `818` `specialist_experts` & `128/128` expert IDs/lang, `Qwen3-0.6B` `--coding-priority --fine-rungs` `-46.4%` `mean_kl` & streaming `qwen4-exp` zero-`q2`, `eval-coding-suite --self-test` `10/10`, live `Inkling-2-Mini` `1/10` strict `ZIG_OK` + `METAL_OK`), **M9.8** (`G30`, `D17`, `C30` per
