@@ -7037,5 +7037,23 @@ These are real end-to-end measurements on the same busy desktop, not projections
 | bf16 MTP (`mtp.amf.bf16.bak`) | `1.000` | `1.44` | `[271, 760, 2614, 32671, 709, 5004, ...]` | `0` |
 | q4 MTP (current `mtp.amf`) | `1.000` | `2.23` | **identical, `24/24` bit-exact vs bf16 AND vs plain `decode`** | `0` |
 
+### 6. Hot-tier enlargement negative result (`160/256` vs `96/256`, same machine, greedy Rust prompt) — motivates ADR-0030
+
+| Metric | `96/256` hot (busy-desktop tier) | `160/256` hot |
+| --- | ---: | ---: |
+| `decode_tok_per_s` | **`4.60`** (24 tok probe) | `3.30` (48 tok probe) |
+| `decode.cold_slots` | `1295` | `128` |
+| `decode.cold_hit_rate` | `0.802` | `0.322` |
+| `decode.cold_sync_misses` | `901` | `3,937` |
+| `decode.cold_bytes_read` | `1.49 GiB` | `6.49 GiB` |
+| `decode.cold_sync_miss_wait_us` | `3.39 s` | `19.07 s` |
+| `swapouts_delta` | `0` | `0` (fits, `~200 MiB` wire-limit margin) |
+
+Interpretation (recorded with the data): enlarging the hot tier **starves the cold cache** (`1295 -> 128` slots) without reducing cold working-set entropy, because the positional-uniform heat profile provides no hot/cold locality — every cold expert is equally likely, so the per-token cold working set (~`200` distinct experts per token window) thrashes any cache smaller than the working set itself. The `96/256` configuration's `0.802` hit rate is achieved purely through spare-RAM session promotion, not through routing locality. Conclusion: on this machine, throughput is bounded by **cold-media latency x cold-read volume / effective cache entropy** — neither dimension is improvable by wired-capacity tuning. This measurement is the direct motivation for [ADR-0030](../decisions/0030-m912-cold-expert-media-separation.md) (media separation) and the router-trace calibration pending item.
+
+### 7. External context: llama.cpp/GGUF comparison baseline (third-party measurements, not ours)
+
+Recorded for honest positioning, sourced from published third-party benchmarks (llama.cpp `b12973+` gained `qwen4_moe` support in early December 2026): headline figures like `37–44 tok/s` (RTX 5060 `8 GB`, `UD-IQ2_XXS` + hybrid `-ot` offload) or `150 tok/s` (RTX 5060 Ti `16 GB`, `IQ2_S` fully VRAM-resident) are **all configurations where active weights are memory-resident or GPU-resident** — none are comparable to a `24 GB` unified-memory machine streaming a `35B` model. Notably, llama.cpp's cold path reads through `mmap` demand paging on **internal NVMe** (`~3–6 GB/s` on Apple Silicon), whereas this project's `96/256` cold data currently sits on an external USB disk (`~250–400 MB/s`) — a `~10x` media gap, orthogonal to format. GGUF/`mmap` demand paging has no cross-layer expert prediction capability; the `A2` ANE prefetch pipeline (pending item) is a structural capability `mmap` cannot replicate. Quantization quality note: community sensitivity-guided GGUF quants pin attention/shared-expert tensors at `Q6/Q8` for the same reasons this project pinned them in `bf16` pre-ADR-0029; external benchmarking (`UD-IQ4_XS` `4.07 bpw`) reports near-lossless 4-bit quality (`95.2%` vs `95.3%` BF16 on Unsloth's 300-task suite), consistent with the user's max-4-bit direction — the max-4bit artifact's `4.51 bpw` effective weight rate is above that reference point.
+
 Verdict: on this probe, quantizing the MTP draft head to `q4_affine` costs **zero acceptance-length regression** (`1.000 = 1.000`) and the drafted/verified token stream is bit-identical either way; q4 spec-decode is `+55%` faster end-to-end (`1.44 -> 2.23 tok/s`, dominated by the draft head's own cold/weight-fetch footprint shrinking `4x`). Single-prompt probe with `accept_len = 1.0` floor — acceptance behavior on longer generations with multi-token draft trees (`R > 1`) remains a quality observation item; a larger acceptance study is queued under ADR-0029 open question 4 alongside the fused-group A/B. Both runs bit-exact vs plain greedy `decode`, so correctness is unaffected regardless of acceptance.
 
