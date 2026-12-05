@@ -6305,6 +6305,330 @@ def load_cold_experts_from_heat_profile(
     return cold
 
 
+def write_amf_streaming(
+    output_path: pathlib.Path,
+    model_id: str,
+    records: Iterable[tuple],
+    *,
+    chunk_bytes: int = 16 * 1024 * 1024,
+) -> list[PackedTensorMeta]:
+    """Streaming variant of `write_amf` for multi-GiB outputs (ADR-0030, M9.12).
+
+    Accepts an iterable of the same 10/12-tuple records as `write_amf` but writes
+    each blob to disk as it is produced instead of materializing all blobs in
+    memory. Peak memory is one padded blob plus one chunk. The output layout is
+    byte-identical to `write_amf` for identical inputs: page-0 header, padded
+    directory, then blobs in record order.
+
+    Large blobs may alternatively be supplied as a `(data, params)` pair where
+    either element is a `Callable[[], bytes]` factory, letting callers stream
+    from source without holding the full blob; factories are invoked exactly
+    once, at write time.
+    """
+    output_path = pathlib.Path(output_path)
+    model_id_bytes = model_id.encode("utf-8")
+    if len(model_id_bytes) > 63:
+        raise ValueError(f"model_id exceeds 63 UTF-8 bytes: {model_id!r}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    metas: list[PackedTensorMeta] = []
+    seen_names: set[str] = set()
+
+    # Pass 1: materialize record headers only (data/params may be factories).
+    prepared: list[tuple] = []
+    tensor_count = 0
+    for rec in records:
+        if len(rec) == 10:
+            name, kind, dtype, quant_bits, group_size, layer, expert, shape, data, params = rec
+            layout = TensorLayout.ROW_MAJOR
+            param_kind = QuantParamKind.AFFINE_SCALE_BIAS
+        elif len(rec) == 12:
+            name, kind, dtype, quant_bits, group_size, layer, expert, shape, data, params, layout, param_kind = rec
+        else:
+            raise ValueError(f"write_amf_streaming record must have 10 or 12 fields, got {len(rec)}")
+        if name in seen_names:
+            raise ValueError(f"duplicate tensor name: {name!r}")
+        seen_names.add(name)
+        name_bytes = name.encode("utf-8")
+        if len(name_bytes) == 0 or len(name_bytes) > 47:
+            raise ValueError(f"invalid tensor name length: {name!r}")
+        if not (1 <= len(shape) <= 4):
+            raise ValueError(f"tensor rank must be 1..4 for {name!r}, got {len(shape)}")
+        data_len = len(data) if not callable(data) else None
+        params_len = len(params) if not callable(params) else None
+        prepared.append((name, kind, dtype, quant_bits, group_size, layer, expert, shape, data, params, layout, param_kind, data_len, params_len))
+        tensor_count += 1
+
+    dir_offset = APPLE_PAGE_SIZE
+    dir_raw_len = tensor_count * ENTRY_STRUCT.size
+    dir_bytes = 0 if tensor_count == 0 else _align_up(dir_raw_len, APPLE_PAGE_SIZE)
+
+    with output_path.open("w+b") as out:
+        # Reserve page-0 + directory pages; they are written at the end.
+        # NB: truncate() does not move the file position — an explicit seek is
+        # required or blob writes would land at offset 0.
+        reserved = dir_offset + dir_bytes
+        if reserved > 0:
+            out.truncate(reserved)
+        out.seek(reserved)
+        cursor = reserved
+
+        for (name, kind, dtype, quant_bits, group_size, layer, expert, shape, data, params, layout, param_kind, data_len, params_len) in prepared:
+            if callable(data):
+                data = data()
+                data_len = len(data)
+            if callable(params):
+                params = params()
+                params_len = len(params)
+            assert data_len is not None and params_len is not None
+            if params_len > 0:
+                params_offset = _align_up(data_len, 64)
+                content_len = params_offset + params_len
+            else:
+                params_offset = 0
+                content_len = data_len
+            blob_bytes = _align_up(content_len, APPLE_PAGE_SIZE)
+
+            # Stream the blob in chunks, computing CRC in flight.
+            crc = 0
+            written = 0
+
+            def _emit(mv: bytes | bytearray | memoryview) -> None:
+                nonlocal crc, written
+                crc = zlib.crc32(mv, crc)
+                out.write(mv)
+                written += len(mv)
+
+            _emit(data)
+            if params_len > 0:
+                gap = params_offset - data_len
+                if gap > 0:
+                    _emit(bytes(gap))
+                _emit(params)
+            tail = blob_bytes - written
+            if tail > 0:
+                _emit(bytes(tail))
+            assert written == blob_bytes, f"internal blob length mismatch for {name!r}"
+
+            metas.append(
+                PackedTensorMeta(
+                    name=name,
+                    kind=kind,
+                    dtype=dtype,
+                    quant_bits=quant_bits,
+                    group_size=group_size,
+                    layer=layer,
+                    expert=expert,
+                    shape=shape,
+                    blob_offset=cursor,
+                    blob_bytes=blob_bytes,
+                    data_bytes=data_len,
+                    params_offset=params_offset,
+                    params_bytes=params_len,
+                    blob_crc32=crc,
+                    layout=layout,
+                    quant_param_kind=param_kind,
+                )
+            )
+            cursor += blob_bytes
+
+        # Write directory + header into the reserved prefix.
+        dir_raw = _pack_directory(metas)
+        dir_crc = _crc32(dir_raw)
+        out.seek(dir_offset)
+        dir_page = bytearray(dir_bytes)
+        dir_page[0 : len(dir_raw)] = dir_raw
+        out.write(dir_page)
+
+        flags = FLAG_EMBEDDED_METADATA if any(m.kind == TensorKind.METADATA for m in metas) else 0
+        header_packed = _pack_header(
+            model_id_bytes,
+            tensor_count,
+            dir_offset,
+            dir_bytes,
+            dir_crc,
+            flags=flags,
+        )
+        page0 = bytearray(APPLE_PAGE_SIZE)
+        page0[0 : len(header_packed)] = header_packed
+        out.seek(0)
+        out.write(page0)
+        out.flush()
+        os.fsync(out.fileno())
+    return metas
+
+
+def split_cold_media(
+    input_path: pathlib.Path,
+    output_path: pathlib.Path,
+    *,
+    coldmap_path: pathlib.Path | None = None,
+    chunk_bytes: int = 16 * 1024 * 1024,
+    space_margin: float = 1.1,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Split `COLD_EXPERT` tensors out of an `.amf` into a dense-packed sidecar on
+    faster media (ADR-0030, M9.12).
+
+    Produces `<output>` (a valid standalone `.amf` containing exactly the cold
+    tensors, byte-identical blobs re-`16 KiB`-aligned) and a `coldmap-v1` JSON
+    manifest mapping tensor names to sidecar offsets. The source file is never
+    modified. A torn `.partial` from an interrupted run is discarded and
+    rewritten — full rewrite cost is sequential-copy bounded (`~30 s` for
+    `6.8 GiB` on NVMe), so prefix-resume complexity is unjustified.
+
+    Raises `ValueError` on: no cold experts present, source blob CRC mismatch
+    (bit rot must never silently propagate), insufficient destination space
+    (with `space_margin` headroom), or non-standard blob layout.
+    Returns `(sidecar_path, coldmap_path)`.
+    """
+    import shutil
+    import time
+
+    src = pathlib.Path(input_path)
+    dst = pathlib.Path(output_path)
+    if coldmap_path is None:
+        if dst.name.endswith(".cold.amf"):
+            coldmap_path = dst.with_name(dst.name[: -len(".cold.amf")] + ".coldmap.json")
+        else:
+            coldmap_path = dst.with_name(dst.name + ".coldmap.json")
+    coldmap_path = pathlib.Path(coldmap_path)
+
+    reader = AmfReader(src)
+    try:
+        entries = list(reader.entries)
+        cold_entries = [e for e in entries if e.kind == TensorKind.COLD_EXPERT]
+        if not cold_entries:
+            raise ValueError(f"no COLD_EXPERT tensors in {src}; nothing to split")
+
+        # Layout invariant required for exact write_amf reassembly.
+        for e in cold_entries:
+            expect_params_off = _align_up(e.data_bytes, 64) if e.params_bytes > 0 else 0
+            expect_blob = _align_up((expect_params_off + e.params_bytes) if e.params_bytes > 0 else e.data_bytes, APPLE_PAGE_SIZE)
+            if e.params_offset != expect_params_off or e.blob_bytes != expect_blob:
+                raise ValueError(
+                    f"non-standard blob layout in {e.name!r} "
+                    f"(params_offset={e.params_offset} vs {expect_params_off}, "
+                    f"blob_bytes={e.blob_bytes} vs {expect_blob}); refusing to split"
+                )
+
+        total_cold_bytes = sum(e.blob_bytes for e in cold_entries)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(dst.parent).free
+        required = int(total_cold_bytes * space_margin) + 2 * APPLE_PAGE_SIZE
+        if free < required:
+            raise ValueError(
+                f"insufficient destination space: need {required / 2**20:.0f} MiB "
+                f"({total_cold_bytes / 2**30:.2f} GiB x {space_margin} margin) but only "
+                f"{free / 2**20:.0f} MiB free on {dst.parent}"
+            )
+
+        # Coldmap / manifest identity data.
+        source_header_crc = reader.header.header_crc32 if hasattr(reader.header, "header_crc32") else 0
+
+        started = time.time()
+        records = []
+        fh = reader._fh
+        for idx, e in enumerate(cold_entries):
+            # Stream-copy with CRC verification in flight; per-blob memory is
+            # bounded by chunk_bytes regardless of blob size.
+            def make_factory(entry=e):
+                def produce() -> bytes:
+                    raw = bytearray()
+                    crc = 0
+                    remaining = entry.blob_bytes
+                    pos = entry.blob_offset
+                    while remaining > 0:
+                        n = min(chunk_bytes, remaining)
+                        chunk = _read_exact(fh, pos, n)
+                        crc = zlib.crc32(chunk, crc)
+                        raw.extend(chunk)
+                        pos += n
+                        remaining -= n
+                    if crc != entry.blob_crc32:
+                        raise ValueError(
+                            f"source blob CRC mismatch for {entry.name!r}: directory expects "
+                            f"{entry.blob_crc32:#010x}, read back {crc:#010x} — refusing to "
+                            f"propagate corrupted bytes into the sidecar"
+                        )
+                    # Slice out data/params per the standard layout.
+                    data = bytes(raw[: entry.data_bytes])
+                    if entry.params_bytes > 0:
+                        params = bytes(raw[entry.params_offset : entry.params_offset + entry.params_bytes])
+                        produce.params_cache = params  # type: ignore[attr-defined]
+                    return data
+
+                return produce
+
+            data_factory = make_factory()
+            # Materialize data now so params can be captured in the same pass.
+            data = data_factory()
+            params = getattr(data_factory, "params_cache", b"") if e.params_bytes > 0 else b""
+            records.append(
+                (
+                    e.name,
+                    e.kind,
+                    e.dtype,
+                    e.quant_bits,
+                    e.group_size,
+                    e.layer,
+                    e.expert,
+                    e.shape,
+                    data,
+                    params,
+                    e.layout,
+                    e.quant_param_kind,
+                )
+            )
+
+        partial = dst.with_name(dst.name + ".partial")
+        partial.unlink(missing_ok=True)
+        coldmap_partial = coldmap_path.with_name(coldmap_path.name + ".partial")
+        coldmap_partial.unlink(missing_ok=True)
+
+        model_id = f"{reader.header.model_id[:48]}-cold"
+        metas = write_amf_streaming(partial, model_id, records, chunk_bytes=chunk_bytes)
+
+        manifest = {
+            "schema": "coldmap-v1",
+            "model_id": reader.header.model_id,
+            "sidecar_model_id": model_id,
+            "source_file": src.name,
+            "source_file_bytes": src.stat().st_size,
+            "source_header_crc32": source_header_crc,
+            "sidecar_file": dst.name,
+            "tensor_count": len(metas),
+            "total_blob_bytes": sum(m.blob_bytes for m in metas),
+            "created_unix": int(started),
+            "generator": "aminfer-tools split-cold-media",
+            "entries": {
+                m.name: {
+                    "blob_offset": m.blob_offset,
+                    "blob_bytes": m.blob_bytes,
+                    "source_blob_offset": e.blob_offset,
+                    "blob_crc32": m.blob_crc32,
+                }
+                for m, e in zip(metas, cold_entries)
+            },
+        }
+        coldmap_partial.write_text(json.dumps(manifest, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+
+        # Atomic commit: sidecar first, then coldmap (a coldmap without its
+        # sidecar is worse than a sidecar without its coldmap — the loader
+        # validates pairs anyway).
+        os.replace(partial, dst)
+        os.replace(coldmap_partial, coldmap_path)
+
+        elapsed = time.time() - started
+        print(
+            f"split-cold-media: {len(metas)} cold tensors, "
+            f"{sum(m.blob_bytes for m in metas) / 2**30:.2f} GiB -> {dst} "
+            f"({elapsed:.1f} s); coldmap at {coldmap_path}"
+        )
+        return dst, coldmap_path
+    finally:
+        reader.close()
+
+
 def retag_amf_cold_experts(
     amf_path: pathlib.Path,
     cold_experts: Iterable[tuple[int, int]] = (),

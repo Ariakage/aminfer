@@ -37,6 +37,7 @@ from aminfer_tools.amf import (
     resolve_checkpoint,
     resolve_vision_mode,
     retag_amf_cold_experts,
+    split_cold_media,
 )
 from aminfer_tools.chat_template import compile_chat_template_bytes
 from aminfer_tools.coding_calib import (
@@ -800,6 +801,22 @@ def _build_parser() -> argparse.ArgumentParser:
         "--all-experts-cold",
         action="store_true",
         help="Mark every expert tensor as cold_expert",
+    )
+
+    split_cold = sub.add_parser(
+        "split-cold-media",
+        help=(
+            "Split COLD_EXPERT tensors out of an .amf into a dense-packed .cold.amf sidecar "
+            "on faster media plus a coldmap-v1 remap manifest (ADR-0030, M9.12)"
+        ),
+    )
+    split_cold.add_argument("--input", required=True, type=pathlib.Path, help="Input .amf backbone file")
+    split_cold.add_argument("--output", required=True, type=pathlib.Path, help="Output .cold.amf sidecar path (on fast media)")
+    split_cold.add_argument(
+        "--coldmap-output",
+        type=pathlib.Path,
+        default=None,
+        help="Optional explicit coldmap JSON path (default: derived from --output)",
     )
 
     synth = sub.add_parser(
@@ -2465,6 +2482,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"retagged {dst}: hot_expert_tensors={hot_count}, cold_expert_tensors={cold_count} "
             f"in {elapsed:.2f} s"
+        )
+        return 0
+
+    if args.command == "split-cold-media":
+        split_cold_media(
+            args.input,
+            args.output,
+            coldmap_path=args.coldmap_output,
         )
         return 0
 

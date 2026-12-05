@@ -22,10 +22,10 @@ ADR-0029 section):
   (`~250–400 MB/s` effective), capping end-to-end speed at `~3–5 tok/s`
   regardless of compute headroom (`A3B` activation is small; the memory
   bandwidth ceiling for fully-resident execution would be `~25–35 tok/s`).
-- The cold data volume is modest: `cold_bytes = 6.79 GiB` at the `96/256`
-  busy-desktop tier (max-4-bit), while the internal NVMe (Apple Fabric,
-  `~3–6 GB/s` sequential, far better random latency than USB) has
-  `~21 GiB` free. **The cold working set fits on the fast media; it is
+- The cold data volume is modest: `cold_bytes = 10.55 GiB` at the `96/256`
+  busy-desktop tier (max-4-bit; `6.79 GiB` at the `160/256` hot tier), while
+  the internal NVMe (Apple Fabric, `~3–6 GB/s` sequential, far better random
+  latency than USB) has `~30 GiB` free on the system volume. **The cold working set fits on the fast media; it is
   simply stored on the wrong disk.**
 - Increasing the hot tier does **not** help under an uncalibrated heat
   profile: `160/256` measured *slower* (`3.30` vs `4.60 tok/s`) than
