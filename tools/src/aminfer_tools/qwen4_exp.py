@@ -459,6 +459,143 @@ def _decode_ple_scale_floats(raw: bytes, dtype: str) -> list[float]:
     raise ValueError(f"unsupported FP8 scale dtype {dtype!r}")
 
 
+# --- M9.11 (`W32`) unquantized (`BF16`/`F16`/`F32`) PLE -> `FP8_E4M3_ROW` export ---
+#
+# `Qwen4-35B-A3B` ships its `20.48B`-element `BF16` N-gram table (`38.15 GiB`)
+# without any FP8 scales, so neither the pass-through nor the FP8-block re-scale
+# paths apply. This encoder decodes each row to FP32, derives an exact
+# `max_abs / 448` row scale, and re-quantizes to E4M3, halving the NVMe-resident
+# PLE footprint at row-wise precision (`fp8_e4m3_row` is the most mature
+# `PleStore` runtime format; see `src/storage/ple.zig`).
+
+_PLE_FP8_EXPORT_DTYPES = ("BF16", "F16", "F32")
+# Input rows quantized per multiprocessing task; sized so per-task IPC payloads
+# stay small while amortizing pool dispatch overhead (`embed_dim = 128` rows are
+# `256 B`/`512 B`/`1 KiB` in for `1x`/`2x`/`4x` byte dtypes).
+_PLE_FP8_ROWS_PER_TASK = 4096
+
+
+def _quantize_ple_rows_fp8_task(
+    args: tuple[bytes, str, int, int],
+) -> tuple[bytes, bytes]:
+    """Quantize `n_rows` rows of raw unquantized PLE bytes into `(fp8_codes, f32_scales)`."""
+    raw, dtype, n_rows, embed_dim = args
+    vals = _decode_ple_scale_floats(raw, dtype)
+    if len(vals) != n_rows * embed_dim:
+        raise ValueError(
+            f"PLE FP8 export row decode mismatch: {len(vals)} elems != {n_rows}*{embed_dim}"
+        )
+    codes = bytearray(n_rows * embed_dim)
+    scales = bytearray(n_rows * 4)
+    for r in range(n_rows):
+        base = r * embed_dim
+        row = vals[base : base + embed_dim]
+        q_row, r_sc = quantize_row_f32_to_e4m3_row(row)
+        codes[base : base + embed_dim] = q_row
+        struct.pack_into("<f", scales, r * 4, r_sc)
+    return bytes(codes), bytes(scales)
+
+
+def _stream_ple_unquantized_to_fp8_row_entry(
+    entry: _PlannedEntry,
+    src_weight: _ShardTensor,
+    r0: int,
+    r1: int,
+    readers: _ShardReaders,
+    w: _BlobWriter,
+    *,
+    workers: int = 1,
+) -> None:
+    """Stream-quantize an unquantized PLE row range into `FP8_E4M3_ROW` layout.
+
+    Writes `cnt * embed_dim` FP8 codes, zero padding up to `params_offset`, then
+    `cnt` little-endian FP32 row scales, matching the `fp8_e4m3_row` blob
+    contract consumed by `PleStore` (`src/storage/ple.zig`).
+    """
+    cnt = r1 - r0
+    embed_dim = src_weight.shape[1]
+    elem_bytes = _SAFETENSORS_DTYPE_BYTES[src_weight.dtype]
+    row_bytes = embed_dim * elem_bytes
+    w_fh = readers.get(src_weight.path)
+
+    n_tasks = (cnt + _PLE_FP8_ROWS_PER_TASK - 1) // _PLE_FP8_ROWS_PER_TASK
+
+    if workers > 1 and n_tasks > 1:
+        # Pipelined producer/consumer: a daemon thread streams BF16 row chunks off
+        # disk into a bounded queue, the pool's internal handler thread feeds them
+        # to workers, and the main thread writes quantized output in row order.
+        # This overlaps NVMe reads, CPU quantization and output writes (the naive
+        # read-all-upfront version serialized the three phases and also buffered
+        # the entire shard in memory at once).
+        import multiprocessing as mp
+        import queue as queue_mod
+        import threading
+
+        read_q: queue_mod.Queue = queue_mod.Queue(maxsize=workers * 2)
+        producer_error: list[BaseException] = []
+        _SENTINEL = None
+
+        def _producer() -> None:
+            try:
+                cur = r0
+                while cur < r1:
+                    take = min(_PLE_FP8_ROWS_PER_TASK, r1 - cur)
+                    raw = _read_exact(w_fh, src_weight.offset + cur * row_bytes, take * row_bytes)
+                    read_q.put((raw, src_weight.dtype, take, embed_dim))
+                    cur += take
+            except BaseException as exc:  # propagate after draining the queue
+                producer_error.append(exc)
+            finally:
+                read_q.put(_SENTINEL)
+
+        def _task_iter():
+            while True:
+                item = read_q.get()
+                if item is _SENTINEL:
+                    return
+                yield item
+
+        prod = threading.Thread(target=_producer, daemon=True)
+        prod.start()
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(processes=workers) as pool:
+            results = pool.imap(_quantize_ple_rows_fp8_task, _task_iter())
+            scale_parts = []
+            written_data = 0
+            for codes_b, scales_b in results:
+                w.write(codes_b)
+                written_data += len(codes_b)
+                scale_parts.append(scales_b)
+            if producer_error:
+                raise ValueError(f"PLE FP8 export read failure: {producer_error[0]!r}") from producer_error[0]
+            if written_data != cnt * embed_dim:
+                raise AssertionError(
+                    f"FP8 PLE export wrote {written_data} codes, expected {cnt * embed_dim}"
+                )
+        prod.join(timeout=5.0)
+    else:
+        scale_parts = []
+        written_data = 0
+        cur = r0
+        while cur < r1:
+            take = min(_PLE_FP8_ROWS_PER_TASK, r1 - cur)
+            raw = _read_exact(w_fh, src_weight.offset + cur * row_bytes, take * row_bytes)
+            codes_b, scales_b = _quantize_ple_rows_fp8_task((raw, src_weight.dtype, take, embed_dim))
+            w.write(codes_b)
+            written_data += len(codes_b)
+            scale_parts.append(scales_b)
+            cur += take
+        if written_data != cnt * embed_dim:
+            raise AssertionError(
+                f"FP8 PLE export wrote {written_data} codes, expected {cnt * embed_dim}"
+            )
+
+    w.zeros(entry.params_offset - written_data)
+    for scales_b in scale_parts:
+        w.write(scales_b)
+    w.zeros(entry.blob_bytes - (entry.params_offset + entry.params_bytes))
+
+
 def _stream_ple_block_fp8_to_row_entry(
     entry: _PlannedEntry,
     src_weight: _ShardTensor,
@@ -529,11 +666,18 @@ def pack_ple_shards_from_safetensors(
     model_id: str = "qwen4-ple",
     group_size: int = 64,
     dtype_mode: str = "auto",
+    fp8_export: bool = False,
+    fp8_workers: int = 1,
 ) -> tuple[list[pathlib.Path], list[list[PackedTensorMeta]]]:
     """Stream PLE tables from safetensors into 1 or `num_shards` 16 KiB-aligned `.amf` files.
 
     Every entry is tagged with `TensorKind.SPARSE_TABLE = 8` and `shape = [rows_in_shard, embed_dim]`,
     named `ple.layers.{l}.weight` (1 shard) or `ple.layers.{l}.shard.{s}.weight` (`num_shards > 1`).
+
+    When `fp8_export` is set (M9.11, `W32`), unquantized `BF16`/`F16`/`F32` tables are
+    row-quantized into `FP8_E4M3_ROW` (`1 B`/elem + per-row FP32 scale) instead of being
+    copied bit-exact, halving the NVMe PLE footprint for checkpoints that ship plain
+    `BF16` embedding tables (e.g. `Qwen4-35B-A3B`).
     """
     if group_size != 64:
         raise ValueError(f"aminfer v0 supports group_size=64 only, got {group_size}")
@@ -589,6 +733,51 @@ def pack_ple_shards_from_safetensors(
     # Plan per-shard entries.
     per_shard_entries: list[list[_PlannedEntry]] = [[] for _ in range(num_shards)]
     block_fp8_to_row: dict[tuple[int, int], tuple[_ShardTensor, _ShardTensor, int, int, int, int]] = {}
+    # M9.11: unquantized -> FP8_E4M3_ROW export re-encode map:
+    # `(shard_idx, entry_idx) -> (src_weight_tensor, r0, r1)`.
+    unquant_to_fp8_row: dict[tuple[int, int], tuple[_ShardTensor, int, int]] = {}
+
+    def _plan_unquant_fp8_export_entry(
+        entry_name: str,
+        s_idx: int,
+        t: _ShardTensor,
+        r0: int,
+        r1: int,
+        layer: int,
+    ) -> None:
+        """Plan one `FP8_E4M3_ROW` entry re-quantized from unquantized source rows."""
+        cnt = r1 - r0
+        embed_dim = t.shape[1]
+        # OUTPUT sizing: 1 byte/elem FP8 codes + 4 B FP32 scale per row.
+        data_bytes = cnt * embed_dim
+        p_off = _align_up(data_bytes, 64)
+        p_bytes = cnt * 4
+        b_bytes = _align_up(p_off + p_bytes, APPLE_PAGE_SIZE)
+        e_idx = len(per_shard_entries[s_idx])
+        per_shard_entries[s_idx].append(
+            _PlannedEntry(
+                name=entry_name,
+                kind=TensorKind.SPARSE_TABLE,
+                dtype=DType.FP8_E4M3_ROW,
+                quant_bits=8,
+                group_size=0,
+                layer=layer,
+                expert=NO_EXPERT,
+                shape=(cnt, embed_dim),
+                data=_slice_row_byte_range(t, r0, r1),
+                data_convert=None,
+                scales=None,
+                biases=None,
+                data_bytes=data_bytes,
+                params_offset=p_off,
+                params_bytes=p_bytes,
+                blob_bytes=b_bytes,
+                layout=TensorLayout.ROW_MAJOR,
+                quant_param_kind=QuantParamKind.AFFINE_SCALE_BIAS,
+                params_mode="fp8_row",
+            )
+        )
+        unquant_to_fp8_row[(s_idx, e_idx)] = (t, r0, r1)
 
     quant_preshard_ids: dict[int, set[int]] = {}
     for prefix in quant_prefixes:
@@ -875,6 +1064,8 @@ def pack_ple_shards_from_safetensors(
                     or layer_fp8_scales.get(layer)
                 )
                 _plan_fp8_ple_entry(entry_name, s_idx, t, 0, n_rows, layer, sc_st)
+            elif fp8_export and t.dtype in _PLE_FP8_EXPORT_DTYPES:
+                _plan_unquant_fp8_export_entry(entry_name, s_idx, t, 0, n_rows, layer)
             else:
                 d_rng = _slice_row_byte_range(t, 0, n_rows)
                 data_bytes = d_rng.length
@@ -916,6 +1107,8 @@ def pack_ple_shards_from_safetensors(
                 if sc_st is None:
                     sc_st = layer_fp8_scales.get(layer)
                 _plan_fp8_ple_entry(entry_name, s_idx, t, r0, r1, layer, sc_st)
+            elif fp8_export and t.dtype in _PLE_FP8_EXPORT_DTYPES:
+                _plan_unquant_fp8_export_entry(entry_name, s_idx, t, r0, r1, layer)
             else:
                 d_rng = _slice_row_byte_range(t, r0, r1)
                 data_bytes = d_rng.length
@@ -986,7 +1179,14 @@ def pack_ple_shards_from_safetensors(
                                 e, src_w, src_sc, r0, r1, tot_r, emb_d, readers, w
                             )
                         else:
-                            _stream_entry(e, readers, w)
+                            uq_info = unquant_to_fp8_row.get((s_idx, e_idx))
+                            if uq_info is not None:
+                                src_w, r0, r1 = uq_info
+                                _stream_ple_unquantized_to_fp8_row_entry(
+                                    e, src_w, r0, r1, readers, w, workers=fp8_workers
+                                )
+                            else:
+                                _stream_entry(e, readers, w)
                         if w.written != e.blob_bytes:
                             raise AssertionError(f"wrote {w.written} B for {e.name}, planned {e.blob_bytes}")
                         metas.append(
@@ -1616,6 +1816,7 @@ def pack_qwen4_checkpoint(
     vision_block_dtype: str = "auto",
     ple_output: pathlib.Path | None = None,
     ple_shards: int = 1,
+    ple_fp8_export: bool = False,
     mtp_output: pathlib.Path | None = None,
     loop_adapter_input: pathlib.Path | None = None,
     force_zero_r0_alpha: bool = False,
@@ -1813,6 +2014,8 @@ def pack_qwen4_checkpoint(
             model_id=f"{model_id[:55]}-ple",
             group_size=group_size,
             dtype_mode=dtype_mode,
+            fp8_export=ple_fp8_export,
+            fp8_workers=max(1, workers),
         )
 
     # Pack MTP draft head when MTP tensors exist.

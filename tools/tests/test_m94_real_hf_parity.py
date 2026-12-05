@@ -1052,6 +1052,156 @@ class TestM911Qwen4MoeW32(unittest.TestCase):
             moe_dtypes = {u["dtype"] for u in man["units"] if u["role"] == "moe_expert"}
             self.assertEqual(moe_dtypes, {"q4_affine"})
 
+    def test_ple_bf16_fp8_row_export_roundtrip(self) -> None:
+        """M9.11 `BF16 -> FP8_E4M3_ROW` PLE export: dtype/layout/scales + round-trip error."""
+        from aminfer_tools.amf import e4m3_byte_to_f32
+        from aminfer_tools.qwen4_exp import pack_ple_shards_from_safetensors
+
+        rows, dim = 96, 128
+        rng = random.Random(1234)
+        vals = [rng.uniform(-3.0, 3.0) for _ in range(rows * dim)]
+        # Sprinkle large/small magnitudes so per-row scales must differ.
+        for r in range(0, rows, 3):
+            vals[r * dim + (r % dim)] = (r % 7 + 1) * 40.0
+        raw = _bf16_list(vals)
+        # The quantizer sees the BF16-rounded values, so round-trip fidelity must be
+        # measured against them (not the original f64 samples).
+        from aminfer_tools.amf import bf16_bytes_to_f32_list
+
+        vals = bf16_bytes_to_f32_list(raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = pathlib.Path(tmp) / "ple_src.safetensors"
+            tname = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+            _write_safetensors(sf, {tname: ("BF16", (rows, dim), raw)})
+
+            from aminfer_tools.amf import _collect_tensors
+
+            ple_tensors = _collect_tensors([sf])
+            out_base = pathlib.Path(tmp) / "ple.amf"
+            paths, metas = pack_ple_shards_from_safetensors(
+                ple_tensors,
+                out_base,
+                num_shards=2,
+                model_id="t-ple",
+                fp8_export=True,
+                fp8_workers=1,
+            )
+            self.assertEqual(len(paths), 2)
+            self.assertTrue(all(p.is_file() for p in paths))
+            total_rows = 0
+            max_rel_err = 0.0
+            from aminfer_tools.amf import AmfReader, DType
+
+            row_cursor = 0
+            for shard_idx, (p, shard_metas) in enumerate(zip(paths, metas)):
+                self.assertEqual(len(shard_metas), 1)
+                m = shard_metas[0]
+                self.assertEqual(m.dtype, DType.FP8_E4M3_ROW)
+                self.assertEqual(m.quant_bits, 8)
+                self.assertEqual(m.shape[1], dim)
+                cnt = m.shape[0]
+                self.assertEqual(m.data_bytes, cnt * dim)
+                self.assertEqual(m.params_bytes, cnt * 4)
+                self.assertEqual(m.blob_bytes % APPLE_PAGE_SIZE, 0)
+                total_rows += cnt
+                with AmfReader(p, verify_header_crc=True, verify_dir_crc=True) as rdr:
+                    blob = rdr.read_blob(m, verify_crc=True)
+                codes = blob[: cnt * dim]
+                p_off = m.params_offset
+                scales = struct.unpack(f"<{cnt}f", blob[p_off : p_off + cnt * 4])
+                for r in range(cnt):
+                    src_row = vals[(row_cursor + r) * dim : (row_cursor + r + 1) * dim]
+                    maxabs = max(abs(v) for v in src_row)
+                    exp_scale = maxabs / 448.0 if maxabs > 1e-12 else 1.0
+                    # BF16 source rounding shifts maxabs slightly; allow 1 ulp of slack.
+                    self.assertAlmostEqual(scales[r], exp_scale, delta=exp_scale * 0.02 + 1e-9)
+                    for d in range(dim):
+                        v = src_row[d]
+                        q = e4m3_byte_to_f32(codes[r * dim + d]) * scales[r]
+                        # Scale-relative error: the quantization LSB is `scale * 2^-3`,
+                        # so absolute error normalized by the row max (not by tiny
+                        # near-zero elements, where relative error is meaningless)
+                        # must stay within one coarse bin of the row peak magnitude.
+                        denom = max(1e-12, maxabs)
+                        max_rel_err = max(max_rel_err, abs(q - v) / denom)
+                row_cursor += cnt
+            self.assertEqual(total_rows, rows)
+            # E4M3 has 3 mantissa bits: the coarsest bins near the row peak are
+            # `scale * 32` wide, so worst-case rounding is half a bin = `scale * 16`.
+            # Normalized by `row_maxabs = scale * 448` this is exactly `16/448 ~= 3.6%`
+            # of the row peak — the irreducible quantization noise floor for any
+            # maxabs-scaled E4M3 row encoding. Values near a boundary sit at the
+            # worst case, so we accept `< 4%` but require the encoding to beat `5%`.
+            self.assertLess(max_rel_err, 0.04)
+
+            # Verify the emitted shards pass the Zig verifier.
+            for p in paths:
+                _verify_amf_cli(self, p)
+
+    def test_ple_fp8_export_disabled_preserves_bf16_passthrough(self) -> None:
+        """Default (`fp8_export=False`) behavior is unchanged: BF16 tables pass through bit-exact."""
+        from aminfer_tools.qwen4_exp import pack_ple_shards_from_safetensors
+
+        rows, dim = 16, 32
+        vals = [0.25 + i * 0.01 for i in range(rows * dim)]
+        raw = _bf16_list(vals)
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = pathlib.Path(tmp) / "ple_src.safetensors"
+            tname = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+            _write_safetensors(sf, {tname: ("BF16", (rows, dim), raw)})
+            from aminfer_tools.amf import _collect_tensors
+
+            ple_tensors = _collect_tensors([sf])
+            out_base = pathlib.Path(tmp) / "ple.amf"
+            paths, metas = pack_ple_shards_from_safetensors(
+                ple_tensors,
+                out_base,
+                num_shards=1,
+                model_id="t-ple",
+                fp8_export=False,
+            )
+            self.assertEqual(len(paths), 1)
+            m = metas[0][0]
+            from aminfer_tools.amf import AmfReader, DType
+
+            self.assertEqual(m.dtype, DType.BF16)
+            self.assertEqual(m.params_bytes, 0)
+            with AmfReader(paths[0], verify_header_crc=True, verify_dir_crc=True) as rdr:
+                blob = rdr.read_blob(m, verify_crc=True)
+            self.assertEqual(blob[: len(raw)], raw)
+
+    def test_ple_fp8_export_multiprocess_matches_serial(self) -> None:
+        """`fp8_workers > 1` multiprocessing output is byte-identical to the serial path."""
+        from aminfer_tools.qwen4_exp import pack_ple_shards_from_safetensors
+
+        rows, dim = 8200, 128  # spans multiple `_PLE_FP8_ROWS_PER_TASK` chunks
+        rng = random.Random(77)
+        vals = [rng.uniform(-2.0, 2.0) for _ in range(rows * dim)]
+        raw = _bf16_list(vals)
+        with tempfile.TemporaryDirectory() as tmp:
+            sf = pathlib.Path(tmp) / "ple_src.safetensors"
+            tname = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
+            _write_safetensors(sf, {tname: ("BF16", (rows, dim), raw)})
+            from aminfer_tools.amf import _collect_tensors
+
+            ple_tensors = _collect_tensors([sf])
+            blobs = []
+            for workers in (1, 2):
+                out_base = pathlib.Path(tmp) / f"ple_w{workers}.amf"
+                paths, metas = pack_ple_shards_from_safetensors(
+                    ple_tensors,
+                    out_base,
+                    num_shards=1,
+                    model_id="t-ple",
+                    fp8_export=True,
+                    fp8_workers=workers,
+                )
+                from aminfer_tools.amf import AmfReader
+
+                with AmfReader(paths[0], verify_header_crc=True, verify_dir_crc=True) as rdr:
+                    blobs.append(rdr.read_blob(metas[0][0], verify_crc=True))
+            self.assertEqual(blobs[0], blobs[1])
+
 
 class TestDeepSeek41RealHfParity(unittest.TestCase):
     def test_mxfp8_32x32_and_mxfp4_i8_numerical_parity_and_engram_split(self) -> None:

@@ -1421,10 +1421,23 @@ Update this before the context window runs out or when handing off.
       GraphConfig test + `qwen4_moe_mtp` MtpArch test added), `zig fmt --check`
       clean, `201/201` `tools/tests` (`5` new `TestM911Qwen4MoeW32` cases) with only
       the pre-existing `test_m99` self-test flake (fails identically on clean `main`).
-    - Pending: checkpoint `Qwen/Qwen4-35B-A3B` download (`105.84 GiB` `33` shards,
-      ModelScope mirror to `/Volumes/AriDisk/models/Qwen4-35B-A3B/`, ~`3.6 MiB/s`,
-      ~`22 GiB` done at last check) — blocks real conversion, `verify-amf`, live
-      ReleaseFast validation, and benchmark numbers.
+    - Implemented: `BF16 -> FP8_E4M3_ROW` PLE export (`--ple-fp8-export`,
+      `pack_ple_shards_from_safetensors(fp8_export=...)`): row-quantizes unquantized
+      `BF16`/`F16`/`F32` N-gram tables to `1 B`/elem E4M3 + per-row FP32 scales
+      (halving the `38.15 GiB` `BF16` table to `~19.7 GiB`), through a pipelined
+      producer/consumer multiprocess stream (bounded queue overlaps NVMe reads,
+      quantization and output writes; memory stays bounded per shard).
+    - Verified: checkpoint download complete (`ALL DONE`, `33/33` shards size-matched
+      against the index, `tokenizer-compat/` + `1,466` keys confirmed); `W28` gate on
+      the real checkpoint passes (`model_type = qwen4_moe`, `128` PLE shards detected,
+      `long_backbone_names == 0`); real-data FP8-export smoke run on checkpoint
+      shard 1 (`12` ngram tables -> `12` `FP8_E4M3_ROW` shards, `1.84 GiB`) passes
+      bit-exact spot rows (`code mismatches 0/128`, scale diff `< 4e-8`) plus Zig
+      `verify-amf`; `204` `tools/tests` OK (`8` new `TestM911Qwen4MoeW32` cases),
+      `zig build test -j1` Debug + `ReleaseSafe` exit 0.
+    - Pending: single-pass conversion (blocked on disk space until the user freed
+      capacity; now unblocked), `verify-amf`, live ReleaseFast `decode` /
+      `spec-decode -M mtp` / `chat --vision-sidecar` validation, benchmark archival.
 - Completed on M4: **`Qwen3.8-Flash-Next` `P1–P5` zero-regression cold-streaming optimization** (`W10`, `C3`–`C5`, `C10`, `D7`, `G7`; `a1b1a59`, `516f276`, `f650a9b`, `b4d7d22`, `7891176`, `32a1a60`: `719/727` Debug & `ReleaseSafe`, `0` fail, `MTL_DEBUG_LAYER=1` clean, `13/13` `python/tests`, `196` `tools/tests` OK; live `ReleaseFast` A/B vs `d2d0410` at `swapouts_delta = 0` and `100%` bit-exact `token_ids`: `decode` prefill `1.56x` & decode `+14.8%`, `MTP` `+7.2%` & `-590 MiB`, `L1` prefill `-15.0%` & decode `+4.7%` & `-594 MiB`, `27L` ViT `TTFT -15.3% / -16.8%`), **Full-scale `Qwen/Qwen3.8-Flash-Next-FP8` (`125B/A6B + 51B PLE + 4B MTP + 27L ViT`, `173.36 GiB` across `145` files) hybrid multimodal `GSQ-RCO v2` conversion & `24 GB` M4 zero-swap live execution** (`W10`, `W14`, `W20`, `G13`, `G20`, `G22`, `C10`, `D3`; `cc9086d`, `cba3ada`, + runtime/vision parity: `58,202.34 MiB` `3.85 bpw` `0% q2` `model.amf` + `479.95 MiB` `vision.amf` + `128` `FP8` PLE shards + `1,206.34 MiB` `GSQ-RCO` `mtp.amf`, `verify-amf` OK, live `decode` + `24/24` bit-exact `SME2 MTP` `spec-decode` `tau = 1.533–1.769` + `chat --vision-sidecar` 2-half & 4-quadrant PNG accuracy, all at `swapouts_delta = 0`), **M9.10** (`F10`, review `A1` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`, `21c8c1b0` — `src/model/graph.zig` `83` + `11` sub-modules = `33,418`, `src/server/http_sse.zig` `161` + `7` sub-modules = `19,984`, `src/model/qwen3.zig` `81` + `5` sub-modules + `504`-line `src/model/batch_slot_common.zig` = `17,635` lines, `0` files `> 5,500`, `682/690` Debug & `ReleaseSafe` tests passing with `0` failures), **M9.9** (`W31`, `W8`, `W14`, `W24` per [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md); commits `13d9995`, `6e543c8`, + Wave 2 M4 archival: `bench-m99` `MTL_DEBUG_LAYER=1` clean & `all_passed = true`, `90`-prompt corpus + `54`-prompt `9`-lang `Inkling-2-Mini` router trace -> `818` `specialist_experts` & `128/128` expert IDs/lang, `Qwen3-0.6B` `--coding-priority --fine-rungs` `-46.4%` `mean_kl` & streaming `qwen4-exp` zero-`q2`, `eval-coding-suite --self-test` `10/10`, live `Inkling-2-Mini` `1/10` strict `ZIG_OK` + `METAL_OK`), **M9.8** (`G30`, `D17`, `C30` per
   [ADR-0027](decisions/0027-m98-loopcd-short-chunk-expert-mma-and-long-context-split-kv.md);
   commits `87759cf`, `c80c378`, `65017c9`, `3ed2bef`, `d533bca`, + `m98.zig`

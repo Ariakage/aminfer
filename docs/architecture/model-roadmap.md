@@ -193,8 +193,10 @@ Four confirmed design rules govern its `M9.11` alignment:
    `shared_expert` groups directly to `bf16` (preserving `G18`
    `dequant.usesQuantFormats == false` fusion); allow `q5`/`q6`/`q8_affine` or
    `bf16` on unfused standalone projections (`o_proj`, `GDN out_proj`/`in_proj_z`,
-   `lm_head`). Optional `BF16 -> FP8_E4M3_TENSOR` PLE export halves NVMe PLE
-   storage from `38.15 GiB` to `~19.08 GiB`.
+   `lm_head`). Optional `BF16 -> FP8_E4M3_ROW` PLE export halves NVMe PLE
+   storage from `38.15 GiB` to `~19.71 GiB` (row-wise FP32 scales instead of a
+   single tensor scale, strictly better precision than the originally sketched
+   `FP8_E4M3_TENSOR`; `fp8_e4m3_row` is the most mature `PleStore` format).
 3. **Full-ledger wired-budget thresholds (`q4_g64`, `67.50 MiB`/expert across
    `40L`, `~2.9–3.1 GiB` non-expert + runtime + MTP + ViT)**:
    - **`32 GB+ / 64 GB / 128 GB` Macs**: `cold = 0` fully wired

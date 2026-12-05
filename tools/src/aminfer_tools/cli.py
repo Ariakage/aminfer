@@ -502,6 +502,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of 16 KiB-aligned SPARSE_TABLE PLE .amf shards to emit (default: 1)",
     )
     pack.add_argument(
+        "--ple-fp8-export",
+        action="store_true",
+        help=(
+            "Row-quantize unquantized (BF16/F16/F32) PLE tables to FP8_E4M3_ROW "
+            "(1 B/elem + per-row FP32 scale), halving NVMe PLE footprint for "
+            "checkpoints shipping plain BF16 tables such as Qwen4-35B-A3B (M9.11, W32)"
+        ),
+    )
+    pack.add_argument(
         "--mtp-output",
         type=pathlib.Path,
         default=None,
@@ -1985,6 +1994,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         use_qwen4_pipeline = (
             args.ple_output is not None
             or args.ple_shards != 1
+            or args.ple_fp8_export
             or args.mtp_output is not None
             or args.mtp_config_output is not None
             or args.loop_adapter_input is not None
@@ -2053,6 +2063,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 vision_block_dtype=args.vision_block_dtype,
                 ple_output=args.ple_output,
                 ple_shards=args.ple_shards,
+                ple_fp8_export=bool(args.ple_fp8_export),
                 mtp_output=args.mtp_output,
                 mtp_config_output=args.mtp_config_output,
                 loop_adapter_input=args.loop_adapter_input,
