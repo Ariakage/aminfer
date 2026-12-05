@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aminfer — social preview v2 (apple-design)</title>
+<style>
+  /*
+    Token system (apple-design skill):
+    - Dark-mode palette, semantic roles. All label colors verified for WCAG AA
+      against the surface they sit on.
+    - Engine identity colors: Apple system dark variants.
+      One color means exactly one engine, everywhere on the card.
+  */
+  :root {
+    --surface:        #141416;  /* card base — soft near-black, not pure #000 */
+    --surface-raise:  #1e1e21;  /* die package */
+    --surface-tile:   #26262b;  /* compute tiles */
+
+    --label:          #f5f5f7;  /* primary text    (vs --surface: ~17.4:1) */
+    --label-2:        #aeaeb2;  /* secondary text  (vs --surface: ~8.1:1)  */
+    --label-3:        #86868b;  /* tertiary text   (vs --surface: ~4.7:1)  */
+    --label-4:        #5c5c61;  /* etched text     (decorative only)        */
+
+    /* Apple system colors, dark appearance */
+    --orange:  #ff9f0a;  /* P-cores   */
+    --green:   #30d158;  /* E-cores   */
+    --purple:  #bf5af2;  /* ANE       */
+    --teal:    #64d2ff;  /* GPU       */
+    --memline: #8e8e93;  /* memory substrate hairline */
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body { width: 1280px; height: 640px; overflow: hidden; }
+
+  body {
+    position: relative;
+    background: var(--surface);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    color: var(--label);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .mono { font-family: "SF Mono", ui-monospace, Menlo, monospace; }
+
+  .stage {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 56px 72px 40px;
+  }
+
+  /* ---------- header: wordmark + metadata ---------- */
+  .hero {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+  }
+
+  .wordmark {
+    font-family: ".SF NS Rounded", "SF Pro Rounded", -apple-system, sans-serif;
+    font-size: 84px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    line-height: 1;
+    color: var(--label);
+  }
+  .wordmark .am { color: var(--label); }
+  .wordmark .rest { color: var(--label-2); }
+
+  .tagline {
+    margin-top: 16px;
+    font-size: 25px;
+    font-weight: 400;
+    line-height: 1.4;
+    letter-spacing: 0.002em;
+    color: var(--label-2);
+    max-width: 640px;
+  }
+  .tagline strong {
+    font-weight: 600;
+    color: var(--label);
+  }
+
+  /* metadata column — quiet, mono, right-aligned */
+  .meta {
+    text-align: right;
+    padding-bottom: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+  .meta .row {
+    font-family: "SF Mono", ui-monospace, Menlo, monospace;
+    font-size: 14px;
+    letter-spacing: 0.02em;
+    color: var(--label-3);
+  }
+  .meta .row b {
+    font-weight: 500;
+    color: var(--label-2);
+  }
+  .meta .row .key {
+    color: var(--label-3);
+    margin-right: 8px;
+  }
+
+  /* ---------- the die floorplan (signature element) ---------- */
+  .fabric {
+    margin-top: 30px;
+    display: flex;
+    gap: 14px;
+    align-items: stretch;
+  }
+
+  /* die package */
+  .die {
+    flex: 1;
+    position: relative;
+    border-radius: 18px;
+    background: var(--surface-raise);
+    border: 1px solid #34343a;
+    padding: 14px;
+    /* the chamfered corner, etched like a real package */
+    clip-path: polygon(18px 0, 100% 0, 100% 100%, 0 100%, 0 18px);
+  }
+  .die .etch {
+    position: absolute;
+    top: 10px;
+    left: 16px;
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 11px;
+    letter-spacing: 0.22em;
+    color: var(--label-3);
+  }
+  .die .etch b { color: var(--label-2); font-weight: 600; }
+
+  .floorplan {
+    display: flex;
+    gap: 10px;
+    height: 178px;
+    margin-top: 20px;
+  }
+
+  /* GPU — the big die block */
+  .gpu {
+    flex: 1.5;
+    border-radius: 12px;
+    background: var(--surface-tile);
+    border: 1px solid rgba(100, 210, 255, 0.28);
+    position: relative;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+  }
+  .gpu::after {
+    /* subtle shader-core grid — structure, not decoration */
+    content: "";
+    position: absolute;
+    inset: 54px 18px 14px;
+    background-image:
+      linear-gradient(rgba(100, 210, 255, 0.07) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(100, 210, 255, 0.07) 1px, transparent 1px);
+    background-size: 22px 22px;
+    border-radius: 4px;
+  }
+
+  .cpuestack {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .tile {
+    border-radius: 12px;
+    background: var(--surface-tile);
+    position: relative;
+    padding: 6px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .tile.p    { border: 1px solid rgba(255, 159, 10, 0.30); flex: 1; }
+  .tile.e    { border: 1px solid rgba(48, 209, 88, 0.30);  flex: 1; }
+  .tile.ane  { border: 1px solid rgba(191, 90, 242, 0.30); flex: 1; }
+
+  .tile .t-name, .gpu .t-name {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .gpu .t-name { font-size: 16px; }
+  .gpu .t-name { color: var(--teal); }
+  .tile.p .t-name   { color: var(--orange); }
+  .tile.e .t-name   { color: var(--green); }
+  .tile.ane .t-name { color: var(--purple); }
+  .t-name .count {
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--label-3);
+    letter-spacing: 0.04em;
+  }
+
+  .tile .t-role, .gpu .t-role {
+    margin-top: 4px;
+    font-size: 12px;
+    color: var(--label-2);
+    letter-spacing: 0.005em;
+    white-space: nowrap;
+    position: relative;
+    z-index: 2;
+  }
+  .gpu .t-role { font-size: 13px; margin-top: 5px; }
+
+  /* unified memory substrate — the bottom of the die */
+  .memory {
+    margin-top: 8px;
+    height: 40px;
+    border-radius: 10px;
+    border: 1px solid #45454c;
+    background:
+      repeating-linear-gradient(
+        to right,
+        rgba(142, 142, 147, 0.22) 0 1px,
+        transparent 1px 8px      /* 16 KiB page ticks */
+      ),
+      #2a2a30;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+  }
+  .memory .m-label {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+    color: var(--label);
+    background: var(--surface-raise);
+    padding: 2px 10px;
+    border-radius: 5px;
+  }
+  .memory .m-spec {
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 12px;
+    letter-spacing: 0.03em;
+    color: var(--label-2);
+    background: var(--surface-raise);
+    padding: 2px 10px;
+    border-radius: 5px;
+  }
+  .memory .m-spec b { color: var(--label); font-weight: 500; }
+
+  /* NVMe cold-expert reservoir — outside the package */
+  .nvme {
+    width: 300px;
+    flex: 0 0 300px;
+    border-radius: 12px;
+    border: 1px dashed rgba(48, 209, 88, 0.40);
+    background: rgba(48, 209, 88, 0.045);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    position: relative;
+  }
+  .nvme .n-label {
+    font-size: 14px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: var(--green);
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .nvme .n-label .ext {
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--label-3);
+    letter-spacing: 0.08em;
+  }
+  .nvme .n-role {
+    margin-top: 6px;
+    font-size: 12.5px;
+    color: var(--label-2);
+    line-height: 1.45;
+  }
+  .nvme .n-stat {
+    margin-top: 8px;
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 11.5px;
+    color: var(--label-3);
+    letter-spacing: 0.03em;
+  }
+  .nvme .n-stat b { color: var(--label-2); font-weight: 500; }
+
+  /* ---------- footer ---------- */
+  footer {
+    margin-top: auto;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+  footer .repo {
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 14px;
+    letter-spacing: 0.04em;
+    color: var(--label-3);
+  }
+  footer .repo b { color: var(--label); font-weight: 600; }
+  footer .facts {
+    font-family: "SF Mono", ui-monospace, monospace;
+    font-size: 12.5px;
+    letter-spacing: 0.03em;
+    color: var(--label-3);
+    white-space: nowrap;
+  }
+  footer .facts b { color: var(--label-2); font-weight: 500; }
+  footer .dot { margin: 0 9px; color: var(--label-4); }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="hero">
+      <div>
+        <div class="wordmark"><span class="am">am</span><span class="rest">infer</span></div>
+        <div class="tagline">
+          Bare-metal LLM inference for Apple Silicon.<br>
+          Beyond GPU-only — <strong>the whole chip, one memory pool</strong>.
+        </div>
+      </div>
+      <div class="meta">
+        <div class="row"><span class="key">checkpoint</span><b>173.36 GiB FP8</b> → 3.85 bpw</div>
+        <div class="row"><span class="key">packed</span><b>56.84 GiB</b> · 125B/A6B</div>
+        <div class="row"><span class="key">runs on</span>a 24 GB M4 · <b>0 swapouts</b></div>
+      </div>
+    </div>
+
+    <div class="fabric">
+      <div class="die">
+        <div class="etch">APPLE <b>M4</b> · 4P + 6E · 16-CORE ANE</div>
+        <div class="floorplan">
+          <div class="gpu">
+            <div class="t-name">GPU <span class="count">METAL 4</span></div>
+            <div class="t-role">fused q2–q4 dequant · tree-verify · prefill FFN</div>
+          </div>
+          <div class="cpuestack">
+            <div class="tile p">
+              <div class="t-name">P-CORES <span class="count">×4 · SME2</span></div>
+              <div class="t-role">microkernels · lock-free sched</div>
+            </div>
+            <div class="tile e">
+              <div class="t-name">E-CORES <span class="count">×6</span></div>
+              <div class="t-role">NVMe cold-expert prefetch</div>
+            </div>
+            <div class="tile ane">
+              <div class="t-name">ANE <span class="count">×16 · NAX</span></div>
+              <div class="t-role">MoE prediction · hybrid prefill</div>
+            </div>
+          </div>
+        </div>
+        <div class="memory">
+          <span class="m-label">UNIFIED MEMORY</span>
+          <span class="m-spec"><b>zero-copy</b> · wired · <b>16 KiB</b> pages · <b>120 GB/s</b></span>
+        </div>
+      </div>
+
+      <div class="nvme">
+        <div class="n-label">NVMe COLD EXPERTS <span class="ext">OFF-PACKAGE</span></div>
+        <div class="n-role">E-core async prefetch of cold MoE experts and PLE tables, straight into the same physical pages.</div>
+        <div class="n-stat">F_NOCACHE direct I/O · <b>no page cache</b></div>
+      </div>
+
+    </div>
+
+    <footer>
+      <span class="repo">github.com/<b>ariakage/aminfer</b></span>
+      <span class="facts">
+        <b>Zig</b> + Metal 4 + SME2<span class="dot">·</span>EAGLE-2 / MTP trees<span class="dot">·</span>GGUF → .amf lossless<span class="dot">·</span>macOS 26+
+      </span>
+    </footer>
+  </div>
+</body>
+</html>
