@@ -31,7 +31,7 @@ overlap, `0.385 ≈ uniform 0.375` counterfactual hit rate) while calibrated
 top-`96` hits `0.786` **out-of-sample**; `96`/layer confirmed as the wired-budget
 sweet spot; adaptive per-layer allocation closed as not-worth-it (`+0.5pp`).
 `heat.json` in the model dir exposed as a never-applied placeholder.
-**G18 quality A/B now running** (harness prepared earlier in the day:
+**G18 quality A/B verdict 2026-12-06: keep q4** (full evidence chain in results.md — distributional KL confounded across three variables, functional outcome `4/10` vs `3/10` with cand strictly winning two ref-failed tasks, zero degenerate output, backups retained pending heat soak; harness prepared earlier in the day:
 `quality-gate` per-artifact `--ref-cold-media`/`--cand-cold-media` from
 `12781cd` — cold expert blobs verified bit-identical `19,200/19,200` between
 the hybrid ref backup and the max-4bit cand, so the A/B isolates exactly the

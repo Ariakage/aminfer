@@ -2506,6 +2506,7 @@ def run_multilang_coding_suite(
     infer_timeout_s: float = 180.0,
     output_path: pathlib.Path | None = None,
     workers: int | None = None,
+    extra_decode_args: Sequence[str] = (),
 ) -> CodingSuiteReport:
     """Execute the 10-task multi-language compile-and-run coding + T=0.6 expr_eval suite."""
     if not self_test and (aminfer_bin is None or model_path is None):
@@ -2587,6 +2588,8 @@ def run_multilang_coding_suite(
                 cmd.extend(["--max-loops", str(max_loops)])
 
             try:
+                if extra_decode_args:
+                    cmd.extend(str(a) for a in extra_decode_args)
                 proc = subprocess.run(
                     cmd,
                     shell=False,

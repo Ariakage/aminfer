@@ -1920,6 +1920,12 @@ def _build_parser() -> argparse.ArgumentParser:
     eval_suite.add_argument("--task-timeout", type=float, default=20.0, help="Per-task compile/run timeout in seconds (default: 20)")
     eval_suite.add_argument("--infer-timeout", type=float, default=180.0, help="Per-task aminfer decode timeout in seconds (default: 180)")
     eval_suite.add_argument("--output", type=pathlib.Path, default=None, help="Optional JSON summary output path")
+    eval_suite.add_argument(
+        "--extra-decode-arg",
+        action="append",
+        default=[],
+        help="Extra argument forwarded verbatim to each aminfer decode invocation (repeatable; e.g. --extra-decode-arg=--cold-media --extra-decode-arg=/path/model.cold.amf)",
+    )
     return parser
 
 
@@ -2585,6 +2591,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_loops=args.max_loops,
             max_tokens=args.max_tokens,
             languages=args.languages,
+            extra_decode_args=tuple(args.extra_decode_arg or ()),
             task_timeout_s=args.task_timeout,
             infer_timeout_s=args.infer_timeout,
             output_path=args.output,
