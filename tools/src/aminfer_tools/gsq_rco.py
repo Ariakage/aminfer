@@ -4861,6 +4861,7 @@ def gsq_convert(
     min_bits: int | None = None,
     uniform_moe_bits: int | None = None,
     promote_fusable_to_bf16: bool = False,
+    quant_ceiling_bits: int | None = None,
 ) -> GsqConvertReport:
     """Convert a float/quantized safetensors checkpoint or `.amf` into a GSQ+RCO `.amf` v0.
 
@@ -4872,6 +4873,15 @@ def gsq_convert(
     M9.11 (`W32`) `G18`-safe 4-bit floor knobs:
     - `min_bits`: global candidate floor; rejects any quant dtype whose bit rank is
       below `min_bits` unless the source tensor is already at lower precision.
+    - `quant_ceiling_bits`: global candidate ceiling (ADR-0029); rejects any quant
+      candidate whose bit rank exceeds it, and rejects float passthrough candidates
+      for units that have at least one legal quant candidate at or below the ceiling.
+      Units with no legal quant candidate (e.g. shapes incompatible with the group
+      size) keep float passthrough as their fallback, and already-quantized sources
+      whose precision exceeds the ceiling keep their source passthrough rather than
+      being re-quantized (cascading quantization loss). Structurally pinned tensors
+      (1D norms, conv/recurrent scalar tensors) never enter the allocator, so the
+      ceiling cannot touch them.
     - `uniform_moe_bits`: pins every routed MoE expert unit to a single homogeneous
       `qN_affine (g64)` scheme so the Zig runtime keeps `num_scheme_buckets == 1`
       (direct `M = 1` dispatch, no GPU indirect dispatch, uniform cold slots).
@@ -4904,6 +4914,18 @@ def gsq_convert(
         raise ValueError(f"uniform_moe_bits={uniform_moe_bits} must be >= min_bits={min_bits}")
     if promote_fusable_to_bf16 and dtype_mode == "f16":
         raise ValueError("promote_fusable_to_bf16=True is incompatible with dtype_mode='f16'")
+    if quant_ceiling_bits is not None:
+        if quant_ceiling_bits not in _SUPPORTED_AFFINE_BITS:
+            raise ValueError(f"quant_ceiling_bits must be one of {_SUPPORTED_AFFINE_BITS}, got {quant_ceiling_bits!r}")
+        if min_bits is not None and min_bits > quant_ceiling_bits:
+            raise ValueError(f"min_bits={min_bits} must be <= quant_ceiling_bits={quant_ceiling_bits}")
+        if uniform_moe_bits is not None and uniform_moe_bits > quant_ceiling_bits:
+            raise ValueError(f"uniform_moe_bits={uniform_moe_bits} must be <= quant_ceiling_bits={quant_ceiling_bits}")
+        if promote_fusable_to_bf16 and quant_ceiling_bits <= 4:
+            raise ValueError(
+                "promote_fusable_to_bf16=True is incompatible with quant_ceiling_bits<=4 "
+                "(bf16 promotion violates a 4-bit ceiling by definition)"
+            )
 
     imatrix_raw: dict[str, list[float]] = {}
     imatrix_mults: dict[str, float] = {}
@@ -5217,6 +5239,12 @@ def gsq_convert(
                     # Global floor; never applies to a source already below the floor.
                     if _DTYPE_BITS_RANK.get(cdt, 16) < min_bits:
                         return
+                if quant_ceiling_bits is not None and cdt in _QUANT_DTYPES and cdt != src_dt:
+                    # ADR-0029 ceiling; never re-quantizes a source already above the
+                    # ceiling (cascading quantization loss) — the post-pass below
+                    # handles that fallback instead.
+                    if _DTYPE_BITS_RANK.get(cdt, 16) > quant_ceiling_bits:
+                        return
                 if promote_bf16_unit:
                     # G18 fusable group: only the bf16 float target survives.
                     if cdt != DType.BF16:
@@ -5376,6 +5404,25 @@ def gsq_convert(
                     _add_spec(src_dt, src_gs)
                 if max_bits >= 16:
                     _add_spec(f_target, 0)
+
+            if quant_ceiling_bits is not None:
+                # ADR-0029: when a legal quant candidate survives the ceiling, float
+                # passthrough candidates (f16/bf16/f32 targets) are removed so the
+                # allocator cannot satisfy its bit budget by keeping the unit float.
+                # Units without any legal quant candidate keep float passthrough as
+                # their only fallback; already-quantized non-float source passthroughs
+                # (FP8/NVFP4/MXFP4) are preserved untouched (re-quantizing them would
+                # cascade quantization loss).
+                has_legal_quant = any(
+                    spec_dt in _QUANT_DTYPES and _DTYPE_BITS_RANK.get(spec_dt, 16) <= quant_ceiling_bits
+                    for spec_dt, _spec_gs in cand_specs
+                )
+                if has_legal_quant:
+                    cand_specs[:] = [
+                        (spec_dt, spec_gs)
+                        for spec_dt, spec_gs in cand_specs
+                        if spec_dt not in (DType.F16, DType.BF16, DType.F32)
+                    ]
 
             if not cand_specs:
                 raise ValueError(
@@ -6051,6 +6098,7 @@ def gsq_convert(
             stats_out["min_bits_floor"] = int(min_bits or 0)
             stats_out["uniform_moe_bits"] = int(uniform_moe_bits or 0)
             stats_out["promote_fusable_to_bf16"] = int(bool(promote_fusable_to_bf16))
+            stats_out["quant_ceiling_bits"] = int(quant_ceiling_bits or 0)
         if manifest_path is not None:
             m_path = pathlib.Path(manifest_path)
             m_path.parent.mkdir(parents=True, exist_ok=True)

@@ -1951,6 +1951,7 @@ def pack_qwen4_checkpoint(
     min_bits: int | None = None,
     uniform_moe_bits: int | None = None,
     promote_fusable_to_bf16: bool = False,
+    quant_ceiling_bits: int | None = None,
 ) -> Qwen4PackReport:
     """Import a `qwen4_exp` / `Qwen3.8` / `Qwen3-VL` or native/adapter-extended `LoopLM` safetensors checkpoint.
 
@@ -2150,7 +2151,14 @@ def pack_qwen4_checkpoint(
                 path=st.path,
             )
         mtp_has_fp8 = any(st.dtype in ("F8_E4M3", "FLOAT8_E4M3FN") for st in remapped_mtp.values())
-        if quant_profile == "gsq-rco" and (mtp_has_fp8 or len(remapped_mtp) > 200):
+        # ADR-0029: explicit MoE-quantization flags (`--uniform-moe-bits` /
+        # `--max-bits`) are an unambiguous opt-in to quantize the draft head too.
+        # The `len > 200` heuristic was calibrated for unstacked-expert checkpoints;
+        # a real `Qwen4-35B-A3B` MTP carries only `31` raw keys because its experts
+        # are stacked 3D tensors, so it silently fell back to bf16 passthrough
+        # (`mtp.amf` 1.6 GiB wired) even under the M9.11 4-bit floor flags.
+        mtp_gsq_opt_in = uniform_moe_bits is not None or quant_ceiling_bits is not None or min_bits is not None
+        if quant_profile == "gsq-rco" and (mtp_has_fp8 or len(remapped_mtp) > 200 or mtp_gsq_opt_in):
             from aminfer_tools.gsq_rco import gsq_convert
 
             rep_mtp = gsq_convert(
@@ -2178,6 +2186,7 @@ def pack_qwen4_checkpoint(
                 min_bits=min_bits,
                 uniform_moe_bits=uniform_moe_bits,
                 promote_fusable_to_bf16=promote_fusable_to_bf16,
+                quant_ceiling_bits=quant_ceiling_bits,
             )
             mtp_metas = rep_mtp.metas
         else:
@@ -2397,6 +2406,7 @@ def pack_qwen4_checkpoint(
                 min_bits=min_bits,
                 uniform_moe_bits=uniform_moe_bits,
                 promote_fusable_to_bf16=promote_fusable_to_bf16,
+                quant_ceiling_bits=quant_ceiling_bits,
             )
             metas = rep_gsq.metas
             if vision_mode == "strip":
@@ -2974,6 +2984,9 @@ def generate_real_hf_qwen4_synth_bundle(
     include_vision_sidecar: bool = False,
     quant_profile: str = "uniform",
     target_bits: float | None = None,
+    min_bits: int | None = None,
+    uniform_moe_bits: int | None = None,
+    quant_ceiling_bits: int | None = None,
     seed: int = 42,
 ) -> Qwen4RealHfSynthBundle:
     """Synthesize a real-HF schema `Qwen4ExpForConditionalGeneration` checkpoint and pack it to `.amf`.
@@ -3175,6 +3188,9 @@ def generate_real_hf_qwen4_synth_bundle(
             mtp_output=mtp_p,
             vision_sidecar=vis_p,
             config_output=cfg_p,
+            min_bits=min_bits,
+            uniform_moe_bits=uniform_moe_bits,
+            quant_ceiling_bits=quant_ceiling_bits,
         )
     tok_out = out / "tokenizer.json"
     tok_out.write_text(json.dumps(tok_dict, indent=2) + "\n", encoding="utf-8")

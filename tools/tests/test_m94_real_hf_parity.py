@@ -1052,6 +1052,162 @@ class TestM911Qwen4MoeW32(unittest.TestCase):
             moe_dtypes = {u["dtype"] for u in man["units"] if u["role"] == "moe_expert"}
             self.assertEqual(moe_dtypes, {"q4_affine"})
 
+    def test_qwen4_moe_gsq_rco_max4bit_ceiling(self) -> None:
+        """ADR-0029 `--max-bits 4` ceiling: no bf16 promotion, everything quantizable lands at q4."""
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_dir = pathlib.Path(tmp) / "sf"
+            self._write_qwen4_moe_fixture(sf_dir, h=256, hd=128, moe_i=128, n_exp=32, vocab=256)
+            out_dir = pathlib.Path(tmp) / "out"
+            manifest = out_dir / "manifest.json"
+            rep = pack_qwen4_checkpoint(
+                sf_dir,
+                out_dir / "model.amf",
+                model_id="qwen4-moe-max4",
+                quant_profile="gsq-rco",
+                target_bits=5.6,
+                manifest_path=manifest,
+                embed_metadata=True,
+                min_bits=4,
+                uniform_moe_bits=4,
+                quant_ceiling_bits=4,
+            )
+            self.assertTrue(rep.metas)
+            man = json.loads(manifest.read_text(encoding="utf-8"))
+
+            # 1. Every quant unit in the manifest is exactly `q4_affine` — no q5/q6/q8/bf16/f16
+            #    unit survives the ceiling, even though the generous 5.6 bpw budget would
+            #    otherwise buy float passthrough for sensitive groups.
+            float_or_high = {"q5_affine", "q6_affine", "q8_affine", "bf16", "f16", "f32"}
+            unit_dtypes = {u["dtype"] for u in man["units"]}
+            self.assertFalse(
+                unit_dtypes & float_or_high,
+                f"ceiling violated by unit dtypes: {unit_dtypes & float_or_high}",
+            )
+            self.assertEqual(unit_dtypes, {"q4_affine"}, f"unexpected non-q4 units: {unit_dtypes}")
+
+            # 2. The groups bf16-pinned under the M9.11 hybrid policy are now quantized.
+            #    (Quantized tensors drop the `.weight` suffix in `.amf` naming; bf16-pinned
+            #    float tensors keep it — hence the differing probe names vs the floor test.)
+            with AmfReader(out_dir / "model.amf", verify_header_crc=True, verify_dir_crc=True) as r:
+                for probe in (
+                    "layers.0.self_attn.q_proj",
+                    "layers.0.self_attn.q_gate_proj",
+                    "layers.0.self_attn.k_proj",
+                    "layers.0.self_attn.v_proj",
+                    "layers.0.mlp.shared_expert.gate_proj",
+                    "layers.0.mlp.shared_expert.up_proj",
+                    "layers.0.mlp.shared_expert.down_proj",
+                ):
+                    self.assertIn(probe, r.by_name, f"missing {probe}")
+                    self.assertEqual(
+                        r.by_name[probe].dtype,
+                        DType.Q4_AFFINE,
+                        f"{probe} must quantize to q4_affine under the ceiling",
+                    )
+
+                # 3. Structurally pinned tensors (1D norms) stay bf16 — the ceiling must not
+                #    touch tensors that never enter the quant allocator.
+                norm_probe = "layers.0.input_layernorm.weight"
+                if norm_probe in r.by_name:
+                    self.assertEqual(
+                        r.by_name[norm_probe].dtype,
+                        DType.BF16,
+                        "1D norm tensors must stay float (structurally pinned)",
+                    )
+
+            # 4. MoE homogeneity is preserved under the ceiling.
+            self.assertEqual(man["max_moe_scheme_buckets"], 1, man.get("dtype_counts"))
+
+    def test_qwen4_moe_mtp_quantized_under_ceiling(self) -> None:
+        """ADR-0029: stacked-expert MTP draft heads must follow the explicit MoE-quantization
+        flags into `gsq_convert` instead of silently falling back to bf16 passthrough."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "q4_mtp_max4"
+            bundle = generate_real_hf_qwen4_synth_bundle(
+                out_dir,
+                num_layers=4,
+                hidden_size=128,
+                vocab_size=512,
+                num_experts=4,
+                moe_intermediate_size=64,
+                hc_count=4,
+                hc_lowrank=16,
+                ple_shards=2,
+                ple_rows_per_shard=64,
+                ple_embed_dim=64,
+                include_mtp=True,
+                quant_profile="gsq-rco",
+                # Small fixtures have high pinned-float overhead share (fc/norm/hc tables
+                # dominate tiny expert counts), so the minimum achievable bpw exceeds the
+                # 4.75-ish budgets the real 35B MTP satisfies. 6.5 is satisfiable here while
+                # the ceiling still forces every legal unit to q4.
+                target_bits=6.5,
+                min_bits=4,
+                uniform_moe_bits=4,
+                quant_ceiling_bits=4,
+                seed=79,
+            )
+            self.assertIsNotNone(bundle.mtp_path)
+            with AmfReader(bundle.mtp_path, verify_header_crc=True, verify_dir_crc=True) as r:
+                expert_entries = [
+                    m for m in r.entries
+                    if m.kind in (TensorKind.HOT_EXPERT, TensorKind.COLD_EXPERT)
+                ]
+                self.assertTrue(expert_entries, "no expert tensors found in packed mtp.amf")
+                expert_dtypes = {m.dtype for m in expert_entries}
+                self.assertEqual(
+                    expert_dtypes,
+                    {DType.Q4_AFFINE},
+                    f"MTP experts must quantize to q4_affine under the ceiling, got {expert_dtypes}",
+                )
+                # 2D MTP projection weights (fc/fc_hidden) must not stay bf16 either —
+                # the only float survivors are structurally pinned norms/conv/scalars and
+                # the sparse-attention indexer `qk_proj` (pinned by name in the packer).
+                _pinned_suffixes = (".a_proj.weight", ".b_proj.weight", ".in_proj_a.weight", ".in_proj_b.weight", ".qk_proj.weight")
+                big_float = [
+                    m.name for m in r.entries
+                    if m.dtype in (DType.BF16, DType.F16) and len(m.shape) == 2 and m.shape[1] % 64 == 0
+                    and not m.name.endswith(_pinned_suffixes)
+                ]
+                self.assertEqual(big_float, [], f"2D weights left in bf16 despite the ceiling: {big_float}")
+
+    def test_qwen4_moe_gsq_ceiling_flag_validation(self) -> None:
+        from aminfer_tools.gsq_rco import gsq_convert
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_dir = pathlib.Path(tmp) / "sf"
+            self._write_qwen4_moe_fixture(sf_dir, h=256, hd=128, moe_i=128, n_exp=32, vocab=256)
+            # `min_bits` must be <= `quant_ceiling_bits`.
+            with self.assertRaises(ValueError):
+                gsq_convert(
+                    sf_dir,
+                    pathlib.Path(tmp) / "bad.amf",
+                    target_bits=5.6,
+                    min_bits=6,
+                    quant_ceiling_bits=4,
+                )
+            # `uniform_moe_bits` must be <= `quant_ceiling_bits`.
+            with self.assertRaises(ValueError):
+                gsq_convert(
+                    sf_dir,
+                    pathlib.Path(tmp) / "bad2.amf",
+                    target_bits=5.6,
+                    uniform_moe_bits=6,
+                    quant_ceiling_bits=4,
+                )
+            # bf16 promotion contradicts a 4-bit ceiling.
+            with self.assertRaises(ValueError):
+                gsq_convert(
+                    sf_dir,
+                    pathlib.Path(tmp) / "bad3.amf",
+                    target_bits=5.6,
+                    promote_fusable_to_bf16=True,
+                    quant_ceiling_bits=4,
+                )
+            # Invalid ceiling ranks are rejected.
+            with self.assertRaises(ValueError):
+                gsq_convert(sf_dir, pathlib.Path(tmp) / "bad4.amf", target_bits=5.6, quant_ceiling_bits=7)
+
     def test_ple_bf16_fp8_row_export_roundtrip(self) -> None:
         """M9.11 `BF16 -> FP8_E4M3_ROW` PLE export: dtype/layout/scales + round-trip error."""
         from aminfer_tools.amf import e4m3_byte_to_f32

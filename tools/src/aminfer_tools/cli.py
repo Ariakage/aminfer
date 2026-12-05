@@ -240,6 +240,18 @@ def _add_gsq_safety_args(subparser: argparse.ArgumentParser) -> None:
             "may still take q4/q5/q6/q8_affine or bf16"
         ),
     )
+    subparser.add_argument(
+        "--max-bits",
+        type=int,
+        choices=(2, 3, 4, 5, 6, 8),
+        default=None,
+        help=(
+            "Global candidate bits/weight ceiling (ADR-0029): rejects every quant candidate above this rank, "
+            "and drops float passthrough for any unit with a legal quant candidate at or below the ceiling. "
+            "Units with no legal quant candidate keep float passthrough; structurally pinned tensors "
+            "(1D norms, recurrent scalars) are unaffected"
+        ),
+    )
 
 
 def _is_moe_checkpoint_input(path: pathlib.Path) -> bool:
@@ -308,15 +320,23 @@ def _resolve_cli_m911_floor_flags(
     parser: argparse.ArgumentParser,
     args: argparse.Namespace,
 ) -> tuple[int | None, int | None, bool]:
-    """Return `(min_bits, uniform_moe_bits, promote_fusable_to_bf16)` for the M9.11 4-bit floor."""
+    """Return `(min_bits, uniform_moe_bits, promote_fusable_to_bf16, max_bits)` for the M9.11 4-bit floor."""
     min_bits = getattr(args, "min_bits", None)
     uniform_moe_bits = getattr(args, "uniform_moe_bits", None)
     promote = bool(getattr(args, "promote_fusable_to_bf16", False))
+    max_bits = getattr(args, "max_bits", None)
     if uniform_moe_bits is not None and min_bits is not None and uniform_moe_bits < min_bits:
         parser.error(f"--uniform-moe-bits {uniform_moe_bits} must be >= --min-bits {min_bits}")
     if promote and getattr(args, "dtype", "auto") == "f16":
         parser.error("--promote-fusable-to-bf16 cannot be combined with --dtype f16")
-    return min_bits, uniform_moe_bits, promote
+    if max_bits is not None:
+        if min_bits is not None and min_bits > max_bits:
+            parser.error(f"--min-bits {min_bits} must be <= --max-bits {max_bits}")
+        if uniform_moe_bits is not None and uniform_moe_bits > max_bits:
+            parser.error(f"--uniform-moe-bits {uniform_moe_bits} must be <= --max-bits {max_bits}")
+        if promote and max_bits <= 4:
+            parser.error("--promote-fusable-to-bf16 cannot be combined with --max-bits <= 4")
+    return min_bits, uniform_moe_bits, promote, max_bits
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -2035,7 +2055,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             else:
                 enforce_floor, max_q2, allow_lowbit, fine_rungs = True, None, True, False
-            m911_min_bits, m911_uniform_moe_bits, m911_promote_bf16 = _resolve_cli_m911_floor_flags(
+            m911_min_bits, m911_uniform_moe_bits, m911_promote_bf16, m911_max_bits = _resolve_cli_m911_floor_flags(
                 parser, args
             )
             rep_q4 = pack_qwen4_checkpoint(
@@ -2082,6 +2102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 min_bits=m911_min_bits,
                 uniform_moe_bits=m911_uniform_moe_bits,
                 promote_fusable_to_bf16=m911_promote_bf16,
+                quant_ceiling_bits=m911_max_bits,
             )
             metas = rep_q4.metas
             stripped_vision = rep_q4.stripped_vision_tensors
@@ -2163,6 +2184,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     min_bits=_resolve_cli_m911_floor_flags(parser, args)[0],
                     uniform_moe_bits=_resolve_cli_m911_floor_flags(parser, args)[1],
                     promote_fusable_to_bf16=_resolve_cli_m911_floor_flags(parser, args)[2],
+                    quant_ceiling_bits=_resolve_cli_m911_floor_flags(parser, args)[3],
                 )
                 metas = rep_cp.metas
                 if (
@@ -2381,6 +2403,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_bits=_resolve_cli_m911_floor_flags(parser, args)[0],
             uniform_moe_bits=_resolve_cli_m911_floor_flags(parser, args)[1],
             promote_fusable_to_bf16=_resolve_cli_m911_floor_flags(parser, args)[2],
+            quant_ceiling_bits=_resolve_cli_m911_floor_flags(parser, args)[3],
         )
         elapsed = time.monotonic() - started
         total_bytes = args.output.stat().st_size
