@@ -31,6 +31,7 @@ const m82_rt = @import("../m82_runtime.zig");
 
 const config_mod = @import("config.zig");
 const model_types_mod = @import("model_types.zig");
+const cold_media = @import("cold_media.zig");
 const multimodal_lora_mod = @import("multimodal_lora.zig");
 
 const AdapterProjKind = config_mod.AdapterProjKind;
@@ -130,6 +131,7 @@ pub fn deinit(self: *GraphModel, allocator: std.mem.Allocator) void {
         crt.expert_cache.deinit(allocator);
         crt.reader.deinit(allocator);
         crt.pool.deinit();
+        if (crt.sidecar_file) |*sf| sf.close(allocator);
         if (crt.amf_file) |*f| f.close(allocator);
         allocator.destroy(crt);
         self.cold_rt = null;
@@ -2648,9 +2650,14 @@ pub fn loadInternal(
         crt.expert_cache.deinit(allocator);
         crt.reader.deinit(allocator);
         crt.pool.deinit();
+        if (crt.sidecar_file) |*sf| sf.close(allocator);
         if (crt.amf_file) |*f| f.close(allocator);
         allocator.destroy(crt);
     };
+    if (!has_any_cold and options.cold_media_path != null) {
+        std.debug.print("cold-media: --cold-media given but the model has no cold experts\n", .{});
+        return error.InvalidConfig;
+    }
     if (has_any_cold) {
         const crt = try allocator.create(ColdRuntime);
         errdefer allocator.destroy(crt);
@@ -2664,6 +2671,34 @@ pub fn loadInternal(
         errdefer reader.deinit(allocator);
         var cold_amf = try amf.AmfFile.open(allocator, source.file.path);
         errdefer cold_amf.close(allocator);
+        // M9.12 (ADR-0030): optional fast-media sidecar. The container is
+        // validated by `AmfFile.open` (header/directory CRC + geometry); the
+        // derived `coldmap-v1` manifest is then bound to the base file's
+        // identity — any mismatch is a hard, fail-closed load error.
+        var sidecar_amf: ?amf.AmfFile = null;
+        errdefer if (sidecar_amf) |*sf| sf.close(allocator);
+        var coldmap_identity: ?cold_media.ColdmapIdentity = null;
+        defer if (coldmap_identity) |*ci| ci.deinit(allocator);
+        if (options.cold_media_path) |cm_path| {
+            var sf = try amf.AmfFile.open(allocator, cm_path);
+            errdefer sf.close(allocator);
+            var cm_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const cm_derived = cold_media.deriveColdmapPath(cm_path, &cm_buf) catch return error.InvalidConfig;
+            const base_hdr = cold_amf.parsed.header;
+            coldmap_identity = try cold_media.loadAndValidate(
+                allocator,
+                cm_derived,
+                cold_amf.parsed.modelId(),
+                cold_amf.parsed.file_size,
+                base_hdr.header_crc32,
+            );
+            const ident = coldmap_identity.?;
+            if (ident.tensor_count != sf.parsed.entries.len or ident.total_blob_bytes > sf.parsed.file_size) {
+                return error.ColdMediaMismatch;
+            }
+            std.debug.print("cold-media: sidecar {s} validated ({d} tensors, identity bound to {s})\n", .{ cm_path, sf.parsed.entries.len, cold_amf.parsed.modelId() });
+            sidecar_amf = sf;
+        }
         const r0_max_m: usize = @max(@as(usize, max_m), @as(usize, wide_prefill_max_tokens));
         const r0_len: usize = @as(usize, config.num_hidden_layers) * r0_max_m * config.maxLayerTopK();
         const r0_selected = try allocator.alloc(u16, r0_len);
@@ -2674,6 +2709,7 @@ pub fn loadInternal(
             .reader = reader,
             .expert_cache = undefined,
             .amf_file = cold_amf,
+            .sidecar_file = sidecar_amf,
             .slot_count = cold_slot_count,
             .pending_frame_pins = false,
             .r0_selected = r0_selected,
@@ -2689,6 +2725,7 @@ pub fn loadInternal(
             .min_probation_slots = config.maxLayerTopK(),
         });
         cold_rt = crt;
+        sidecar_amf = null; // ownership transferred; the cold_rt errdefer owns the close now
     }
 
     // --- 5. Bind per-layer weights, KV tiles/rings, and MoE expert tables ---
@@ -4688,7 +4725,29 @@ pub fn loadInternal(
                     if ((try ge.tensorKind()) == .cold_expert) {
                         lw.has_cold_experts = true;
                         lw.cold_expert_count += 1;
-                        const triple = try cache_mod.ColdExpertTriple.fromAmfEntries(cold_rt.?.amf_file.?.fd, 0, ge, ue, de);
+                        var triple = try cache_mod.ColdExpertTriple.fromAmfEntries(cold_rt.?.amf_file.?.fd, 0, ge, ue, de);
+                        // M9.12 (ADR-0030): per-triple remap onto the fast-media
+                        // sidecar. All three projections present with matching
+                        // blob CRCs -> sidecar fd at remapped offsets; all absent
+                        // -> base file unchanged (graceful across retag-cold);
+                        // partial hit or CRC mismatch -> hard ColdMediaMismatch.
+                        if (cold_rt.?.sidecar_file) |*sf| {
+                            // NB: entry names are taken from the entries themselves —
+                            // g_nm/u_nm/d_nm alias one shared scratch `name_buf` whose
+                            // contents the last bufPrint overwrote.
+                            const gn = ge.nameSlice();
+                            const un = ue.nameSlice();
+                            const dn = de.nameSlice();
+                            if (try cold_media.validateTripleRemap(&sf.parsed, gn, un, dn, ge.blob_crc32, ue.blob_crc32, de.blob_crc32)) {
+                                const sge = sf.parsed.find(gn).?;
+                                const sue = sf.parsed.find(un).?;
+                                const sde = sf.parsed.find(dn).?;
+                                triple = try cache_mod.ColdExpertTriple.fromAmfEntries(sf.fd, 0, sge, sue, sde);
+                                cold_rt.?.sidecar_remapped_count += 1;
+                            } else {
+                                cold_rt.?.sidecar_fallback_count += 1;
+                            }
+                        }
                         try cold_rt.?.expert_cache.registerCold(@intCast(l), @intCast(e), triple);
                         tbl[e] = std.mem.zeroes(moe.ExpertWeights);
                         if (lw.expert_sources.len > 0) {

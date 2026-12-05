@@ -59,7 +59,7 @@ const usage =
     \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking] [--max-loops N]
     \\                    [--seed N] [--image <path>] [--video <path>]
     \\                    [--max-seq-len N] [--prefix-cache-chunks N] [-D|--disk-prefix-cache <dir>]
-    \\                    [--cold-slots N] [--cold-expert-min-weight <float>] [--io-backend auto|aio|pread]
+    \\                    [--cold-slots N] [--cold-media <sidecar.cold.amf>] [--cold-expert-min-weight <float>] [--io-backend auto|aio|pread]
     \\                    [-W|--wired-cap-mib N] [-S|--strict-live-ram] [-V|--no-verify-crc]
     \\  verify-amf <path> validate an .amf v0 file's alignment, CRCs and wired budget fit
     \\  quality-gate      run W24 f64 KL divergence, top-1 agreement and greedy rollout parity gate vs BF16/FP16 reference
@@ -124,7 +124,7 @@ const usage =
     \\  bench-decode      benchmark end-to-end greedy decode on a specific .amf + config.json
     \\                    [-AEhlNRSV] -m|--amf <path> [-c|--config <path>] [--scale-layers N] [--prefill-tokens N]
     \\                    [--decode-steps N] [--cold-experts-per-layer N] [--heat-profile <path>]
-    \\                    [--cold-slots N] [--cold-expert-min-weight <float>] [-W|--wired-cap-mib N] [--io-backend auto|aio|pread]
+    \\                    [--cold-slots N] [--cold-media <sidecar.cold.amf>] [--cold-expert-min-weight <float>] [-W|--wired-cap-mib N] [--io-backend auto|aio|pread]
     \\                    [--prefill-mode auto|gpu|hybrid] [--gpu-prefill-mode wide|tree64]
     \\                    [--prefill-matmul-backend auto|simdgroup|nax] [-N|--strict-nax] [--bus-bandwidth-gbs F]
     \\                    [-S|--strict-live-ram] [--ane-predictor <path>]
@@ -2239,6 +2239,7 @@ const DecodeCliArgs = struct {
     cold_experts_per_layer: u32 = 0,
     heat_profile_path: ?[:0]const u8 = null,
     cold_slots: u32 = 0,
+    cold_media_path: ?[:0]const u8 = null,
     cold_expert_min_weight: f32 = 0.0,
     wired_cap_mib: ?u64 = null,
     io_backend: aminfer.aio.IoBackend = .auto,
@@ -2276,6 +2277,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
     var cold_experts_per_layer: u32 = 0;
     var heat_profile_path: ?[:0]const u8 = null;
     var cold_slots: u32 = 0;
+    var cold_media_path: ?[:0]const u8 = null;
     var cold_expert_min_weight: f32 = 0.0;
     var wired_cap_mib: ?u64 = null;
     var io_backend: aminfer.aio.IoBackend = .auto;
@@ -2355,6 +2357,10 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             cold_slots = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, flag, "--cold-media")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            cold_media_path = args[i];
         } else if (std.mem.eql(u8, flag, "--cold-expert-min-weight")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -2454,6 +2460,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         .cold_experts_per_layer = cold_experts_per_layer,
         .heat_profile_path = heat_profile_path,
         .cold_slots = cold_slots,
+        .cold_media_path = cold_media_path,
         .cold_expert_min_weight = cold_expert_min_weight,
         .wired_cap_mib = wired_cap_mib,
         .io_backend = io_backend,
@@ -2809,6 +2816,7 @@ fn runDecodeGraph(
         .max_loops_override = cli.m6.max_loops,
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
+        .cold_media_path = cli.cold_media_path,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
         .io_backend = cli.io_backend,
         .kv_retire_q8_after_chunks = cli.kv_retire_q8_after_chunks,
@@ -4399,6 +4407,7 @@ const SpecDecodeCliArgs = struct {
     cold_experts_per_layer: u32 = 0,
     heat_profile_path: ?[:0]const u8 = null,
     cold_slots: u32 = 0,
+    cold_media_path: ?[:0]const u8 = null,
     cold_expert_min_weight: f32 = 0.0,
     wired_cap_mib: ?u64 = null,
     io_backend: aminfer.aio.IoBackend = .auto,
@@ -4443,6 +4452,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
     var cold_experts_per_layer: u32 = 0;
     var heat_profile_path: ?[:0]const u8 = null;
     var cold_slots: u32 = 0;
+    var cold_media_path: ?[:0]const u8 = null;
     var cold_expert_min_weight: f32 = 0.0;
     var wired_cap_mib: ?u64 = null;
     var io_backend: aminfer.aio.IoBackend = .auto;
@@ -4567,6 +4577,10 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             cold_slots = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, flag, "--cold-media")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            cold_media_path = args[i];
         } else if (std.mem.eql(u8, flag, "--cold-expert-min-weight")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -4651,6 +4665,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
         .cold_experts_per_layer = cold_experts_per_layer,
         .heat_profile_path = heat_profile_path,
         .cold_slots = cold_slots,
+        .cold_media_path = cold_media_path,
         .cold_expert_min_weight = cold_expert_min_weight,
         .wired_cap_mib = wired_cap_mib,
         .io_backend = io_backend,
@@ -4811,6 +4826,7 @@ fn runSpecDecodeGraph(
         .max_loops_override = cli.m6.max_loops,
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
+        .cold_media_path = cli.cold_media_path,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
         .io_backend = cli.io_backend,
         .kv_retire_q8_after_chunks = cli.kv_retire_q8_after_chunks,
@@ -5715,6 +5731,7 @@ const ServeCliArgs = struct {
     cold_experts_per_layer: u32 = 0,
     heat_profile_path: ?[:0]const u8 = null,
     cold_slots: u32 = 0,
+    cold_media_path: ?[:0]const u8 = null,
     cold_expert_min_weight: f32 = 0.0,
     wired_cap_mib: ?u64 = null,
     io_backend: aminfer.aio.IoBackend = .auto,
@@ -5779,6 +5796,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     var cold_experts_per_layer: u32 = 0;
     var heat_profile_path: ?[:0]const u8 = null;
     var cold_slots: u32 = 0;
+    var cold_media_path: ?[:0]const u8 = null;
     var cold_expert_min_weight: f32 = 0.0;
     var wired_cap_mib: ?u64 = null;
     var io_backend: aminfer.aio.IoBackend = .auto;
@@ -5938,6 +5956,10 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             cold_slots = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, flag, "--cold-media")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            cold_media_path = args[i];
         } else if (std.mem.eql(u8, flag, "--cold-expert-min-weight")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -6100,6 +6122,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
         .cold_experts_per_layer = cold_experts_per_layer,
         .heat_profile_path = heat_profile_path,
         .cold_slots = cold_slots,
+        .cold_media_path = cold_media_path,
         .cold_expert_min_weight = cold_expert_min_weight,
         .wired_cap_mib = wired_cap_mib,
         .io_backend = io_backend,
@@ -8842,6 +8865,7 @@ fn runServeGraph(
         .max_loops_override = cli.m6.max_loops,
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
+        .cold_media_path = cli.cold_media_path,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
         .io_backend = cli.io_backend,
         .kv_retire_q8_after_chunks = cli.kv_retire_q8_after_chunks,
@@ -10006,6 +10030,7 @@ const ChatCliArgs = struct {
     draft_amf_path: ?[:0]const u8 = null,
     draft_config_path: ?[:0]const u8 = null,
     cold_slots: u32 = 0,
+    cold_media_path: ?[:0]const u8 = null,
     cold_expert_min_weight: f32 = 0.0,
     io_backend: aminfer.aio.IoBackend = .auto,
     m6: M6GraphCliFlags = .{},
@@ -10053,6 +10078,10 @@ fn parseChatCliArgs(args: []const [:0]const u8) !ChatCliArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             out.cold_slots = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, flag, "--cold-media")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            out.cold_media_path = args[i];
         } else if (std.mem.eql(u8, flag, "--io-backend")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -11177,6 +11206,7 @@ fn runChatGraph(
         .max_loops_override = cli.m6.max_loops,
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
+        .cold_media_path = cli.cold_media_path,
         .cold_expert_min_weight = cli.cold_expert_min_weight,
         .io_backend = cli.io_backend,
         .strict_live_ram = cli.strict_live_ram,

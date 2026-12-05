@@ -73,6 +73,13 @@ pub const GraphLoadOptions = struct {
     early_exit_threshold: ?f32 = null,
     /// Cold-expert `ExpertSlotPool` slot count (`0` auto-sizes when cold experts exist).
     cold_slot_count: u32 = 0,
+    /// M9.12 cold-expert media separation (ADR-0030): optional path to a
+    /// dense-packed `.cold.amf` sidecar on fast media. When set, the loader
+    /// validates its derived `coldmap-v1` manifest against the base file's
+    /// identity (fail-closed on mismatch) and remaps each cold expert triple
+    /// present in the sidecar onto its fd; absent triples fall back to the
+    /// base file per-triple (graceful across `retag-cold` changes).
+    cold_media_path: ?[:0]const u8 = null,
     /// Opt-in `C27` approximate cold-tail skipping threshold (`0.0` default = `100%` lossless;
     /// when `> 0.0`, skips only uncached NVMe-miss cold experts with normalized routing weight `< threshold`).
     cold_expert_min_weight: f32 = 0.0,
@@ -221,6 +228,11 @@ pub const GraphLoadError = error{
     TooManyWeightShards,
     Overflow,
     OutOfMemory,
+    // M9.12 cold-media sidecar validation failures (ADR-0030), fail-closed.
+    ColdmapOpenFailed,
+    ColdmapTooLarge,
+    ColdmapInvalid,
+    ColdMediaMismatch,
 } || amf.ParseError || amf.IoError || metal.Error || sysinfo.Error || vmstat.Error ||
     budget_mod.PlanError || dequant.InitError || dequant.CanaryError ||
     quant_formats.InitError || quant_formats.ShapeError ||
@@ -860,6 +872,14 @@ pub const ColdRuntime = struct {
     reader: aio.AsyncExpertReader,
     expert_cache: cache_mod.ExpertCache,
     amf_file: ?amf.AmfFile,
+    /// Optional M9.12 fast-media sidecar (ADR-0030): dense-packed `.cold.amf`
+    /// whose per-tensor blobs shadow the base file's cold experts. Opened only
+    /// when `GraphLoadOptions.cold_media_path` is set and cold experts exist.
+    sidecar_file: ?amf.AmfFile = null,
+    /// Number of expert triples remapped to the sidecar at load time.
+    sidecar_remapped_count: u32 = 0,
+    /// Number of expert triples falling back to the base file (miss in sidecar).
+    sidecar_fallback_count: u32 = 0,
     slot_count: u32,
     /// True while cold-expert cache slots remain pinned for the currently open
     /// Metal 4 `Frame` (`P3.1` single-flush deferred pin release).
