@@ -116,6 +116,63 @@ test "W9+W10: tiny-qwen4 (3:1 GDN:QSA, 4-branch GR, shared MoE, PLE) prefill, de
     try std.testing.expectEqual(s_after, t_after);
 }
 
+test "qwen4 router-trace: per-layer capture at m == 1, absent when disabled" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "qwen4_rt_trace");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    var b = try buildSynthQwen4TestBundle(allocator, 16, 4, 0, 1, 1, tmp_dir);
+    defer {
+        b.cfg.deinit(allocator);
+        allocator.free(b.amf_bytes);
+        if (b.amf_file_path) |p| {
+            removeTestFile(p);
+            allocator.free(p);
+        }
+        for (b.ple_paths) |p| {
+            removeTestFile(p);
+            allocator.free(p);
+        }
+        allocator.free(b.ple_paths);
+    }
+
+    // 1. Disabled by default: the accessor must return null even after decode steps.
+    var plain = try GraphModel.loadFromBytes(allocator, b.amf_bytes, b.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+    });
+    defer plain.deinit(allocator);
+    const one = [_]u32{1};
+    _ = try plain.prefillChunk(&one, 0, true);
+    _ = try plain.stepDecode(2, 1);
+    try std.testing.expectEqual(@as(?[]const u32, null), plain.lastStepRouterTopKForStep(0));
+
+    // 2. Enabled: every MoE layer yields exactly `top_k` in-range expert ids.
+    var traced = try GraphModel.loadFromBytes(allocator, b.amf_bytes, b.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .enable_router_trace = true,
+    });
+    defer traced.deinit(allocator);
+    try std.testing.expect(traced.router_trace_enabled);
+    const one2 = [_]u32{1};
+    _ = try traced.prefillChunk(&one2, 0, true);
+    var tok: u32 = 2;
+    tok = try traced.stepDecode(tok, 1);
+    _ = try traced.stepDecode(tok, 2);
+    var moe_layers_seen: usize = 0;
+    for (0..traced.config.num_hidden_layers) |li| {
+        if (traced.lastStepRouterTopKForStep(@intCast(li))) |ids| {
+            try std.testing.expectEqual(@as(usize, 4), ids.len);
+            for (ids) |eid| try std.testing.expect(eid < 16);
+            moe_layers_seen += 1;
+        }
+    }
+    try std.testing.expect(moe_layers_seen > 0);
+}
+
 test "W10+G7+C10+ADR-0019: scale-qwen4-512e (E=512, top-10 + shared, 4-shard PLE, cold experts, R=3) 4 loop isolations" {
     const allocator = std.testing.allocator;
     const tmp_dir = try makeTestTempDir(allocator, "scale_512e_iso");

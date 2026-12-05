@@ -1031,6 +1031,17 @@ pub const GraphModel = struct {
     moe_ws: ?moe.MoeWorkspace,
     layer_sched_hdr_raw: []u8,
     layer_sched_hdr_off: u64,
+    // `--dump-router-trace` per-layer capture (`qwen4`/non-`M82` extension):
+    // when enabled, `execMoeFfn` redirects the router kernel's top-k output
+    // into a per-layer `64 B` slot inside this GPU-visible wired buffer
+    // (`m == 1` only), so the last decode step's routing survives across
+    // layers until frame completion. `num_hidden_layers * 16` u32 lanes,
+    // stride `moe.MAX_TOP_K` per layer.
+    router_trace_enabled: bool = false,
+    router_trace_raw: []u8 = &.{},
+    router_trace_off: u64 = 0,
+    router_trace_host: []u32 = &.{},
+    router_trace_valid: []bool = &.{},
     accepted_top_bind: metal.BufferBinding,
     accepted_aux_bind: metal.BufferBinding,
     aux_tree_base_off: u64,

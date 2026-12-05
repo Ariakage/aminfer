@@ -136,6 +136,10 @@ pub fn deinit(self: *GraphModel, allocator: std.mem.Allocator) void {
         allocator.destroy(crt);
         self.cold_rt = null;
     }
+    if (self.router_trace_valid.len > 0) {
+        allocator.free(self.router_trace_valid);
+        self.router_trace_valid = &.{};
+    }
     if (self.ple_rt) |prt| {
         allocator.free(prt.f32_tmp);
         prt.scratch.deinit(allocator);
@@ -1741,6 +1745,9 @@ pub fn loadInternal(
     addAligned(&persist_bytes, feat_cap * h * 2); // accepted_top
     addAligned(&persist_bytes, feat_cap * 3 * h * 2); // accepted_aux
     addAligned(&persist_bytes, @as(usize, config.num_hidden_layers) * 64); // per-layer sched headers
+    if (options.enable_router_trace) {
+        addAligned(&persist_bytes, @as(usize, config.num_hidden_layers) * 64); // per-layer router-trace top-k slots
+    }
     if (has_moe_ffn) {
         var sg_name_buf: [96]u8 = undefined;
         for (0..config.num_hidden_layers) |l_idx| {
@@ -2612,6 +2619,22 @@ pub fn loadInternal(
     const acc_aux_raw = try scratch_arena.allocAligned(feat_cap * 3 * h * 2, 64);
     const layer_sched_hdr_raw = try scratch_arena.allocAligned(@as(usize, config.num_hidden_layers) * 64, 64);
     @memset(layer_sched_hdr_raw, 0);
+    // `--dump-router-trace` (`qwen4`/non-`M82`): per-layer 64 B capture slots,
+    // same GPU-visible wired arena as the schedule headers — zero hot-path
+    // allocation, host-readable after frame completion.
+    var router_trace_raw: []u8 = &.{};
+    var router_trace_off: u64 = 0;
+    var router_trace_host: []u32 = &.{};
+    var router_trace_valid: []bool = &.{};
+    errdefer if (router_trace_valid.len > 0) allocator.free(router_trace_valid);
+    if (options.enable_router_trace and config.num_experts > 0) {
+        router_trace_raw = try scratch_arena.allocAligned(@as(usize, config.num_hidden_layers) * 64, 64);
+        @memset(router_trace_raw, 0);
+        router_trace_off = scratch_arena.offsetOf(router_trace_raw.ptr);
+        router_trace_host = @alignCast(std.mem.bytesAsSlice(u32, router_trace_raw));
+        router_trace_valid = try allocator.alloc(bool, @intCast(config.num_hidden_layers));
+        @memset(router_trace_valid, false);
+    }
 
     var dflare_taps_gpu_off: u64 = 0;
     var dflare_tap_gpu_binds: [dflare_dfly.MAX_TARGET_TAPS]metal.BufferBinding = @splat(.{ .buffer = scratch_buf, .offset = 0 });
@@ -5085,6 +5108,11 @@ pub fn loadInternal(
         .moe_ws = moe_ws,
         .layer_sched_hdr_raw = layer_sched_hdr_raw,
         .layer_sched_hdr_off = scratch_arena.offsetOf(layer_sched_hdr_raw.ptr),
+        .router_trace_enabled = router_trace_valid.len > 0,
+        .router_trace_raw = router_trace_raw,
+        .router_trace_off = router_trace_off,
+        .router_trace_host = router_trace_host,
+        .router_trace_valid = router_trace_valid,
         .accepted_top_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(acc_top_raw.ptr) },
         .accepted_aux_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(acc_aux_raw.ptr) },
         .aux_tree_base_off = scratch_arena.offsetOf(aux_tree_raw.ptr),

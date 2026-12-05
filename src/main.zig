@@ -2845,7 +2845,11 @@ fn runDecodeGraph(
         _ = std.c.close(trace_fd);
     };
     if (cli.dump_router_trace_path) |tpath| {
-        if (!gcfg.m82_family.isInkling2()) return error.InvalidArgument;
+        // `inkling2`/`inkling2_loop` capture via `M82Runtime`; `qwen4` hybrids
+        // (`qwen4_exp`/`qwen4_moe`, non-loop) capture via per-layer scratch
+        // redirection in `GraphModel.execMoeFfn` — both write the same
+        // per-token-per-layer `{"layer":L,"experts":[...]}` lines.
+        if (!gcfg.m82_family.isInkling2() and !gcfg.is_qwen4_exp) return error.InvalidArgument;
         trace_fd = std.c.open(
             tpath.ptr,
             .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },

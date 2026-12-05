@@ -112,7 +112,15 @@ pub fn m82PhysicalLayerForStep(self: *const GraphModel, eff_step: u32) usize {
 
 pub fn lastStepRouterTopKForStep(self: *const GraphModel, eff_step: u32) ?[]const u32 {
     if (self.m82) |rt| return rt.lastStepRouterTopKForStep(eff_step);
-    return null;
+    // `qwen4`/non-`M82` per-layer capture: `eff_step` is the physical layer
+    // index here (no loop folding), valid only when the last decode step
+    // actually routed through this layer's MoE FFN at `m == 1`.
+    if (!self.router_trace_enabled) return null;
+    const layer_idx: usize = @intCast(eff_step);
+    if (layer_idx >= self.config.num_hidden_layers) return null;
+    if (!self.router_trace_valid[layer_idx]) return null;
+    const top_k: usize = @intCast(self.config.layerTopK(layer_idx));
+    return self.router_trace_host[layer_idx * moe.MAX_TOP_K ..][0..@min(top_k, moe.MAX_TOP_K)];
 }
 
 pub fn logitsHostMut(self: *GraphModel) []f16 {
@@ -3540,6 +3548,18 @@ pub fn execMoeFfn(
     var layer_ws = self.moe_ws.?;
     layer_ws.schedule_header_off = self.layer_sched_hdr_off + @as(u64, @intCast(l)) * 64;
     layer_ws.schedule_header = @ptrCast(@alignCast(self.layer_sched_hdr_raw.ptr + l * 64));
+    // `--dump-router-trace` (`qwen4`/non-`M82`): redirect the router kernel's
+    // top-k output into this layer's own 64 B slot so the routing decision
+    // survives across layers until frame completion. `m == 1` only — tree
+    // verification (`m > 1`) keeps the shared scratch because a per-layer
+    // slot cannot hold `tok`-strided rows, and trace capture targets decode
+    // steps anyway. Offset and host view move together: every downstream
+    // consumer reads through `layer_ws`, so the redirect is transparent.
+    if (self.router_trace_enabled and self.m82 == null and m == 1 and l < self.config.num_hidden_layers) {
+        layer_ws.scratch_topk_experts_off = self.router_trace_off + @as(u64, @intCast(l)) * 64;
+        layer_ws.scratch_topk_experts = self.router_trace_host[l * moe.MAX_TOP_K ..][0..moe.MAX_TOP_K];
+        self.router_trace_valid[l] = true;
+    }
 
     const router_src: moe.RouterSource = if (layer.router_quant_dtype) |rqd| .{
         .quant_weights = .{
