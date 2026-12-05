@@ -2,6 +2,7 @@
 //! codecs, HMAC-SHA256 thinking signatures, stop-sequence holdback, and stateful response store.
 
 const std = @import("std");
+const power_mod = @import("../../platform/power.zig");
 const ring = @import("../../runtime/ring.zig");
 const rng_mod = @import("../../runtime/rng.zig");
 const ngram_nvme = @import("../../spec/ngram_nvme.zig");
@@ -384,8 +385,69 @@ pub fn sendErrorResponse(
     sendJsonResponse(self, slot, status_code, reason, allow_header, null, null, w.written());
 }
 
+// ADR-0030 item 4: lazily-created power/frequency/temperature sampler shared
+// by /health pollers. `handleHealth` runs exclusively on the NetRunner event
+// loop thread, so this module state is single-threaded by construction.
+//
+// Zero-steady-state-allocation contract: the first poll performs TWO samples
+// back-to-back (priming + one real delta window), so every lazy CoreFoundation
+// cache inside IOReport/IOHID initializes during that first poll. Subsequent
+// polls re-sample at most once per second and otherwise reuse the cached
+// serialized JSON verbatim, keeping /health allocation-free in steady state.
+var health_power_state: enum(u8) { unknown, live, dead } = .unknown;
+var health_power_monitor: ?power_mod.PowerMonitor = null;
+var health_power_last_sample_ms: i64 = 0;
+var health_power_json_len: usize = 0;
+var health_power_json_buf: [800]u8 = undefined;
+
+fn healthPowerNowMs() i64 {
+    return @intCast(monotonicNowNs() / 1_000_000);
+}
+
+/// Writes `,"power":{...}` (leading comma) when the sampler is live and a
+/// measured window exists. Any init/sample failure omits the key entirely
+/// rather than reporting silent zeros.
+fn writePowerHealthSuffix(w: *FixedWriter) error{BufferTooSmall}!void {
+    switch (health_power_state) {
+        .dead => return,
+        .unknown => {
+            health_power_monitor = power_mod.PowerMonitor.init() catch null;
+            health_power_state = if (health_power_monitor != null) .live else .dead;
+            const mon = &(health_power_monitor orelse return);
+            // Burn the priming sample plus one real delta window NOW: all lazy
+            // per-process IOReport/IOHID caches initialize inside this first
+            // (unmeasured-warmup) poll, keeping steady-state allocation-free.
+            var burn: power_mod.Snapshot = .{};
+            mon.sample(&burn) catch return;
+            mon.sample(&burn) catch return;
+        },
+        .live => {},
+    }
+    var mon = &(health_power_monitor orelse return);
+    const now_ms = healthPowerNowMs();
+    if (health_power_json_len == 0 or now_ms - health_power_last_sample_ms >= 1000) {
+        var snap: power_mod.Snapshot = .{};
+        mon.sample(&snap) catch return;
+        health_power_last_sample_ms = now_ms;
+        if (snap.window_ns > 0) {
+            const body = snap.writeJson(health_power_json_buf[2..]);
+            if (body.len > 0) {
+                health_power_json_buf[0] = ',';
+                health_power_json_buf[1] = '"';
+                // NOTE: writeJson emits `{...}`; we frame the key prefix below.
+                health_power_json_len = body.len + 2;
+            }
+        }
+    }
+    if (health_power_json_len == 0) return;
+    // health_power_json_buf = `,"` + `{...}` — the key name is written here.
+    try w.writeAll(health_power_json_buf[0..2]);
+    try w.writeAll("power\":");
+    try w.writeAll(health_power_json_buf[2..health_power_json_len]);
+}
+
 pub fn handleHealth(self: *Server, slot: *ConnectionSlot) void {
-    var body_buf: [1024]u8 = undefined;
+    var body_buf: [3072]u8 = undefined;
     var w = FixedWriter.init(&body_buf);
     const steps = self.total_batch_steps.load(.acquire);
     const slot_tokens = self.total_slot_tokens.load(.acquire);
@@ -446,7 +508,15 @@ pub fn handleHealth(self: *Server, slot: *ConnectionSlot) void {
             return;
         };
     }
-    w.print(",\"tb_peers\":{d}}}", .{self.tb_peers.load(.acquire)}) catch {
+    w.print(",\"tb_peers\":{d}", .{self.tb_peers.load(.acquire)}) catch {
+        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
+        return;
+    };
+    writePowerHealthSuffix(&w) catch {
+        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
+        return;
+    };
+    w.writeByte('}') catch {
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
         return;
     };

@@ -101,6 +101,9 @@ pub fn build(b: *std.Build) void {
     mod.addCSourceFiles(.{ .files = &.{"src/bridge/apple_bridge.m"}, .flags = &objc_flags });
     mod.addCSourceFiles(.{ .files = &.{"src/cpu/sme2_kernels.s"}, .flags = &sme2_asm_flags });
     for (frameworks) |name| mod.linkFramework(name, .{});
+    // Private-but-stable IOReport dylib (dyld cache, SDK .tbd) for ADR-0030
+    // item 4 rootless power/frequency telemetry — same linkage macmon uses.
+    mod.linkSystemLibrary("IOReport", .{});
 
     // Public C-ABI shared library (`zig-out/lib/libaminfer.dylib` + `zig-out/include/aminfer.h`,
     // ADR-0022 `C17`); keeps the standalone `aminfer` CLI binary completely unchanged.

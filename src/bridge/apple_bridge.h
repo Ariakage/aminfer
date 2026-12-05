@@ -786,6 +786,89 @@ ami_status ami_telemetry_sample_gpu(ami_telemetry_gpu_sample *out_sample);
  */
 ami_status ami_telemetry_sample_nvme(ami_telemetry_nvme_sample *out_sample);
 
+/* --------------------------------------------------------------------------
+ * ADR-0030 item 4: macmon-class rootless power / frequency / temperature
+ * telemetry (IOReport AppleCLPC energy counters + PMP power histograms,
+ * CPU/GPU performance-state residencies, IOHID temperature sensors).
+ *
+ * Lifecycle: `ami_power_create` enumerates IOReport channels, synthesizes the
+ * hidden per-chip AppleCLPC energy counters (macOS 27 only), subscribes once
+ * and discovers IOHID sensors. `ami_power_sample` is non-blocking: it diffs
+ * the previous baseline sample retained inside the sampler, computes watts /
+ * frequency averages in-process and rotates the baseline. Call it from a
+ * single monitor thread at a steady interval (e.g. 1 Hz); it is NOT
+ * thread-safe and performs no heap allocation visible to the caller beyond
+ * internal CoreFoundation bookkeeping. `ami_power_destroy` releases the
+ * subscription and the retained baseline sample.
+ *
+ * Availability semantics (hard rule): a rail/frequency/temperature whose
+ * counter is absent or unreadable reports its `*_available` flag as 0 and its
+ * value as 0 — never a fabricated positive value. A rail that IS readable but
+ * momentarily idle legitimately reports a small or zero watt value with
+ * `*_available == 1`.
+ * -------------------------------------------------------------------------- */
+
+#define AMI_POWER_MAX_SENSORS 8u
+
+/* Power rail indices in `rail_watts` / `rail_available`. */
+enum {
+    AMI_POWER_RAIL_CPU = 0,     /* AppleCLPC "CPU Energy" counter (all clusters) */
+    AMI_POWER_RAIL_GPU = 1,     /* AppleCLPC "GPU Energy" counter */
+    AMI_POWER_RAIL_ANE = 2,     /* AppleCLPC "ANE" counter */
+    AMI_POWER_RAIL_DRAM = 3,    /* AppleCLPC "DRAM" counter */
+    AMI_POWER_RAIL_DCS = 4,     /* AppleCLPC "DCS" counter (display cache SRAM) */
+    AMI_POWER_RAIL_PACKAGE = 5, /* AppleCLPC "Package Energy" counter (SoC total) */
+    AMI_POWER_RAIL_CPU_E = 6,   /* PMP "EACC0" power-histogram watts (efficiency cluster) */
+    AMI_POWER_RAIL_CPU_P = 7,   /* PMP "PACC0" power-histogram watts (performance cluster) */
+    AMI_POWER_RAIL_AVE = 8,     /* AppleCLPC "AVE" media engine (mJ unit, M6 family only) */
+    AMI_POWER_RAIL_ISP = 9,     /* AppleCLPC "ISP" image signal processor (mJ unit, M6 family only) */
+    AMI_POWER_RAIL_COUNT = 10,
+};
+
+typedef struct ami_power_snapshot {
+    uint64_t window_ns;          /* measured delta window of this sample in ns */
+    uint32_t rail_available[AMI_POWER_RAIL_COUNT]; /* 1 when the counter was readable */
+    uint32_t freq_available;     /* bit0: ecpu table+residency, bit1: pcpu, bit2: gpu */
+    uint32_t temp_available;     /* bit0: cpu sensors, bit1: gpu sensors */
+    uint32_t reserved;
+    double rail_watts[AMI_POWER_RAIL_COUNT];
+    double ecpu_freq_mhz;        /* residency-weighted avg over active E-core states */
+    double pcpu_freq_mhz;        /* residency-weighted avg over active P-core states */
+    double gpu_freq_mhz;         /* residency-weighted avg over active GPU states */
+    double ecpu_active_ratio;    /* 0..1 fraction of window E cores spent active */
+    double pcpu_active_ratio;    /* 0..1 for P cores */
+    double gpu_active_ratio;     /* 0..1 for the GPU */
+    double cpu_temp_c;           /* mean of valid CPU-assigned IOHID sensors */
+    double gpu_temp_c;           /* mean of valid GPU-assigned IOHID sensors */
+    double soc_temp_max_c;       /* max of all valid SoC die IOHID sensors */
+    uint32_t sensor_count;       /* valid SoC die sensors seen */
+    uint32_t sensors_valid;      /* count of entries in `sensors` */
+    struct {
+        char name[32];
+        double celsius;
+    } sensors[AMI_POWER_MAX_SENSORS];
+} ami_power_snapshot;
+
+typedef struct ami_power ami_power;
+
+/*
+ * Creates the power sampler. Returns AMI_ERR_UNSUPPORTED when the OS or chip
+ * exposes none of the known channels (e.g. macOS 26 AppleCLPC whose counter
+ * IDs are not in the compiled table), but still succeeds when only some
+ * channels are missing — the corresponding `available` flags stay 0.
+ */
+ami_status ami_power_create(ami_power **out_power);
+
+/*
+ * Non-blocking sample: diffs against the internal baseline and fills
+ * `out_snapshot` completely (zeroed first). The first call after create
+ * primes the baseline and reports zeros with a zero window.
+ */
+ami_status ami_power_sample(ami_power *power, ami_power_snapshot *out_snapshot);
+
+/* Releases the sampler, its subscription, baseline sample and HID client. */
+void ami_power_destroy(ami_power *power);
+
 /* Terminal raw-mode & window-size helpers (`termios` + `TIOCGWINSZ`). */
 uint32_t ami_tty_isatty(int32_t fd);
 ami_status ami_tty_get_winsize(int32_t fd, uint16_t *out_cols, uint16_t *out_rows);

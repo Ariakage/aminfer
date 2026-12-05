@@ -7,6 +7,7 @@ const aminfer = @import("aminfer");
 const usage =
     \\usage: aminfer [-1ABCEeHhjlMNPRqSV] <command> [options]
     \\       aminfer monitor [-1hj] [-i ms] [-s host:port] [-t path.theme] [--cols n] [--rows n]
+    \\       aminfer power [-1] [--json] [--table] [-i ms] [-n count]
     \\       aminfer chat [-CHhqNSV] -m path.amf [-c config.json] [-D dir] [-k tok.json]
     \\                    [-L name=path.amlora] [-n tokens] [-s prompt] [-t temp] [-W mib]
     \\       aminfer decode [-AEehlNRSV] -m path.amf -p prompt [-c config.json] [-k tok.json]
@@ -250,6 +251,8 @@ pub fn main(init: std.process.Init) !void {
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "monitor")) {
         try out.flush();
         try runMonitor(arena, args[2..]);
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "power")) {
+        try runPower(arena, args[2..], out);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "chat")) {
         try out.flush();
         try runChat(arena, args[2..]);
@@ -10024,6 +10027,129 @@ fn runMonitor(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !voi
     defer allocator.free(plain);
     for (raw_args, 0..) |a, idx| plain[idx] = a;
     try aminfer.tui.runCli(allocator, plain);
+}
+
+/// `aminfer power [-1|--once] [-j|--json] [--table] [-i|--interval-ms N] [-n|--count N]`
+/// — ADR-0030 item 4 macmon-class rootless power/frequency/temperature CLI:
+/// one snapshot per line (JSON) or a human table row per interval. Unavailable
+/// channels print `null`/`-` explicitly; zero watts never means "unreadable".
+fn runPower(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
+    _ = allocator;
+    var once = false;
+    var json_mode = true;
+    var interval_ms: u64 = 1000;
+    var count: u64 = 0; // 0 = unlimited
+    var idx: usize = 0;
+    while (idx < raw_args.len) : (idx += 1) {
+        const a = raw_args[idx];
+        if (std.mem.eql(u8, a, "-1") or std.mem.eql(u8, a, "--once")) {
+            once = true;
+        } else if (std.mem.eql(u8, a, "-j") or std.mem.eql(u8, a, "--json")) {
+            json_mode = true;
+        } else if (std.mem.eql(u8, a, "--table")) {
+            json_mode = false;
+        } else if (std.mem.eql(u8, a, "-i") or std.mem.eql(u8, a, "--interval-ms")) {
+            idx += 1;
+            if (idx >= raw_args.len) return error.InvalidArgument;
+            interval_ms = std.fmt.parseInt(u64, raw_args[idx], 10) catch return error.InvalidArgument;
+        } else if (std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--count")) {
+            idx += 1;
+            if (idx >= raw_args.len) return error.InvalidArgument;
+            count = std.fmt.parseInt(u64, raw_args[idx], 10) catch return error.InvalidArgument;
+        } else {
+            return error.InvalidArgument;
+        }
+    }
+    if (interval_ms == 0) return error.InvalidArgument;
+    if (once and count == 0) count = 2; // prime + one measured window
+
+    var monitor = aminfer.power.PowerMonitor.init() catch |err| switch (err) {
+        error.Unsupported => {
+            try out.writeAll("{\"error\":\"power telemetry unsupported on this macOS/chip (AppleCLPC counters require macOS 27)\"}\n");
+            return;
+        },
+        else => return err,
+    };
+    defer monitor.deinit();
+
+    var emitted: u64 = 0;
+    var json_buf: [2048]u8 = undefined;
+    while (true) {
+        var snap: aminfer.power.Snapshot = .{};
+        try monitor.sample(&snap);
+        if (snap.window_ns > 0) {
+            if (json_mode) {
+                const line = snap.writeJson(&json_buf);
+                try out.writeAll(line);
+                try out.writeByte('\n');
+            } else {
+                try printPowerTableRow(out, &snap);
+            }
+            try out.flush();
+            emitted += 1;
+            if (count != 0 and emitted >= count) break;
+            if (once) break;
+        }
+        const req: std.c.timespec = .{
+            .sec = @intCast(interval_ms / 1000),
+            .nsec = @intCast((interval_ms % 1000) * std.time.ns_per_ms),
+        };
+        _ = std.c.nanosleep(&req, null);
+    }
+}
+
+fn printPowerTableRow(out: *Io.Writer, snap: *const aminfer.power.Snapshot) !void {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    const rails = [_]struct { name: []const u8, rail: aminfer.power.Rail }{
+        .{ .name = "pkg", .rail = .package },
+        .{ .name = "cpu", .rail = .cpu },
+        .{ .name = "gpu", .rail = .gpu },
+        .{ .name = "ane", .rail = .ane },
+        .{ .name = "dram", .rail = .dram },
+        .{ .name = "cpuE", .rail = .cpu_e },
+        .{ .name = "cpuP", .rail = .cpu_p },
+    };
+    for (rails, 0..) |r, i| {
+        if (i > 0) w.writeByte(' ') catch return error.WriteFailed;
+        w.print("{s}:", .{r.name}) catch return error.WriteFailed;
+        const ri = @backingInt(r.rail);
+        if (snap.rail_available[ri]) {
+            w.print("{d:.2}W", .{snap.rail_watts[ri]}) catch return error.WriteFailed;
+        } else {
+            w.writeAll("-") catch return error.WriteFailed;
+        }
+    }
+    w.writeAll(" | fE:") catch return error.WriteFailed;
+    writeFreq(&w, snap.ecpu_freq_mhz, snap.ecpu_freq_available);
+    w.writeAll(" fP:") catch return error.WriteFailed;
+    writeFreq(&w, snap.pcpu_freq_mhz, snap.pcpu_freq_available);
+    w.writeAll(" fG:") catch return error.WriteFailed;
+    writeFreq(&w, snap.gpu_freq_mhz, snap.gpu_freq_available);
+    w.writeAll("MHz | tCPU:") catch return error.WriteFailed;
+    writeTemp(&w, snap.cpu_temp_c, snap.cpu_temp_available);
+    w.writeAll(" tGPU:") catch return error.WriteFailed;
+    writeTemp(&w, snap.gpu_temp_c, snap.gpu_temp_available);
+    w.writeAll(" tSoC:") catch return error.WriteFailed;
+    writeTemp(&w, snap.soc_temp_max_c, snap.sensor_count > 0);
+    w.writeAll("C\n") catch return error.WriteFailed;
+    try out.writeAll(w.buffered());
+}
+
+fn writeFreq(w: *std.Io.Writer, mhz: f64, available: bool) void {
+    if (!available) {
+        w.writeAll("-") catch return;
+    } else {
+        w.print("{d:.0}", .{mhz}) catch return;
+    }
+}
+
+fn writeTemp(w: *std.Io.Writer, celsius: f64, available: bool) void {
+    if (!available) {
+        w.writeAll("-") catch return;
+    } else {
+        w.print("{d:.1}", .{celsius}) catch return;
+    }
 }
 
 const ChatCliArgs = struct {

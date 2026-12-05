@@ -28,6 +28,7 @@
 #include <limits.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
+#include <mach/mach_time.h>
 #include <mach/processor_info.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -38,6 +39,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <netinet/in.h>
 #include <termios.h>
 #include <unistd.h>
@@ -5919,6 +5921,1003 @@ ami_status ami_telemetry_sample_nvme(ami_telemetry_nvme_sample *out_sample) {
     }
 
     return AMI_OK;
+}
+
+/* --------------------------------------------------------------------------
+ * ADR-0030 item 4: macmon-class rootless power / frequency / temperature
+ * telemetry. See apple_bridge.h for the ABI contract.
+ *
+ * Rootless channel inventory on macOS 27.2 / M4 (verified empirically):
+ *   - AppleCLPC hidden energy counters: LIVE (synthesized channel dicts).
+ *   - "Energy Model" mJ channels: FROZEN at zero without the private
+ *     com.apple.private.pmgr.nrg.reporting entitlement — never subscribed.
+ *   - "CPU Stats" / "GPU Stats" performance-state residencies: LIVE.
+ *   - "PMP" group "Energy" power-bin histograms: LIVE (per-cluster watts).
+ *   - "GPU Stats / Temperature" channels: DEAD (all zeros) — not used.
+ *   - AppleSMC IOConnectCallStructMethod selector 2: rejected rootless
+ *     (kIOReturnBadArgument) even with the exact legacy KeyData layout —
+ *     temperatures come from IOHID sensors instead.
+ * -------------------------------------------------------------------------- */
+
+/* IOReport is a private dylib shipped inside the dyld shared cache on every
+ * macOS; the SDK carries its .tbd so direct linking is safe and simpler than
+ * dlopen plumbing (macmon links it the same way). */
+extern CFDictionaryRef IOReportCopyAllChannels(uint64_t a, uint64_t b);
+extern void *IOReportCreateSubscription(void *a, CFMutableDictionaryRef channels,
+                                        CFMutableDictionaryRef *out_subscribed,
+                                        uint64_t b, CFTypeRef c);
+extern CFDictionaryRef IOReportCreateSamples(void *subscription,
+                                             CFMutableDictionaryRef channels,
+                                             CFTypeRef a);
+extern CFDictionaryRef IOReportCreateSamplesDelta(CFDictionaryRef a,
+                                                  CFDictionaryRef b,
+                                                  CFTypeRef c);
+extern CFStringRef IOReportChannelGetGroup(CFDictionaryRef channel);
+extern CFStringRef IOReportChannelGetSubGroup(CFDictionaryRef channel);
+extern CFStringRef IOReportChannelGetChannelName(CFDictionaryRef channel);
+extern CFStringRef IOReportChannelGetUnitLabel(CFDictionaryRef channel);
+extern int64_t IOReportSimpleGetIntegerValue(CFDictionaryRef channel, int32_t index);
+extern int32_t IOReportStateGetCount(CFDictionaryRef channel);
+extern CFStringRef IOReportStateGetNameForIndex(CFDictionaryRef channel, int32_t index);
+extern int64_t IOReportStateGetResidency(CFDictionaryRef channel, int32_t index);
+
+/* IOHID event-system sensor entry points (temperature). */
+typedef void *ami_hid_system_client;
+typedef void *ami_hid_service_client;
+typedef void *ami_hid_event;
+typedef ami_hid_system_client (*ami_hid_create_fn)(CFAllocatorRef allocator);
+typedef CFArrayRef (*ami_hid_copy_services_fn)(ami_hid_system_client client);
+typedef CFTypeRef (*ami_hid_copy_property_fn)(ami_hid_service_client service, CFStringRef key);
+typedef ami_hid_event (*ami_hid_copy_event_fn)(ami_hid_service_client service,
+                                               int64_t type, int32_t a, int64_t b);
+typedef double (*ami_hid_event_float_fn)(ami_hid_event event, int64_t field);
+
+typedef struct ami_hid_api {
+    bool ready;
+    ami_hid_create_fn create;
+    ami_hid_copy_services_fn copy_services;
+    ami_hid_copy_property_fn copy_property;
+    ami_hid_copy_event_fn copy_event;
+    ami_hid_event_float_fn event_float;
+} ami_hid_api;
+
+static ami_hid_api g_hid = { 0 };
+
+/* IOHID set-matching entry point (kept out of ami_hid_api to preserve layout). */
+static int (*g_hid_set_matching_fn)(ami_hid_system_client, CFDictionaryRef) = NULL;
+
+/* Extra IOKit entry points the power sampler needs beyond the shared table. */
+typedef kern_return_t (*ami_iokit_entry_id_fn)(ami_io_registry_entry_t entry, uint64_t *out_id);
+typedef CFTypeRef (*ami_iokit_entry_copy_prop_fn)(ami_io_registry_entry_t entry,
+                                                 CFStringRef key,
+                                                 CFAllocatorRef allocator,
+                                                 uint32_t options);
+static ami_iokit_entry_id_fn g_iokit_entry_id = NULL;
+static ami_iokit_entry_copy_prop_fn g_iokit_entry_copy_prop = NULL;
+
+static void ami_probe_iokit_extra(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",
+                              RTLD_LAZY | RTLD_LOCAL);
+        if (handle == NULL) {
+            return;
+        }
+        g_iokit_entry_id = (ami_iokit_entry_id_fn)dlsym(handle, "IORegistryEntryGetRegistryEntryID");
+        g_iokit_entry_copy_prop =
+            (ami_iokit_entry_copy_prop_fn)dlsym(handle, "IORegistryEntryCreateCFProperty");
+    });
+}
+
+static void ami_probe_hid(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *handle = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit",
+                              RTLD_LAZY | RTLD_LOCAL);
+        if (handle == NULL) {
+            return;
+        }
+        g_hid.create = (ami_hid_create_fn)dlsym(handle, "IOHIDEventSystemClientCreate");
+        g_hid.copy_services =
+            (ami_hid_copy_services_fn)dlsym(handle, "IOHIDEventSystemClientCopyServices");
+        g_hid.copy_property =
+            (ami_hid_copy_property_fn)dlsym(handle, "IOHIDServiceClientCopyProperty");
+        g_hid.copy_event =
+            (ami_hid_copy_event_fn)dlsym(handle, "IOHIDServiceClientCopyEvent");
+        g_hid.event_float = (ami_hid_event_float_fn)dlsym(handle, "IOHIDEventGetFloatValue");
+        g_hid_set_matching_fn =
+            (int (*)(ami_hid_system_client, CFDictionaryRef))dlsym(handle, "IOHIDEventSystemClientSetMatching");
+        g_hid.ready = g_hid.create != NULL && g_hid.copy_services != NULL &&
+                      g_hid.copy_property != NULL && g_hid.copy_event != NULL &&
+                      g_hid.event_float != NULL && g_hid_set_matching_fn != NULL;
+    });
+}
+
+/* AppleCLPC aggregate energy report IDs for macOS 27, generated from the
+ * 27.2 firmware catalog (see macmon docs/clpc-discovery.md; identical table).
+ * Channel id = (index << 32) | key, indices cpu=16 gpu=25 ane=24 ram=26
+ * dcs=27 chip=9 on macOS 27. */
+typedef struct ami_clpc_keys {
+    const char *bundle;
+    uint32_t cpu;
+    uint32_t gpu;
+    uint32_t ane;
+    uint32_t ram;
+    uint32_t dcs;
+    uint32_t chip;
+} ami_clpc_keys;
+
+static const ami_clpc_keys AMI_CLPC_KEYS[] = {
+    { "com.apple.driver.AppleT6000CLPCv3", 0x47479059u, 0x4519bf1eu, 0x9aaa17f8u, 0xd6ca0cfbu, 0x05cac729u, 0x3c7af4b5u },
+    { "com.apple.driver.AppleT6002CLPC",   0xb501816bu, 0x9e2c3e8bu, 0x14d5a574u, 0x76704b08u, 0x2d7b7fb2u, 0xe16c1380u },
+    { "com.apple.driver.AppleT6020CLPC",   0xe301cd75u, 0x8f34cc7au, 0x7415fb0fu, 0x26244bb6u, 0x5f31a20fu, 0x9877104cu },
+    { "com.apple.driver.AppleT6022CLPC",   0x76f5fd21u, 0x90624499u, 0x3c097307u, 0xe8f2ddf9u, 0xfa865a91u, 0xef56ddf3u },
+    { "com.apple.driver.AppleT6030CLPC",   0xbe03a01au, 0x472d6c9cu, 0xb8990c38u, 0x23809c0fu, 0xb5944c6au, 0xd9ac8450u },
+    { "com.apple.driver.AppleT6031CLPC",   0xd81e0084u, 0x1085f98bu, 0x313a3be1u, 0x65ff699du, 0x10cb1f6au, 0xfc3fce99u },
+    { "com.apple.driver.AppleT6032CLPC",   0xf4a21308u, 0x85e80513u, 0x63dc8e25u, 0x63dcaae5u, 0x8cc13c13u, 0xfaa8ecc3u },
+    { "com.apple.driver.AppleT6041CLPC",   0x263cf1f0u, 0x22e4cf59u, 0x7849fb5cu, 0xfe932624u, 0x8fc8575cu, 0xf70848a3u },
+    { "com.apple.driver.AppleT6050CLPC",   0xd3ab60bbu, 0x27cd4ce5u, 0x8c0f1c59u, 0xf3c81737u, 0x3d89affau, 0x958cfda5u },
+    { "com.apple.driver.AppleT6050dCLPC",  0x18b3010eu, 0xedeca11au, 0x188bd883u, 0xa33196f9u, 0x0b3c717eu, 0x9ee79a95u },
+    { "com.apple.driver.AppleT8103CLPCv3", 0x2cdd31f2u, 0x21becf42u, 0x0667fb81u, 0xc0c20839u, 0x31d3e1e7u, 0xd6858d06u },
+    { "com.apple.driver.AppleT8112CLPC",   0xb5435137u, 0x638d9d52u, 0xea089c36u, 0x8b6e0faau, 0x9a6e145au, 0x824bcad4u },
+    { "com.apple.driver.AppleT8122CLPC",   0x54b51c99u, 0xce2dd9dcu, 0x960afe2fu, 0x0b9641d3u, 0x0d802b66u, 0x9709cb31u },
+    { "com.apple.driver.AppleT8132CLPC",   0x4a854d94u, 0x3b3e3b79u, 0x1ff4a9ecu, 0x9a44d225u, 0xe34048d2u, 0x6ab990d0u },
+    { "com.apple.driver.AppleT8140CLPC",   0x9bf54436u, 0xef70589cu, 0x569d941bu, 0x035f5005u, 0x53442391u, 0x7f14616cu },
+    { "com.apple.driver.AppleT8142CLPC",   0x43708744u, 0x6a010933u, 0xbc5efdf0u, 0xe13633aau, 0x2b8d7fecu, 0xa65ab9a8u },
+    { "com.apple.driver.AppleT8152CLPC",   0x485d4bfcu, 0x11784654u, 0x9380c6bbu, 0xe17c13bfu, 0x4e80dc41u, 0xf6ed063bu },
+};
+
+#define AMI_CLPC_IDX_CPU 16u
+#define AMI_CLPC_IDX_GPU 25u
+#define AMI_CLPC_IDX_ANE 24u
+#define AMI_CLPC_IDX_RAM 26u
+#define AMI_CLPC_IDX_DCS 27u
+#define AMI_CLPC_IDX_CHIP 9u
+#define AMI_CLPC_IDX_AVE 60u
+#define AMI_CLPC_IDX_ISP 58u
+#define AMI_CLPC_KEY_AVE 0x65415645u
+#define AMI_CLPC_KEY_ISP 0x65495350u
+
+#define AMI_POWER_MAX_FREQ_STATES 32u
+
+struct ami_power {
+    void *subscription;              /* IOReport subscription handle */
+    CFMutableDictionaryRef subscribed; /* subscribed channel dict (CFRelease) */
+    CFDictionaryRef prev_sample;     /* retained baseline sample (CFRelease) */
+    uint64_t prev_time_ns;
+    bool primed;
+
+    /* DVFS frequency tables in MHz (ascending, raw table order). */
+    double ecpu_freqs[AMI_POWER_MAX_FREQ_STATES];
+    uint32_t ecpu_freq_count;
+    double pcpu_freqs[AMI_POWER_MAX_FREQ_STATES];
+    uint32_t pcpu_freq_count;
+    double gpu_freqs[AMI_POWER_MAX_FREQ_STATES];
+    uint32_t gpu_freq_count;
+
+    CFMutableDictionaryRef hid_matching; /* IOHID temperature matching dict */
+};
+
+static uint64_t ami_power_now_ns(void) {
+    static dispatch_once_t once;
+    static mach_timebase_info_data_t tb;
+    dispatch_once(&once, ^{
+        (void)mach_timebase_info(&tb);
+    });
+    const uint64_t abs_now = mach_absolute_time();
+    return (uint64_t)((__uint128_t)abs_now * tb.numer / tb.denom);
+}
+
+/* Compares an IOReport CFString against a compile-time ASCII literal without
+ * allocating: CFSTR literals are constant objects. */
+#define ami_cfstr_eq(cfstrv, lit) \
+    ((cfstrv) != NULL && CFStringCompare((cfstrv), CFSTR(lit), 0) == kCFCompareEqualTo)
+
+#define ami_cfstr_has_prefix(cfstrv, lit) \
+    ((cfstrv) != NULL && CFStringHasPrefix((cfstrv), CFSTR(lit)))
+
+/* Builds one synthesized CLPC energy-channel dictionary (macmon-compatible).
+ * The caller owns the returned CFMutableDictionaryRef. */
+static CFMutableDictionaryRef ami_clpc_make_channel(uint64_t driver_id, uint64_t channel_id,
+                                                    const char *name, bool unit_mj) {
+    /* simple integer, power category, one element (IOReportTypes.h) */
+    const int64_t channel_type = 1 | (2 << 16) | ((int64_t)1 << 32);
+    /* unit encoding: exponent-notation energy; 118 = nJ, 124 = mJ */
+    const int64_t unit_enc = ((int64_t)3 << 56) | ((int64_t)(unit_mj ? 124 : 118) << 32);
+
+    const int64_t cid_i64 = (int64_t)channel_id;
+    CFNumberRef id_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &cid_i64);
+    CFNumberRef type_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &channel_type);
+    CFStringRef name_str = CFStringCreateWithCString(kCFAllocatorDefault, name, kCFStringEncodingUTF8);
+    CFNumberRef unit_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &unit_enc);
+    if (id_num == NULL || type_num == NULL || name_str == NULL || unit_num == NULL) {
+        if (id_num) CFRelease(id_num);
+        if (type_num) CFRelease(type_num);
+        if (name_str) CFRelease(name_str);
+        if (unit_num) CFRelease(unit_num);
+        return NULL;
+    }
+
+    const void *legend_vals[] = { id_num, type_num, name_str };
+    CFArrayRef legend = CFArrayCreate(kCFAllocatorDefault, legend_vals, 3, &kCFTypeArrayCallBacks);
+    const void *info_keys[] = { CFSTR("IOReportChannelUnit") };
+    const void *info_vals[] = { unit_num };
+    CFDictionaryRef info = CFDictionaryCreate(kCFAllocatorDefault, info_keys, info_vals, 1,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    CFRelease(id_num);
+    CFRelease(type_num);
+    CFRelease(unit_num);
+    if (legend == NULL || info == NULL) {
+        if (legend) CFRelease(legend);
+        if (info) CFRelease(info);
+        CFRelease(name_str);
+        return NULL;
+    }
+
+    const int64_t driver_i64 = (int64_t)driver_id;
+    CFNumberRef driver_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &driver_i64);
+    CFMutableDictionaryRef ch = NULL;
+    if (driver_num != NULL) {
+        const void *keys[] = {
+            CFSTR("DriverID"), CFSTR("DriverName"), CFSTR("IOReportGroupName"),
+            CFSTR("IOReportSubGroupName"), CFSTR("IOReportChannelInfo"), CFSTR("LegendChannel"),
+        };
+        const void *vals[] = {
+            driver_num, CFSTR("AppleCLPC"), CFSTR("CLPC"),
+            CFSTR("Energy Counters"), info, legend,
+        };
+        CFDictionaryRef base = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 6,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        if (base != NULL) {
+            /* IOReport getters cache derived fields in the channel dictionary,
+             * so the mutable copy is mandatory, not cosmetic. */
+            ch = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, base);
+            CFRelease(base);
+        }
+        CFRelease(driver_num);
+    }
+    CFRelease(legend);
+    CFRelease(info);
+    CFRelease(name_str);
+    return ch;
+}
+
+/* Reads a DVFS table ("voltage-statesN[-sram]") off a pmgr property dict into
+ * `out_freqs_mhz` (ascending). Returns the entry count or 0. Entries are
+ * little-endian (freq, voltage) u32 pairs; M4+ store kHz, M1-M3/A-series Hz —
+ * disambiguated by magnitude since kHz values never reach 10 GHz. */
+static uint32_t ami_power_parse_dvfs(CFDictionaryRef props, CFStringRef key,
+                                     double *out_freqs_mhz, uint32_t cap) {
+    CFTypeRef raw = CFDictionaryGetValue(props, key);
+    if (raw == NULL || CFGetTypeID(raw) != CFDataGetTypeID()) {
+        return 0;
+    }
+    CFDataRef data = (CFDataRef)raw;
+    const CFIndex len = CFDataGetLength(data);
+    const uint32_t count = (uint32_t)(len / 8);
+    if (count < 2) {
+        return 0;
+    }
+    const uint32_t take = count < cap ? count : cap;
+    uint32_t max_raw = 0;
+    uint32_t freqs_raw[AMI_POWER_MAX_FREQ_STATES];
+    for (uint32_t i = 0; i < take; i++) {
+        uint8_t buf[8] = { 0 };
+        CFDataGetBytes(data, CFRangeMake((CFIndex)i * 8, 8), buf);
+        freqs_raw[i] = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) |
+                       ((uint32_t)buf[2] << 16) | ((uint32_t)buf[3] << 24);
+        if (freqs_raw[i] > max_raw) {
+            max_raw = freqs_raw[i];
+        }
+    }
+    const double scale = (max_raw < 10000000u) ? 1000.0 : 1000000.0;
+    for (uint32_t i = 0; i < take; i++) {
+        out_freqs_mhz[i] = (double)freqs_raw[i] / scale;
+    }
+    return take;
+}
+
+ami_status ami_power_create(ami_power **out_power) {
+    if (out_power == NULL) {
+        return AMI_ERR_INVALID_ARGUMENT;
+    }
+    *out_power = NULL;
+
+    ami_probe_iokit_extra();
+    ami_probe_hid();
+    const ami_iokit_api *io = ami_get_iokit();
+    if (!io->ready) {
+        return AMI_ERR_TELEMETRY;
+    }
+
+    ami_power *power = calloc(1, sizeof(ami_power));
+    if (power == NULL) {
+        return AMI_ERR_OUT_OF_MEMORY;
+    }
+
+    /* --- DVFS tables from the pmgr / pmgr-child IORegistry node --- */
+    CFMutableDictionaryRef arm_match = io->service_matching("AppleARMIODevice");
+    if (arm_match != NULL) {
+        ami_io_iterator_t iter = 0;
+        if (io->get_matching_services(MACH_PORT_NULL, arm_match, &iter) == KERN_SUCCESS) {
+            ami_io_object_t svc;
+            while ((svc = io->iterator_next(iter)) != 0) {
+                CFMutableDictionaryRef props = NULL;
+                if (io->entry_create_props(svc, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS &&
+                    props != NULL) {
+                    CFTypeRef nm = CFDictionaryGetValue(props, CFSTR("name"));
+                    bool is_pmgr = false;
+                    if (nm != NULL && CFGetTypeID(nm) == CFDataGetTypeID()) {
+                        CFDataRef nd = (CFDataRef)nm;
+                        const UInt8 *p = CFDataGetBytePtr(nd);
+                        const CFIndex l = CFDataGetLength(nd);
+                        is_pmgr = (l >= 4 && memcmp(p, "pmgr", 4) == 0) ||
+                                  (l >= 10 && memcmp(p, "pmgr-child", 10) == 0);
+                    }
+                    if (is_pmgr) {
+                        if (power->ecpu_freq_count == 0) {
+                            power->ecpu_freq_count = ami_power_parse_dvfs(
+                                props, CFSTR("voltage-states1-sram"), power->ecpu_freqs,
+                                AMI_POWER_MAX_FREQ_STATES);
+                            if (power->ecpu_freq_count == 0) {
+                                power->ecpu_freq_count = ami_power_parse_dvfs(
+                                    props, CFSTR("voltage-states1"), power->ecpu_freqs,
+                                    AMI_POWER_MAX_FREQ_STATES);
+                            }
+                        }
+                        if (power->pcpu_freq_count == 0) {
+                            power->pcpu_freq_count = ami_power_parse_dvfs(
+                                props, CFSTR("voltage-states5-sram"), power->pcpu_freqs,
+                                AMI_POWER_MAX_FREQ_STATES);
+                            if (power->pcpu_freq_count == 0) {
+                                power->pcpu_freq_count = ami_power_parse_dvfs(
+                                    props, CFSTR("voltage-states5"), power->pcpu_freqs,
+                                    AMI_POWER_MAX_FREQ_STATES);
+                            }
+                        }
+                        if (power->gpu_freq_count == 0) {
+                            power->gpu_freq_count = ami_power_parse_dvfs(
+                                props, CFSTR("voltage-states9"), power->gpu_freqs,
+                                AMI_POWER_MAX_FREQ_STATES);
+                            if (power->gpu_freq_count == 0) {
+                                power->gpu_freq_count = ami_power_parse_dvfs(
+                                    props, CFSTR("voltage-states9-sram"), power->gpu_freqs,
+                                    AMI_POWER_MAX_FREQ_STATES);
+                            }
+                        }
+                    }
+                    CFRelease(props);
+                }
+                io->object_release(svc);
+            }
+            io->object_release(iter);
+        }
+    }
+
+    /* --- channel selection: real channels + synthesized CLPC counters --- */
+    CFDictionaryRef all = IOReportCopyAllChannels(0, 0);
+    if (all == NULL) {
+        free(power);
+        return AMI_ERR_UNSUPPORTED;
+    }
+    CFArrayRef all_chans = (CFArrayRef)CFDictionaryGetValue(all, CFSTR("IOReportChannels"));
+    CFMutableArrayRef sel = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    if (sel == NULL) {
+        CFRelease(all);
+        free(power);
+        return AMI_ERR_OUT_OF_MEMORY;
+    }
+
+    uint32_t clpc_count = 0;
+    uint32_t stats_count = 0;
+    uint32_t pmp_count = 0;
+
+    if (all_chans != NULL) {
+        const CFIndex n = CFArrayGetCount(all_chans);
+        for (CFIndex i = 0; i < n; i++) {
+            CFDictionaryRef item = (CFDictionaryRef)CFArrayGetValueAtIndex(all_chans, i);
+            CFStringRef group = IOReportChannelGetGroup(item);
+            CFStringRef subgroup = IOReportChannelGetSubGroup(item);
+            CFStringRef name = IOReportChannelGetChannelName(item);
+            bool want = false;
+            if (group != NULL) {
+                if (ami_cfstr_eq(group, "CPU Stats") &&
+                    ami_cfstr_eq(subgroup, "CPU Core Performance States")) {
+                    want = true;
+                    stats_count++;
+                } else if (ami_cfstr_eq(group, "GPU Stats") &&
+                           ami_cfstr_eq(subgroup, "GPU Performance States") &&
+                           ami_cfstr_eq(name, "GPUPH")) {
+                    want = true;
+                    stats_count++;
+                } else if (subgroup != NULL && ami_cfstr_eq(subgroup, "Energy") &&
+                           ami_cfstr_has_prefix(group, "PMP")) {
+                    /* PMP, PMP0, PMP1… "Energy" power-bin histograms:
+                     * per-cluster/per-AGX watts (EACC0, PACC0, AGX + SRAM). */
+                    want = true;
+                    pmp_count++;
+                }
+            }
+            if (want) {
+                CFArrayAppendValue(sel, item);
+            }
+        }
+    }
+
+    /* Synthesize AppleCLPC energy counters for the detected driver (macOS 27). */
+    char os_version[32] = { 0 };
+    size_t os_len = sizeof(os_version) - 1;
+    if (sysctlbyname("kern.osproductversion", os_version, &os_len, NULL, 0) != 0) {
+        os_version[0] = '\0';
+    }
+    const bool os27 = strncmp(os_version, "27.", 3) == 0 || strcmp(os_version, "27") == 0;
+
+    if (os27 && g_iokit_entry_id != NULL && g_iokit_entry_copy_prop != NULL) {
+        CFMutableDictionaryRef clpc_match = io->service_matching("AppleCLPC");
+        if (clpc_match != NULL) {
+            ami_io_iterator_t iter = 0;
+            if (io->get_matching_services(MACH_PORT_NULL, clpc_match, &iter) == KERN_SUCCESS) {
+                ami_io_object_t svc;
+                while ((svc = io->iterator_next(iter)) != 0) {
+                    uint64_t driver_id = 0;
+                    if (g_iokit_entry_id(svc, &driver_id) != KERN_SUCCESS || driver_id == 0) {
+                        io->object_release(svc);
+                        continue;
+                    }
+                    CFTypeRef bundle_ref = g_iokit_entry_copy_prop(
+                        svc, CFSTR("CFBundleIdentifier"), kCFAllocatorDefault, 0);
+                    char bundle[96] = { 0 };
+                    if (bundle_ref != NULL && CFGetTypeID(bundle_ref) == CFStringGetTypeID()) {
+                        (void)CFStringGetCString((CFStringRef)bundle_ref, bundle, sizeof(bundle),
+                                                 kCFStringEncodingUTF8);
+                    }
+                    if (bundle_ref != NULL) {
+                        CFRelease(bundle_ref);
+                    }
+                    io->object_release(svc);
+
+                    const ami_clpc_keys *keys = NULL;
+                    for (size_t k = 0; k < sizeof(AMI_CLPC_KEYS) / sizeof(AMI_CLPC_KEYS[0]); k++) {
+                        if (strcmp(AMI_CLPC_KEYS[k].bundle, bundle) == 0) {
+                            keys = &AMI_CLPC_KEYS[k];
+                            break;
+                        }
+                    }
+                    if (keys == NULL) {
+                        continue;
+                    }
+
+                    struct ami_rail_def {
+                        uint32_t index;
+                        uint32_t key;
+                        const char *name;
+                    } rails[] = {
+                        { AMI_CLPC_IDX_CPU, keys->cpu, "CPU Energy" },
+                        { AMI_CLPC_IDX_GPU, keys->gpu, "GPU Energy" },
+                        { AMI_CLPC_IDX_ANE, keys->ane, "ANE" },
+                        { AMI_CLPC_IDX_RAM, keys->ram, "DRAM" },
+                        { AMI_CLPC_IDX_DCS, keys->dcs, "DCS" },
+                        { AMI_CLPC_IDX_CHIP, keys->chip, "Package Energy" },
+                    };
+                    for (size_t r = 0; r < sizeof(rails) / sizeof(rails[0]); r++) {
+                        const uint64_t cid =
+                            ((uint64_t)rails[r].index << 32) | (uint64_t)rails[r].key;
+                        CFMutableDictionaryRef ch =
+                            ami_clpc_make_channel(driver_id, cid, rails[r].name, false);
+                        if (ch != NULL) {
+                            CFArrayAppendValue(sel, ch);
+                            CFRelease(ch);
+                            clpc_count++;
+                        }
+                    }
+                    /* M6-family media engines exist only on the T8152 driver. */
+                    if (strcmp(bundle, "com.apple.driver.AppleT8152CLPC") == 0) {
+                        const uint64_t ave_id =
+                            ((uint64_t)AMI_CLPC_IDX_AVE << 32) | (uint64_t)AMI_CLPC_KEY_AVE;
+                        const uint64_t isp_id =
+                            ((uint64_t)AMI_CLPC_IDX_ISP << 32) | (uint64_t)AMI_CLPC_KEY_ISP;
+                        CFMutableDictionaryRef ave =
+                            ami_clpc_make_channel(driver_id, ave_id, "AVE", true);
+                        if (ave != NULL) {
+                            CFArrayAppendValue(sel, ave);
+                            CFRelease(ave);
+                            clpc_count++;
+                        }
+                        CFMutableDictionaryRef isp =
+                            ami_clpc_make_channel(driver_id, isp_id, "ISP", true);
+                        if (isp != NULL) {
+                            CFArrayAppendValue(sel, isp);
+                            CFRelease(isp);
+                            clpc_count++;
+                        }
+                    }
+                }
+                io->object_release(iter);
+            }
+        }
+    }
+
+    const bool have_any = clpc_count > 0 || stats_count > 0 || pmp_count > 0;
+    if (!have_any) {
+        CFRelease(sel);
+        CFRelease(all);
+        free(power);
+        return AMI_ERR_UNSUPPORTED;
+    }
+
+    CFMutableDictionaryRef chan_copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, all);
+    CFRelease(all);
+    if (chan_copy == NULL) {
+        CFRelease(sel);
+        free(power);
+        return AMI_ERR_OUT_OF_MEMORY;
+    }
+    CFDictionarySetValue(chan_copy, CFSTR("IOReportChannels"), sel);
+    CFRelease(sel);
+
+    CFMutableDictionaryRef subscribed = NULL;
+    void *sub = IOReportCreateSubscription(NULL, chan_copy, &subscribed, 0, NULL);
+    CFRelease(chan_copy);
+    if (sub == NULL || subscribed == NULL) {
+        if (sub != NULL) {
+            CFRelease(sub);
+        }
+        free(power);
+        return AMI_ERR_UNSUPPORTED;
+    }
+    power->subscription = sub;
+    power->subscribed = subscribed;
+
+    *out_power = power;
+    return AMI_OK;
+}
+
+/* Weighted average frequency over active states of one residency channel.
+ * Leading IDLE / DOWN / OFF states are skipped dynamically (their count varies
+ * across chips: M1-M3 CPU channels start with DOWN+IDLE, M4+ with IDLE only,
+ * the GPU with OFF). The freq table then maps 1:1 onto the remaining states in
+ * ascending order — validated empirically under saturating load on M4 where
+ * the highest-indexed state dominates (P-cores 4464 MHz, GPU 1470 MHz).
+ * Returns false when the channel layout does not match the table. */
+static bool ami_power_channel_freq(CFDictionaryRef chan, const double *freqs, uint32_t freq_count,
+                                   double *out_mhz, double *out_active) {
+    const int32_t states = IOReportStateGetCount(chan);
+    if (freq_count == 0 || states <= 0) {
+        return false;
+    }
+    int32_t state_skip = 0;
+    while (state_skip < states) {
+        CFStringRef nm = IOReportStateGetNameForIndex(chan, state_skip);
+        const bool idle = nm != NULL &&
+                          (CFStringCompare(nm, CFSTR("IDLE"), 0) == kCFCompareEqualTo ||
+                           CFStringCompare(nm, CFSTR("DOWN"), 0) == kCFCompareEqualTo ||
+                           CFStringCompare(nm, CFSTR("OFF"), 0) == kCFCompareEqualTo);
+        if (!idle) {
+            break;
+        }
+        state_skip++;
+    }
+    if ((uint32_t)states != freq_count + (uint32_t)state_skip) {
+        return false;
+    }
+    double active = 0.0;
+    double total = 0.0;
+    for (int32_t k = 0; k < states; k++) {
+        const int64_t r = IOReportStateGetResidency(chan, k);
+        const double rd = r > 0 ? (double)r : 0.0;
+        total += rd;
+        if (k >= state_skip) {
+            active += rd;
+        }
+    }
+    if (active <= 0.0 || total <= 0.0) {
+        *out_mhz = 0.0;
+        *out_active = 0.0;
+        return true;
+    }
+    double avg = 0.0;
+    for (uint32_t k = 0; k < freq_count; k++) {
+        const int64_t r = IOReportStateGetResidency(chan, (int32_t)(k + state_skip));
+        const double rd = r > 0 ? (double)r : 0.0;
+        avg += (rd / active) * freqs[k];
+    }
+    *out_mhz = avg;
+    *out_active = active / total;
+    return true;
+}
+
+/* PMP power-bin histogram watts: residency-weighted mean of bin labels like
+ * "0.250W"/"12W", the lowest bin (idle floor) counted as zero — mirrors
+ * macmon fallback::histogram_watts. Returns false when bins are not parseable. */
+static bool ami_pmp_histogram_watts(CFDictionaryRef chan, double *out_watts) {
+    const int32_t states = IOReportStateGetCount(chan);
+    if (states < 2) {
+        return false;
+    }
+    double total = 0.0;
+    double watts = 0.0;
+    bool any = false;
+    char name_buf[32];
+    for (int32_t k = 0; k < states; k++) {
+        CFStringRef nm = IOReportStateGetNameForIndex(chan, k);
+        if (nm == NULL) {
+            return false;
+        }
+        if (!CFStringGetCString(nm, name_buf, sizeof(name_buf), kCFStringEncodingUTF8)) {
+            return false;
+        }
+        const size_t len = strlen(name_buf);
+        if (len < 2 || name_buf[len - 1] != 'W') {
+            return false;
+        }
+        name_buf[len - 1] = '\0';
+        const double bin = strtod(name_buf, NULL);
+        if (!(bin >= 0.0) || bin > 10000.0) {
+            return false;
+        }
+        const int64_t r = IOReportStateGetResidency(chan, k);
+        const double rd = r > 0 ? (double)r : 0.0;
+        total += rd;
+        if (k > 0) {
+            watts += bin * rd;
+        }
+        if (rd > 0.0) {
+            any = true;
+        }
+    }
+    if (!any || total <= 0.0) {
+        *out_watts = 0.0;
+        return true;
+    }
+    *out_watts = watts / total;
+    return true;
+}
+
+static void ami_power_sample_hid_temps(ami_power *power, ami_power_snapshot *out) {
+    if (!g_hid.ready) {
+        return;
+    }
+    if (power->hid_matching == NULL) {
+        const void *keys[] = { CFSTR("PrimaryUsagePage"), CFSTR("PrimaryUsage") };
+        int32_t page = 0xff00;
+        int32_t usage = 0x0005;
+        CFNumberRef page_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &page);
+        CFNumberRef usage_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &usage);
+        if (page_num == NULL || usage_num == NULL) {
+            if (page_num) CFRelease(page_num);
+            if (usage_num) CFRelease(usage_num);
+            return;
+        }
+        const void *vals[] = { page_num, usage_num };
+        CFDictionaryRef base = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+                                                  &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
+        CFRelease(page_num);
+        CFRelease(usage_num);
+        if (base == NULL) {
+            return;
+        }
+        power->hid_matching = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, base);
+        CFRelease(base);
+        if (power->hid_matching == NULL) {
+            return;
+        }
+    }
+
+    ami_hid_system_client sys = g_hid.create(kCFAllocatorDefault);
+    if (sys == NULL) {
+        return;
+    }
+    (void)g_hid_set_matching_fn(sys, power->hid_matching);
+    CFArrayRef services = g_hid.copy_services(sys);
+    if (services == NULL) {
+        CFRelease(sys);
+        return;
+    }
+
+    double cpu_sum = 0.0, gpu_sum = 0.0, soc_max = 0.0, soc_sum = 0.0;
+    uint32_t cpu_n = 0, gpu_n = 0, soc_n = 0;
+    uint32_t listed = 0;
+    const CFIndex n = CFArrayGetCount(services);
+    for (CFIndex i = 0; i < n; i++) {
+        ami_hid_service_client sc = (ami_hid_service_client)CFArrayGetValueAtIndex(services, i);
+        if (sc == NULL) {
+            continue;
+        }
+        CFTypeRef nm_ref = g_hid.copy_property(sc, CFSTR("Product"));
+        if (nm_ref == NULL) {
+            continue;
+        }
+        char name[64] = { 0 };
+        bool have_name = false;
+        if (CFGetTypeID(nm_ref) == CFStringGetTypeID()) {
+            have_name = CFStringGetCString((CFStringRef)nm_ref, name, sizeof(name),
+                                           kCFStringEncodingUTF8);
+        }
+        CFRelease(nm_ref);
+        if (!have_name) {
+            continue;
+        }
+        ami_hid_event ev = g_hid.copy_event(sc, 15 /* kIOHIDEventTypeTemperature */, 0, 0);
+        if (ev == NULL) {
+            continue;
+        }
+        const double temp = g_hid.event_float(ev, (int64_t)15 << 16);
+        CFRelease(ev);
+        if (!(temp > 0.0) || temp > 150.0) {
+            continue;
+        }
+
+        const bool is_cpu_mtr = strncmp(name, "pACC MTR Temp Sensor", 20) == 0 ||
+                                strncmp(name, "eACC MTR Temp Sensor", 20) == 0;
+        const bool is_gpu_mtr = strncmp(name, "GPU MTR Temp Sensor", 19) == 0;
+        const bool is_soc_die = strncmp(name, "PMU tdie", 8) == 0 ||
+                                strncmp(name, "PMU2 tdie", 9) == 0;
+        if (is_cpu_mtr) {
+            cpu_sum += temp;
+            cpu_n++;
+        }
+        if (is_gpu_mtr) {
+            gpu_sum += temp;
+            gpu_n++;
+        }
+        if (is_soc_die || is_cpu_mtr) {
+            soc_sum += temp;
+            soc_n++;
+            if (temp > soc_max) {
+                soc_max = temp;
+            }
+        }
+        if ((is_soc_die || is_cpu_mtr || is_gpu_mtr) && listed < AMI_POWER_MAX_SENSORS) {
+            strncpy(out->sensors[listed].name, name, sizeof(out->sensors[listed].name) - 1);
+            out->sensors[listed].name[sizeof(out->sensors[listed].name) - 1] = '\0';
+            out->sensors[listed].celsius = temp;
+            listed++;
+        }
+    }
+    CFRelease(services);
+    CFRelease(sys);
+
+    /* CPU temperature: the MTR cluster sensors when present (M1-M3 style),
+     * otherwise the SoC die "PMU* tdie*" mean — M4+ no longer exposes
+     * per-cluster HID names, and the silicon die is shared. */
+    if (cpu_n > 0) {
+        out->cpu_temp_c = cpu_sum / (double)cpu_n;
+        out->temp_available |= 1u;
+    } else if (soc_n > 0) {
+        out->cpu_temp_c = soc_sum / (double)soc_n;
+        out->temp_available |= 1u;
+    }
+    if (gpu_n > 0) {
+        out->gpu_temp_c = gpu_sum / (double)gpu_n;
+        out->temp_available |= 2u;
+    }
+    if (soc_n > 0) {
+        out->soc_temp_max_c = soc_max;
+    }
+    out->sensor_count = soc_n;
+    out->sensors_valid = listed;
+}
+
+ami_status ami_power_sample(ami_power *power, ami_power_snapshot *out_snapshot) {
+    if (power == NULL || out_snapshot == NULL) {
+        return AMI_ERR_INVALID_ARGUMENT;
+    }
+    memset(out_snapshot, 0, sizeof(*out_snapshot));
+
+    const uint64_t now_ns = ami_power_now_ns();
+    CFDictionaryRef sample =
+        IOReportCreateSamples(power->subscription, power->subscribed, NULL);
+    if (sample == NULL) {
+        return AMI_ERR_TELEMETRY;
+    }
+
+    if (!power->primed) {
+        power->prev_sample = sample;
+        power->prev_time_ns = now_ns;
+        power->primed = true;
+        ami_power_sample_hid_temps(power, out_snapshot);
+        return AMI_OK;
+    }
+
+    CFDictionaryRef delta = IOReportCreateSamplesDelta(power->prev_sample, sample, NULL);
+    const uint64_t window_ns = now_ns - power->prev_time_ns;
+    CFRelease(power->prev_sample);
+    power->prev_sample = sample;
+    power->prev_time_ns = now_ns;
+
+    if (delta == NULL) {
+        ami_power_sample_hid_temps(power, out_snapshot);
+        return AMI_OK;
+    }
+    out_snapshot->window_ns = window_ns;
+    const double window_s = (double)window_ns / 1e9;
+
+    CFArrayRef chans = (CFArrayRef)CFDictionaryGetValue(delta, CFSTR("IOReportChannels"));
+    if (chans != NULL) {
+        double clpc_watts[AMI_POWER_RAIL_COUNT];
+        bool clpc_read[AMI_POWER_RAIL_COUNT];
+        for (uint32_t i = 0; i < AMI_POWER_RAIL_COUNT; i++) {
+            clpc_watts[i] = 0.0;
+            clpc_read[i] = false;
+        }
+        double e_wsum = 0.0, e_act = 0.0;
+        uint32_t e_cores = 0;
+        double p_wsum = 0.0, p_act = 0.0;
+        uint32_t p_cores = 0;
+        /* Multi-die rule (macmon): the bare "PMP" group wins when present;
+         * otherwise the per-die groups "PMP0"/"PMP1"… are summed. */
+        double pmp_e_bare = 0.0, pmp_p_bare = 0.0;
+        double pmp_e_die = 0.0, pmp_p_die = 0.0;
+        bool pmp_e_bare_read = false, pmp_p_bare_read = false;
+        bool pmp_e_die_read = false, pmp_p_die_read = false;
+
+        const CFIndex n = CFArrayGetCount(chans);
+        for (CFIndex i = 0; i < n; i++) {
+            CFDictionaryRef item = (CFDictionaryRef)CFArrayGetValueAtIndex(chans, i);
+            CFStringRef group = IOReportChannelGetGroup(item);
+            CFStringRef subgroup = IOReportChannelGetSubGroup(item);
+            CFStringRef name = IOReportChannelGetChannelName(item);
+            CFStringRef unit = IOReportChannelGetUnitLabel(item);
+            if (group == NULL || name == NULL) {
+                continue;
+            }
+
+            if (ami_cfstr_eq(group, "CLPC")) {
+                uint32_t rail = AMI_POWER_RAIL_COUNT;
+                if (ami_cfstr_eq(name, "CPU Energy")) rail = AMI_POWER_RAIL_CPU;
+                else if (ami_cfstr_eq(name, "GPU Energy")) rail = AMI_POWER_RAIL_GPU;
+                else if (ami_cfstr_eq(name, "ANE")) rail = AMI_POWER_RAIL_ANE;
+                else if (ami_cfstr_eq(name, "DRAM")) rail = AMI_POWER_RAIL_DRAM;
+                else if (ami_cfstr_eq(name, "DCS")) rail = AMI_POWER_RAIL_DCS;
+                else if (ami_cfstr_eq(name, "Package Energy")) rail = AMI_POWER_RAIL_PACKAGE;
+                else if (ami_cfstr_eq(name, "AVE")) rail = AMI_POWER_RAIL_AVE;
+                else if (ami_cfstr_eq(name, "ISP")) rail = AMI_POWER_RAIL_ISP;
+                if (rail == AMI_POWER_RAIL_COUNT) {
+                    continue;
+                }
+                const int64_t raw = IOReportSimpleGetIntegerValue(item, 0);
+                if (raw < 0 || window_s <= 0.0) {
+                    continue; /* counter reset/rewind: drop this window (macmon rule) */
+                }
+                const bool mj = unit != NULL && ami_cfstr_eq(unit, "mJ");
+                const double joules = (double)raw * (mj ? 1e-3 : 1e-9);
+                clpc_watts[rail] += joules / window_s;
+                clpc_read[rail] = true;
+                continue;
+            }
+
+            if (ami_cfstr_eq(group, "CPU Stats")) {
+                char cname[32] = { 0 };
+                if (!CFStringGetCString(name, cname, sizeof(cname), kCFStringEncodingUTF8)) {
+                    continue;
+                }
+                const bool is_e = strncmp(cname, "ECPU", 4) == 0;
+                const bool is_p = strncmp(cname, "PCPU", 4) == 0 || strncmp(cname, "MCPU", 4) == 0;
+                if (!is_e && !is_p) {
+                    continue;
+                }
+                const double *freqs = is_e ? power->ecpu_freqs : power->pcpu_freqs;
+                const uint32_t fcount = is_e ? power->ecpu_freq_count : power->pcpu_freq_count;
+                double mhz = 0.0, active = 0.0;
+                if (!ami_power_channel_freq(item, freqs, fcount, &mhz, &active)) {
+                    continue;
+                }
+                if (is_e) {
+                    e_wsum += mhz;
+                    e_act += active;
+                    e_cores++;
+                } else {
+                    p_wsum += mhz;
+                    p_act += active;
+                    p_cores++;
+                }
+                continue;
+            }
+
+            if (ami_cfstr_eq(group, "GPU Stats") && ami_cfstr_eq(name, "GPUPH")) {
+                if (power->gpu_freq_count > 1) {
+                    double mhz = 0.0, active = 0.0;
+                    /* table entry 0 is the OFF state; P1..Pn map to entries 1..n */
+                    if (ami_power_channel_freq(item, power->gpu_freqs + 1,
+                                               power->gpu_freq_count - 1, &mhz, &active)) {
+                        out_snapshot->gpu_freq_mhz = mhz;
+                        out_snapshot->gpu_active_ratio = active;
+                        out_snapshot->freq_available |= 4u;
+                    }
+                }
+                continue;
+            }
+
+            if (subgroup != NULL && ami_cfstr_eq(subgroup, "Energy") &&
+                ami_cfstr_has_prefix(group, "PMP")) {
+                char cname[32] = { 0 };
+                if (!CFStringGetCString(name, cname, sizeof(cname), kCFStringEncodingUTF8)) {
+                    continue;
+                }
+                double watts = 0.0;
+                if (!ami_pmp_histogram_watts(item, &watts)) {
+                    continue;
+                }
+                const bool bare_pmp = ami_cfstr_eq(group, "PMP");
+                if (strncmp(cname, "EACC", 4) == 0) {
+                    if (bare_pmp) {
+                        pmp_e_bare += watts;
+                        pmp_e_bare_read = true;
+                    } else {
+                        pmp_e_die += watts;
+                        pmp_e_die_read = true;
+                    }
+                } else if (strncmp(cname, "PACC", 4) == 0 || strncmp(cname, "MACC", 4) == 0) {
+                    if (bare_pmp) {
+                        pmp_p_bare += watts;
+                        pmp_p_bare_read = true;
+                    } else {
+                        pmp_p_die += watts;
+                        pmp_p_die_read = true;
+                    }
+                }
+                continue;
+            }
+        }
+
+        for (uint32_t r = 0; r < AMI_POWER_RAIL_COUNT; r++) {
+            if (clpc_read[r]) {
+                out_snapshot->rail_watts[r] = clpc_watts[r];
+                out_snapshot->rail_available[r] = 1u;
+            }
+        }
+        const bool use_bare = pmp_e_bare_read || pmp_p_bare_read;
+        if (pmp_e_bare_read || (!use_bare && pmp_e_die_read)) {
+            out_snapshot->rail_watts[AMI_POWER_RAIL_CPU_E] =
+                pmp_e_bare_read ? pmp_e_bare : pmp_e_die;
+            out_snapshot->rail_available[AMI_POWER_RAIL_CPU_E] = 1u;
+        }
+        if (pmp_p_bare_read || (!use_bare && pmp_p_die_read)) {
+            out_snapshot->rail_watts[AMI_POWER_RAIL_CPU_P] =
+                pmp_p_bare_read ? pmp_p_bare : pmp_p_die;
+            out_snapshot->rail_available[AMI_POWER_RAIL_CPU_P] = 1u;
+        }
+        if (e_cores > 0 && power->ecpu_freq_count > 0) {
+            out_snapshot->ecpu_freq_mhz = e_wsum / (double)e_cores;
+            out_snapshot->ecpu_active_ratio = e_act / (double)e_cores;
+            out_snapshot->freq_available |= 1u;
+        }
+        if (p_cores > 0 && power->pcpu_freq_count > 0) {
+            out_snapshot->pcpu_freq_mhz = p_wsum / (double)p_cores;
+            out_snapshot->pcpu_active_ratio = p_act / (double)p_cores;
+            out_snapshot->freq_available |= 2u;
+        }
+    }
+
+    CFRelease(delta);
+    ami_power_sample_hid_temps(power, out_snapshot);
+    return AMI_OK;
+}
+
+void ami_power_destroy(ami_power *power) {
+    if (power == NULL) {
+        return;
+    }
+    if (power->prev_sample != NULL) {
+        CFRelease(power->prev_sample);
+        power->prev_sample = NULL;
+    }
+    if (power->subscribed != NULL) {
+        CFRelease(power->subscribed);
+        power->subscribed = NULL;
+    }
+    if (power->subscription != NULL) {
+        CFRelease(power->subscription);
+        power->subscription = NULL;
+    }
+    if (power->hid_matching != NULL) {
+        CFRelease(power->hid_matching);
+        power->hid_matching = NULL;
+    }
+    free(power);
 }
 
 uint32_t ami_tty_isatty(int32_t fd) {

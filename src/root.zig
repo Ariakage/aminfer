@@ -30,6 +30,7 @@ pub const sysinfo = @import("platform/sysinfo.zig");
 pub const chip_profile = @import("platform/chip_profile.zig");
 pub const vmstat = @import("platform/vmstat.zig");
 pub const telemetry = @import("platform/telemetry.zig");
+pub const power = @import("platform/power.zig");
 pub const tokenizer = @import("model/tokenizer.zig");
 pub const chat_template = @import("model/chat_template.zig");
 pub const qwen3 = @import("model/qwen3.zig");
@@ -108,6 +109,7 @@ test {
     _ = chip_profile;
     _ = vmstat;
     _ = telemetry;
+    _ = power;
     _ = tokenizer;
     _ = chat_template;
     _ = qwen3;
