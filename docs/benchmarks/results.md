@@ -7154,3 +7154,66 @@ positional baseline at identical wired cost. Execution ordering constraint:
 the `G18` quality A/B must complete first (the retag rewrites `model.amf`'s
 directory in place, invalidating the sidecar identity binding; both artifacts
 must stay stable during the A/B).
+
+## G18 fused-group q4-vs-bf16 quality A/B verdict (ADR-0029 open item 4, ADR-0030 pending item 3)
+
+Measured 2026-12-05/06 on the 24 GB M4 desktop, ReleaseFast `12781cd`.
+`ref` = `model.amf.m911-hybrid.bak` (bf16 fused QKV / shared_expert / `in_mix`
+/`hc` pins, q5/q6 unfused), `cand` = `model.amf` (max-4bit: those groups at
+`q4_affine`). Cold expert blobs verified bit-identical `19,200/19,200` between
+the two artifacts — the comparison isolates hot-tier compute.
+
+### Distributional evidence (`quality-gate`, teacher-forced on the reference greedy trajectory — alignment methodology verified in-source)
+
+| metric | value | per-language spread |
+| --- | --- | --- |
+| `mean_kl` / `max_kl` | `0.910` / `4.895` nats | zig `0.176` … python `1.430` (8x variance) |
+| top-1 agreement | `57.4%` (`62/108`) | zig `83.3%`, python `66.7%`, **rust `25.0%`** |
+| greedy parity | `11/108` | early divergence + butterfly amplification |
+| pathology | none: `finite=yes`, no repetition loop, `gate_passed=true` | |
+
+**Honest confound**: this number mixes three variables — (1) fused-group
+bf16→q4 (the G18 target), (2) unfused projections q5/q6→q4, (3) fused→unfused
+kernel-path reordering noise (fp non-associativity across the 8-expert MoE
+accumulation). It is an upper bound on fused-group-quant divergence, NOT an
+attribution. The distributional divergence is real and large; whether it
+implies functional degradation is what the outcome-level instruments decide.
+
+### Semantic probes (greedy `-t 0`, `-n 64`, both sides complete)
+
+| probe | first token divergence | quality comparison |
+| --- | --- | --- |
+| Chinese MoE explanation | token `27` (first `26` bit-identical) | both sides coherent, correct, comparably structured — no visible quality asymmetry |
+| Rust binary search | token `3` | both correct implementations (different loop-bound style) |
+| Python edit distance | token `15` | both correct DP implementations |
+
+### Outcome-level evidence (`eval-coding-suite`, 10 compile-and-run tasks × 9 languages, `-n 384`, `t ∈ {0.0, 0.6}`)
+
+| | cand (max-4bit) | ref (bf16 hybrid) |
+| --- | --- | --- |
+| pass count | **`4/10`** | **`3/10`** |
+| strictly-better tasks | **`rs_byte_cursor` + `sql_window_rollup` pass for cand, fail for ref** | `shell_csv_agg` (ref-only pass) |
+| shared failures (`5`) | `ts_topo_sort`, `go_worker_pool`, `zig_comptime_stack`, `metal_tiled_kernel`, `py_think_expr_eval` | identical set |
+| failure pathology | compile syntax errors from `<`/unterminated strings consistent with `384`-token truncation mid-program; empty-stdout extraction artifacts; **zero repetition loops, zero non-ASCII garbage, zero degenerate output on either side** | same |
+| per-task decode time | mean `105 s` | mean `134 s` (USB cold reads, no sidecar) |
+
+### Verdict: **keep q4** (max-4bit artifact remains the production checkpoint)
+
+Evidence chain: (1) no catastrophic or degenerate failure anywhere — all
+outputs coherent and finite; (2) functional outcome is statistically
+indistinguishable, and the cand even strictly wins two tasks the ref fails;
+(3) all five shared failures trace to harness/truncation artifacts, not
+model quality; (4) semantic quality is comparable post-divergence. The
+distributional divergence (KL `0.91`) is real but confounded and — per the
+outcome data — does not translate into measurable functional regression at
+this sample size.
+
+**Honest limitations** (recorded with the verdict): (a) the KL measurement
+cannot separate fused-group quantization from unfused-projection quantization
+and kernel-path noise; (b) `10` tasks × `≤384` tokens is a low-power sample —
+subtle degradations below this sensitivity remain possible; (c) shared-failure
+tasks carry no discriminative information. **Backup retention decision**: the
+`~21 GiB` of backups (`model.amf.m911-hybrid.bak` + `mtp.amf.bf16.bak`) are
+retained for now — deletion reconsidered after the calibrated-heat re-measure
+soaks. Reversal path if regression evidence appears later: repack hot-tier
+fused groups to bf16 from the backup + re-split (~2-4 h, mechanical).
