@@ -67,6 +67,7 @@ const usage =
     \\                    [--act-quant <none|emulate|mxfp8_g32|fp8_g128|nvfp4_g16|fouroversix_mae>]
     \\                    [--cold-expert-min-weight <float>] [--steps N] [--no-synthetic]
     \\                    [--multilang-coding] [--require-zero-q2] [--thinking-eval]
+    \\                    [--ref-cold-media <sidecar.cold.amf>] [--cand-cold-media <sidecar.cold.amf>]
     \\  bench             run full M1–M8.1 benchmark suites
     \\  bench-m1          run M1 C9 kernel bandwidth calibration and Spike S2 hot-path probe
     \\  bench-m2          run M2 Spike S1, G3 MoE, G4 GQA and end-to-end .amf decode benchmarks
@@ -4088,6 +4089,14 @@ fn parseQualityGateArgs(args: []const [:0]const u8) !aminfer.bench.QualityGateCo
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             cfg.tokenizer_path = args[i];
+        } else if (std.mem.eql(u8, flag, "--ref-cold-media")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            cfg.ref_cold_media_path = args[i];
+        } else if (std.mem.eql(u8, flag, "--cand-cold-media")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            cfg.cand_cold_media_path = args[i];
         } else if (std.mem.eql(u8, flag, "--act-quant")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
