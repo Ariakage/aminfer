@@ -14,8 +14,11 @@ cumulative over the original USB baseline), cold bytes `-83.8%`, sync-miss
 wait `-93.8%`, prefill `-44.4%`, **bit-exact `24/24` tokens + `KL = 0.000000`
 quality-gate numerics verdict** (retag proven numerically inert). G18 verdict
 same day: keep q4 (evidence chain in results.md). Remaining ADR-0030 queue:
-ANE predictor training (item 2, calibration traces ready as training data),
-macmon-class telemetry (item 4). Backup inventory retained pending soak:
+ANE predictor training/integration (item 2, in progress in worktree).
+**macmon-class telemetry (item 4) completed 2026-12-06** (`5f0bf75`, `C31`):
+rootless CLPC power rails/frequencies/temperatures validated live on macOS 27.2
+M4, `aminfer power` CLI + `/health` `"power"` object, never-silent-zero contract,
+evidence dossier in `docs/benchmarks/raw/2026-12-06-item4-telemetry/`. Backup inventory retained pending soak:
 `model.amf.m911-hybrid.bak` + `mtp.amf.bf16.bak` (~21 GiB), positional-tag
 clones (`model.amf.positional-tags.bak`, `model.cold.amf.positional.bak`).
 

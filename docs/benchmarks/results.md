@@ -7716,3 +7716,48 @@ decode.token_ids                 [1042, 374, 283, 220]
 HEAT_APPLY_DONE
 ```
 
+## ADR-0030 item 4: macmon-class rootless power/frequency/temperature telemetry (`aminfer power` + `/health` `"power"`)
+
+Implemented and validated 2026-12-06 on the 24 GB M4 (`Mac16,12`, T8132),
+macOS 27.2 (26B123), Debug+ReleaseSafe `zig build test -j1` green including the
+live-hardware power unit tests; commit `5f0bf75`. Complete evidence dossier
+(engineering notes with verbatim spike/validation transcripts) archived at
+[raw/2026-12-06-item4-telemetry/WT-NOTES-item4.md](raw/2026-12-06-item4-telemetry/WT-NOTES-item4.md).
+
+### Rootless channel inventory (empirically verified per family)
+
+| channel family | status on macOS 27.2 / M4 | evidence summary |
+| --- | --- | --- |
+| AppleCLPC hidden energy counters → CPU/GPU/ANE/DRAM/DCS/package watts (+ E/P cluster split) | **live** | idle 1 s deltas: CPU `290,709,303` nJ, GPU `114,428,487` nJ, DRAM `197,056,355` nJ, package `915,153,604` nJ |
+| classic Energy Model mJ channels | **frozen at zero** | requires private entitlement `com.apple.private.pmgr.nrg.reporting`; never subscribed (consistent with macmon docs) |
+| CPU/GPU operating frequencies (perf-state residency weighted over IORegistry DVFS tables) | **live** | saturating CPU load reads exactly `4416-4464 MHz` P-core (table max `4464`); saturating Metal compute reads exactly `1470.00 MHz` GPU (table max) — ascending (non-reversed) mapping proven, not assumed |
+| temperatures (IOHID) | **live** | M4 die sensors are `PMU tdie*`/`PMU2 tdie*` (33-37 °C idle); M1-M3 `pACC/eACC/GPU MTR` names do not exist on M4; bogus readings (`-21.98 °C`) rejected by the `0 < t <= 150 °C` validity window |
+| AppleSMC | **rejected rootless** | `IOConnectCallStructMethod` selector 2 → `kIOReturnBadArgument`; documented unavailable, no SMC path |
+| M4 GPU temperature / AVE / ISP rails | **unavailable** | Apple exposes no GPU-temp HID on M4; AVE/ISP counters exist only on T8152 — reported as explicit `null`, never silent zeros |
+
+### Load-response validation (raw transcripts in the dossier)
+
+| load | observation |
+| --- | --- |
+| idle | package `0.71-1.5 W`; ANE `0.000 W` (honest idle zero, distinct from `null`) |
+| 8x `yes` CPU load | cpu `0.08 -> 9.0 W`, P-core `456 -> 4416 MHz`, active ratio `0 -> 1.00`, temp `38 -> 49 °C` |
+| saturating Metal compute | gpu `0.11 -> 10.29 W`, frequency exactly `1470.00 MHz` |
+| CoreML ANE inference loop | ane `0.000 -> 0.771 W`, decays after load end |
+| cross-checks | `package >= cpu` on every sample (enforced in the live unit test); `cpu ≈ cpu_e + cpu_p` within sampling skew |
+
+### Surface and invariants
+
+`aminfer power` CLI (`-1/--once`, `--json` default, `--table`, `-i/--interval-ms`,
+`-n/--count`); `"power"` object on `/health` with lazy priming (the first poll
+carries no key by design), **at most one resample per second** with cached JSON
+reused otherwise — preserving the server's zero-steady-state-allocation
+invariant (this throttling was itself the fix for a `bench.m92` system-wide
+swapout-threshold flake root-caused to unthrottled per-poll IOHID enumeration
+in the initial design; documented in the dossier). IOReport is direct-linked
+(`-lIOReport`, the private-but-stable dylib in the dyld cache — same linkage
+macmon uses). No third-party dependencies; rootless throughout.
+
+**Honest limitations**: CLPC counter IDs are macOS-27-specific (macOS 26 serves
+PMP/frequency/temperature but reports CLPC rails unavailable); sub-watt rail
+jitter at light load is counter quantization noise; TUI panel integration not
+done (the `power.PowerMonitor` API is drop-in for a future monitor tick).

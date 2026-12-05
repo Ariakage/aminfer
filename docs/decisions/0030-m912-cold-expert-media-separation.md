@@ -177,6 +177,12 @@ are prerequisite or adjacent to the throughput roadmap:
    sensitive, and `decode_tok_per_s` numbers in `benchmarks/results.md`
    currently carry no thermal/power context; also operator visibility
    into ANE utilization once the predictor pipeline (item 2) is live.
+   *(2026-12-06 update: **completed** — `C31`, rootless CLPC/PMP/DVFS/IOHID
+   implementation validated on macOS 27.2 M4; classic Energy Model channels
+   confirmed frozen without the private entitlement and AppleSMC confirmed
+   rootless-rejected, both documented as unavailable; evidence in
+   [benchmarks/results.md](../benchmarks/results.md) and the raw dossier
+   `docs/benchmarks/raw/2026-12-06-item4-telemetry/`.)*
    Implementation constraints: must stay rootless (no sudo), zero
    dependencies, zero hot-path allocation (sample on a monitor thread),
    expose through the `C19` C ABI + serve monitor endpoint; per-chip
