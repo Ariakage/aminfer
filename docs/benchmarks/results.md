@@ -7097,3 +7097,60 @@ single-probe and desktop-load-dependent; they measure the media mechanism,
 not a guaranteed speedup. The `1295`-slot quiet-boot configuration was not
 reachable on this desktop during the measurement window.
 
+## M9.12-followup: Router-Trace Calibration for `Qwen4-35B-A3B` (ADR-0030 pending item 1, data phase)
+
+Measured 2026-12-05 on the 24 GB M4 busy desktop, ReleaseFast `12781cd`.
+Collection: `22` calibration prompts (first-per-`language×mode` selection from
+the M8.1 corpus across `9` programming languages plus `4` Chinese/English
+general+reasoning extras), `48` tokens each, greedy `-t 0`, per-token
+`--dump-router-trace` capture (the `e9a88f8` per-layer `64 B` scratch redirect);
+resilient driver tolerating desktop-wide `error: SwapOccurred` exits (traces
+are complete before the exit-time system-wide swap check fires). Result:
+**`22/22` prompts, `87,880` layer-step records (`2,197` forward steps × `40`
+layers), zero retries needed beyond swap-tolerant acceptance**.
+
+### Counterfactual hot-hit-rate analysis (decision data for retag + re-split)
+
+Evaluation signal: fraction of all `(step, layer, expert-in-top-8)` routing
+activations covered by the wired-hot set. Out-of-sample protocol: heat counted
+from alternating halves of the prompt set, evaluated on the held-out half,
+averaged both directions. Uniform-random routing expectation for `96/256` hot
+is `0.375`.
+
+| Hot set | in-sample | **out-of-sample** | notes |
+| --- | ---: | ---: | --- |
+| Positional bootstrap (experts `0..95`, what the live artifact actually encodes) | — | `0.385` | ≈ uniform-random `0.375`: the positional split is **statistically decorrelated from real routing** |
+| Calibrated top-`96`/layer | `0.857` | **`0.786`** | decision-grade number |
+| Calibrated top-`48`/`64`/`80` | `0.664/0.746/0.809` | `0.584/0.667/0.731` | smaller wired footprint, worse coverage |
+| Calibrated top-`128`/`160` | `0.922/0.962` | `0.865/0.921` | `8.6`/`10.75 GiB` wired experts — over the `24 GB` desktop budget |
+| Adaptive per-layer allocation (same `3840`-triple total budget, globally greedy by count) | `0.862` | — | only `+0.5pp` over uniform-`96` in-sample → **not worth the policy complexity; closed** |
+
+Structural findings:
+
+- **The artifact's positional split is essentially random against real
+  routing**: per-layer hot-set overlap with the calibrated top-`96` is only
+  `35.9/96` mean (`27–40` range). `heat.json` in the model directory is a
+  never-applied `positional_uniform_bootstrap` placeholder (its cold set
+  `160..255` does not even match the artifact's actual positional cold tags
+  `96..255`).
+- Real routing is strongly skewed and layer-dependent: top-`96` mass share per
+  layer ranges `0.697` (layer `0`, near-uniform) to `0.951` (late layers,
+  highly concentrated); mean `0.856`. The hottest experts are high-id
+  (e.g. layer `0`: experts `205`, `241`, `4`, `70` — the positional split
+  wired-hot `0..95` misses most of them).
+- Dead experts (zero activations across the whole corpus) average `11.4`/layer
+  (`2–25` range) — smaller than early partial-corpus estimates, confirming the
+  need for the full multi-language corpus.
+- Live-system consistency check: the positional counterfactual `0.385` is
+  compatible with the measured end-to-end `cold_hit_rate = 0.244` once the
+  cold-tier-only denominator and `128`-slot cache-starved dynamics are
+  accounted for (the live metric counts `(cache_hits + prefetch_hits) /
+  (cache + prefetch + sync_misses)` over cold-tier activations only).
+
+**Decision consequence** (recorded with the data, execution tracked in
+`process.md`): retag + re-split is strongly justified — calibrated wiring
+promises to cut cold-tier activation volume to roughly `1/3` of the
+positional baseline at identical wired cost. Execution ordering constraint:
+the `G18` quality A/B must complete first (the retag rewrites `model.amf`'s
+directory in place, invalidating the sidecar identity binding; both artifacts
+must stay stable during the A/B).
