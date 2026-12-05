@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>aminfer — social preview</title>
+<style>
+  :root {
+    --bg0: #07090e;
+    --bg1: #0c1018;
+    --ink: #e8edf4;
+    --dim: #8b94a5;
+    --faint: #57607a;
+    --amber: #f7b32b;
+    --amber-hot: #ff8a3d;
+    --green: #7dd87f;
+    --violet: #b49af7;
+    --cyan: #58c6e8;
+    --mem: #9fb6cf;
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body {
+    width: 1280px;
+    height: 640px;
+    overflow: hidden;
+  }
+
+  body {
+    position: relative;
+    background:
+      radial-gradient(1100px 620px at 16% -12%, rgba(247, 179, 43, 0.11), transparent 62%),
+      radial-gradient(900px 640px at 90% 115%, rgba(88, 198, 232, 0.10), transparent 60%),
+      linear-gradient(160deg, var(--bg1), var(--bg0) 58%);
+    font-family: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* fine dot grid + scanline texture */
+  body::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+      radial-gradient(rgba(159, 182, 207, 0.13) 1px, transparent 1.2px);
+    background-size: 26px 26px;
+    mask-image: radial-gradient(1200px 700px at 50% 40%, black 30%, transparent 78%);
+  }
+  body::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: repeating-linear-gradient(
+      to bottom,
+      transparent 0 3px,
+      rgba(255, 255, 255, 0.008) 3px 4px
+    );
+    pointer-events: none;
+  }
+
+  .frame {
+    position: absolute;
+    inset: 0;
+    border: 1px solid rgba(159, 182, 207, 0.14);
+    margin: 22px;
+    border-radius: 14px;
+  }
+
+  .stage {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 52px 72px 46px;
+  }
+
+  /* ---------- header row ---------- */
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .chips {
+    display: flex;
+    gap: 10px;
+  }
+  .chip {
+    font-size: 13px;
+    letter-spacing: 0.10em;
+    color: var(--dim);
+    border: 1px solid rgba(159, 182, 207, 0.22);
+    border-radius: 6px;
+    padding: 5px 10px 4px;
+    background: rgba(12, 16, 24, 0.55);
+  }
+  .chip b { color: var(--amber); font-weight: 700; }
+
+  .license {
+    font-size: 13px;
+    letter-spacing: 0.1em;
+    color: var(--faint);
+  }
+
+  /* ---------- hero ---------- */
+  .hero {
+    margin-top: 26px;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .wordmark {
+    font-size: 100px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1;
+    display: flex;
+    align-items: baseline;
+  }
+  .wordmark .am {
+    color: var(--amber);
+    text-shadow: 0 0 34px rgba(247, 179, 43, 0.30);
+  }
+  .wordmark .rest {
+    background: linear-gradient(180deg, #f4f7fb 25%, #aeb9ca);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .cursor {
+    display: inline-block;
+    width: 34px;
+    height: 72px;
+    margin-left: 18px;
+    transform: translateY(10px);
+    background: linear-gradient(180deg, var(--amber), var(--amber-hot));
+    border-radius: 4px;
+    box-shadow: 0 0 30px rgba(247, 179, 43, 0.55);
+  }
+
+  .tagline {
+    margin-top: 20px;
+    font-family: -apple-system, "Helvetica Neue", "Inter", sans-serif;
+    font-size: 28px;
+    font-weight: 500;
+    letter-spacing: 0.005em;
+    line-height: 1.42;
+    color: #c6cfdd;
+  }
+  .tagline em {
+    font-style: normal;
+    color: #f2f5fa;
+    font-weight: 650;
+  }
+
+  .hero-row {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 40px;
+  }
+  .hero-left { flex: 0 1 auto; }
+
+  .hero-stat {
+    flex: 0 0 auto;
+    text-align: right;
+    border-right: 3px solid var(--amber);
+    padding-right: 20px;
+    padding-bottom: 4px;
+  }
+  .hero-stat .num {
+    font-size: 52px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1;
+    color: #f2f5fa;
+  }
+  .hero-stat .num .unit {
+    font-size: 24px;
+    font-weight: 600;
+    color: var(--dim);
+    letter-spacing: 0;
+  }
+  .hero-stat .cap {
+    margin-top: 10px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    letter-spacing: 0.04em;
+    color: var(--dim);
+  }
+
+  /* ---------- compute fabric diagram ---------- */
+  .fabric {
+    margin-top: 28px;
+    position: relative;
+  }
+
+  .engines {
+    display: flex;
+    gap: 18px;
+    position: relative;
+    z-index: 2;
+  }
+
+  .engine {
+    flex: 1;
+    border-radius: 12px;
+    padding: 12px 16px 11px;
+    background: linear-gradient(180deg, rgba(20, 26, 38, 0.92), rgba(11, 15, 22, 0.92));
+    border: 1px solid rgba(159, 182, 207, 0.16);
+    position: relative;
+    overflow: hidden;
+  }
+  .engine::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 3px;
+    background: var(--ec);
+    box-shadow: 0 0 16px var(--ec);
+  }
+  .engine .name {
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--ec);
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+  }
+  .engine .name .idx {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--faint);
+    letter-spacing: 0.08em;
+  }
+  .engine .role {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--dim);
+    letter-spacing: 0;
+    white-space: nowrap;
+  }
+
+  /* convergence lines */
+  .links {
+    position: relative;
+    height: 54px;
+    z-index: 1;
+  }
+  .links svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+  }
+
+  /* unified memory bar */
+  .memory {
+    position: relative;
+    z-index: 2;
+    border-radius: 10px;
+    border: 1px solid rgba(159, 182, 207, 0.30);
+    background:
+      repeating-linear-gradient(
+        to right,
+        rgba(159, 182, 207, 0.14) 0 1px,
+        transparent 1px 9px
+      ),
+      linear-gradient(180deg, rgba(38, 50, 68, 0.95), rgba(18, 24, 34, 0.95));
+    box-shadow:
+      0 0 0 1px rgba(0, 0, 0, 0.4),
+      0 6px 30px rgba(88, 198, 232, 0.10),
+      inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    padding: 15px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .memory .label {
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    color: #d7e2ef;
+    text-shadow: 0 0 12px rgba(88, 198, 232, 0.35);
+    background: rgba(9, 12, 18, 0.78);
+    padding: 2px 10px;
+    border-radius: 4px;
+  }
+  .memory .spec {
+    font-size: 12.5px;
+    letter-spacing: 0.08em;
+    color: var(--mem);
+    background: rgba(9, 12, 18, 0.78);
+    padding: 2px 10px;
+    border-radius: 4px;
+  }
+  .memory .spec b { color: var(--cyan); font-weight: 600; }
+
+  /* nvme cold-expert reservoir */
+  .nvme {
+    position: relative;
+    height: 54px;
+    margin-top: 0;
+  }
+  .nvme svg {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 24px;
+    overflow: visible;
+  }
+  .nvme-bar {
+    position: absolute;
+    top: 21px;
+    left: 0;
+    right: 0;
+    height: 33px;
+    border-radius: 8px;
+    border: 1px dashed rgba(125, 216, 127, 0.38);
+    background:
+      repeating-linear-gradient(
+        to right,
+        rgba(125, 216, 127, 0.10) 0 1px,
+        transparent 1px 14px
+      ),
+      linear-gradient(180deg, rgba(16, 26, 20, 0.75), rgba(9, 13, 11, 0.75));
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .nvme-bar .nvme-label {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    color: #a9e6ab;
+    background: rgba(9, 13, 11, 0.85);
+    padding: 1px 8px;
+    border-radius: 4px;
+  }
+  .nvme-bar .nvme-spec {
+    font-size: 11.5px;
+    letter-spacing: 0.06em;
+    color: #6f8f77;
+    background: rgba(9, 13, 11, 0.85);
+    padding: 1px 8px;
+    border-radius: 4px;
+  }
+
+  /* ---------- output telemetry row ---------- */
+  .telemetry {
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .telemetry .pill {
+    font-size: 13px;
+    letter-spacing: 0.08em;
+    color: var(--dim);
+    border: 1px solid rgba(159, 182, 207, 0.18);
+    border-radius: 999px;
+    padding: 5px 14px 4px;
+    background: rgba(12, 16, 24, 0.45);
+  }
+  .telemetry .pill b {
+    color: #d7e2ef;
+    font-weight: 600;
+  }
+  .telemetry .stream {
+    flex: 1;
+    height: 1px;
+    background: linear-gradient(90deg, rgba(88, 198, 232, 0.0), rgba(88, 198, 232, 0.35) 30%, rgba(88, 198, 232, 0.05));
+    position: relative;
+  }
+  .telemetry .stream::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    top: -2.5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--cyan);
+    box-shadow: 0 0 8px var(--cyan);
+  }
+
+  /* ---------- footer ---------- */
+  footer {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    letter-spacing: 0.1em;
+    color: var(--faint);
+  }
+  footer .repo { color: var(--dim); white-space: nowrap; margin-right: 32px; }
+  footer .repo b { color: #d7e2ef; font-weight: 600; }
+  footer .facts {
+    text-align: right;
+    white-space: nowrap;
+  }
+  footer .dot { margin: 0 8px; color: #39415a; }
+</style>
+</head>
+<body>
+  <div class="frame"></div>
+  <div class="stage">
+    <header>
+      <div class="chips">
+        <span class="chip"><b>ZIG</b> 0.17.1</span>
+        <span class="chip"><b>METAL</b> 4</span>
+        <span class="chip"><b>ARMv9</b> SME2</span>
+        <span class="chip"><b>NAX</b> TENSOROPS</span>
+      </div>
+      <div class="license"><span class="chip"><b>macOS</b> 26+</span></div>
+    </header>
+
+    <div class="hero">
+      <div class="hero-row">
+        <div class="hero-left">
+          <div class="wordmark"><span class="am">am</span><span class="rest">infer</span><span class="cursor"></span></div>
+          <div class="tagline">
+            Bare-metal, <em>ultra-low-latency</em> LLM inference for <em>Apple&nbsp;Silicon</em>.<br>
+            Beyond GPU-only — aminfer <em>orchestrates the whole chip</em>.
+          </div>
+        </div>
+        <div class="hero-stat">
+          <div class="num">56.84 <span class="unit">GiB</span></div>
+          <div class="cap">173 GiB FP8 → 3.85 bpw<br>125B/A6B Qwen3.8-Flash<br>on a 24 GB M4</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="fabric">
+      <div class="engines">
+        <div class="engine" style="--ec: var(--amber)">
+          <div class="name">P-CORES <span class="idx">CONTROL</span></div>
+          <div class="role">SME2 microkernels · lock-free sched</div>
+        </div>
+        <div class="engine" style="--ec: var(--green)">
+          <div class="name">E-CORES <span class="idx">PREFETCH</span></div>
+          <div class="role">cold experts off NVMe, async</div>
+        </div>
+        <div class="engine" style="--ec: var(--violet)">
+          <div class="name">ANE <span class="idx">PREDICT</span></div>
+          <div class="role">NAX tensor ops · MoE prediction</div>
+        </div>
+        <div class="engine" style="--ec: var(--cyan)">
+          <div class="name">GPU <span class="idx">COMPUTE</span></div>
+          <div class="role">fused dequant · verify</div>
+        </div>
+      </div>
+
+      <div class="links">
+        <svg viewBox="0 0 1136 54" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="gl-amber" gradientUnits="userSpaceOnUse" x1="0" y1="-2" x2="0" y2="62">
+              <stop offset="0" stop-color="#f7b32b" stop-opacity="0.95"/>
+              <stop offset="1" stop-color="#f7b32b" stop-opacity="0.22"/>
+            </linearGradient>
+            <linearGradient id="gl-green" gradientUnits="userSpaceOnUse" x1="0" y1="-2" x2="0" y2="62">
+              <stop offset="0" stop-color="#7dd87f" stop-opacity="0.95"/>
+              <stop offset="1" stop-color="#7dd87f" stop-opacity="0.22"/>
+            </linearGradient>
+            <linearGradient id="gl-violet" gradientUnits="userSpaceOnUse" x1="0" y1="-2" x2="0" y2="62">
+              <stop offset="0" stop-color="#b49af7" stop-opacity="0.95"/>
+              <stop offset="1" stop-color="#b49af7" stop-opacity="0.22"/>
+            </linearGradient>
+            <linearGradient id="gl-cyan" gradientUnits="userSpaceOnUse" x1="0" y1="-2" x2="0" y2="62">
+              <stop offset="0" stop-color="#58c6e8" stop-opacity="0.95"/>
+              <stop offset="1" stop-color="#58c6e8" stop-opacity="0.22"/>
+            </linearGradient>
+          </defs>
+          <path d="M152,-2 L152,52"  stroke="url(#gl-amber)"  stroke-width="4" fill="none"/>
+          <path d="M436,-2 L436,52"  stroke="url(#gl-green)"  stroke-width="4" fill="none"/>
+          <path d="M720,-2 L720,52"  stroke="url(#gl-violet)" stroke-width="4" fill="none"/>
+          <path d="M1004,-2 L1004,52" stroke="url(#gl-cyan)"   stroke-width="4" fill="none"/>
+          <circle cx="152"  cy="49" r="4.5" fill="#f7b32b"/>
+          <circle cx="436"  cy="49" r="4.5" fill="#7dd87f"/>
+          <circle cx="720"  cy="49" r="4.5" fill="#b49af7"/>
+          <circle cx="1004" cy="49" r="4.5" fill="#58c6e8"/>
+        </svg>
+      </div>
+
+      <div class="memory">
+        <span class="label">UNIFIED MEMORY</span>
+        <span class="spec"><b>zero-copy</b> · wired · <b>16 KiB pages</b> · no Python at runtime</span>
+      </div>
+
+      <div class="nvme">
+        <svg viewBox="0 0 1136 24" preserveAspectRatio="none">
+          <defs>
+            <linearGradient id="gl-nvme" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="24">
+              <stop offset="0" stop-color="#7dd87f" stop-opacity="0.8"/>
+              <stop offset="1" stop-color="#7dd87f" stop-opacity="0.15"/>
+            </linearGradient>
+          </defs>
+          <path d="M436,-1 L436,23" stroke="url(#gl-nvme)" stroke-width="3" fill="none"/>
+          <path d="M427,11 L436,19 L445,11" stroke="#7dd87f" stroke-width="2" fill="none" opacity="0.85"/>
+          <path d="M427,4 L436,12 L445,4" stroke="#7dd87f" stroke-width="2" fill="none" opacity="0.4"/>
+        </svg>
+        <div class="nvme-bar">
+          <span class="nvme-label">NVMe COLD EXPERTS</span>
+          <span class="nvme-spec">E-core async prefetch · PLE streaming · F_NOCACHE direct I/O</span>
+        </div>
+      </div>
+    </div>
+
+    <footer>
+      <span class="repo">github.com/<b>ariakage/aminfer</b></span>
+      <span class="facts">
+        EAGLE-2 / MTP trees<span class="dot">·</span>125B/A6B on 24 GB<span class="dot">·</span>GGUF → .amf lossless
+      </span>
+    </footer>
+  </div>
+</body>
+</html>
