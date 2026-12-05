@@ -123,6 +123,10 @@ const usage =
     \\  bench-a2          evaluate real-checkpoint A2 ANE cross-layer expert predictor recall/lead-time
     \\                    [-hV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>] [-p|--prompt <text>]
     \\                    [--capture-steps N] [--lookahead N] [--ane-predictor <path>] [-V|--no-verify-crc]
+    \\  bench-a2-graph    evaluate A2 cross-layer predictor recall on graph-runtime (qwen4-family) models
+    \\                    [-hV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>] [-p|--prompt <text>]
+    \\                    [--capture-steps N] [--lookahead N] [--cold-media <sidecar.cold.amf>]
+    \\                    [--capture-out <bin>] [--capture-in <bin>] [-V|--no-verify-crc]
     \\  bench-decode      benchmark end-to-end greedy decode on a specific .amf + config.json
     \\                    [-AEhlNRSV] -m|--amf <path> [-c|--config <path>] [--scale-layers N] [--prefill-tokens N]
     \\                    [--decode-steps N] [--cold-experts-per-layer N] [--heat-profile <path>]
@@ -411,6 +415,12 @@ pub fn main(init: std.process.Init) !void {
             try out.writeAll(usage);
         } else {
             try runBenchA2(arena, args[2..], out);
+        }
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "bench-a2-graph")) {
+        if (hasHelpFlag(args[2..])) {
+            try out.writeAll(usage);
+        } else {
+            try runBenchA2Graph(arena, args[2..], out);
         }
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "bench-decode")) {
         if (hasHelpFlag(args[2..])) {
@@ -2659,6 +2669,118 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
     };
 }
 
+const BenchA2GraphCliArgs = struct {
+    amf_path: [:0]const u8,
+    config_path: ?[:0]const u8 = null,
+    tokenizer_path: ?[:0]const u8 = null,
+    prompt: []const u8 = "Write a Rust function that implements binary search on a sorted slice of i32 values, returning Option<usize>. Explain each step briefly.",
+    capture_steps: u32 = 16,
+    lookahead: u32 = 3,
+    cold_media_path: ?[:0]const u8 = null,
+    capture_out: ?[:0]const u8 = null,
+    capture_in: ?[:0]const u8 = null,
+    verify_crcs: bool = true,
+};
+
+fn parseBenchA2GraphArgs(args: []const [:0]const u8) !BenchA2GraphCliArgs {
+    var amf_path: ?[:0]const u8 = null;
+    var config_path: ?[:0]const u8 = null;
+    var tokenizer_path: ?[:0]const u8 = null;
+    var prompt: []const u8 = "Write a Rust function that implements binary search on a sorted slice of i32 values, returning Option<usize>. Explain each step briefly.";
+    var capture_steps: u32 = 16;
+    var lookahead: u32 = 3;
+    var cold_media_path: ?[:0]const u8 = null;
+    var capture_out: ?[:0]const u8 = null;
+    var capture_in: ?[:0]const u8 = null;
+    var verify_crcs = true;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const flag = args[i];
+        if (std.mem.eql(u8, flag, "--amf") or std.mem.eql(u8, flag, "-m")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            amf_path = args[i];
+        } else if (std.mem.eql(u8, flag, "--config")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            config_path = args[i];
+        } else if (std.mem.eql(u8, flag, "--tokenizer")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            tokenizer_path = args[i];
+        } else if (std.mem.eql(u8, flag, "--prompt")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            prompt = args[i];
+        } else if (std.mem.eql(u8, flag, "--capture-steps")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            capture_steps = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, flag, "--lookahead")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            lookahead = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, flag, "--cold-media")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            cold_media_path = args[i];
+        } else if (std.mem.eql(u8, flag, "--capture-out")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            capture_out = args[i];
+        } else if (std.mem.eql(u8, flag, "--capture-in")) {
+            i += 1;
+            if (i >= args.len) return error.MissingValue;
+            capture_in = args[i];
+        } else if (std.mem.eql(u8, flag, "--no-verify-crc") or std.mem.eql(u8, flag, "-V")) {
+            verify_crcs = false;
+        } else return error.UnknownFlag;
+    }
+    return .{
+        .amf_path = amf_path orelse return error.MissingRequiredFlag,
+        .config_path = config_path,
+        .tokenizer_path = tokenizer_path,
+        .prompt = prompt,
+        .capture_steps = capture_steps,
+        .lookahead = lookahead,
+        .cold_media_path = cold_media_path,
+        .capture_out = capture_out,
+        .capture_in = capture_in,
+        .verify_crcs = verify_crcs,
+    };
+}
+
+fn runBenchA2Graph(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
+    const cli = try parseBenchA2GraphArgs(raw_args);
+    var meta = try resolveConfigAndTokenizerAlloc(allocator, cli.amf_path, cli.config_path, cli.tokenizer_path);
+    defer meta.deinit(allocator);
+
+    var gcfg = try aminfer.graph.GraphConfig.fromJson(allocator, meta.config.bytes);
+    defer gcfg.deinit(allocator);
+
+    var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(allocator, meta.tokenizer.bytes);
+    defer tok.deinit(allocator);
+
+    var prompt_ids = try tok.encodeAlloc(allocator, cli.prompt);
+    defer allocator.free(prompt_ids);
+    if (prompt_ids.len == 0) {
+        allocator.free(prompt_ids);
+        prompt_ids = try allocator.alloc(u32, 1);
+        prompt_ids[0] = if (gcfg.bos_token_id < gcfg.vocab_size) gcfg.bos_token_id else 0;
+    }
+
+    const report = try aminfer.bench.runGraphA2Eval(allocator, cli.amf_path, gcfg, prompt_ids, .{
+        .capture_steps = cli.capture_steps,
+        .max_lookahead = cli.lookahead,
+        .cold_media_path = cli.cold_media_path,
+        .capture_out = cli.capture_out,
+        .capture_in = cli.capture_in,
+        .verify_crcs = cli.verify_crcs,
+    });
+    try report.write(out);
+}
+
 const BenchA2CliArgs = struct {
     amf_path: [:0]const u8,
     config_path: ?[:0]const u8 = null,
@@ -2832,6 +2954,7 @@ fn runDecodeGraph(
         .act_quant_policy = cli.m81.act_quant_policy,
         .use_sme2_controllers = cli.use_sme2_controllers,
         .enable_router_trace = (cli.dump_router_trace_path != null),
+        .enable_ane_predictor = cli.enable_ane_predictor,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
     });
     defer model.deinit(allocator);

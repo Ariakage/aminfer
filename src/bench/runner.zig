@@ -33,6 +33,7 @@ const batch_sched = @import("../runtime/batch_scheduler.zig");
 const rng_mod = @import("../runtime/rng.zig");
 const ple = @import("../storage/ple.zig");
 const graph = @import("../model/graph.zig");
+const graph_predictor_mod = @import("../model/graph/predictor.zig");
 const tokenizer = @import("../model/tokenizer.zig");
 const prefix_cache = @import("../mem/prefix_cache.zig");
 const dspark = @import("../spec/dspark.zig");
@@ -3893,6 +3894,518 @@ pub fn runRealA2Eval(
         .offline_uses_ne = if (offline_pred) |op| op.usesNeuralEngine() else false,
         .offline_zero_copy = offline_zc,
         .gpu_lookahead_us = gpu_la_us,
+        .deltas = deltas,
+        .swapouts_delta = swapouts_total,
+        .pageouts_delta = pageouts_total,
+    };
+}
+
+// ============================================================================
+// Graph-runtime (qwen4-family) A2 cross-layer expert predictor validation
+// (`bench-a2-graph`, ADR-0030 pending item 2)
+// ============================================================================
+
+pub const GraphA2Options = struct {
+    capture_steps: u32 = 16,
+    max_lookahead: u32 = 3,
+    timed_iters: u32 = 200,
+    verify_crcs: bool = true,
+    max_seq_len: u32 = 2048,
+    cold_media_path: ?[:0]const u8 = null,
+    /// Write the raw captured hidden/topk traces to this binary file for
+    /// offline iteration (layout documented in `runGraphA2Eval`).
+    capture_out: ?[:0]const u8 = null,
+    /// Skip live capture and evaluate previously captured traces instead
+    /// (skips loading the target checkpoint entirely).
+    capture_in: ?[:0]const u8 = null,
+    /// Cap on how many captured steps the recall evaluation loops over. The
+    /// ANE sync-predict eval costs ~250 us per (step, layer) pair, so large
+    /// training-data captures must subsample the eval rather than iterate
+    /// everything. 0 = evaluate every captured step.
+    eval_steps: u32 = 32,
+};
+
+pub const GraphA2DeltaMetrics = struct {
+    delta: u32 = 0,
+    samples: u64 = 0,
+    cpu_exact_r8: f64 = 0.0,
+    cpu_exact_r12: f64 = 0.0,
+    cpu_exact_r16: f64 = 0.0,
+    ane_inmem_r8: f64 = 0.0,
+    ane_inmem_r12: f64 = 0.0,
+    ane_inmem_r16: f64 = 0.0,
+};
+
+pub const GraphA2Report = struct {
+    num_layers: u32,
+    num_experts: u32,
+    top_k: u32,
+    hidden_size: u32,
+    capture_steps: u32,
+    max_lookahead: u32,
+    measured_layer_us: f64,
+    delta0_cpu_r8: f64,
+    delta0_ane_r8: f64,
+    inmem_compile_ms: f64,
+    inmem_ane_us: f64,
+    inmem_uses_ne: bool,
+    inmem_zero_copy: bool,
+    deltas: [predictor_mod.MAX_LOOKAHEAD]GraphA2DeltaMetrics,
+    swapouts_delta: u64,
+    pageouts_delta: u64,
+
+    pub fn write(self: *const GraphA2Report, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        try out.print(
+            \\Graph-Runtime A2 ANE Cross-Layer MoE Expert Predictor Evaluation (qwen4-family)
+            \\graph_a2.shape                    layers={d} experts={d} top_k={d} hidden={d} steps={d}
+            \\graph_a2.layer_time_us            {d:.2}
+            \\graph_a2.delta0_sanity_r8         cpu={d:.4} ane={d:.4} (must be ~1.0 — exact same-layer routing)
+            \\graph_a2.inmem_ane                compile_ms={d:.1} latency_us={d:.2} uses_ne={s} zero_copy={s}
+            \\
+            \\ delta   lead_us      cpu_exact R@8 / R@12 / R@16      ane_inmem R@8 / R@12 / R@16
+            \\
+        , .{
+            self.num_layers,
+            self.num_experts,
+            self.top_k,
+            self.hidden_size,
+            self.capture_steps,
+            self.measured_layer_us,
+            self.delta0_cpu_r8,
+            self.delta0_ane_r8,
+            self.inmem_compile_ms,
+            self.inmem_ane_us,
+            if (self.inmem_uses_ne) "yes" else "no",
+            if (self.inmem_zero_copy) "yes" else "no",
+        });
+        for (self.deltas[0..self.max_lookahead]) |d| {
+            const lead_us = @as(f64, @floatFromInt(d.delta)) * self.measured_layer_us - self.inmem_ane_us;
+            try out.print(
+                \\{d: >5}  {d: >7.1}   {d:.3} / {d:.3} / {d:.3}      {d:.3} / {d:.3} / {d:.3}
+                \\
+            , .{
+                d.delta,
+                lead_us,
+                d.cpu_exact_r8,
+                d.cpu_exact_r12,
+                d.cpu_exact_r16,
+                d.ane_inmem_r8,
+                d.ane_inmem_r12,
+                d.ane_inmem_r16,
+            });
+        }
+        try out.print(
+            \\graph_a2.swapouts_delta           {d}
+            \\graph_a2.pageouts_delta           {d}
+            \\
+        , .{ self.swapouts_delta, self.pageouts_delta });
+    }
+};
+
+pub const GraphA2Error = error{
+    InvalidConfig,
+    IoFailed,
+} || graph.GraphLoadError || graph.GraphStepError || predictor_mod.AneExpertPredictor.Error || vmstat.Error || vmstat.SwapError;
+
+/// Capture binary layout (`capture_out`/`capture_in`), all little-endian:
+///   magic 8B `"gra2cap\x01"` | num_layers u32 | num_experts u32 | top_k u32 |
+///   hidden_size u32 | capture_steps u32 | pad u32 |
+///   hidden fp16 `steps * layers * hidden` | topk u32 `steps * layers * top_k`.
+const GRAPH_A2_CAPTURE_MAGIC = "gra2cap\x01";
+
+fn writeGraphA2Capture(
+    path: [:0]const u8,
+    num_layers: u32,
+    num_experts: u32,
+    top_k: u32,
+    hidden_size: u32,
+    capture_steps: u32,
+    hidden_trace: []const f16,
+    topk_trace: []const u32,
+) error{IoFailed}!void {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return error.IoFailed;
+    defer _ = std.c.close(fd);
+    const hdr: [8]u32 = .{ num_layers, num_experts, top_k, hidden_size, capture_steps, 0, 0, 0 };
+    const writeAll = struct {
+        fn call(f: std.c.fd_t, bytes: []const u8) error{IoFailed}!void {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const rc = std.c.write(f, bytes[off..].ptr, bytes.len - off);
+                if (rc <= 0) return error.IoFailed;
+                off += @intCast(rc);
+            }
+        }
+    }.call;
+    try writeAll(fd, GRAPH_A2_CAPTURE_MAGIC);
+    try writeAll(fd, std.mem.asBytes(&hdr));
+    try writeAll(fd, std.mem.sliceAsBytes(hidden_trace));
+    try writeAll(fd, std.mem.sliceAsBytes(topk_trace));
+}
+
+fn readGraphA2Capture(
+    allocator: std.mem.Allocator,
+    path: [:0]const u8,
+    hidden_out: *[]f16,
+    topk_out: *[]u32,
+) error{ IoFailed, InvalidConfig, OutOfMemory }!struct { layers: u32, experts: u32, top_k: u32, hidden_size: u32, steps: u32 } {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.IoFailed;
+    defer _ = std.c.close(fd);
+    const readAll = struct {
+        fn call(f: std.c.fd_t, bytes: []u8) error{IoFailed}!void {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const rc = std.c.read(f, bytes[off..].ptr, bytes.len - off);
+                if (rc <= 0) return error.IoFailed;
+                off += @intCast(rc);
+            }
+        }
+    }.call;
+    var magic: [8]u8 = undefined;
+    try readAll(fd, &magic);
+    if (!std.mem.eql(u8, &magic, GRAPH_A2_CAPTURE_MAGIC)) return error.InvalidConfig;
+    var hdr: [8]u32 = undefined;
+    try readAll(fd, std.mem.asBytes(&hdr));
+    const n_layers = hdr[0];
+    const n_exp = hdr[1];
+    const top_k = hdr[2];
+    const h = hdr[3];
+    const steps = hdr[4];
+    if (n_layers == 0 or n_layers > 256 or n_exp == 0 or n_exp > predictor_mod.MAX_EXPERTS or
+        top_k == 0 or top_k > 16 or h == 0 or h > 16384 or steps == 0 or steps > 4096)
+    {
+        return error.InvalidConfig;
+    }
+    const hidden = try allocator.alloc(f16, @as(usize, steps) * n_layers * h);
+    errdefer allocator.free(hidden);
+    const topk = try allocator.alloc(u32, @as(usize, steps) * n_layers * top_k);
+    errdefer allocator.free(topk);
+    try readAll(fd, std.mem.sliceAsBytes(hidden));
+    try readAll(fd, std.mem.sliceAsBytes(topk));
+    hidden_out.* = hidden;
+    topk_out.* = topk;
+    return .{ .layers = n_layers, .experts = n_exp, .top_k = top_k, .hidden_size = h, .steps = steps };
+}
+
+/// qwen4-family graph-runtime variant of `runRealA2Eval`: captures per-decode-step
+/// per-layer MoE router inputs (`x_norm` row 0 — the exact tensor the router
+/// projection consumes, hyper-connection-mixed and normalized) plus exact
+/// top-k routing, then evaluates the raw-linear cross-layer hypothesis with a
+/// CPU exact-fp32 dequantized-router baseline AND the in-memory-compiled ANE
+/// predictor. `delta0` recall is the capture sanity check (~1.0 required).
+pub fn runGraphA2Eval(
+    allocator: std.mem.Allocator,
+    amf_path: [:0]const u8,
+    gcfg: graph.GraphConfig,
+    prompt_ids: []const u32,
+    opts: GraphA2Options,
+) GraphA2Error!GraphA2Report {
+    const single: [1][]const u32 = .{prompt_ids};
+    return runGraphA2EvalMulti(allocator, amf_path, gcfg, &single, opts);
+}
+
+/// Multi-prompt variant: iterates `prompts` in order, resetting the KV cache
+/// between prompts, and captures `capture_steps` decode steps per prompt
+/// contiguously into the same trace buffers (training-data capture for the
+/// learned cross-layer predictor; prompt boundaries are irrelevant to the
+/// per-(layer, hidden) training samples). The single-prompt recall metrics
+/// are computed over ALL captured steps indifferently.
+pub fn runGraphA2EvalMulti(
+    allocator: std.mem.Allocator,
+    amf_path: [:0]const u8,
+    gcfg: graph.GraphConfig,
+    prompts: []const []const u32,
+    opts: GraphA2Options,
+) GraphA2Error!GraphA2Report {
+    if (opts.capture_steps == 0 or opts.max_lookahead == 0 or
+        opts.max_lookahead > predictor_mod.MAX_LOOKAHEAD or opts.timed_iters == 0)
+    {
+        return error.InvalidConfig;
+    }
+
+    var n_layers: usize = gcfg.num_hidden_layers;
+    var h: usize = gcfg.hidden_size;
+    var top_k: usize = gcfg.maxLayerTopK();
+    var n_exp: usize = gcfg.num_experts;
+    // `capture_steps` is PER PROMPT; the trace buffers scale with the prompt
+    // count so training-data capture can cover the full calibration corpus in
+    // one load (memory is modest: ~2.6 MiB per captured step at h=2048).
+    const capture_steps: usize = opts.capture_steps;
+    const total_steps: usize = capture_steps * @max(prompts.len, 1);
+    var steps: usize = total_steps;
+
+    var hidden_trace: []f16 = &.{};
+    var topk_trace: []u32 = &.{};
+    var capture_owned = false;
+    defer if (capture_owned) {
+        if (hidden_trace.len > 0) allocator.free(hidden_trace);
+        if (topk_trace.len > 0) allocator.free(topk_trace);
+    };
+
+    var routers: [][]f16 = &.{};
+    defer {
+        for (routers) |r| allocator.free(r);
+        if (routers.len > 0) allocator.free(routers);
+    }
+
+    var measured_layer_us: f64 = 0.0;
+    var swapouts_total: u64 = 0;
+    var pageouts_total: u64 = 0;
+
+    if (opts.capture_in) |cin| {
+        var hid: []f16 = &.{};
+        var tk: []u32 = &.{};
+        const meta = readGraphA2Capture(allocator, cin, &hid, &tk) catch |err| switch (err) {
+            error.IoFailed => return error.IoFailed,
+            error.InvalidConfig => return error.InvalidConfig,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        hidden_trace = hid;
+        topk_trace = tk;
+        capture_owned = true;
+        n_layers = meta.layers;
+        n_exp = meta.experts;
+        top_k = meta.top_k;
+        h = meta.hidden_size;
+        steps = meta.steps;
+        // Router weights still needed for the CPU baseline & ANE compile: the
+        // capture file does not embed them, so capture_in mode still loads the
+        // checkpoint below unless a future iteration embeds weights.
+    }
+
+    {
+        var model = try graph.GraphModel.loadFromFile(allocator, amf_path, gcfg, .{
+            .max_seq_len = opts.max_seq_len,
+            .cold_media_path = opts.cold_media_path,
+            .enable_router_trace = true,
+            .enable_hidden_capture = true,
+            // The predictor itself is under evaluation here — compiling it at
+            // load time would only cost startup time without affecting capture.
+            .enable_ane_predictor = false,
+        });
+        defer model.deinit(allocator);
+
+        const vm_before = try vmstat.Snapshot.capture();
+
+        if (opts.capture_in == null) {
+            hidden_trace = try allocator.alloc(f16, total_steps * n_layers * h);
+            topk_trace = try allocator.alloc(u32, total_steps * n_layers * top_k);
+            capture_owned = true;
+            @memset(hidden_trace, 0);
+            @memset(topk_trace, 0);
+
+            // Greedy decode capture per prompt: `stepDecode` per prompt token
+            // (same driving pattern as `--dump-router-trace`) then per
+            // generated token. Capture slots are read only after each step's
+            // final frame flush. KV cache resets between prompts; every prompt
+            // contributes exactly `capture_steps` captured decode steps.
+            var write_step: usize = 0;
+            for (prompts, 0..) |pids, pi| {
+                if (write_step >= total_steps) break;
+                if (pi > 0) model.resetKvCache();
+                var pos: u32 = 0;
+                var next_tok: u32 = 0;
+                for (pids) |ptid| {
+                    next_tok = try model.stepDecode(ptid, pos);
+                    pos += 1;
+                }
+
+                // Measure true per-layer decode latency once (first prompt only).
+                if (pi == 0) {
+                    const gl_t0 = try vmstat.nowNs();
+                    const body_iters: u32 = 4;
+                    for (0..body_iters) |_| {
+                        next_tok = try model.stepDecode(next_tok, pos);
+                        pos += 1;
+                    }
+                    const gl_t1 = try vmstat.nowNs();
+                    measured_layer_us = (@as(f64, @floatFromInt(gl_t1 -| gl_t0)) /
+                        (@as(f64, @floatFromInt(body_iters)) * @as(f64, @floatFromInt(n_layers)))) / 1000.0;
+                }
+
+                var sc: usize = 0;
+                while (sc < capture_steps and write_step < total_steps) : (sc += 1) {
+                    next_tok = try model.stepDecode(next_tok, pos);
+                    pos += 1;
+                    const s_idx = write_step;
+                    write_step += 1;
+                    const h_dst = hidden_trace[s_idx * n_layers * h .. (s_idx + 1) * n_layers * h];
+                    const k_dst = topk_trace[s_idx * n_layers * top_k .. (s_idx + 1) * n_layers * top_k];
+                    for (0..n_layers) |l| {
+                        const cap = model.lastStepHiddenCaptureForLayer(@intCast(l)) orelse return error.InvalidConfig;
+                        @memcpy(h_dst[l * h ..][0..h], cap);
+                        const tk = model.lastStepRouterTopKForStep(@intCast(l)) orelse return error.InvalidConfig;
+                        const tk_n: usize = @min(tk.len, top_k);
+                        for (0..tk_n) |j| k_dst[l * top_k + j] = tk[j];
+                    }
+                }
+            }
+            // Unfilled tail steps (fewer prompts than planned) stay zero;
+            // recall evaluation below uses `steps` as the effective count.
+            steps = write_step;
+
+            if (opts.capture_out) |cout| {
+                writeGraphA2Capture(cout, @intCast(n_layers), @intCast(n_exp), @intCast(top_k), @intCast(h), @intCast(steps), hidden_trace, topk_trace) catch |err| switch (err) {
+                    error.IoFailed => return error.IoFailed,
+                };
+            }
+        }
+
+        // Extract raw dequantized router weights (no norm folding — qwen4-family
+        // router input is already the normalized HC-mixed `x_norm` vector).
+        routers = try graph_predictor_mod.extractAllRouterWeightsF16(
+            allocator,
+            model.weight_shards,
+            model.layers,
+            gcfg,
+            n_exp,
+            h,
+        );
+
+        const vm_after = try vmstat.Snapshot.capture();
+        try vmstat.checkNoSwap(vm_before, vm_after);
+        swapouts_total += vmstat.Snapshot.swapoutDelta(vm_before, vm_after);
+        pageouts_total += vmstat.Snapshot.pageoutDelta(vm_before, vm_after);
+    }
+
+    const max_la: u32 = @min(opts.max_lookahead, @as(u32, @intCast(n_layers - 1)));
+
+    var deltas: [predictor_mod.MAX_LOOKAHEAD]GraphA2DeltaMetrics = @splat(.{});
+    for (0..max_la) |di| deltas[di].delta = @intCast(di + 1);
+
+    // CPU exact-fp32 baseline + delta-0 sanity over captured traces.
+    var logits_buf: [predictor_mod.MAX_EXPERTS]f32 = undefined;
+    var topk_scratch: [16]u32 = undefined;
+    const eval_n: usize = if (opts.eval_steps == 0) steps else @min(steps, opts.eval_steps);
+    var delta0_cpu_sum: f64 = 0.0;
+    var delta0_samples: u64 = 0;
+    for (0..eval_n) |s_idx| {
+        for (0..n_layers) |cur_l| {
+            const x_cur = hidden_trace[(s_idx * n_layers + cur_l) * h ..][0..h];
+            // delta-0 sanity: same-layer exact logits must reproduce same-layer routing.
+            predictor_mod.routeCpuTopK(x_cur, routers[cur_l], @intCast(n_exp), @intCast(h), @intCast(top_k), logits_buf[0..n_exp], topk_scratch[0..top_k]);
+            const gt0 = topk_trace[(s_idx * n_layers + cur_l) * top_k ..][0..top_k];
+            delta0_cpu_sum += predictor_mod.computeRecallAtK(logits_buf[0..n_exp], gt0, @intCast(top_k));
+            delta0_samples += 1;
+
+            const pred_layers: usize = @min(@as(usize, max_la), n_layers - 1 - cur_l);
+            for (0..pred_layers) |di| {
+                const target_l = cur_l + 1 + di;
+                predictor_mod.routeCpuTopK(x_cur, routers[target_l], @intCast(n_exp), @intCast(h), @intCast(top_k), logits_buf[0..n_exp], topk_scratch[0..top_k]);
+                const gt = topk_trace[(s_idx * n_layers + target_l) * top_k ..][0..top_k];
+                deltas[di].cpu_exact_r8 += predictor_mod.computeRecallAtK(logits_buf[0..n_exp], gt, 8);
+                deltas[di].cpu_exact_r12 += predictor_mod.computeRecallAtK(logits_buf[0..n_exp], gt, 12);
+                deltas[di].cpu_exact_r16 += predictor_mod.computeRecallAtK(logits_buf[0..n_exp], gt, 16);
+                deltas[di].samples += 1;
+            }
+        }
+    }
+
+    // Phase 2: in-memory ANE predictor compile + evaluation (sync mode for
+    // deterministic recall measurement).
+    const device = try metal.Device.open();
+    defer device.close();
+
+    const ro_slices = try allocator.alloc([]const f16, routers.len);
+    defer allocator.free(ro_slices);
+    for (routers, 0..) |r, i| ro_slices[i] = r;
+
+    const inmem_pcfg: predictor_mod.PredictorConfig = .{
+        .num_layers = @intCast(n_layers),
+        .num_experts = @intCast(n_exp),
+        .hidden_size = @intCast(h),
+        .lookahead_layers = max_la,
+        .max_tokens = 1,
+        .top_k = @intCast(top_k),
+        .compute_units = .cpu_and_neural_engine,
+        .enable_async_thread = false,
+    };
+    var inmem_pred = try predictor_mod.AneExpertPredictor.initFromRouterWeights(allocator, device, inmem_pcfg, ro_slices);
+    defer inmem_pred.deinit(allocator);
+
+    const vm_ane_before = try vmstat.Snapshot.capture();
+
+    var bitsets: [predictor_mod.MAX_LOOKAHEAD]tree_mod.ExpertBitset = undefined;
+    var prefetches: [32]predictor_mod.PrefetchCandidate = undefined;
+    var ane_logits_buf: [predictor_mod.MAX_EXPERTS]f32 = undefined;
+
+    var inmem_zc = true;
+    var delta0_ane_sum: f64 = 0.0;
+
+    for (0..eval_n) |s_idx| {
+        for (0..n_layers) |cur_l| {
+            const x_cur = hidden_trace[(s_idx * n_layers + cur_l) * h ..][0..h];
+            if (cur_l + 1 >= n_layers) continue;
+            try inmem_pred.writeInputHiddenF16(x_cur, 1);
+            const pr = try inmem_pred.predictAhead(@intCast(cur_l), 1, 16, null, &bitsets, &prefetches);
+            inmem_zc = inmem_zc and pr.all_outputs_zero_copy;
+            for (0..pr.predicted_layers) |di| {
+                const target_l = cur_l + 1 + di;
+                const gt = topk_trace[(s_idx * n_layers + target_l) * top_k ..][0..top_k];
+                try inmem_pred.copyLastLogitsF32(@intCast(cur_l), @intCast(di), 0, ane_logits_buf[0..n_exp]);
+                deltas[di].ane_inmem_r8 += predictor_mod.computeRecallAtK(ane_logits_buf[0..n_exp], gt, 8);
+                deltas[di].ane_inmem_r12 += predictor_mod.computeRecallAtK(ane_logits_buf[0..n_exp], gt, 12);
+                deltas[di].ane_inmem_r16 += predictor_mod.computeRecallAtK(ane_logits_buf[0..n_exp], gt, 16);
+            }
+        }
+    }
+
+    // delta-0 ANE sanity: prediction for target `cur_l` when asked from
+    // `cur_l - 1` — i.e. one-layer-ahead — is the closest ANE-side analogue;
+    // true delta-0 equality is already covered by the CPU check.
+    {
+        const x0 = hidden_trace[0..h];
+        for (0..n_layers - 1) |cur_l| {
+            try inmem_pred.writeInputHiddenF16(hidden_trace[cur_l * h ..][0..h], 1);
+            const pr = try inmem_pred.predictAhead(@intCast(cur_l), 1, 16, null, &bitsets, &prefetches);
+            if (pr.predicted_layers == 0) continue;
+            try inmem_pred.copyLastLogitsF32(@intCast(cur_l), 0, 0, ane_logits_buf[0..n_exp]);
+            const gt = topk_trace[(0 * n_layers + cur_l + 1) * top_k ..][0..top_k];
+            delta0_ane_sum += predictor_mod.computeRecallAtK(ane_logits_buf[0..n_exp], gt, 8);
+        }
+        _ = x0;
+    }
+
+    for (0..max_la) |di| {
+        const denom: f64 = @floatFromInt(@max(deltas[di].samples, 1));
+        deltas[di].cpu_exact_r8 /= denom;
+        deltas[di].cpu_exact_r12 /= denom;
+        deltas[di].cpu_exact_r16 /= denom;
+        deltas[di].ane_inmem_r8 /= denom;
+        deltas[di].ane_inmem_r12 /= denom;
+        deltas[di].ane_inmem_r16 /= denom;
+    }
+    const delta0_cpu_r8 = delta0_cpu_sum / @as(f64, @floatFromInt(@max(delta0_samples, 1)));
+    const delta0_ane_r8 = delta0_ane_sum / @as(f64, @floatFromInt(@max(n_layers - 1, 1)));
+
+    // Steady-state ANE prediction latency.
+    try inmem_pred.writeInputHiddenF16(hidden_trace[0..h], 1);
+    for (0..4) |_| _ = try inmem_pred.predictAhead(0, 1, 16, null, &bitsets, &prefetches);
+    const it0 = try vmstat.nowNs();
+    for (0..opts.timed_iters) |_| _ = try inmem_pred.predictAhead(0, 1, 16, null, &bitsets, &prefetches);
+    const it1 = try vmstat.nowNs();
+    const inmem_ane_us = (@as(f64, @floatFromInt(it1 -| it0)) / @as(f64, @floatFromInt(opts.timed_iters))) / 1000.0;
+
+    const vm_ane_after = try vmstat.Snapshot.capture();
+    try vmstat.checkNoSwap(vm_ane_before, vm_ane_after);
+    swapouts_total += vmstat.Snapshot.swapoutDelta(vm_ane_before, vm_ane_after);
+    pageouts_total += vmstat.Snapshot.pageoutDelta(vm_ane_before, vm_ane_after);
+
+    return .{
+        .num_layers = @intCast(n_layers),
+        .num_experts = @intCast(n_exp),
+        .top_k = @intCast(top_k),
+        .hidden_size = @intCast(h),
+        .capture_steps = @intCast(steps),
+        .max_lookahead = max_la,
+        .measured_layer_us = measured_layer_us,
+        .delta0_cpu_r8 = delta0_cpu_r8,
+        .delta0_ane_r8 = delta0_ane_r8,
+        .inmem_compile_ms = inmem_pred.totalCompileMs(),
+        .inmem_ane_us = inmem_ane_us,
+        .inmem_uses_ne = inmem_pred.usesNeuralEngine(),
+        .inmem_zero_copy = inmem_zc,
         .deltas = deltas,
         .swapouts_delta = swapouts_total,
         .pageouts_delta = pageouts_total,

@@ -19,6 +19,7 @@ const m82_rt = @import("../m82_runtime.zig");
 
 const config_mod = @import("config.zig");
 const loader_mod = @import("loader.zig");
+const graph_predictor = @import("predictor.zig");
 const model_types_mod = @import("model_types.zig");
 
 const AdapterProjKind = config_mod.AdapterProjKind;
@@ -121,6 +122,19 @@ pub fn lastStepRouterTopKForStep(self: *const GraphModel, eff_step: u32) ?[]cons
     if (!self.router_trace_valid[layer_idx]) return null;
     const top_k: usize = @intCast(self.config.layerTopK(layer_idx));
     return self.router_trace_host[layer_idx * moe.MAX_TOP_K ..][0..@min(top_k, moe.MAX_TOP_K)];
+}
+
+/// Most recent decode step's captured MoE router input (`x_norm` row 0,
+/// `[hidden_size]` fp16) for physical layer `layer_idx` (`bench-a2` cross-layer
+/// predictor validation; `m == 1` capture only). Valid only after the step's
+/// final frame flush.
+pub fn lastStepHiddenCaptureForLayer(self: *const GraphModel, layer_idx: u32) ?[]const f16 {
+    if (!self.hidden_capture_enabled) return null;
+    const l: usize = @intCast(layer_idx);
+    if (l >= self.config.num_hidden_layers) return null;
+    if (!self.hidden_capture_valid[l]) return null;
+    const h: usize = self.config.hidden_size;
+    return self.hidden_capture_host[l * h ..][0..h];
 }
 
 pub fn logitsHostMut(self: *GraphModel) []f16 {
@@ -536,9 +550,9 @@ pub fn coldExpertStats(self: *const GraphModel) ?qwen3.ColdExpertStats {
         .total_cold_experts = total_cold,
         .slot_count = crt.slot_count,
         .io_backend = crt.reader.activeBackend(),
-        .ane_predictor_active = false,
-        .ane_predictor_uses_ne = false,
-        .ane_predictor_compile_ms = 0.0,
+        .ane_predictor_active = crt.ane_predictor != null,
+        .ane_predictor_uses_ne = if (crt.ane_predictor) |p| p.usesNeuralEngine() else false,
+        .ane_predictor_compile_ms = if (crt.ane_predictor) |p| p.totalCompileMs() else 0.0,
         .cache_telemetry = crt.expert_cache.telemetry(),
     };
 }
@@ -3561,6 +3575,23 @@ pub fn execMoeFfn(
         self.router_trace_valid[l] = true;
     }
 
+    // `bench-a2` cross-layer predictor validation: snapshot this layer's MoE
+    // router input (`x_norm` row 0, fp16) into its own capture slot before any
+    // downstream dispatch can overwrite `x_norm`. `m == 1` decode only, same
+    // capture discipline as `--dump-router-trace`; offline harness feature.
+    if (self.hidden_capture_enabled and self.m82 == null and m == 1 and l < self.config.num_hidden_layers) {
+        const f = try self.ensureFrame(frame_opt);
+        try self.moe_pipes.encodeCopyStrided(f, .{
+            .src = self.x_norm_bind,
+            .dst = .{ .buffer = self.scratch_buf, .offset = self.hidden_capture_off + @as(u64, @intCast(l)) * @as(u64, h) * @sizeOf(f16) },
+            .num_rows = 1,
+            .copy_cols = h,
+            .src_stride = h,
+            .dst_stride = h,
+        }, true);
+        self.hidden_capture_valid[l] = true;
+    }
+
     const router_src: moe.RouterSource = if (layer.router_quant_dtype) |rqd| .{
         .quant_weights = .{
             .qweight = layer.router_binding,
@@ -3786,6 +3817,20 @@ pub fn execMoeFfn(
         }
         try self.flushFrame(frame_opt);
 
+        // `A2` ANE cross-layer expert predictor (ADR-0030 pending item 2):
+        // at this point `x_norm_host` row 0 — this layer's exact MoE router
+        // input — is host-valid. Submit it for async cross-layer prediction;
+        // the matching drain happens at the END of this same layer (after the
+        // FFN dispatch encode below), which is the only timing that gives
+        // delta-1 candidates a useful lead: the ANE overlaps this layer's
+        // expert execution, and the prefetches overlap the next layer's
+        // attention phase before that layer's expert demand. Decode-only
+        // (`m == 1`, `loop_step == 0`): prefill chunks and pinned-routing
+        // loop steps neither need nor support prediction.
+        if (loop_step == 0 and m == 1) {
+            try graph_predictor.submitAnePrediction(crt, self.x_norm_host[0..h], l, self.config.num_hidden_layers, m);
+        }
+
         if (loop_step == 0) {
             for (0..m) |tok| {
                 const dst = crt.r0_selected[(l * max_m + tok) * max_top_k ..][0..top_k];
@@ -3862,6 +3907,15 @@ pub fn execMoeFfn(
         {
             const f = try self.ensureFrame(frame_opt);
             try self.encodeMoEFfnOnlyDispatch(f, layer, moe_args, false);
+        }
+
+        // `A2` same-layer drain: the prediction submitted at this layer's
+        // router-input capture point has now overlapped the entire expert
+        // resolution + acquisition + dispatch encode path (~ms scale), so the
+        // ANE wait is effectively free. Admitted delta-1 candidates still get
+        // the next layer's attention phase as NVMe prefetch lead time.
+        if (loop_step == 0 and m == 1) {
+            try graph_predictor.drainAnePrefetch(crt, l, m);
         }
     } else {
         // Fast all-wired MoE path: single command buffer, 0 CPU-GPU syncs!

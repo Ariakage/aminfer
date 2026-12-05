@@ -27,6 +27,9 @@ const vmstat = @import("../../platform/vmstat.zig");
 const transport = @import("../../cluster/transport.zig");
 const expert_parallel = @import("../../cluster/expert_parallel.zig");
 const dflare_dfly = @import("../../spec/dflare_dfly.zig");
+const tree_mod = @import("../../spec/tree.zig");
+const predictor_mod = @import("../../ane/predictor.zig");
+const graph_predictor = @import("predictor.zig");
 const m82_rt = @import("../m82_runtime.zig");
 
 const config_mod = @import("config.zig");
@@ -127,6 +130,12 @@ pub fn deinit(self: *GraphModel, allocator: std.mem.Allocator) void {
             crt.expert_cache.releasePins();
             crt.pending_frame_pins = false;
         }
+        graph_predictor.settleAneInflight(crt);
+        if (crt.ane_predictor) |pred| {
+            pred.deinit(allocator);
+            crt.ane_predictor = null;
+        }
+        if (crt.cold_masks_by_layer.len > 0) allocator.free(crt.cold_masks_by_layer);
         allocator.free(crt.r0_selected);
         crt.expert_cache.deinit(allocator);
         crt.reader.deinit(allocator);
@@ -139,6 +148,10 @@ pub fn deinit(self: *GraphModel, allocator: std.mem.Allocator) void {
     if (self.router_trace_valid.len > 0) {
         allocator.free(self.router_trace_valid);
         self.router_trace_valid = &.{};
+    }
+    if (self.hidden_capture_valid.len > 0) {
+        allocator.free(self.hidden_capture_valid);
+        self.hidden_capture_valid = &.{};
     }
     if (self.ple_rt) |prt| {
         allocator.free(prt.f32_tmp);
@@ -1748,6 +1761,9 @@ pub fn loadInternal(
     if (options.enable_router_trace) {
         addAligned(&persist_bytes, @as(usize, config.num_hidden_layers) * 64); // per-layer router-trace top-k slots
     }
+    if (options.enable_hidden_capture) {
+        addAligned(&persist_bytes, @as(usize, config.num_hidden_layers) * @as(usize, h) * @sizeOf(f16)); // per-layer router-input capture slots
+    }
     if (has_moe_ffn) {
         var sg_name_buf: [96]u8 = undefined;
         for (0..config.num_hidden_layers) |l_idx| {
@@ -2636,6 +2652,24 @@ pub fn loadInternal(
         @memset(router_trace_valid, false);
     }
 
+    // `bench-a2` cross-layer predictor validation (`qwen4`/non-`M82`): per-layer
+    // fp16 capture slots for the MoE router input (`x_norm` row 0), same wired
+    // arena discipline as the router-trace slots — host-readable after frame
+    // completion, zero hot-path allocation.
+    var hidden_capture_off: u64 = 0;
+    var hidden_capture_host: []f16 = &.{};
+    var hidden_capture_valid: []bool = &.{};
+    errdefer if (hidden_capture_valid.len > 0) allocator.free(hidden_capture_valid);
+    if (options.enable_hidden_capture and config.num_experts > 0) {
+        const cap_bytes: usize = @as(usize, config.num_hidden_layers) * @as(usize, h) * @sizeOf(f16);
+        const cap_raw = try scratch_arena.allocAligned(cap_bytes, 64);
+        @memset(cap_raw, 0);
+        hidden_capture_off = scratch_arena.offsetOf(cap_raw.ptr);
+        hidden_capture_host = @alignCast(std.mem.bytesAsSlice(f16, cap_raw));
+        hidden_capture_valid = try allocator.alloc(bool, @intCast(config.num_hidden_layers));
+        @memset(hidden_capture_valid, false);
+    }
+
     var dflare_taps_gpu_off: u64 = 0;
     var dflare_tap_gpu_binds: [dflare_dfly.MAX_TARGET_TAPS]metal.BufferBinding = @splat(.{ .buffer = scratch_buf, .offset = 0 });
     var dflare_ctx_hist_off: u64 = 0;
@@ -2669,6 +2703,12 @@ pub fn loadInternal(
     // --- 4. Initialize optional ColdRuntime (`C3`-`C5`) ---
     var cold_rt: ?*ColdRuntime = null;
     errdefer if (cold_rt) |crt| {
+        graph_predictor.settleAneInflight(crt);
+        if (crt.ane_predictor) |pred| {
+            pred.deinit(allocator);
+            crt.ane_predictor = null;
+        }
+        if (crt.cold_masks_by_layer.len > 0) allocator.free(crt.cold_masks_by_layer);
         allocator.free(crt.r0_selected);
         crt.expert_cache.deinit(allocator);
         crt.reader.deinit(allocator);
@@ -2727,6 +2767,12 @@ pub fn loadInternal(
         const r0_selected = try allocator.alloc(u16, r0_len);
         errdefer allocator.free(r0_selected);
         @memset(r0_selected, 0);
+        // `A2` ANE predictor cold-identity masks: filled per expert during
+        // registration below; prefetch candidates are intersected against
+        // these at drain time so hot experts never waste NVMe queue depth.
+        const cold_masks = try allocator.alloc(tree_mod.ExpertBitset, @intCast(config.num_hidden_layers));
+        errdefer allocator.free(cold_masks);
+        for (cold_masks) |*cm| cm.* = tree_mod.ExpertBitset.empty();
         crt.* = .{
             .pool = pool,
             .reader = reader,
@@ -2736,6 +2782,7 @@ pub fn loadInternal(
             .slot_count = cold_slot_count,
             .pending_frame_pins = false,
             .r0_selected = r0_selected,
+            .cold_masks_by_layer = cold_masks,
         };
         const decay_interval: u64 = @max(
             @as(u64, 1024),
@@ -4772,6 +4819,7 @@ pub fn loadInternal(
                             }
                         }
                         try cold_rt.?.expert_cache.registerCold(@intCast(l), @intCast(e), triple);
+                        cold_rt.?.cold_masks_by_layer[l].set(@intCast(e));
                         tbl[e] = std.mem.zeroes(moe.ExpertWeights);
                         if (lw.expert_sources.len > 0) {
                             const nvme_e = try expert.NvmeExpert.init(0, ge.blob_offset, try page.alignUp(ge.blob_bytes));
@@ -5014,6 +5062,52 @@ pub fn loadInternal(
     const embed_row_alg_bytes = embed.alg_bytes / config.vocab_size;
     const global_head_bytes = embed_row_alg_bytes + lm_head.alg_bytes;
 
+    // `A2` ANE cross-layer expert predictor (ADR-0030 pending item 2): after
+    // all cold experts are registered, in-memory compile the full-bank
+    // overlapped router bank from the model's own RAW dequantized router gate
+    // weights. qwen4-family hyper-connected hybrids feed the router directly
+    // from `x_norm` (already normalized + HC-mixed), so no norm folding is
+    // applied — unlike qwen3's post-attention-layernorm folding. Extraction
+    // memory (~40 MiB fp16 for 40 layers) is transient and freed immediately
+    // after compilation.
+    if (cold_rt) |crt| {
+        if (options.enable_ane_predictor and config.num_experts > 0 and
+            config.num_hidden_layers >= 2 and config.num_experts <= predictor_mod.MAX_EXPERTS)
+        {
+            const n_exp_us: usize = @intCast(config.num_experts);
+            const h_us: usize = @intCast(h);
+            const routers = try graph_predictor.extractAllRouterWeightsF16(
+                allocator,
+                weight_shards,
+                layers,
+                config,
+                n_exp_us,
+                h_us,
+            );
+            defer {
+                for (routers) |r| allocator.free(r);
+                allocator.free(routers);
+            }
+            const ro_slices = try allocator.alloc([]const f16, routers.len);
+            defer allocator.free(ro_slices);
+            for (routers, 0..) |r, i| ro_slices[i] = r;
+            const pred_max_tok: u32 = @min(max_m, predictor_mod.MAX_BATCH_TOKENS);
+            const lookahead: u32 = @min(@as(u32, 3), config.num_hidden_layers - 1);
+            crt.ane_predictor = try graph_predictor.compileInMemory(
+                allocator,
+                device,
+                config.num_hidden_layers,
+                config.num_experts,
+                h,
+                config.maxLayerTopK(),
+                lookahead,
+                pred_max_tok,
+                true,
+                ro_slices,
+            );
+        }
+    }
+
     out.* = .{
         .config = config,
         .configured_max_loops = effective_max_loops,
@@ -5113,6 +5207,10 @@ pub fn loadInternal(
         .router_trace_off = router_trace_off,
         .router_trace_host = router_trace_host,
         .router_trace_valid = router_trace_valid,
+        .hidden_capture_enabled = hidden_capture_valid.len > 0,
+        .hidden_capture_off = hidden_capture_off,
+        .hidden_capture_host = hidden_capture_host,
+        .hidden_capture_valid = hidden_capture_valid,
         .accepted_top_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(acc_top_raw.ptr) },
         .accepted_aux_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(acc_aux_raw.ptr) },
         .aux_tree_base_off = scratch_arena.offsetOf(aux_tree_raw.ptr),

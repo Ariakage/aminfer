@@ -32,6 +32,8 @@ const ink_gpu = @import("../../gpu/inkling2_hy4.zig");
 const ink_ctrl = @import("../../cpu/inkling2_ctrl.zig");
 const dflare_dfly = @import("../../spec/dflare_dfly.zig");
 const loop_cd_mod = @import("../../spec/loop_cd.zig");
+const tree_mod = @import("../../spec/tree.zig");
+const predictor_mod = @import("../../ane/predictor.zig");
 const m82_rt = @import("../m82_runtime.zig");
 
 const config_mod = @import("config.zig");
@@ -83,6 +85,11 @@ pub const GraphLoadOptions = struct {
     /// Opt-in `C27` approximate cold-tail skipping threshold (`0.0` default = `100%` lossless;
     /// when `> 0.0`, skips only uncached NVMe-miss cold experts with normalized routing weight `< threshold`).
     cold_expert_min_weight: f32 = 0.0,
+    /// Enable the `A2` ANE cross-layer expert predictor (ADR-0030): in-memory
+    /// compiles the model's raw router gate weights at load time and feeds
+    /// async NVMe cold-expert prefetch inside `execMoeFfn`'s cold path.
+    /// `--no-ane-predictor` disables for A/B measurement.
+    enable_ane_predictor: bool = true,
     /// Async direct-I/O backend for cold-expert and PLE NVMe reads (`P1.2`).
     io_backend: aio.IoBackend = .auto,
     /// External wired RAM reserved for companion models (e.g. draft model) during
@@ -165,6 +172,10 @@ pub const GraphLoadOptions = struct {
     use_sme2_controllers: bool = false,
     /// Enable zero-alloc per-step top-k router trace capture for `inkling2_loop` / `inkling2` (`--dump-router-trace`).
     enable_router_trace: bool = false,
+    /// Enable zero-alloc per-step per-layer MoE router-input (`x_norm` row 0) capture
+    /// for `qwen4`/non-`M82` hybrids (`bench-a2` cross-layer predictor validation).
+    /// Offline harness feature only — adds one small GPU copy per MoE layer per step.
+    enable_hidden_capture: bool = false,
 
     // M9.1 (`D15` `DFlash` target taps on pure `GraphModel`, e.g., `mimo_v2` 5-tap `[0,11,23,35,47]`)
     /// Optional explicit 0-indexed target layer IDs (up to `dflare_dfly.MAX_TARGET_TAPS = 8`)
@@ -242,6 +253,7 @@ pub const GraphLoadError = error{
     attention.RetiredKvQ8PoolError ||
     moe.WorkspaceError || ple_mod.Error || sme.WiredScratchError || vision_mod.Error ||
     cache_mod.PoolError || cache_mod.CacheError || aio.EcorePoolError ||
+    predictor_mod.AneExpertPredictor.Error ||
     ink_gpu.EncodeError || ink_gpu.ArenaError || ink_gpu.DeinterleaveError || ink_ctrl.Error;
 
 pub const GraphStepError = error{
@@ -260,6 +272,7 @@ pub const GraphStepError = error{
     hybrid.EncodeError || hybrid.ArenaError || ple_mod.Error ||
     attention.RetiredKvQ8PoolError || expert_parallel.ClusterError ||
     sme.Error || cache_mod.CacheError || accept_mod.VerifyError ||
+    predictor_mod.AneExpertPredictor.Error ||
     ink_gpu.EncodeError || ink_gpu.ArenaError || quant_formats.ShapeError || lora_gpu.EncodeError;
 
 // ===========================================================================
@@ -888,6 +901,22 @@ pub const ColdRuntime = struct {
     /// flat `[num_layers * max_tree_nodes * top_k]`, preallocated at load time
     /// so `r >= 1` routing never sees speculative sibling cold-cache entries.
     r0_selected: []u16,
+
+    // `A2` ANE cross-layer expert predictor (ADR-0030 pending item 2): in-memory
+    // compiled from the model's own raw router gate weights at load time;
+    // `cold_masks_by_layer` holds the static cold-identity bitsets captured at
+    // expert registration (prefetch candidates are intersected against these).
+    ane_predictor: ?*predictor_mod.AneExpertPredictor = null,
+    cold_masks_by_layer: []tree_mod.ExpertBitset = &.{},
+    pred_bitsets: [predictor_mod.MAX_LOOKAHEAD]tree_mod.ExpertBitset = undefined,
+    pred_cands: [predictor_mod.MAX_LOOKAHEAD * predictor_mod.MAX_EXPERTS]predictor_mod.PrefetchCandidate = undefined,
+    ane_req_seq: u64 = 0,
+    ane_inflight: bool = false,
+    /// Layer whose router input the in-flight prediction was submitted from.
+    /// Drains only consume the result when this matches the draining layer —
+    /// predictions that outlive their decode step (early EOS) are discarded
+    /// rather than issuing cross-step-stale prefetches.
+    ane_inflight_layer: u32 = 0,
 };
 
 pub const LoopAdapterRuntime = struct {
@@ -1042,6 +1071,10 @@ pub const GraphModel = struct {
     router_trace_off: u64 = 0,
     router_trace_host: []u32 = &.{},
     router_trace_valid: []bool = &.{},
+    hidden_capture_enabled: bool = false,
+    hidden_capture_off: u64 = 0,
+    hidden_capture_host: []f16 = &.{},
+    hidden_capture_valid: []bool = &.{},
     accepted_top_bind: metal.BufferBinding,
     accepted_aux_bind: metal.BufferBinding,
     aux_tree_base_off: u64,
@@ -1693,6 +1726,7 @@ pub const GraphModel = struct {
     pub const m82EffectiveSteps = exec_core_mod.m82EffectiveSteps;
     pub const m82PhysicalLayerForStep = exec_core_mod.m82PhysicalLayerForStep;
     pub const lastStepRouterTopKForStep = exec_core_mod.lastStepRouterTopKForStep;
+    pub const lastStepHiddenCaptureForLayer = exec_core_mod.lastStepHiddenCaptureForLayer;
     pub const logitsHostMut = exec_core_mod.logitsHostMut;
     pub const setLoopCdConfig = exec_core_mod.setLoopCdConfig;
     pub const getLoopCdConfig = exec_core_mod.getLoopCdConfig;
