@@ -51,6 +51,7 @@ pub const XlpError = error{
     UnsupportedDelta,
     UnsupportedFlags,
     DimensionMismatch,
+    InvalidData,
     Truncated,
     OutOfMemory,
     FileOpenFailed,
@@ -78,6 +79,96 @@ pub const XlpLayerPair = struct {
     inv_sd: []f32,
 };
 
+const ParsedHeader = struct {
+    num_layers: u32,
+    hidden_in: u32,
+    bottleneck: u32,
+    num_experts: u32,
+    n_pairs: usize,
+    h_in: usize,
+    bn: usize,
+    ne: usize,
+    w1_bytes: usize,
+    b1_bytes: usize,
+    w2_bytes: usize,
+    b2_bytes: usize,
+    mu_bytes: usize,
+    sd_bytes: usize,
+    need: usize,
+};
+
+fn parseHeader(hdr: *const [40]u8) XlpError!ParsedHeader {
+    if (!std.mem.eql(u8, hdr[0..8], &MAGIC)) return error.BadMagic;
+    const version = std.mem.readInt(u32, hdr[8..12], .little);
+    const num_layers = std.mem.readInt(u32, hdr[12..16], .little);
+    const hidden_in = std.mem.readInt(u32, hdr[16..20], .little);
+    const bottleneck = std.mem.readInt(u32, hdr[20..24], .little);
+    const num_experts = std.mem.readInt(u32, hdr[24..28], .little);
+    const delta = std.mem.readInt(u32, hdr[28..32], .little);
+    const flags = std.mem.readInt(u32, hdr[32..36], .little);
+    if (version != VERSION) return error.UnsupportedVersion;
+    if (delta != 1) return error.UnsupportedDelta;
+    if (flags != 0) return error.UnsupportedFlags;
+    if (num_layers < 2 or hidden_in == 0 or bottleneck == 0 or num_experts == 0) return error.DimensionMismatch;
+
+    const n_layers: usize = @intCast(num_layers);
+    const n_pairs: usize = n_layers - 1;
+    const h_in: usize = @intCast(hidden_in);
+    const bn: usize = @intCast(bottleneck);
+    const ne: usize = @intCast(num_experts);
+
+    const w1_elems = std.math.mul(usize, bn, h_in) catch return error.Truncated;
+    const w1_bytes = std.math.mul(usize, w1_elems, 2) catch return error.Truncated;
+    const b1_bytes = std.math.mul(usize, bn, 4) catch return error.Truncated;
+    const w2_elems = std.math.mul(usize, ne, bn) catch return error.Truncated;
+    const w2_bytes = std.math.mul(usize, w2_elems, 2) catch return error.Truncated;
+    const b2_bytes = std.math.mul(usize, ne, 4) catch return error.Truncated;
+    const mu_bytes = std.math.mul(usize, h_in, 4) catch return error.Truncated;
+    const sd_bytes = mu_bytes;
+
+    var pair_bytes = std.math.add(usize, w1_bytes, b1_bytes) catch return error.Truncated;
+    pair_bytes = std.math.add(usize, pair_bytes, w2_bytes) catch return error.Truncated;
+    pair_bytes = std.math.add(usize, pair_bytes, b2_bytes) catch return error.Truncated;
+    pair_bytes = std.math.add(usize, pair_bytes, mu_bytes) catch return error.Truncated;
+    pair_bytes = std.math.add(usize, pair_bytes, sd_bytes) catch return error.Truncated;
+
+    const tail_bytes = std.math.mul(usize, pair_bytes, n_pairs) catch return error.Truncated;
+    const need = std.math.add(usize, 40, tail_bytes) catch return error.Truncated;
+
+    return .{
+        .num_layers = num_layers,
+        .hidden_in = hidden_in,
+        .bottleneck = bottleneck,
+        .num_experts = num_experts,
+        .n_pairs = n_pairs,
+        .h_in = h_in,
+        .bn = bn,
+        .ne = ne,
+        .w1_bytes = w1_bytes,
+        .b1_bytes = b1_bytes,
+        .w2_bytes = w2_bytes,
+        .b2_bytes = b2_bytes,
+        .mu_bytes = mu_bytes,
+        .sd_bytes = sd_bytes,
+        .need = need,
+    };
+}
+
+fn readExactFd(fd: std.c.fd_t, dst: []u8) XlpError!void {
+    const MAX_READ_CHUNK: usize = 1 << 30;
+    var read_total: usize = 0;
+    while (read_total < dst.len) {
+        const chunk = @min(dst.len - read_total, MAX_READ_CHUNK);
+        const n = std.c.read(fd, dst.ptr + read_total, chunk);
+        if (n < 0) {
+            if (std.c.errno(n) == .INTR) continue;
+            return error.FileReadFailed;
+        }
+        if (n == 0) return error.Truncated;
+        read_total += @intCast(n);
+    }
+}
+
 pub const XlpPredictor = struct {
     num_layers: u32,
     hidden_in: u32,
@@ -100,43 +191,19 @@ pub const XlpPredictor = struct {
     /// backing allocation (the caller may free theirs).
     pub fn initFromBytes(allocator: std.mem.Allocator, bytes: []const u8) XlpError!*XlpPredictor {
         if (bytes.len < 40) return error.Truncated;
-        if (!std.mem.eql(u8, bytes[0..8], &MAGIC)) return error.BadMagic;
-        const version = std.mem.readInt(u32, bytes[8..12], .little);
-        const num_layers = std.mem.readInt(u32, bytes[12..16], .little);
-        const hidden_in = std.mem.readInt(u32, bytes[16..20], .little);
-        const bottleneck = std.mem.readInt(u32, bytes[20..24], .little);
-        const num_experts = std.mem.readInt(u32, bytes[24..28], .little);
-        const delta = std.mem.readInt(u32, bytes[28..32], .little);
-        const flags = std.mem.readInt(u32, bytes[32..36], .little);
-        if (version != VERSION) return error.UnsupportedVersion;
-        if (delta != 1) return error.UnsupportedDelta;
-        if (flags != 0) return error.UnsupportedFlags;
-        if (num_layers < 2 or hidden_in == 0 or bottleneck == 0 or num_experts == 0) return error.DimensionMismatch;
+        const hdr = try parseHeader(bytes[0..40]);
+        if (bytes.len < hdr.need) return error.Truncated;
 
-        const n_layers: usize = @intCast(num_layers);
-        const n_pairs: usize = n_layers - 1;
-        const h_in: usize = @intCast(hidden_in);
-        const bn: usize = @intCast(bottleneck);
-        const ne: usize = @intCast(num_experts);
-
-        const w1_elems = std.math.mul(usize, bn, h_in) catch return error.Truncated;
-        const w1_bytes = std.math.mul(usize, w1_elems, 2) catch return error.Truncated;
-        const b1_bytes = std.math.mul(usize, bn, 4) catch return error.Truncated;
-        const w2_elems = std.math.mul(usize, ne, bn) catch return error.Truncated;
-        const w2_bytes = std.math.mul(usize, w2_elems, 2) catch return error.Truncated;
-        const b2_bytes = std.math.mul(usize, ne, 4) catch return error.Truncated;
-        const mu_bytes = std.math.mul(usize, h_in, 4) catch return error.Truncated;
-        const sd_bytes = mu_bytes;
-
-        var pair_bytes = std.math.add(usize, w1_bytes, b1_bytes) catch return error.Truncated;
-        pair_bytes = std.math.add(usize, pair_bytes, w2_bytes) catch return error.Truncated;
-        pair_bytes = std.math.add(usize, pair_bytes, b2_bytes) catch return error.Truncated;
-        pair_bytes = std.math.add(usize, pair_bytes, mu_bytes) catch return error.Truncated;
-        pair_bytes = std.math.add(usize, pair_bytes, sd_bytes) catch return error.Truncated;
-
-        const tail_bytes = std.math.mul(usize, pair_bytes, n_pairs) catch return error.Truncated;
-        const need = std.math.add(usize, 40, tail_bytes) catch return error.Truncated;
-        if (bytes.len < need) return error.Truncated;
+        const n_pairs = hdr.n_pairs;
+        const h_in = hdr.h_in;
+        const bn = hdr.bn;
+        const ne = hdr.ne;
+        const w1_bytes = hdr.w1_bytes;
+        const b1_bytes = hdr.b1_bytes;
+        const w2_bytes = hdr.w2_bytes;
+        const b2_bytes = hdr.b2_bytes;
+        const mu_bytes = hdr.mu_bytes;
+        const sd_bytes = hdr.sd_bytes;
 
         const self = try allocator.create(XlpPredictor);
         errdefer allocator.destroy(self);
@@ -193,7 +260,10 @@ pub const XlpPredictor = struct {
             for (inv_sd, 0..) |*d, i| {
                 const sd_bits = std.mem.readInt(u32, bytes[src_off + i * 4 ..][0..4], .little);
                 const sd_val: f32 = @bitCast(sd_bits);
-                d.* = 1.0 / sd_val;
+                if (!std.math.isFinite(sd_val) or sd_val == 0.0) return error.InvalidData;
+                const inv = 1.0 / sd_val;
+                if (!std.math.isFinite(inv)) return error.InvalidData;
+                d.* = inv;
             }
             src_off += sd_bytes;
 
@@ -215,10 +285,10 @@ pub const XlpPredictor = struct {
         errdefer allocator.free(logits_scratch);
 
         self.* = .{
-            .num_layers = num_layers,
-            .hidden_in = hidden_in,
-            .bottleneck = bottleneck,
-            .num_experts = num_experts,
+            .num_layers = hdr.num_layers,
+            .hidden_in = hdr.hidden_in,
+            .bottleneck = hdr.bottleneck,
+            .num_experts = hdr.num_experts,
             .pairs = pairs,
             .backing = backing,
             .inv_sd_backing = inv_sd_backing,
@@ -229,8 +299,8 @@ pub const XlpPredictor = struct {
         return self;
     }
 
-    /// Reads the artifact file fully and parses it. Startup-only convenience;
-    /// uses the raw `std.c` fd surface like the rest of the storage stack.
+    /// Reads the artifact file and parses it. Validates the 40-byte header
+    /// before allocating payload storage so huge non-`.xlp` files fail fast.
     pub fn initFromFile(allocator: std.mem.Allocator, path: [:0]const u8) XlpError!*XlpPredictor {
         const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd < 0) return error.FileOpenFailed;
@@ -239,19 +309,17 @@ pub const XlpPredictor = struct {
         if (std.c.fstat(fd, &st) != 0) return error.FileReadFailed;
         if (st.size < 0) return error.FileReadFailed;
         const size: usize = @intCast(st.size);
-        const bytes = allocator.alloc(u8, size) catch return error.OutOfMemory;
+        if (size < 40) return error.Truncated;
+
+        var hdr_bytes: [40]u8 = undefined;
+        try readExactFd(fd, &hdr_bytes);
+        const hdr = try parseHeader(&hdr_bytes);
+        if (size < hdr.need) return error.Truncated;
+
+        const bytes = allocator.alloc(u8, hdr.need) catch return error.OutOfMemory;
         defer allocator.free(bytes);
-        var read_total: usize = 0;
-        while (read_total < bytes.len) {
-            const n = std.c.read(fd, bytes.ptr + read_total, bytes.len - read_total);
-            if (n < 0) {
-                if (std.c.errno(n) == .INTR) continue;
-                return error.FileReadFailed;
-            }
-            if (n == 0) break;
-            read_total += @intCast(n);
-        }
-        if (read_total < bytes.len) return error.Truncated;
+        @memcpy(bytes[0..40], &hdr_bytes);
+        try readExactFd(fd, bytes[40..hdr.need]);
         return initFromBytes(allocator, bytes);
     }
 
@@ -530,4 +598,62 @@ test "xlp rejects overflowing header dimensions fail-closed" {
         }
         try std.testing.expectError(error.Truncated, XlpPredictor.initFromBytes(allocator, hdr));
     }
+}
+
+test "xlp rejects zero, non-finite, and subnormal-overflowing sd values fail-closed" {
+    const allocator = std.testing.allocator;
+    const num_layers: u32 = 2;
+    const hidden_in: u32 = 4;
+    const bottleneck: u32 = 4;
+    const num_experts: u32 = 4;
+    const bytes = try buildTestArtifact(allocator, num_layers, hidden_in, bottleneck, num_experts);
+    defer allocator.free(bytes);
+
+    const sd_off: usize = 40 + bottleneck * hidden_in * 2 + bottleneck * 4 + num_experts * bottleneck * 2 + num_experts * 4 + hidden_in * 4;
+    const bad_sds = [_]f32{
+        0.0,
+        -0.0,
+        std.math.nan(f32),
+        std.math.inf(f32),
+        -std.math.inf(f32),
+        @bitCast(@as(u32, 1)), // smallest positive subnormal: 1.0 / sd overflows to +inf
+    };
+    for (bad_sds) |bad_sd| {
+        const copy = try allocator.dupe(u8, bytes);
+        defer allocator.free(copy);
+        std.mem.writeInt(u32, copy[sd_off..][0..4], @bitCast(bad_sd), .little);
+        try std.testing.expectError(error.InvalidData, XlpPredictor.initFromBytes(allocator, copy));
+    }
+}
+
+test "xlp initFromFile round-trip and header-first fail-closed validation" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const good = try buildTestArtifact(allocator, 3, 5, 3, 5);
+    defer allocator.free(good);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "good.xlp", .data = good });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "short.xlp", .data = good[0..20] });
+    var bad_magic = try allocator.dupe(u8, good);
+    defer allocator.free(bad_magic);
+    bad_magic[0] = 'Z';
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "badmagic.xlp", .data = bad_magic });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const good_len = try tmp.dir.realPathFile(std.testing.io, "good.xlp", &path_buf);
+    path_buf[good_len] = 0;
+    const pred = try XlpPredictor.initFromFile(allocator, path_buf[0..good_len :0]);
+    defer pred.deinit(allocator);
+    try std.testing.expect(pred.matchesConfig(3, 5, 5));
+
+    const short_len = try tmp.dir.realPathFile(std.testing.io, "short.xlp", &path_buf);
+    path_buf[short_len] = 0;
+    try std.testing.expectError(error.Truncated, XlpPredictor.initFromFile(allocator, path_buf[0..short_len :0]));
+
+    const bad_len = try tmp.dir.realPathFile(std.testing.io, "badmagic.xlp", &path_buf);
+    path_buf[bad_len] = 0;
+    try std.testing.expectError(error.BadMagic, XlpPredictor.initFromFile(allocator, path_buf[0..bad_len :0]));
+
+    try std.testing.expectError(error.FileOpenFailed, XlpPredictor.initFromFile(allocator, "/nonexistent/aminfer_missing.xlp"));
 }
