@@ -792,7 +792,9 @@ ami_status ami_telemetry_sample_nvme(ami_telemetry_nvme_sample *out_sample);
  * CPU/GPU performance-state residencies, IOHID temperature sensors).
  *
  * Lifecycle: `ami_power_create` enumerates IOReport channels, synthesizes the
- * hidden per-chip AppleCLPC energy counters (macOS 27 only), subscribes once
+ * hidden per-chip AppleCLPC energy counters (macOS 26 and 27 series, with the
+ * firmware table selected by the running OS; the macOS 26 table is
+ * firmware-derived and hardware-unvalidated), subscribes once
  * and discovers IOHID sensors. `ami_power_sample` is non-blocking: it diffs
  * the previous baseline sample retained inside the sampler, computes watts /
  * frequency averages in-process and rotates the baseline. Call it from a
@@ -853,8 +855,9 @@ typedef struct ami_power ami_power;
 
 /*
  * Creates the power sampler. Returns AMI_ERR_UNSUPPORTED when the OS or chip
- * exposes none of the known channels (e.g. macOS 26 AppleCLPC whose counter
- * IDs are not in the compiled table), but still succeeds when only some
+ * exposes none of the known channels (e.g. a macOS series whose AppleCLPC
+ * counter IDs are not in the compiled firmware tables — anything older than
+ * macOS 26 or newer than 27), but still succeeds when only some
  * channels are missing — the corresponding `available` flags stay 0.
  */
 ami_status ami_power_create(ami_power **out_power);

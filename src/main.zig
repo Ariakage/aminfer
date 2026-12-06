@@ -10290,7 +10290,7 @@ fn runPower(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
 
     var monitor = aminfer.power.PowerMonitor.init() catch |err| switch (err) {
         error.Unsupported => {
-            try out.writeAll("{\"error\":\"power telemetry unsupported on this macOS/chip (AppleCLPC counters require macOS 27)\"}\n");
+            try out.writeAll("{\"error\":\"power telemetry unsupported on this macOS/chip (AppleCLPC counters require macOS 26 or 27)\"}\n");
             return;
         },
         else => return err,

@@ -6033,10 +6033,30 @@ static void ami_probe_hid(void) {
     });
 }
 
-/* AppleCLPC aggregate energy report IDs for macOS 27, generated from the
- * 27.2 firmware catalog (see macmon docs/clpc-discovery.md; identical table).
- * Channel id = (index << 32) | key, indices cpu=16 gpu=25 ane=24 ram=26
- * dcs=27 chip=9 on macOS 27. */
+/* AppleCLPC aggregate energy report IDs, extracted by static analysis of
+ * Apple's IPSW kernelcaches with macmon's scripts/clpc.py (bounded ARM64
+ * producer trace; see macmon docs/clpc-discovery.md). Channel id =
+ * (index << 32) | key.
+ *
+ * Keys (the low 32 bits) are identical across macOS 26 and 27 for every
+ * driver present in both series — verified byte-for-byte against the
+ * 26.6.2 (25G83) and 27.2 (26B123) firmware catalogs — so one shared key
+ * table serves both. The macOS 26 key rows themselves were re-derived
+ * from the 26.6.2 firmware scan rather than assumed.
+ *
+ * Validation status:
+ *  - macOS 27 table: hardware-validated on M4 (T8132) under macOS 27.2;
+ *    the firmware extraction reproduces it byte-for-byte.
+ *  - macOS 26 table: firmware-derived from macOS 26.6.2 IPSW static
+ *    analysis; hardware-unvalidated (no 26.x machine available for
+ *    runtime comparison). The scanner reports all 15 drivers present in
+ *    the 26-series UniversalMac image as fully "identified".
+ *
+ * Driver presence: T6050d and T8152 do not exist in any macOS 26-series
+ * kernelcache (checked 26.6.2 and the initial 26.0 release); their keys
+ * are kept here anyway since no machine running macOS 26 can ever load
+ * them — and if they could, the cross-series key stability evidence says
+ * the values would be these. */
 typedef struct ami_clpc_keys {
     const char *bundle;
     uint32_t cpu;
@@ -6067,16 +6087,44 @@ static const ami_clpc_keys AMI_CLPC_KEYS[] = {
     { "com.apple.driver.AppleT8152CLPC",   0x485d4bfcu, 0x11784654u, 0x9380c6bbu, 0xe17c13bfu, 0x4e80dc41u, 0xf6ed063bu },
 };
 
-#define AMI_CLPC_IDX_CPU 16u
-#define AMI_CLPC_IDX_GPU 25u
-#define AMI_CLPC_IDX_ANE 24u
-#define AMI_CLPC_IDX_RAM 26u
-#define AMI_CLPC_IDX_DCS 27u
-#define AMI_CLPC_IDX_CHIP 9u
-#define AMI_CLPC_IDX_AVE 60u
-#define AMI_CLPC_IDX_ISP 58u
+/* Per-OS-series table indices. macOS 26 -> 27 shifts the gpu/ane/ram/dcs
+ * block up by one slot while cpu and package stay put; low identifiers
+ * are unchanged. macOS 26 values: firmware-derived from the 26.6.2/26.0
+ * IPSW static analysis; hardware-unvalidated. AVE/ISP media reports
+ * exist only on T8152, which never ships in the macOS 26 series, so the
+ * media indices are meaningful only for the 27 row. */
+typedef struct ami_clpc_table {
+    uint8_t cpu;
+    uint8_t gpu;
+    uint8_t ane;
+    uint8_t ram;
+    uint8_t dcs;
+    uint8_t chip;
+    uint8_t ave;
+    uint8_t isp;
+} ami_clpc_table;
+
+static const ami_clpc_table AMI_CLPC_TABLE_26 = {
+    .cpu = 16, .gpu = 24, .ane = 23, .ram = 25, .dcs = 26, .chip = 9, .ave = 0, .isp = 0,
+};
+static const ami_clpc_table AMI_CLPC_TABLE_27 = {
+    .cpu = 16, .gpu = 25, .ane = 24, .ram = 26, .dcs = 27, .chip = 9, .ave = 60, .isp = 58,
+};
+
 #define AMI_CLPC_KEY_AVE 0x65415645u
 #define AMI_CLPC_KEY_ISP 0x65495350u
+
+/* Selects the firmware table for the running OS. Returns NULL when the
+ * major version has no derived table (unsupported semantics preserved). */
+static const ami_clpc_table *ami_clpc_table_for_os(const char *os_version) {
+    if (strncmp(os_version, "27.", 3) == 0 || strcmp(os_version, "27") == 0) {
+        return &AMI_CLPC_TABLE_27;
+    }
+    if (strncmp(os_version, "26.", 3) == 0 || strcmp(os_version, "26") == 0) {
+        return &AMI_CLPC_TABLE_26;
+    }
+    return NULL;
+}
 
 #define AMI_POWER_MAX_FREQ_STATES 32u
 
@@ -6346,15 +6394,16 @@ ami_status ami_power_create(ami_power **out_power) {
         }
     }
 
-    /* Synthesize AppleCLPC energy counters for the detected driver (macOS 27). */
+    /* Synthesize AppleCLPC energy counters for the detected driver, using
+     * the firmware table matching the running macOS series (26 or 27). */
     char os_version[32] = { 0 };
     size_t os_len = sizeof(os_version) - 1;
     if (sysctlbyname("kern.osproductversion", os_version, &os_len, NULL, 0) != 0) {
         os_version[0] = '\0';
     }
-    const bool os27 = strncmp(os_version, "27.", 3) == 0 || strcmp(os_version, "27") == 0;
+    const ami_clpc_table *table = ami_clpc_table_for_os(os_version);
 
-    if (os27 && g_iokit_entry_id != NULL && g_iokit_entry_copy_prop != NULL) {
+    if (table != NULL && g_iokit_entry_id != NULL && g_iokit_entry_copy_prop != NULL) {
         CFMutableDictionaryRef clpc_match = io->service_matching("AppleCLPC");
         if (clpc_match != NULL) {
             ami_io_iterator_t iter = 0;
@@ -6394,12 +6443,12 @@ ami_status ami_power_create(ami_power **out_power) {
                         uint32_t key;
                         const char *name;
                     } rails[] = {
-                        { AMI_CLPC_IDX_CPU, keys->cpu, "CPU Energy" },
-                        { AMI_CLPC_IDX_GPU, keys->gpu, "GPU Energy" },
-                        { AMI_CLPC_IDX_ANE, keys->ane, "ANE" },
-                        { AMI_CLPC_IDX_RAM, keys->ram, "DRAM" },
-                        { AMI_CLPC_IDX_DCS, keys->dcs, "DCS" },
-                        { AMI_CLPC_IDX_CHIP, keys->chip, "Package Energy" },
+                        { table->cpu, keys->cpu, "CPU Energy" },
+                        { table->gpu, keys->gpu, "GPU Energy" },
+                        { table->ane, keys->ane, "ANE" },
+                        { table->ram, keys->ram, "DRAM" },
+                        { table->dcs, keys->dcs, "DCS" },
+                        { table->chip, keys->chip, "Package Energy" },
                     };
                     for (size_t r = 0; r < sizeof(rails) / sizeof(rails[0]); r++) {
                         const uint64_t cid =
@@ -6412,12 +6461,15 @@ ami_status ami_power_create(ami_power **out_power) {
                             clpc_count++;
                         }
                     }
-                    /* M6-family media engines exist only on the T8152 driver. */
-                    if (strcmp(bundle, "com.apple.driver.AppleT8152CLPC") == 0) {
+                    /* M6-family media engines exist only on the T8152 driver,
+                     * which ships solely in the macOS 27 series — hence the
+                     * table->ave/isp guard (zero in the 26 table). */
+                    if (table->ave != 0 &&
+                        strcmp(bundle, "com.apple.driver.AppleT8152CLPC") == 0) {
                         const uint64_t ave_id =
-                            ((uint64_t)AMI_CLPC_IDX_AVE << 32) | (uint64_t)AMI_CLPC_KEY_AVE;
+                            ((uint64_t)table->ave << 32) | (uint64_t)AMI_CLPC_KEY_AVE;
                         const uint64_t isp_id =
-                            ((uint64_t)AMI_CLPC_IDX_ISP << 32) | (uint64_t)AMI_CLPC_KEY_ISP;
+                            ((uint64_t)table->isp << 32) | (uint64_t)AMI_CLPC_KEY_ISP;
                         CFMutableDictionaryRef ave =
                             ami_clpc_make_channel(driver_id, ave_id, "AVE", true);
                         if (ave != NULL) {
