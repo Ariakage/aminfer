@@ -1722,6 +1722,9 @@ class Qwen4PackReport:
     vision_metas: list[PackedTensorMeta] = field(default_factory=list)
     included_vision_tensors: int = 0
     mtp_config_path: pathlib.Path | None = None
+    dflash2_amf_path: pathlib.Path | None = None
+    dflash2_metas: list[PackedTensorMeta] = field(default_factory=list)
+    dflash2_config_path: pathlib.Path | None = None
 
 
 def _write_backbone_with_adapters(
@@ -1952,6 +1955,10 @@ def pack_qwen4_checkpoint(
     uniform_moe_bits: int | None = None,
     promote_fusable_to_bf16: bool = False,
     quant_ceiling_bits: int | None = None,
+    dflash2_input: pathlib.Path | None = None,
+    dflash2_output: pathlib.Path | None = None,
+    dflash2_config_output: pathlib.Path | None = None,
+    dflash_block_size: int | None = None,
 ) -> Qwen4PackReport:
     """Import a `qwen4_exp` / `Qwen3.8` / `Qwen3-VL` or native/adapter-extended `LoopLM` safetensors checkpoint.
 
@@ -2249,6 +2256,46 @@ def pack_qwen4_checkpoint(
             mtp_cfg_out_path.parent.mkdir(parents=True, exist_ok=True)
             mtp_cfg_out_path.write_text(json.dumps(mtp_cfg_obj, indent=2) + "\n", encoding="utf-8")
 
+    # Pack companion DFlash2 draft model when requested.
+    dflash2_path: pathlib.Path | None = None
+    dflash2_cfg_out_path: pathlib.Path | None = None
+    dflash2_metas: list[PackedTensorMeta] = []
+    base_dir = pathlib.Path(input_path) if pathlib.Path(input_path).is_dir() else pathlib.Path(input_path).parent
+    eff_df2_in: pathlib.Path | None = pathlib.Path(dflash2_input) if dflash2_input is not None else None
+    if eff_df2_in is None and dflash2_output is not None:
+        cand_df2 = base_dir / "dflash2"
+        if cand_df2.is_dir():
+            eff_df2_in = cand_df2
+        else:
+            raise ValueError("dflash2_output requires dflash2_input (or companion dflash2/ dir) in pack_qwen4_checkpoint")
+    if eff_df2_in is not None:
+        from aminfer_tools.glm5 import export_glm5_dflash2
+
+        eff_df2_out = (
+            pathlib.Path(dflash2_output)
+            if dflash2_output is not None
+            else out_path.with_name("dflash2.amf" if out_path.name == "model.amf" else f"{out_path.stem}-dflash2.amf")
+        )
+        if dflash2_config_output is not None:
+            dflash2_cfg_out_path = pathlib.Path(dflash2_config_output)
+        elif config_output is not None or dflash2_output is not None:
+            dflash2_cfg_out_path = eff_df2_out.with_name(
+                "dflash2_config.json" if eff_df2_out.name == "dflash2.amf" else f"{eff_df2_out.stem}_config.json"
+            )
+        dflash2_metas = export_glm5_dflash2(
+            eff_df2_in,
+            eff_df2_out,
+            target_config=eff_qwen4_cfg if eff_qwen4_cfg is not None else src_config,
+            block_size_override=dflash_block_size,
+            model_id=f"{model_id[:52]}-df2",
+            dtype_mode=dtype_mode,
+            quant_profile="uniform",
+            embed_metadata=True,
+            config_output=dflash2_cfg_out_path,
+            workers=workers,
+        )
+        dflash2_path = eff_df2_out
+
     # Prepare loop adapters (validates r=0 alpha == 0.0 and packs into sme2_panel64).
     readers = _ShardReaders()
     try:
@@ -2340,6 +2387,14 @@ def pack_qwen4_checkpoint(
             if mtp_cfg_out_path is not None:
                 mtp_entry_cfg["config_file"] = mtp_cfg_out_path.name
             out_cfg["mtp"] = mtp_entry_cfg
+        if dflash2_path is not None:
+            df2_entry_cfg: dict[str, object] = {
+                "amf_file": dflash2_path.name,
+                "tensor_count": len(dflash2_metas),
+            }
+            if dflash2_cfg_out_path is not None:
+                df2_entry_cfg["config_file"] = dflash2_cfg_out_path.name
+            out_cfg["dflash2"] = df2_entry_cfg
 
         cfg_out_path: pathlib.Path | None = None
         if config_output is not None:
@@ -2476,6 +2531,9 @@ def pack_qwen4_checkpoint(
         vision_metas=vision_metas,
         included_vision_tensors=included_vision,
         mtp_config_path=mtp_cfg_out_path,
+        dflash2_amf_path=dflash2_path,
+        dflash2_metas=dflash2_metas,
+        dflash2_config_path=dflash2_cfg_out_path,
     )
 
 

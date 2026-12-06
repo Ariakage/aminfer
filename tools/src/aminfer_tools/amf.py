@@ -4291,6 +4291,18 @@ def pack_amf_from_safetensors(
         eff_group_size = 64
     eff_divisor = div_cfg if nvfp4_global_scale_is_divisor is None else nvfp4_global_scale_is_divisor
     probe_tensors = _collect_tensors(resolved_probe.shard_paths)
+    cfg_probe_p = config_path or resolved_probe.config_path
+    probe_cfg_obj: dict[str, Any] | None = None
+    if cfg_probe_p is not None and cfg_probe_p.is_file():
+        try:
+            loaded_probe_cfg = json.loads(cfg_probe_p.read_text(encoding="utf-8"))
+        except ValueError:
+            loaded_probe_cfg = None
+        if isinstance(loaded_probe_cfg, dict):
+            probe_cfg_obj = loaded_probe_cfg
+    from aminfer_tools.glm5 import is_glm5_dflash2_config
+
+    eff_dflash2_mode = bool(glm5_dflash2_mode or is_glm5_dflash2_config(probe_cfg_obj))
     if sme2_pack is None:
         eff_sme2_requested = (
             "controllers"
@@ -4356,6 +4368,7 @@ def pack_amf_from_safetensors(
             allow_lowbit_q2_retranscode=allow_lowbit_q2_retranscode,
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=dense_kda_rco_q3,
+            glm5_dflash2_mode=eff_dflash2_mode,
             stats_out=stats_out,
         )
         ct_bytes = _maybe_compile_chat_template_bytes(
@@ -4372,13 +4385,14 @@ def pack_amf_from_safetensors(
                 tokenizer_path=tokenizer_path,
             )
             eff_cfg_bytes: bytes | None = cfg_p.read_bytes() if cfg_p is not None else None
-            if cfg_p is not None and not glm5_dflash2_mode and not glm5_mtp_standalone and not ling3_mtp_standalone:
+            if cfg_p is not None and not glm5_mtp_standalone and not ling3_mtp_standalone:
                 try:
                     raw_g5_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
                 except ValueError:
                     raw_g5_obj = None
                 if isinstance(raw_g5_obj, dict):
                     from aminfer_tools.glm5 import (
+                        build_glm5_dflash2_config_dict,
                         build_glm5_next_config_json,
                         build_glm_moe_dsa_config_json,
                         is_glm5_config,
@@ -4386,7 +4400,14 @@ def pack_amf_from_safetensors(
                     )
                     from aminfer_tools.ling3 import build_ling3_config_json, is_ling3_config
 
-                    if is_glm5_config(raw_g5_obj):
+                    if eff_dflash2_mode or is_glm5_dflash2_config(raw_g5_obj):
+                        if not (
+                            raw_g5_obj.get("dflare_format") == "dflash2"
+                            and raw_g5_obj.get("conv_layout") == "attn_conv"
+                        ):
+                            rt_df2 = build_glm5_dflash2_config_dict(raw_g5_obj)
+                            eff_cfg_bytes = json.dumps(rt_df2, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+                    elif is_glm5_config(raw_g5_obj):
                         rt_g5 = (
                             build_glm5_next_config_json(
                                 raw_g5_obj,
@@ -4460,40 +4481,39 @@ def pack_amf_from_safetensors(
     eff_qwen4_cfg = qwen4_config
     eff_glm5_cfg = glm5_config
     eff_ling3_cfg = ling3_config
-    cfg_probe_p = config_path or resolved.config_path
     if (
-        eff_mimo_cfg is None
+        not eff_dflash2_mode
+        and eff_mimo_cfg is None
         and eff_qwen35_cfg is None
         and eff_qwen4_cfg is None
         and eff_glm5_cfg is None
         and eff_ling3_cfg is None
-        and cfg_probe_p is not None
-        and cfg_probe_p.is_file()
+        and probe_cfg_obj is not None
     ):
-        probe_cfg_obj = json.loads(cfg_probe_p.read_text(encoding="utf-8"))
-        if isinstance(probe_cfg_obj, dict):
-            from aminfer_tools.glm5 import _effective_glm5_cfg, is_glm5_config
-            from aminfer_tools.ling3 import is_ling3_config
-            from aminfer_tools.mimo_v2 import (
-                _effective_mimo_cfg,
-                infer_mimo_qkv_tp_degree,
-                is_mimo_v2_config,
-                is_qwen35_config,
-            )
-            from aminfer_tools.qwen4_exp import _effective_text_config, is_qwen4_config
+        from aminfer_tools.glm5 import is_glm5_config
+        from aminfer_tools.ling3 import is_ling3_config
+        from aminfer_tools.mimo_v2 import (
+            _effective_mimo_cfg,
+            infer_mimo_qkv_tp_degree,
+            is_mimo_v2_config,
+            is_qwen35_config,
+        )
+        from aminfer_tools.qwen4_exp import _effective_text_config, is_qwen4_config
 
-            if is_glm5_config(probe_cfg_obj) and not glm5_dflash2_mode:
-                eff_glm5_cfg = probe_cfg_obj
-            elif is_ling3_config(probe_cfg_obj):
-                eff_ling3_cfg = probe_cfg_obj
-            elif is_mimo_v2_config(probe_cfg_obj) and not mimo_dflash_mode:
-                eff_mimo_cfg = _effective_mimo_cfg(probe_cfg_obj)
-                if mimo_qkv_tp_degree is None:
-                    eff_mimo_tp = infer_mimo_qkv_tp_degree(probe_cfg_obj, probe_tensors)
-            elif is_qwen35_config(probe_cfg_obj):
-                eff_qwen35_cfg = _effective_mimo_cfg(probe_cfg_obj)
-            elif is_qwen4_config(probe_cfg_obj):
-                eff_qwen4_cfg = _effective_text_config(probe_cfg_obj)
+        if is_glm5_dflash2_config(probe_cfg_obj):
+            eff_dflash2_mode = True
+        elif is_glm5_config(probe_cfg_obj):
+            eff_glm5_cfg = probe_cfg_obj
+        elif is_ling3_config(probe_cfg_obj):
+            eff_ling3_cfg = probe_cfg_obj
+        elif is_mimo_v2_config(probe_cfg_obj) and not mimo_dflash_mode:
+            eff_mimo_cfg = _effective_mimo_cfg(probe_cfg_obj)
+            if mimo_qkv_tp_degree is None:
+                eff_mimo_tp = infer_mimo_qkv_tp_degree(probe_cfg_obj, probe_tensors)
+        elif is_qwen35_config(probe_cfg_obj):
+            eff_qwen35_cfg = _effective_mimo_cfg(probe_cfg_obj)
+        elif is_qwen4_config(probe_cfg_obj):
+            eff_qwen4_cfg = _effective_text_config(probe_cfg_obj)
     tensors = probe_tensors
     plan = plan_amf_entries(
         tensors,
@@ -4519,7 +4539,7 @@ def pack_amf_from_safetensors(
         glm5_config=eff_glm5_cfg,
         glm5_mtp_standalone=glm5_mtp_standalone,
         glm5_mtp_source_layer=glm5_mtp_source_layer,
-        glm5_dflash2_mode=glm5_dflash2_mode,
+        glm5_dflash2_mode=eff_dflash2_mode,
         ling3_config=eff_ling3_cfg,
         ling3_mtp_standalone=ling3_mtp_standalone,
         ling3_mtp_source_layer=ling3_mtp_source_layer,
@@ -4534,7 +4554,23 @@ def pack_amf_from_safetensors(
             tokenizer_path=tokenizer_path,
         )
         if cfg_p is not None:
-            if eff_glm5_cfg is not None and not glm5_dflash2_mode:
+            if eff_dflash2_mode:
+                try:
+                    raw_df2_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
+                except ValueError:
+                    raw_df2_obj = None
+                if isinstance(raw_df2_obj, dict) and not (
+                    raw_df2_obj.get("dflare_format") == "dflash2"
+                    and raw_df2_obj.get("conv_layout") == "attn_conv"
+                ):
+                    from aminfer_tools.glm5 import build_glm5_dflash2_config_dict
+
+                    rt_df2 = build_glm5_dflash2_config_dict(raw_df2_obj)
+                    cfg_b = json.dumps(rt_df2, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+                else:
+                    cfg_b = cfg_p.read_bytes()
+                meta_blobs.append((META_CONFIG_JSON, cfg_b))
+            elif eff_glm5_cfg is not None:
                 from aminfer_tools.glm5 import (
                     build_glm5_mtp_config_dict,
                     build_glm5_next_config_json,
@@ -7657,6 +7693,7 @@ def gsq_convert_with_vision(
             allow_lowbit_q2_retranscode=allow_lowbit_q2_retranscode,
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=dense_kda_rco_q3,
+            glm5_dflash2_mode=glm5_dflash2_mode,
             stats_out=stats_out,
         )
         return rep.metas
@@ -7706,6 +7743,7 @@ def gsq_convert_with_vision(
             allow_lowbit_q2_retranscode=allow_lowbit_q2_retranscode,
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=dense_kda_rco_q3,
+            glm5_dflash2_mode=glm5_dflash2_mode,
         )
         if is_amf_in:
             with AmfReader(in_path, verify_header_crc=True, verify_dir_crc=True) as rdr:

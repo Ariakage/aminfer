@@ -3177,6 +3177,7 @@ class _UnifiedSource:
         qwen4_config: Mapping[str, Any] | None = None,
         qwen4_mtp_standalone: bool = False,
         split_stacked_gate_up: bool | None = None,
+        glm5_dflash2_mode: bool = False,
     ) -> None:
         self.input_path = pathlib.Path(input_path)
         self.group_size = group_size
@@ -3185,6 +3186,7 @@ class _UnifiedSource:
         self._sf_readers: _ShardReaders | None = None
         self.tensors: list[_SourceTensor] = []
         self.metadata_blobs: list[tuple[str, bytes]] = []
+        self.glm5_dflash2_mode = bool(glm5_dflash2_mode)
 
         if self.input_path.is_file() and self.input_path.suffix == ".amf":
             reader = AmfReader(self.input_path)
@@ -3193,7 +3195,17 @@ class _UnifiedSource:
             excl = set(exclude_tensors)
             for m in reader.entries:
                 if m.kind == TensorKind.METADATA:
-                    self.metadata_blobs.append((m.name, reader.read_metadata_bytes(m.name, verify_crc=True)))
+                    mb = reader.read_metadata_bytes(m.name, verify_crc=True)
+                    self.metadata_blobs.append((m.name, mb))
+                    if m.name == META_CONFIG_JSON and not self.glm5_dflash2_mode:
+                        try:
+                            from aminfer_tools.glm5 import is_glm5_dflash2_config
+
+                            m_obj = json.loads(mb.decode("utf-8"))
+                            if isinstance(m_obj, dict) and is_glm5_dflash2_config(m_obj):
+                                self.glm5_dflash2_mode = True
+                        except (UnicodeDecodeError, ValueError):
+                            pass
                     continue
                 if m.name in excl:
                     continue
@@ -3233,7 +3245,7 @@ class _UnifiedSource:
             eff_glm5_cfg = None
             eff_ling3_cfg = None
             if resolved.config_path is not None and resolved.config_path.is_file():
-                from aminfer_tools.glm5 import is_glm5_config
+                from aminfer_tools.glm5 import is_glm5_config, is_glm5_dflash2_config
                 from aminfer_tools.ling3 import is_ling3_config
                 from aminfer_tools.mimo_v2 import (
                     _effective_mimo_cfg,
@@ -3248,7 +3260,9 @@ class _UnifiedSource:
 
                 probe_cfg = json.loads(resolved.config_path.read_text(encoding="utf-8"))
                 if isinstance(probe_cfg, dict):
-                    if is_glm5_config(probe_cfg):
+                    if is_glm5_dflash2_config(probe_cfg) or self.glm5_dflash2_mode:
+                        self.glm5_dflash2_mode = True
+                    elif is_glm5_config(probe_cfg):
                         eff_glm5_cfg = probe_cfg
                     elif is_ling3_config(probe_cfg):
                         eff_ling3_cfg = probe_cfg
@@ -3277,6 +3291,7 @@ class _UnifiedSource:
                 qwen4_mtp_standalone=qwen4_mtp_standalone,
                 split_stacked_gate_up=split_stacked_gate_up,
                 glm5_config=eff_glm5_cfg,
+                glm5_dflash2_mode=self.glm5_dflash2_mode,
                 ling3_config=eff_ling3_cfg,
             )
             self._sf_readers = _ShardReaders()
@@ -4862,6 +4877,7 @@ def gsq_convert(
     uniform_moe_bits: int | None = None,
     promote_fusable_to_bf16: bool = False,
     quant_ceiling_bits: int | None = None,
+    glm5_dflash2_mode: bool = False,
 ) -> GsqConvertReport:
     """Convert a float/quantized safetensors checkpoint or `.amf` into a GSQ+RCO `.amf` v0.
 
@@ -5005,6 +5021,7 @@ def gsq_convert(
         qwen4_config=qwen4_config,
         qwen4_mtp_standalone=qwen4_mtp_standalone,
         split_stacked_gate_up=split_stacked_gate_up,
+        glm5_dflash2_mode=glm5_dflash2_mode,
     )
     try:
         if sme2_pack is None:
@@ -5117,6 +5134,16 @@ def gsq_convert(
                 )
             )
             is_ctrl = is_inkling2_controller_tensor(t.name) and t.layer != NO_LAYER
+            is_pinned_dflash2_codebook = t.name.lower().endswith(
+                (
+                    "candidate_selector.predecessor_codebook",
+                    "candidate_selector.successor_codebook",
+                    ".predecessor_codebook",
+                    ".successor_codebook",
+                    ".predecessor_codebook.weight",
+                    ".successor_codebook.weight",
+                )
+            )
             is_vis_pinned = (not strip_vision) and is_vision_tensor(t.name) and (
                 is_vision_pinned_float(t.name, t.shape) or vision_block_dtype in ("f16", "bf16")
             )
@@ -5124,6 +5151,7 @@ def gsq_convert(
                 len(t.shape) == 2
                 and not is_pinned_inkling_table
                 and not is_pinned_gdn_gate
+                and not is_pinned_dflash2_codebook
                 and not is_vis_pinned
                 and t.kind not in (TensorKind.NORM, TensorKind.SPARSE_TABLE, TensorKind.LOOP_ADAPTER, TensorKind.METADATA)
                 and (t.dtype in _QUANTIZABLE_SRC_DTYPES or t.dtype >= DType.GGUF_Q4_0)
@@ -5627,7 +5655,7 @@ def gsq_convert(
             merged_meta_map[m_name] = bytes(m_bytes)
         eff_meta_blobs = list(merged_meta_map.items())
 
-        if target_bits is None and target_wired_gib is None and coding_priority and total_w > 0:
+        if target_bits is None and target_wired_gib is None and (coding_priority or src.glm5_dflash2_mode) and total_w > 0:
             min_alg_b = pinned_alg_bytes + sum(
                 min(
                     (c.alg_bytes for c in u.candidates if c.dtype != DType.Q2_AFFINE),
@@ -5638,7 +5666,10 @@ def gsq_convert(
             max_alg_b = pinned_alg_bytes + sum(u.candidates[-1].alg_bytes for u in unit_inputs)
             min_bpw = (8.0 * min_alg_b) / total_w
             max_bpw = (8.0 * max_alg_b) / total_w
-            eff_target_bits = min(max_bpw, max(3.85 if is_moe else 4.25, min_bpw + 0.15))
+            eff_target_bits = min(
+                max_bpw,
+                max(3.85 if is_moe else 4.25, min_bpw + (0.15 if coding_priority else 0.05)),
+            )
 
         tensor_count = len(src.tensors) + len(prepacked_list) + len(eff_meta_blobs)
         dir_offset = APPLE_PAGE_SIZE
@@ -5709,7 +5740,11 @@ def gsq_convert(
                     target_dtype, chosen_gs = chosen_by_unit[uid]
                 else:
                     target_dtype, chosen_gs = t.dtype, t.group_size
-                out_name = _output_name_for_tensor(t.name, target_dtype, existing_names | used_out_names)
+                out_name = (
+                    t.name
+                    if src.glm5_dflash2_mode
+                    else _output_name_for_tensor(t.name, target_dtype, existing_names | used_out_names)
+                )
                 used_out_names.add(out_name)
 
                 if target_dtype in _QUANT_DTYPES:

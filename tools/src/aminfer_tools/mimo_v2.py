@@ -223,13 +223,23 @@ def is_mimo_dflash_tensor(raw_name: str) -> bool:
 
 
 def is_mimo_v2_config(cfg: Mapping[str, Any] | None) -> bool:
-    """Return True if parsed `config.json` describes a `mimo_v2` model or `dflash` draft."""
+    """Return True if parsed `config.json` describes a `mimo_v2` model or `dflash` (v1) draft."""
     if not isinstance(cfg, Mapping):
+        return False
+    archs = [str(a).lower() for a in (cfg.get("architectures") or ())]
+    if any("dflash2" in a for a in archs):
+        return False
+    if str(cfg.get("draft_kind") or "").lower() == "dflash2":
+        return False
+    dc = cfg.get("dflash_config")
+    if isinstance(dc, Mapping) and any(k in dc for k in ("selector_rank", "conv_kernel_size", "conv_group_size")):
+        return False
+    if any(k in cfg for k in ("selector_rank", "conv_kernel_size", "conv_group_size")):
         return False
     mt = str(cfg.get("model_type") or "").lower()
     if mt in ("mimo_v2", "mimo2", "mimo_v2_mtp", "dflash"):
         return True
-    if isinstance(cfg.get("dflash_config"), Mapping):
+    if isinstance(dc, Mapping):
         return True
     tc = cfg.get("text_config")
     if isinstance(tc, Mapping) and str(tc.get("model_type") or "").lower() in ("mimo_v2", "mimo2"):
@@ -745,7 +755,7 @@ def _read_weight_map_keys(meta_dir: pathlib.Path) -> tuple[dict[str, str], int]:
             return {str(k): str(v) for k, v in wm.items()}, len(shards)
     st_p = meta_dir / "model.safetensors"
     if st_p.is_file():
-        return {t.name: "model.safetensors" for t in _collect_tensors((st_p,))}, 1
+        return {k: "model.safetensors" for k in _collect_tensors((st_p,))}, 1
     sum_p = meta_dir / "safetensors_headers_summary.json"
     if sum_p.is_file():
         summ = json.loads(sum_p.read_text(encoding="utf-8"))

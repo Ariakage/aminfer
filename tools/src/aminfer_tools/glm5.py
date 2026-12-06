@@ -1157,6 +1157,13 @@ def validate_glm5_next_metadata_dir(
     )
 
 
+def _pick_first_not_none(*vals: Any) -> Any:
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
 def validate_glm5_dflash2_metadata_dir(meta_dir: pathlib.Path) -> Glm5Dflash2MetadataReport:
     """Validate staged HF metadata + safetensors header for a `DFlash2` draft checkpoint."""
     meta_dir = pathlib.Path(meta_dir)
@@ -1171,27 +1178,62 @@ def validate_glm5_dflash2_metadata_dir(meta_dir: pathlib.Path) -> Glm5Dflash2Met
     if not is_glm5_dflash2_config(cfg):
         errors.append(f"config.json does not describe DFlash2 (architectures={archs!r})")
 
-    n_layers = int(cfg.get("num_hidden_layers") or 0)
-    hidden = int(cfg.get("hidden_size") or 0)
-    inter = int(cfg.get("intermediate_size") or 0)
-    n_heads = int(cfg.get("num_attention_heads") or 0)
-    n_kv = int(cfg.get("num_key_value_heads") or 0)
-    hd = int(cfg.get("head_dim") or 0)
-    vocab = int(cfg.get("vocab_size") or cfg.get("draft_vocab_size") or 0)
-    bsize = int(dc.get("block_size") or cfg.get("block_size") or 8)
-    mask_id = int(dc.get("mask_token_id") or cfg.get("mask_token_id") or 154856)
-    win = int(cfg.get("sliding_window") or 2048)
-    conv_k = int(dc.get("conv_kernel_size") or cfg.get("conv_kernel_size") or 2)
-    conv_g = int(dc.get("conv_group_size") or cfg.get("conv_group_size") or 16)
-    sel_r = int(dc.get("selector_rank") or cfg.get("selector_rank") or 256)
-    sel_k = int(dc.get("selector_top_k") or cfg.get("selector_top_k") or 16)
-    taps = tuple(int(x) for x in (dc.get("target_layer_ids") or cfg.get("target_layer_ids") or ()))
+    def _cfg_int(*vals: Any, default: int = 0) -> int:
+        v = _pick_first_not_none(*vals)
+        return int(v) if v is not None else default
+
+    n_layers = _cfg_int(cfg.get("num_hidden_layers"), default=0)
+    hidden = _cfg_int(cfg.get("hidden_size"), default=0)
+    inter = _cfg_int(cfg.get("intermediate_size"), default=0)
+    n_heads = _cfg_int(cfg.get("num_attention_heads"), default=0)
+    n_kv = _cfg_int(cfg.get("num_key_value_heads"), default=0)
+    hd = _cfg_int(cfg.get("head_dim"), default=0)
+    vocab = _cfg_int(cfg.get("vocab_size"), cfg.get("draft_vocab_size"), default=0)
+    bsize = _cfg_int(dc.get("block_size"), cfg.get("block_size"), default=8)
+    mask_id = _cfg_int(dc.get("mask_token_id"), cfg.get("mask_token_id"), default=154856)
+    win = _cfg_int(cfg.get("sliding_window"), cfg.get("sliding_window_size"), default=2048)
+    conv_k = _cfg_int(dc.get("conv_kernel_size"), cfg.get("conv_kernel_size"), default=2)
+    conv_g = _cfg_int(
+        dc.get("conv_group_size"),
+        cfg.get("conv_group_size"),
+        dc.get("conv_groups"),
+        cfg.get("conv_groups"),
+        default=16,
+    )
+    sel_r = _cfg_int(dc.get("selector_rank"), cfg.get("selector_rank"), default=256)
+    sel_k = _cfg_int(dc.get("selector_top_k"), cfg.get("selector_top_k"), default=16)
+    raw_taps = _pick_first_not_none(dc.get("target_layer_ids"), cfg.get("target_layer_ids"))
+    taps = tuple(int(x) for x in (raw_taps if isinstance(raw_taps, Sequence) and not isinstance(raw_taps, (str, bytes)) else ()))
+    if n_layers <= 0 or hidden <= 0 or vocab <= 0:
+        errors.append(f"invalid DFlash2 geometry layers={n_layers}, hidden={hidden}, vocab={vocab}")
 
     wm, _ = _read_weight_map_keys(meta_dir)
     hdr_tensors, _ = _read_header_summary_tensors(meta_dir)
+    if not hdr_tensors:
+        shard_paths: tuple[pathlib.Path, ...] = ()
+        st_p = meta_dir / "model.safetensors"
+        if st_p.is_file():
+            shard_paths = (st_p,)
+        elif wm:
+            cands = sorted({meta_dir / v for v in wm.values()})
+            if cands and all(p.is_file() for p in cands):
+                shard_paths = tuple(cands)
+        else:
+            st_cands = sorted(p for p in meta_dir.glob("*.safetensors") if p.is_file())
+            if st_cands:
+                shard_paths = tuple(st_cands)
+        if shard_paths:
+            hdr_tensors = {
+                k: {"dtype": st.dtype, "shape": list(st.shape)}
+                for k, st in _collect_tensors(shard_paths).items()
+            }
+            if not wm:
+                wm = {k: shard_paths[0].name for k in hdr_tensors}
+
     all_keys = sorted(set(wm.keys()) | set(hdr_tensors.keys()))
     long_names: list[str] = []
     max_len = 0
+    norm_hdr: dict[str, dict[str, Any]] = {}
     for raw_name in all_keys:
         try:
             nm = normalize_glm5_dflash2_tensor_name(raw_name)
@@ -1201,23 +1243,59 @@ def validate_glm5_dflash2_metadata_dir(meta_dir: pathlib.Path) -> Glm5Dflash2Met
             max_len = max(max_len, len(nm.encode("utf-8")))
             if len(nm.encode("utf-8")) > 47:
                 long_names.append(nm)
+            if raw_name in hdr_tensors:
+                norm_hdr[nm] = hdr_tensors[raw_name]
 
     if long_names:
         errors.append(f"{len(long_names)} DFlash2 tensor name(s) exceed 47 B (sample: {long_names[:3]})")
-    if hdr_tensors:
-        fc = hdr_tensors.get("fc.weight")
-        if fc is not None and fc.get("shape") != [hidden, len(taps) * hidden]:
+    if norm_hdr:
+        fc = norm_hdr.get("fc.weight")
+        if fc is None:
+            errors.append("missing fc.weight")
+        elif fc.get("shape") != [hidden, len(taps) * hidden]:
             errors.append(f"fc.weight shape {fc.get('shape')} != [{hidden}, {len(taps) * hidden}]")
-        bk = hdr_tensors.get("layers.0.attention_conv.base_kernel")
-        if bk is not None and bk.get("shape") != [2, conv_k, hidden]:
+        bk = norm_hdr.get("layers.0.attn_conv.base_kernel")
+        if bk is None:
+            errors.append("missing layers.0.attention_conv.base_kernel")
+        elif bk.get("shape") != [2, conv_k, hidden]:
             errors.append(f"layers.0.attention_conv.base_kernel shape {bk.get('shape')} != [2, {conv_k}, {hidden}]")
-        kp = hdr_tensors.get("layers.0.attention_conv.kernel_projection.weight")
-        exp_kp = 2 * conv_k * (hidden // conv_g)
-        if kp is not None and kp.get("shape") != [exp_kp, hidden]:
-            errors.append(f"layers.0.attention_conv.kernel_projection shape {kp.get('shape')} != [{exp_kp}, {hidden}]")
-        hp = hdr_tensors.get("candidate_selector.hidden_projection.weight")
-        if hp is not None and hp.get("shape") != [sel_r, hidden]:
-            errors.append(f"candidate_selector.hidden_projection shape {hp.get('shape')} != [{sel_r}, {hidden}]")
+        kp = norm_hdr.get("layers.0.attn_conv.kernel_projection.weight")
+        if kp is None:
+            errors.append("missing layers.0.attention_conv.kernel_projection.weight")
+        elif conv_g <= 0 or (hidden % conv_g) != 0:
+            errors.append(f"invalid conv_group_size={conv_g} for hidden_size={hidden}")
+        else:
+            exp_kp = 2 * conv_k * (hidden // conv_g)
+            if kp.get("shape") != [exp_kp, hidden]:
+                errors.append(f"layers.0.attention_conv.kernel_projection shape {kp.get('shape')} != [{exp_kp}, {hidden}]")
+        m_bk = norm_hdr.get("layers.0.mlp_conv.base_kernel")
+        if m_bk is not None and m_bk.get("shape") != [2, conv_k, hidden]:
+            errors.append(f"layers.0.mlp_conv.base_kernel shape {m_bk.get('shape')} != [2, {conv_k}, {hidden}]")
+        m_kp = norm_hdr.get("layers.0.mlp_conv.kernel_projection.weight")
+        if m_kp is not None and conv_g > 0 and (hidden % conv_g) == 0:
+            exp_kp = 2 * conv_k * (hidden // conv_g)
+            if m_kp.get("shape") != [exp_kp, hidden]:
+                errors.append(f"layers.0.mlp_conv.kernel_projection shape {m_kp.get('shape')} != [{exp_kp}, {hidden}]")
+        if sel_r > 0:
+            hp = norm_hdr.get("candidate_selector.hidden_projection.weight")
+            if hp is None:
+                errors.append("missing candidate_selector.hidden_projection.weight")
+            elif hp.get("shape") != [sel_r, hidden]:
+                errors.append(f"candidate_selector.hidden_projection shape {hp.get('shape')} != [{sel_r}, {hidden}]")
+            pred_cb = norm_hdr.get("candidate_selector.predecessor_codebook")
+            if pred_cb is None:
+                errors.append("missing candidate_selector.predecessor_codebook")
+            elif pred_cb.get("shape") != [vocab, sel_r]:
+                errors.append(
+                    f"candidate_selector.predecessor_codebook shape {pred_cb.get('shape')} != [{vocab}, {sel_r}]"
+                )
+            succ_cb = norm_hdr.get("candidate_selector.successor_codebook")
+            if succ_cb is None:
+                errors.append("missing candidate_selector.successor_codebook")
+            elif succ_cb.get("shape") != [vocab, sel_r]:
+                errors.append(
+                    f"candidate_selector.successor_codebook shape {succ_cb.get('shape')} != [{vocab}, {sel_r}]"
+                )
 
     return Glm5Dflash2MetadataReport(
         metadata_dir=meta_dir,
@@ -1445,41 +1523,89 @@ def build_glm5_dflash2_config_dict(
     """Build canonical `DFlash2` draft `config.json`."""
     dc = src_cfg.get("dflash_config") if isinstance(src_cfg.get("dflash_config"), Mapping) else {}
     tcfg = _effective_glm5_cfg(target_cfg) if target_cfg else {}
-    bsize = int(block_size_override or dc.get("block_size") or src_cfg.get("block_size") or 8)
-    hd = int(src_cfg.get("head_dim") or 128)
-    taps = dc.get("target_layer_ids") or src_cfg.get("target_layer_ids") or [5, 14, 24, 33, 42]
-    conv_gs = int(dc.get("conv_group_size") or src_cfg.get("conv_group_size") or dc.get("conv_groups") or src_cfg.get("conv_groups") or 16)
-    return {
-        "model_type": str(src_cfg.get("model_type") or "dflash2"),
+    rope_p = src_cfg.get("rope_parameters") if isinstance(src_cfg.get("rope_parameters"), Mapping) else {}
+    rope_s = src_cfg.get("rope_scaling") if isinstance(src_cfg.get("rope_scaling"), Mapping) else {}
+
+    def _cfg_int(*vals: Any, default: int) -> int:
+        v = _pick_first_not_none(*vals)
+        return int(v) if v is not None else default
+
+    def _cfg_float(*vals: Any, default: float) -> float:
+        v = _pick_first_not_none(*vals)
+        return float(v) if v is not None else default
+
+    bsize = _cfg_int(block_size_override, dc.get("block_size"), src_cfg.get("block_size"), default=8)
+    hd = _cfg_int(src_cfg.get("head_dim"), default=128)
+    v_hd = _cfg_int(src_cfg.get("v_head_dim"), default=hd)
+    raw_taps = _pick_first_not_none(dc.get("target_layer_ids"), src_cfg.get("target_layer_ids"))
+    taps = list(raw_taps) if isinstance(raw_taps, Sequence) and not isinstance(raw_taps, (str, bytes)) else [5, 14, 24, 33, 42]
+    conv_gs = _cfg_int(
+        dc.get("conv_group_size"),
+        src_cfg.get("conv_group_size"),
+        dc.get("conv_groups"),
+        src_cfg.get("conv_groups"),
+        default=16,
+    )
+    swin = _cfg_int(src_cfg.get("sliding_window"), src_cfg.get("sliding_window_size"), default=2048)
+    r_theta = _cfg_float(
+        src_cfg.get("rope_theta"),
+        rope_p.get("rope_theta"),
+        rope_s.get("rope_theta"),
+        default=10000.0,
+    )
+    prf = _cfg_float(
+        src_cfg.get("partial_rotary_factor"),
+        rope_p.get("partial_rotary_factor"),
+        rope_s.get("partial_rotary_factor"),
+        default=1.0,
+    )
+    r_dim = _cfg_int(src_cfg.get("rope_dim"), src_cfg.get("rotary_dim"), default=int(hd * prf))
+    out: dict[str, Any] = {
+        "model_type": str(_pick_first_not_none(src_cfg.get("model_type"), "dflash2")),
         "architectures": ["DFlash2DraftModel"],
         "draft_kind": "dflash2",
         "dflare_format": "dflash2",
         "dflash_version": 2,
-        "hidden_size": int(src_cfg.get("hidden_size") or tcfg.get("hidden_size") or 4096),
-        "intermediate_size": int(src_cfg.get("intermediate_size") or 12288),
-        "num_hidden_layers": int(src_cfg.get("num_hidden_layers") or 5),
-        "num_attention_heads": int(src_cfg.get("num_attention_heads") or 32),
-        "num_key_value_heads": int(src_cfg.get("num_key_value_heads") or 8),
+        "hidden_size": _cfg_int(src_cfg.get("hidden_size"), tcfg.get("hidden_size"), default=4096),
+        "intermediate_size": _cfg_int(src_cfg.get("intermediate_size"), default=12288),
+        "num_hidden_layers": _cfg_int(src_cfg.get("num_hidden_layers"), default=5),
+        "num_attention_heads": _cfg_int(src_cfg.get("num_attention_heads"), default=32),
+        "num_key_value_heads": _cfg_int(src_cfg.get("num_key_value_heads"), default=8),
         "head_dim": hd,
-        "v_head_dim": int(src_cfg.get("v_head_dim") or hd),
-        "vocab_size": int(src_cfg.get("vocab_size") or tcfg.get("vocab_size") or 154880),
+        "v_head_dim": v_hd,
+        "vocab_size": _cfg_int(src_cfg.get("vocab_size"), src_cfg.get("draft_vocab_size"), tcfg.get("vocab_size"), default=154880),
         "block_size": bsize,
-        "mask_token_id": int(dc.get("mask_token_id") or src_cfg.get("mask_token_id") or 154856),
+        "mask_token_id": _cfg_int(dc.get("mask_token_id"), src_cfg.get("mask_token_id"), default=154856),
         "target_layer_ids": [int(x) for x in taps],
-        "sliding_window": int(src_cfg.get("sliding_window") or 2048),
-        "sliding_window_size": int(src_cfg.get("sliding_window") or 2048),
-        "rope_theta": float(src_cfg.get("rope_theta") or 10000.0),
-        "partial_rotary_factor": float(src_cfg.get("partial_rotary_factor") or 1.0),
-        "rope_dim": int(hd * float(src_cfg.get("partial_rotary_factor") or 1.0)),
-        "rms_norm_eps": float(src_cfg.get("rms_norm_eps") or 1e-5),
+        "sliding_window": swin,
+        "sliding_window_size": swin,
+        "rope_theta": r_theta,
+        "partial_rotary_factor": prf,
+        "rope_dim": r_dim,
+        "rms_norm_eps": _cfg_float(src_cfg.get("rms_norm_eps"), default=1e-5),
         "attention_causal": False,
-        "conv_kernel_size": int(dc.get("conv_kernel_size") or src_cfg.get("conv_kernel_size") or 2),
+        "conv_kernel_size": _cfg_int(dc.get("conv_kernel_size"), src_cfg.get("conv_kernel_size"), default=2),
         "conv_groups": conv_gs,
         "conv_group_size": conv_gs,
-        "selector_rank": int(dc.get("selector_rank") or src_cfg.get("selector_rank") or 256),
-        "selector_top_k": int(dc.get("selector_top_k") or src_cfg.get("selector_top_k") or 16),
+        "selector_rank": _cfg_int(dc.get("selector_rank"), src_cfg.get("selector_rank"), default=256),
+        "selector_top_k": _cfg_int(dc.get("selector_top_k"), src_cfg.get("selector_top_k"), default=16),
         "conv_layout": "attn_conv",
     }
+    use_gemma_norm = _pick_first_not_none(src_cfg.get("use_gemma_norm"), dc.get("use_gemma_norm"))
+    out["use_gemma_norm"] = bool(use_gemma_norm) if use_gemma_norm is not None else False
+    has_embed = _pick_first_not_none(src_cfg.get("has_embed_tokens"), dc.get("has_embed_tokens"))
+    if has_embed is not None:
+        out["has_embed_tokens"] = bool(has_embed)
+    out_mult = _pick_first_not_none(src_cfg.get("output_multiplier"), dc.get("output_multiplier"))
+    if out_mult is not None:
+        out["output_multiplier"] = float(out_mult)
+    softcap = _pick_first_not_none(src_cfg.get("final_logit_softcapping"), dc.get("final_logit_softcapping"))
+    if softcap is not None:
+        out["final_logit_softcapping"] = float(softcap)
+    attn_v_scale = _pick_first_not_none(src_cfg.get("attention_value_scale"), dc.get("attention_value_scale"))
+    if attn_v_scale is not None:
+        out["attention_value_scale"] = float(attn_v_scale)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1617,6 +1743,9 @@ def export_glm5_dflash2(
     use_rco: bool = True,
     embed_metadata: bool = True,
     config_output: pathlib.Path | None = None,
+    config_path: pathlib.Path | None = None,
+    tokenizer_path: pathlib.Path | None = None,
+    chat_template_path: pathlib.Path | None = None,
     workers: int = 1,
 ) -> list[PackedTensorMeta]:
     """Export `DFlash2` draft checkpoint (safetensors or GGUF) to 16 KiB-aligned `.amf`."""
@@ -1634,7 +1763,7 @@ def export_glm5_dflash2(
         )
 
     base_dir = in_p if in_p.is_dir() else in_p.parent
-    df_cfg_p = base_dir / "config.json"
+    df_cfg_p = pathlib.Path(config_path) if config_path is not None else (base_dir / "config.json")
     df_cfg = json.loads(df_cfg_p.read_text(encoding="utf-8")) if df_cfg_p.is_file() else {}
     tcfg = dict(target_config) if target_config is not None else {}
     cfg_dict = build_glm5_dflash2_config_dict(df_cfg, target_cfg=tcfg, block_size_override=block_size_override)
@@ -1657,10 +1786,12 @@ def export_glm5_dflash2(
             strip_vision=True,
             embed_metadata=embed_metadata,
             config_path=tmp_cfg if embed_metadata else None,
+            tokenizer_path=tokenizer_path,
+            chat_template_path=chat_template_path,
             workers=workers,
             glm5_dflash2_mode=True,
         )
-    if embed_metadata:
+    if embed_metadata and not any(m.name == META_CONFIG_JSON for m in metas):
         metas = embed_metadata_into_amf(output_amf, config_bytes=cfg_bytes, output_path=output_amf)
     return metas
 
@@ -1686,6 +1817,7 @@ def convert_glm5_checkpoint(
     include_vision: bool | None = None,
     vision_sidecar: pathlib.Path | None = None,
     vision_block_dtype: str = "auto",
+    mtp_input: pathlib.Path | None = None,
     mtp_output: pathlib.Path | None = None,
     mtp_config_output: pathlib.Path | None = None,
     dflash_input: pathlib.Path | None = None,
@@ -1915,9 +2047,9 @@ def convert_glm5_checkpoint(
             vis_metas = tuple(vr.entries)
 
     mtp_metas_out: list[PackedTensorMeta] = []
-    if mtp_output is not None and mtp_in_main:
+    if mtp_output is not None and (mtp_input is not None or mtp_in_main):
         mtp_metas_out = export_glm5_mtp(
-            in_p,
+            pathlib.Path(mtp_input) if mtp_input is not None else in_p,
             mtp_output,
             target_config=raw_cfg,
             model_id=f"{eff_model_id[:55]}-mtp",

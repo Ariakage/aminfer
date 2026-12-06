@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pathlib
+import struct
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -17,6 +18,8 @@ from aminfer_tools.deepseek41 import (
     is_engram_tensor,
     validate_hf_metadata_dir as validate_deepseek41_metadata_dir,
 )
+from aminfer_tools.glm5 import is_glm5_dflash2_config, validate_glm5_dflash2_metadata_dir
+from aminfer_tools.mimo_v2 import _read_weight_map_keys, is_mimo_v2_config
 from aminfer_tools.qwen4_exp import (
     infer_operator_axes_and_loop_schedule,
     normalize_ple_name,
@@ -961,6 +964,136 @@ class MimoAndQwen35MetadataValidationTests(unittest.TestCase):
             self.assertEqual(rep_t.mla_layers, 6)
             self.assertEqual(rep_t.n_routed_experts, 128)
             self.assertEqual(rep_t.long_backbone_names, 0)
+
+    def test_qwen4_dflash2_single_file_safetensors_and_mimo_guard(self) -> None:
+        def _write_st(path: pathlib.Path, specs: dict[str, tuple[str, tuple[int, ...]]]) -> None:
+            hdr: dict[str, object] = {}
+            off = 0
+            chunks: list[bytes] = []
+            for name, (dt, shp) in specs.items():
+                n = 1
+                for d in shp:
+                    n *= d
+                bpe = 2 if dt in ("BF16", "F16") else 4
+                raw = b"\x00" * (n * bpe)
+                hdr[name] = {"dtype": dt, "shape": list(shp), "data_offsets": [off, off + len(raw)]}
+                off += len(raw)
+                chunks.append(raw)
+            hb = json.dumps(hdr, separators=(",", ":")).encode("utf-8")
+            with path.open("wb") as fh:
+                fh.write(struct.pack("<Q", len(hb)))
+                fh.write(hb)
+                for c in chunks:
+                    fh.write(c)
+
+        qwen4_df2_cfg = {
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 8,
+            "vocab_size": 64,
+            "draft_vocab_size": 64,
+            "sliding_window": 2048,
+            "use_gemma_norm": False,
+            "has_embed_tokens": False,
+            "rope_theta": 10000000,
+            "partial_rotary_factor": 1.0,
+            "rms_norm_eps": 1e-6,
+            "dflash_config": {
+                "block_size": 8,
+                "target_layer_ids": [19, 23, 27, 31, 35],
+                "mask_token_id": 248077,
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 16,
+                "selector_top_k": 16,
+                "output_multiplier": 1.0,
+            },
+        }
+        mimo_df1_cfg = {
+            "model_type": "dflash",
+            "dflash_config": {"block_size": 8, "mask_token_id": 151675, "target_layer_ids": [0, 1, 2]},
+        }
+        self.assertFalse(is_mimo_v2_config(qwen4_df2_cfg))
+        self.assertTrue(is_glm5_dflash2_config(qwen4_df2_cfg))
+        self.assertTrue(is_mimo_v2_config(mimo_df1_cfg))
+        self.assertFalse(is_glm5_dflash2_config(mimo_df1_cfg))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            df2_dir = pathlib.Path(tmp) / "Qwen4-Dflash2"
+            df2_dir.mkdir(parents=True, exist_ok=True)
+            (df2_dir / "config.json").write_text(json.dumps(qwen4_df2_cfg), encoding="utf-8")
+            h, inter, qh, kvh, hd, vocab, sel_r, conv_k, conv_g = 32, 64, 4, 2, 8, 64, 16, 2, 16
+            kp_rows = 2 * conv_k * (h // conv_g)
+            tensors: dict[str, tuple[str, tuple[int, ...]]] = {
+                "fc.weight": ("BF16", (h, 5 * h)),
+                "hidden_norm.weight": ("BF16", (h,)),
+                "norm.weight": ("BF16", (h,)),
+                "candidate_selector.hidden_projection.weight": ("BF16", (sel_r, h)),
+                "candidate_selector.predecessor_codebook": ("BF16", (vocab, sel_r)),
+                "candidate_selector.successor_codebook": ("BF16", (vocab, sel_r)),
+                "layers.0.input_layernorm.weight": ("BF16", (h,)),
+                "layers.0.post_attention_layernorm.weight": ("BF16", (h,)),
+                "layers.0.self_attn.q_proj.weight": ("BF16", (qh * hd, h)),
+                "layers.0.self_attn.k_proj.weight": ("BF16", (kvh * hd, h)),
+                "layers.0.self_attn.v_proj.weight": ("BF16", (kvh * hd, h)),
+                "layers.0.self_attn.o_proj.weight": ("BF16", (h, qh * hd)),
+                "layers.0.self_attn.q_norm.weight": ("BF16", (hd,)),
+                "layers.0.self_attn.k_norm.weight": ("BF16", (hd,)),
+                "layers.0.attention_conv.base_kernel": ("BF16", (2, conv_k, h)),
+                "layers.0.attention_conv.kernel_projection.weight": ("BF16", (kp_rows, h)),
+                "layers.0.mlp_conv.base_kernel": ("BF16", (2, conv_k, h)),
+                "layers.0.mlp_conv.kernel_projection.weight": ("BF16", (kp_rows, h)),
+                "layers.0.mlp.gate_proj.weight": ("BF16", (inter, h)),
+                "layers.0.mlp.up_proj.weight": ("BF16", (inter, h)),
+                "layers.0.mlp.down_proj.weight": ("BF16", (h, inter)),
+            }
+            _write_st(df2_dir / "model.safetensors", tensors)
+
+            wm, shards = _read_weight_map_keys(df2_dir)
+            self.assertEqual(shards, 1)
+            self.assertEqual(len(wm), len(tensors))
+            self.assertEqual(wm["layers.0.attention_conv.kernel_projection.weight"], "model.safetensors")
+
+            rep = validate_glm5_dflash2_metadata_dir(df2_dir)
+            self.assertEqual(rep.errors, ())
+            self.assertEqual(rep.tensor_count, len(tensors))
+            self.assertEqual(rep.long_names, 0)
+            self.assertEqual(rep.max_name_bytes, 43)
+            self.assertEqual(rep.target_layer_ids, (19, 23, 27, 31, 35))
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main(["inspect-metadata", "--input", str(df2_dir), "--json"])
+            self.assertEqual(rc, 0)
+            insp = json.loads(buf.getvalue())
+            self.assertTrue(insp["valid"])
+            self.assertEqual(insp["max_name_bytes"], 43)
+            self.assertEqual(insp["tensor_count"], len(tensors))
+            self.assertEqual(insp["target_layer_ids"], [19, 23, 27, 31, 35])
+
+            # Integer zero fields must not fall back via `or` and missing/bad shapes must fail validation.
+            zero_cfg = dict(qwen4_df2_cfg)
+            zero_cfg["sliding_window"] = 0
+            zero_dc = dict(qwen4_df2_cfg["dflash_config"])
+            zero_dc["mask_token_id"] = 0
+            zero_dc["target_layer_ids"] = [0]
+            zero_cfg["dflash_config"] = zero_dc
+            (df2_dir / "config.json").write_text(json.dumps(zero_cfg), encoding="utf-8")
+            bad_tensors = dict(tensors)
+            bad_tensors.pop("candidate_selector.successor_codebook")
+            bad_tensors["fc.weight"] = ("BF16", (h, 2 * h))
+            _write_st(df2_dir / "model.safetensors", bad_tensors)
+            bad_rep = validate_glm5_dflash2_metadata_dir(df2_dir)
+            self.assertEqual(bad_rep.mask_token_id, 0)
+            self.assertEqual(bad_rep.sliding_window, 0)
+            self.assertEqual(bad_rep.target_layer_ids, (0,))
+            self.assertTrue(any("fc.weight" in e for e in bad_rep.errors), bad_rep.errors)
+            self.assertTrue(any("successor_codebook" in e for e in bad_rep.errors), bad_rep.errors)
 
 
 if __name__ == "__main__":

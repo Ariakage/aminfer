@@ -14,6 +14,7 @@ import unittest
 from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.amf import (
     FLAG_EMBEDDED_METADATA,
+    META_CONFIG_JSON,
     AmfReader,
     DType,
     TensorKind,
@@ -30,6 +31,7 @@ from aminfer_tools.deepseek41 import (
     is_engram_tensor,
 )
 from aminfer_tools.deepseek41 import validate_hf_metadata_dir as validate_ds_dir
+from aminfer_tools.glm5 import build_glm5_dflash2_config_dict, validate_glm5_dflash2_metadata_dir
 from aminfer_tools.gsq_rco import _role_of_tensor, resolve_gsq_arch_tier_profile
 from aminfer_tools.mimo_v2 import dequantize_hf_mxfp4_row_f32
 from aminfer_tools.qwen4_exp import (
@@ -1698,3 +1700,304 @@ class TestDeepSeek41RealHfParity(unittest.TestCase):
                     preset="full-deepseek41-552b",
                     config=DEEPSEEK41_PRESETS["full-deepseek41-552b"],
                 )
+
+
+class TestM914Qwen4Dflash2Export(unittest.TestCase):
+    """M9.14 `Qwen4-35B-A3B-Dflash2` config builder, standalone `pack-amf`, and GSQ-RCO codebook protection tests."""
+
+    @staticmethod
+    def _write_dflash2_fixture(df2_dir: pathlib.Path) -> tuple[dict[str, object], int]:
+        h, inter, qh, kvh, hd, vocab, sel_r, conv_k, conv_g = 128, 256, 4, 2, 32, 128, 64, 2, 16
+        kp_rows = 2 * conv_k * (h // conv_g)
+        cfg: dict[str, object] = {
+            "model_type": "qwen3",
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": 1,
+            "num_attention_heads": qh,
+            "num_key_value_heads": kvh,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "draft_vocab_size": vocab,
+            "sliding_window": 2048,
+            "use_gemma_norm": False,
+            "has_embed_tokens": False,
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 1.0,
+                "rope_type": "default",
+            },
+            "rms_norm_eps": 1e-6,
+            "dflash_config": {
+                "block_size": 8,
+                "target_layer_ids": [19, 23, 27, 31, 35],
+                "mask_token_id": 248077,
+                "conv_kernel_size": conv_k,
+                "conv_group_size": conv_g,
+                "selector_rank": sel_r,
+                "selector_top_k": 16,
+                "output_multiplier": 1.0,
+                "final_logit_softcapping": None,
+                "attention_value_scale": None,
+            },
+        }
+        rng = random.Random(914)
+
+        def _bf16(cnt: int, scale: float = 0.05) -> bytes:
+            return _bf16_list([scale * ((rng.random() * 2.0) - 1.0) for _ in range(cnt)])
+
+        tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+            "fc.weight": ("BF16", (h, 5 * h), _bf16(h * 5 * h)),
+            "hidden_norm.weight": ("BF16", (h,), _bf16_list([1.0] * h)),
+            "norm.weight": ("BF16", (h,), _bf16_list([1.0] * h)),
+            "candidate_selector.hidden_projection.weight": ("BF16", (sel_r, h), _bf16(sel_r * h)),
+            "candidate_selector.predecessor_codebook": ("BF16", (vocab, sel_r), _bf16(vocab * sel_r)),
+            "candidate_selector.successor_codebook": ("BF16", (vocab, sel_r), _bf16(vocab * sel_r)),
+            "layers.0.input_layernorm.weight": ("BF16", (h,), _bf16_list([0.9] * h)),
+            "layers.0.post_attention_layernorm.weight": ("BF16", (h,), _bf16_list([0.9] * h)),
+            "layers.0.self_attn.q_proj.weight": ("BF16", (qh * hd, h), _bf16(qh * hd * h)),
+            "layers.0.self_attn.k_proj.weight": ("BF16", (kvh * hd, h), _bf16(kvh * hd * h)),
+            "layers.0.self_attn.v_proj.weight": ("BF16", (kvh * hd, h), _bf16(kvh * hd * h)),
+            "layers.0.self_attn.o_proj.weight": ("BF16", (h, qh * hd), _bf16(h * qh * hd)),
+            "layers.0.self_attn.q_norm.weight": ("BF16", (hd,), _bf16_list([1.1] * hd)),
+            "layers.0.self_attn.k_norm.weight": ("BF16", (hd,), _bf16_list([1.1] * hd)),
+            "layers.0.attention_conv.base_kernel": ("BF16", (2, conv_k, h), _bf16(2 * conv_k * h)),
+            "layers.0.attention_conv.kernel_projection.weight": ("BF16", (kp_rows, h), _bf16(kp_rows * h)),
+            "layers.0.mlp_conv.base_kernel": ("BF16", (2, conv_k, h), _bf16(2 * conv_k * h)),
+            "layers.0.mlp_conv.kernel_projection.weight": ("BF16", (kp_rows, h), _bf16(kp_rows * h)),
+            "layers.0.mlp.gate_proj.weight": ("BF16", (inter, h), _bf16(inter * h)),
+            "layers.0.mlp.up_proj.weight": ("BF16", (inter, h), _bf16(inter * h)),
+            "layers.0.mlp.down_proj.weight": ("BF16", (h, inter), _bf16(h * inter)),
+        }
+        df2_dir.mkdir(parents=True, exist_ok=True)
+        (df2_dir / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        _write_safetensors(df2_dir / "model.safetensors", tensors)
+        return cfg, len(tensors)
+
+    def test_build_glm5_dflash2_config_dict_hardening_and_fallbacks(self) -> None:
+        cfg = {
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 2048,
+            "intermediate_size": 6144,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "vocab_size": 248320,
+            "sliding_window": 0,
+            "use_gemma_norm": True,
+            "has_embed_tokens": False,
+            "rope_scaling": {"rope_theta": 5000000, "partial_rotary_factor": 0.5},
+            "dflash_config": {
+                "block_size": 8,
+                "mask_token_id": 0,
+                "target_layer_ids": [0],
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "output_multiplier": 1.25,
+                "final_logit_softcapping": 30.0,
+                "attention_value_scale": 0.612,
+            },
+        }
+        out = build_glm5_dflash2_config_dict(cfg)
+        self.assertEqual(out["sliding_window"], 0)
+        self.assertEqual(out["mask_token_id"], 0)
+        self.assertEqual(out["target_layer_ids"], [0])
+        self.assertEqual(out["rope_theta"], 5000000.0)
+        self.assertEqual(out["partial_rotary_factor"], 0.5)
+        self.assertEqual(out["rope_dim"], 64)
+        self.assertTrue(out["use_gemma_norm"])
+        self.assertFalse(out["has_embed_tokens"])
+        self.assertAlmostEqual(out["output_multiplier"], 1.25)
+        self.assertAlmostEqual(out["final_logit_softcapping"], 30.0)
+        self.assertAlmostEqual(out["attention_value_scale"], 0.612)
+        self.assertEqual(build_glm5_dflash2_config_dict(out), out)
+
+    def test_pack_amf_standalone_dflash2_bf16_and_gsq_rco_codebook_protection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            df2_dir = root / "Qwen4-35B-A3B-Dflash2"
+            _, n_weights = self._write_dflash2_fixture(df2_dir)
+
+            out_amf = root / "dflash2.amf"
+            out_cfg = root / "dflash2_config.json"
+            rc = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(df2_dir),
+                    "--output",
+                    str(out_amf),
+                    "--config-output",
+                    str(out_cfg),
+                    "--model-id",
+                    "qwen4-dflash2-bf16",
+                    "--dtype",
+                    "auto",
+                    "--quant-profile",
+                    "uniform",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            _verify_amf_cli(self, out_amf)
+            with AmfReader(out_amf, verify_header_crc=True, verify_dir_crc=True) as rdr:
+                weights = [m for m in rdr.entries if m.kind != TensorKind.METADATA]
+                self.assertEqual(len(weights), n_weights)
+                self.assertTrue(all(m.dtype == DType.BF16 for m in weights))
+                self.assertLessEqual(max(len(m.name.encode("utf-8")) for m in weights), 43)
+                self.assertIn("layers.0.attn_conv.kernel_projection.weight", rdr.by_name)
+                self.assertNotIn("layers.0.attention_conv.kernel_projection.weight", rdr.by_name)
+                meta_bytes = rdr.read_metadata_bytes(META_CONFIG_JSON, verify_crc=True)
+                self.assertEqual(meta_bytes, out_cfg.read_bytes())
+                meta_cfg = json.loads(meta_bytes)
+                self.assertEqual(meta_cfg["target_layer_ids"], [19, 23, 27, 31, 35])
+                self.assertEqual(meta_cfg["mask_token_id"], 248077)
+                self.assertEqual(meta_cfg["sliding_window"], 2048)
+                self.assertFalse(meta_cfg["use_gemma_norm"])
+                self.assertFalse(meta_cfg["has_embed_tokens"])
+                self.assertEqual(meta_cfg["rope_theta"], 10000000.0)
+                self.assertEqual(meta_cfg["output_multiplier"], 1.0)
+                self.assertNotIn("final_logit_softcapping", meta_cfg)
+                self.assertNotIn("attention_value_scale", meta_cfg)
+
+            # GSQ-RCO on standalone DFlash2 must keep codebooks float (BF16/F16/F32) while quantizing eligible linears.
+            out_gsq = root / "dflash2_gsq.amf"
+            rc_gsq = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(df2_dir),
+                    "--output",
+                    str(out_gsq),
+                    "--quant-profile",
+                    "gsq-rco",
+                    "--target-bits",
+                    "7.5",
+                ]
+            )
+            self.assertEqual(rc_gsq, 0)
+            _verify_amf_cli(self, out_gsq)
+            with AmfReader(out_gsq, verify_header_crc=True, verify_dir_crc=True) as grdr:
+                self.assertEqual(grdr.by_name["candidate_selector.predecessor_codebook"].dtype, DType.BF16)
+                self.assertEqual(grdr.by_name["candidate_selector.successor_codebook"].dtype, DType.BF16)
+                self.assertEqual(grdr.by_name["layers.0.attn_conv.base_kernel"].dtype, DType.BF16)
+                self.assertLessEqual(max(len(m.name.encode("utf-8")) for m in grdr.entries), 43)
+                self.assertIn(
+                    grdr.by_name["layers.0.mlp.gate_proj.weight"].dtype,
+                    (DType.Q4_AFFINE, DType.Q5_AFFINE, DType.Q6_AFFINE, DType.Q8_AFFINE),
+                )
+
+            # Auto target_bits=None under gsq-rco must also succeed cleanly without failing on pinned codebook bpw.
+            out_gsq_auto = root / "dflash2_gsq_auto.amf"
+            rc_auto = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(df2_dir),
+                    "--output",
+                    str(out_gsq_auto),
+                    "--quant-profile",
+                    "gsq-rco",
+                ]
+            )
+            self.assertEqual(rc_auto, 0)
+            with AmfReader(out_gsq_auto, verify_header_crc=True, verify_dir_crc=True) as ardr:
+                self.assertEqual(ardr.by_name["candidate_selector.predecessor_codebook"].dtype, DType.BF16)
+                self.assertEqual(ardr.by_name["candidate_selector.successor_codebook"].dtype, DType.BF16)
+
+            # Verify convert-glm5 CLI dflash2 forwarding (`--dflash2-config-output`).
+            out_cg = root / "dflash2_cg.amf"
+            out_cg_cfg = root / "dflash2_cg_config.json"
+            rc_cg = cli_main(
+                [
+                    "convert-glm5",
+                    "--input",
+                    str(df2_dir),
+                    "--output",
+                    str(out_cg),
+                    "--dflash2-config-output",
+                    str(out_cg_cfg),
+                ]
+            )
+            self.assertEqual(rc_cg, 0)
+            self.assertTrue(out_cg_cfg.is_file())
+
+    def test_pack_amf_qwen4_companion_dflash2_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            q4_dir = root / "qwen4_bb"
+            df2_dir = root / "dflash2_src"
+            TestM911Qwen4MoeW32()._write_qwen4_moe_fixture(q4_dir)
+            _, n_df2 = self._write_dflash2_fixture(df2_dir)
+
+            bb_amf = root / "out" / "model.amf"
+            bb_cfg = root / "out" / "config.json"
+            df2_amf = root / "out" / "dflash2.amf"
+            df2_cfg = root / "out" / "dflash2_config.json"
+            rc = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(q4_dir),
+                    "--output",
+                    str(bb_amf),
+                    "--config-output",
+                    str(bb_cfg),
+                    "--dflash2-input",
+                    str(df2_dir),
+                    "--dflash2-output",
+                    str(df2_amf),
+                    "--dflash2-config-output",
+                    str(df2_cfg),
+                    "--dflash-block-size",
+                    "16",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            _verify_amf_cli(self, bb_amf)
+            _verify_amf_cli(self, df2_amf)
+            parsed_bb = json.loads(bb_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_bb["dflash2"]["amf_file"], "dflash2.amf")
+            self.assertEqual(parsed_bb["dflash2"]["config_file"], "dflash2_config.json")
+            self.assertEqual(parsed_bb["dflash2"]["tensor_count"], n_df2 + 1)
+            parsed_df2 = json.loads(df2_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(parsed_df2["block_size"], 16)
+
+    def test_opportunistic_real_qwen4_dflash2_validation_and_export(self) -> None:
+        models_env = os.environ.get("AMINFER_MODELS_DIR")
+        if not models_env:
+            return
+        df2_dir = pathlib.Path(models_env) / "Qwen4-35B-A3B-Dflash2"
+        if not df2_dir.is_dir():
+            return
+        rep = validate_glm5_dflash2_metadata_dir(df2_dir)
+        self.assertEqual(rep.errors, ())
+        self.assertEqual(rep.tensor_count, 81)
+        self.assertEqual(rep.long_names, 0)
+        self.assertEqual(rep.max_name_bytes, 43)
+        self.assertEqual(rep.target_layer_ids, (19, 23, 27, 31, 35))
+        with tempfile.TemporaryDirectory() as tmp:
+            out_amf = pathlib.Path(tmp) / "dflash2.amf"
+            out_cfg = pathlib.Path(tmp) / "dflash2_config.json"
+            rc = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(df2_dir),
+                    "--output",
+                    str(out_amf),
+                    "--config-output",
+                    str(out_cfg),
+                    "--model-id",
+                    "qwen4-35b-a3b-dflash2",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            _verify_amf_cli(self, out_amf)
+            with AmfReader(out_amf, verify_header_crc=True, verify_dir_crc=True) as rdr:
+                weights = [m for m in rdr.entries if m.kind != TensorKind.METADATA]
+                self.assertEqual(len(weights), 81)
+                self.assertLessEqual(max(len(m.name.encode("utf-8")) for m in weights), 43)

@@ -59,6 +59,7 @@ from aminfer_tools.glm5 import (
     GLM5_SYNTH_PRESETS,
     GLM5_TIER_PROFILES,
     convert_glm5_checkpoint,
+    export_glm5_dflash2,
     generate_synth_glm5_bundle,
     is_glm5_dflash2_config,
     validate_glm5_dflash2_metadata_dir,
@@ -554,6 +555,37 @@ def _build_parser() -> argparse.ArgumentParser:
         type=pathlib.Path,
         default=None,
         help="Optional output mtp_config.json path alongside standalone MTP .amf (W28)",
+    )
+    pack.add_argument(
+        "--dflash2-input",
+        "--dflash-input",
+        dest="dflash2_input",
+        type=pathlib.Path,
+        default=None,
+        help="Optional companion DFlash2 checkpoint path/dir to export alongside a backbone .amf",
+    )
+    pack.add_argument(
+        "--dflash2-output",
+        "--dflash-output",
+        dest="dflash2_output",
+        type=pathlib.Path,
+        default=None,
+        help="Optional output .amf path for companion DFlash2 draft model",
+    )
+    pack.add_argument(
+        "--dflash2-config-output",
+        "--dflash-config-output",
+        dest="dflash2_config_output",
+        type=pathlib.Path,
+        default=None,
+        help="Optional output dflash2_config.json path alongside DFlash2 .amf",
+    )
+    pack.add_argument(
+        "--dflash-block-size",
+        type=int,
+        choices=(8, 16),
+        default=None,
+        help="Optional block_size override (8 or 16) for DFlash2 export",
     )
     pack.add_argument(
         "--target-tier",
@@ -2034,18 +2066,58 @@ def main(argv: Sequence[str] | None = None) -> int:
         excludes = _parse_csv(args.exclude_tensors)
         inc_vis, strip_vis = _resolve_cli_vision_flags(parser, args)
         started = time.monotonic()
-        use_qwen4_pipeline = (
+        in_p = pathlib.Path(args.input)
+        probe_cfg_p = args.config
+        if probe_cfg_p is None:
+            base_probe = in_p if in_p.is_dir() else in_p.parent
+            cand_cfg = base_probe / "config.json"
+            if cand_cfg.is_file():
+                probe_cfg_p = cand_cfg
+        is_standalone_dflash2 = False
+        if probe_cfg_p is not None and probe_cfg_p.is_file() and not _is_gguf_input(in_p):
+            try:
+                probe_cfg_obj = json.loads(probe_cfg_p.read_text(encoding="utf-8"))
+            except ValueError:
+                probe_cfg_obj = None
+            if isinstance(probe_cfg_obj, dict) and is_glm5_dflash2_config(probe_cfg_obj):
+                is_standalone_dflash2 = True
+        use_qwen4_pipeline = (not is_standalone_dflash2) and (
             args.ple_output is not None
             or args.ple_shards != 1
             or args.ple_fp8_export
             or args.mtp_output is not None
             or args.mtp_config_output is not None
+            or args.dflash2_input is not None
+            or args.dflash2_output is not None
+            or args.dflash2_config_output is not None
             or args.loop_adapter_input is not None
             or args.config_output is not None
         )
         stripped_vision = 0
         extra_notes: list[str] = []
-        if not use_qwen4_pipeline and _is_gguf_input(args.input):
+        if is_standalone_dflash2:
+            eff_quant_profile = "gsq-rco" if args.coding_priority else args.quant_profile
+            eff_df2_cfg_out = args.config_output or args.dflash2_config_output
+            metas = export_glm5_dflash2(
+                in_p,
+                args.output,
+                block_size_override=args.dflash_block_size,
+                model_id=args.model_id,
+                dtype_mode=args.dtype,
+                quant_profile=eff_quant_profile,
+                target_bits=args.target_bits,
+                use_rco=not args.no_rco,
+                embed_metadata=True,
+                config_output=eff_df2_cfg_out,
+                config_path=args.config,
+                tokenizer_path=args.tokenizer,
+                chat_template_path=args.chat_template,
+                workers=args.workers,
+            )
+            extra_notes.append("arch=dflash2")
+            if eff_df2_cfg_out is not None:
+                extra_notes.append(f"config={eff_df2_cfg_out.name}")
+        elif not use_qwen4_pipeline and _is_gguf_input(args.input):
             gguf_stats: dict[str, int] = {}
             metas = pack_amf_from_gguf(
                 args.input,
@@ -2126,6 +2198,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 uniform_moe_bits=m911_uniform_moe_bits,
                 promote_fusable_to_bf16=m911_promote_bf16,
                 quant_ceiling_bits=m911_max_bits,
+                dflash2_input=args.dflash2_input,
+                dflash2_output=args.dflash2_output,
+                dflash2_config_output=args.dflash2_config_output,
+                dflash_block_size=args.dflash_block_size,
             )
             metas = rep_q4.metas
             stripped_vision = rep_q4.stripped_vision_tensors
@@ -2137,6 +2213,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 extra_notes.append(f"ple_shards={len(rep_q4.ple_shard_paths)}")
             if rep_q4.mtp_amf_path is not None:
                 extra_notes.append(f"mtp_tensors={len(rep_q4.mtp_metas)}")
+            if rep_q4.dflash2_amf_path is not None:
+                extra_notes.append(f"dflash2_tensors={len(rep_q4.dflash2_metas)}")
             if rep_q4.loop_adapter_count > 0:
                 extra_notes.append(f"loop_adapters={rep_q4.loop_adapter_count}")
         else:
@@ -3325,9 +3403,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             mtp_input=args.mtp_input,
             mtp_output=args.mtp_output,
             mtp_config_output=args.mtp_config_output,
-            dflash2_input=args.dflash2_input,
-            dflash2_output=args.dflash2_output,
-            dflash2_config_output=args.dflash2_config_output,
+            dflash_input=args.dflash2_input,
+            dflash_output=args.dflash2_output,
+            dflash_config_output=args.dflash2_config_output,
             dflash_block_size=args.dflash_block_size,
             config_output=args.config_output,
             config_path=args.config,
