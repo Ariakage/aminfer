@@ -7358,7 +7358,7 @@ timings and swap-tolerant acceptance evidence), `analyze_heat.py`.
 }
 ```
 
-`calibration_driver.log` verbatim (per-prompt completion evidence; note the
+`calibration_driver.log` (local paths redacted; per-prompt completion evidence; note the
 `exit=1` rows accepted because the system-wide `SwapOccurred` exit check fires
 after traces are already complete):
 
@@ -7386,7 +7386,7 @@ after traces are already complete):
 [22:25:13] zh-think-01: OK in 61s (attempt 1, exit=0, 2680 lines, stderr_tail='')
 [22:26:05] en-general-01: OK in 52s (attempt 1, exit=0, 2600 lines, stderr_tail='')
 [22:27:08] en-think-01: OK in 63s (attempt 1, exit=0, 2800 lines, stderr_tail='')
-[22:27:08] merged 87880 tagged records -> /Volumes/AriDisk/models/amf/qwen4-35b-a3b/calib/router_trace.jsonl
+[22:27:08] merged 87880 tagged records -> <models>/qwen4-35b-a3b/calib/router_trace.jsonl
 CALIB_DONE layers=40
 ```
 
@@ -7701,19 +7701,19 @@ quality_gate.synth.gguf_q2_0            mean_kl=2.302979 max_kl=4.410398 top1=0.
 quality_gate.real.model.amf.positional-tags_vs_model status=ok mean_kl=0.000000 max_kl=0.000000 top1=100.0% (8/8) greedy=8/8 math=3/3 code=3/3 reason=2/2 max_4gram=0 loop=no tok=resolved act_quant=none finite=yes
 ```
 
-`apply_heat.log` verbatim:
+`apply_heat.log` (local paths redacted):
 
 ```
 === step 0: backup current positional-tagged model.amf (copy-on-write clone) ===
 backup done
 === step 1: retag cold experts in place from calibrated heat (160 cold/layer = hot 96) ===
-retagged /Volumes/AriDisk/models/amf/qwen4-35b-a3b/model.amf: hot_expert_tensors=11520, cold_expert_tensors=19200 in 0.12 s
+retagged <models>/qwen4-35b-a3b/model.amf: hot_expert_tensors=11520, cold_expert_tensors=19200 in 0.12 s
 === step 2: verify-amf after retag ===
 amf.wired_bytes  8416870400
 amf.cold_bytes   11324620800
 amf.meta_bytes   13352960
 === step 3: re-split cold media (atomic .partial -> rename; old sidecar kept until success) ===
-split-cold-media: 19200 cold tensors, 10.55 GiB -> /Users/ariakage/amf-cold/qwen4-35b-a3b/model.cold.amf (43.6 s); coldmap at /Users/ariakage/amf-cold/qwen4-35b-a3b/model.coldmap.json
+split-cold-media: 19200 cold tensors, 10.55 GiB -> <cold-media>/qwen4-35b-a3b/model.cold.amf (43.6 s); coldmap at <cold-media>/qwen4-35b-a3b/model.coldmap.json
 === step 4: verify remap load (fail-closed proof) — decode 4 tokens with --cold-media ===
 decode.token_ids                 [1042, 374, 283, 220]
 HEAT_APPLY_DONE
