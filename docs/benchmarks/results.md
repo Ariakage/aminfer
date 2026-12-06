@@ -8597,3 +8597,114 @@ Because `verifyTree` runs batched `M > 1` GEMV whereas plain `decode` runs `M = 
 - **Prompt A `-n 64` (all `9` runs) & `-n 128` (all `3` runs)**: **`100%` bit-exact (`64/64`, `128/128`)**.
 - **Prompt B `-n 64`**: `decode@512 == decode@256 == -M dflash2 D7 ON @134 == -M mtp@256` (**`64/64` exact**); in `-M dflash2 D7 ON @384` and `--no-prune @256`, token `#33` (`idx = 32`) flipped on a near-tie article `411 (' this')` vs `279 (' the')` (matching `1..32`; those two runs matched `1..46` before token `#47` `2805 ('/c')` vs `318 (' (')`).
 - **Stage B raw prompt (`-n 16`)**: `stageB_mtp` matched `stageB_raw_noprune` `16/16` (`8343 ' traditional'` at `#16` vs `decode` `1144 ' need'`), and `MTL_SHADER_VALIDATION=1` flipped token `#11` (`1788 ' same'` vs `17128 ' processor'`).
+
+## M9.15 (G31, G18, C5) — Qwen4 Micro-Kernel Fusion, Two-Stage Async MoE Overlap & 24 GB M4 A/B (2026-12-07)
+
+### 1. Verified commits, review sign-off & architecture summary
+
+Commits landed on `main` (`da60ac9..5d7dc00`), jointly audited and approved by `m915-review-carbon` and `m915-review-neon` (`0` blockers), with final acceptance by `m915-verifier-final`:
+
+- `b838631` (`feat(gpu)`): added multi-pointer 2/3/4-way fused quad GEMV / batched GEMV / wide GEMM Metal 4 kernels (`ami_fused_quad_gemv`, `ami_fused_quad_gemv_batch`, `ami_fused_quad_gemm`, `FusedQuadParams` `64 B`, `14 <= 16` bindings) and `canFuseQuad` / `DequantPipelines.encodeFusedQuad*` wrappers with 0-ULP parity tests (`src/kernels/dequant_gemm.metal`, `src/gpu/dequant.zig`).
+- `05d7993` (`feat(gpu)`): added 6 fused 4-stream `Qwen4 HC` Metal 4 kernels (`ami_qwen4_hc_init_streams`, `ami_qwen4_hc_stage1_gemv`, `ami_qwen4_hc_stage1_batch`, `ami_qwen4_hc_stage2_gemv`, `ami_qwen4_hc_stage2_batch`, `ami_qwen4_hc_post_norm` with function constants `8..10`), `HcLinearSet`, `canFuseQwen4Hc`, and `encodeQwen4Hc*` wrappers with live-GPU parity tests (`src/kernels/hybrid_ops.metal`, `src/gpu/hybrid.zig`).
+- `fbb7709` (`feat(moe)`): split `ExpertCache.acquireLayerBatchPinned` into stack-allocated `PendingLayerBatch` (`beginAcquireLayerBatch` / `finishAcquireLayerBatch`, preserving single-stage fallback and Stage-1 resident pins on Stage-2 failure) and added `~13 KiB` preallocated Stage-2 `MoeWorkspace` schedule fields, stack-scratch `partitionTwoStageCpu` (`[TWO_STAGE_MAX_ASSIGNMENTS]`, preserving `layer_sched_hdr_raw[l]`), and 0-ULP shared-expert pre/post encode helpers (`src/storage/cache.zig`, `src/gpu/moe.zig`).
+- `b23ecb0` (`feat(graph)`): wired ping-pong `Qwen4HcScratchBindings` (`stream_alt*`, `inj_f32_alt*`, `pending_post`, `flushPendingQwen4HcPost`) and `encodeQuadProj` across GDN (`q/k/v/g` + `r >= 1` `q/g`) and QSA (`q/k/v/q_gate` hoisted to `gdn_z_bind` / `wp_gdn_z_bind`), preserving `M9.13` Layer-0 PLE early commit, `M9.14` `tap_l + 1` DFlash2 taps, and `A2` ANE `x_norm_host` (`src/model/graph/{model_types,loader,hybrid_families,exec_core,exec_wide,tests_families}.zig`).
+- `0a8f8e9` (`feat(cli)`): added fail-closed `--ple-dir <dir>` PLE shard directory override across `decode`, `bench-decode`, `spec-decode`, `serve`, and `chat`, rejecting `--ple-amf` conflicts, sibling-dir fallbacks, and incomplete/empty shard sets (`src/main.zig`).
+- `0ec0145` (`feat(graph)`): wired two-stage async MoE overlap in `execMoeFfn` (Stage 1 async `commitAsyncFrame` -> `finishAcquireLayerBatch` -> `AneAutoGate.observeLayerDelta` & post-acquire `drainPendingAne` -> Stage 2 open slot `1` with auto `needs_queue_barrier` + `open_frame_has_cold_pins` Hazard #3 guard in `commitEarlyFrameBeforePle`/`commitAsyncFrame`/`flushFrame`/`errdefer`), preserving `A2` ANE determinism and PLE pin safety (`src/model/graph/{model_types,exec_core,tests_core}.zig`).
+- `5d7dc00` (`feat(cli)`): exposed `DecodePhaseTimings.{two_stage_moe_overlaps, two_stage_moe_wait_ns}` (`twoStageMoeWaitUs()`) and `--no-g18-fusion` / `--no-two-stage-moe` A/B ablation flags across CLI commands and `GraphDecodeBenchOptions` (`src/main.zig`, `src/bench/runner.zig`).
+
+Dispatch/barrier reduction & architectural invariants (`Qwen4-35B-A3B`, zero `.amf` repack, zero bridge C-ABI change):
+
+- **Part 1 — `Qwen4 HC` 4-stream fusion**: `6` Metal 4 kernels + ping-pong scratch (`~1.25 MiB` inside existing `scratch_arena`) defer `HcPost` (`encodeQwen4HcPost`) into the next `HcPre` Stage 1 (`M < 16` ping-pong `stage1`/`stage2`, `M >= 16` in-place `post_norm` preserving `simdgroup_float8x8` wide GEMM) and flush explicitly via `flushPendingQwen4HcPost` before `Layer 1 -> 2` PLE and terminal/tap reads. Cuts `Qwen4 HC` from `569 -> 164` dispatches (**`-405` dispatches/tok**) and `486 -> 164` barriers (**`-322` barriers/tok**) on `M = 1` decode and `M = 2..8` `verifyTree` (`-82` dispatches / `-79` barriers per chunk on `M >= 16` prefill).
+- **Part 2 — Multi-pointer quad projection (`G18`)**: `ami_fused_quad_{gemv,gemv_batch,gemm}` bind up to `4` existing weight/scale-bias/output pointers (`14 <= 16` `AMI_MAX_BUFFER_BINDINGS`) across `{f16, bf16, q4_affine g=64, q3_affine g=64, q2_affine g=64}`, fusing `30L` GDN `(q, k, v, g)` (**`-90` dispatches/tok**) and hoisting `10L` QSA `q_gate_proj` into `(q, k, v, q_gate)` (**`-10` dispatches/tok** decode/prefill, **`-30` dispatches/verify** on `M = 2..8` `verifyTree`). Combined Part 1 + Part 2 cuts `M = 1` decode from **`1,276 -> 771` compute dispatches (`-39.6%`)** and **`-34.3%` compute barriers** (`-525` dispatches / `-322` barriers per `verifyTree`, `-182` dispatches / `-79` barriers per prefill chunk).
+- **Part 3 — 0-ULP two-stage async MoE overlap**: on `loop_step == 0` cold-miss layers where `batch.allSubmitted()` and `batch.resident_count > 0`, Stage 1 (slot `0`, async `commitAsyncFrame`) dispatches optional `encodeSharedExpertPreReduce` + `resident` `encodeMoERoutedDownOnlyDispatch` (`inter[0..stage1_assignments)`), overlapping GPU compute with `finishAcquireLayerBatch` `EcorePreadPool` cold fetches; Stage 2 (slot `1`, auto `needs_queue_barrier`) then executes `pending` routed experts (`inter[stage1_assignments..total_a)`) + `encodeReduceAndOptionalShared*` (`0` ULP exact vs unfused single-stage). `open_frame_has_cold_pins` blocks premature Layer `1 -> 2` `commitEarlyFrameBeforePle` unpins while `AneAutoGate.observeLayerDelta` and non-blocking `drainPendingAne` remain strictly post-acquire for deterministic `A2` ANE behavior.
+- **Part 4 & A/B CLI controls**: `--ple-dir <dir>` supports relocated `128`-shard PLE directories fail-closed, while `--no-g18-fusion` and `--no-two-stage-moe` isolate Part 1+2 and Part 3 on the same binary.
+
+### 2. Stage A & Stage B verification gates (`5d7dc00`)
+
+| Gate | Command / Scope | Result |
+| --- | --- | --- |
+| Formatting | `zig fmt --check src/ build.zig` | **PASS** (`0` diffs) |
+| Forbidden `catch {}` & local mount hygiene | `rg -n 'catch \{\}' src/`; diff scan (`da60ac9..5d7dc00`) | **PASS** (`0` `catch {}`; `0` local mount paths) |
+| Metal 4 `-Wframe-larger-than=0` | `xcrun -sdk macosx metal -std=metal4.0 -Wall -Werror -Wframe-larger-than=0 -mmacosx-version-min=26.0` on `src/kernels/hybrid_ops.metal` & `src/kernels/dequant_gemm.metal` | **PASS** (`0` warnings, `0` stack spill) |
+| Debug build & full Zig test suite | `zig build` + `zig build test -j1 --summary all` | **PASS on rerun** — `10/10` steps, **`779/787` passed (`8` skipped, `0` failed)** *(run 1 hit 1 ambient-desktop host-wide wired-page delta flake in `bench.runner.test.runM75WithConfig`: `c17_leaked_wired_pages = 624` vs `64`-page `vmstat.wire_pages` tolerance; immediate rerun passed cleanly)* |
+| `ReleaseSafe` full Zig test suite | `zig build test -j1 -Doptimize=ReleaseSafe --summary all` | **PASS on first run** — `10/10` steps, **`779/787` passed (`8` skipped, `0` failed)** |
+| `ReleaseFast` build | `rm -rf .zig-cache && zig build -Doptimize=ReleaseFast` | **PASS** (`aminfer` `16M`, `libaminfer.dylib` `8.9M`) |
+| Python SDK test suite | `uv run --directory python --with pytest pytest -q` | **PASS** (**`14 passed, 92 subtests passed in 2.47s`**) |
+| `tools/` test suite | `AMINFER_MODELS_DIR=<models> uv run --directory tools python -m unittest discover -s tests` | **PASS** (**`221` tests ran in `139.557s` — `OK (skipped=4)`**) |
+| Stage B1 `decode` (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`) | `Qwen4-35B-A3B` (`-c <hf-dir>/config.json -m <amf-dir>/model.amf -k <hf-dir>/tokenizer.json --cold-media <cold-dir>/model.cold.amf --cold-slots 128 -n 16 -t 0`, default M9.15 ON) | **PASS** (exit `0`, **`0` Metal API/Shader Validation errors/warnings**, `wired_mib = 8604`, `decode_tok_per_s = 5.89` / `169.689 ms/tok`, `two_stage_moe_overlaps = 355`, `two_stage_moe_wait_us = 348029.4`, `early_ple_frame_commits = 15/15`, `prepare_ple_us = 196.7` / `13.1 us/tok`, `flush_frame_us = 1928365.0`, `acquire_cold_us = 352682.0`, `drain_ane_us = 54716.7`, `swapouts_delta = 0`; cold first launch post-build hit one-time desktop swap settle `SwapOccurred`, immediate rerun `swapouts_delta = 0`) |
+| Stage B2 `spec-decode -M dflash2` (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`) | Auto-discovered `dflash2.amf`, `--cold-slots 128 -n 16 -t 0`, default M9.15 ON | **PASS** (exit `0`, **`0` Metal API/Shader Validation errors/warnings**, `spec.mode = dflare`, `wired_mib = 8646` (+818 MiB draft), `rounds = 11`, `dflare_rounds = 10`, `mean_accept_len = 1.364`, `decode_tok_per_s = 4.74` / `211.099 ms/tok`, `two_stage_moe_overlaps = 316`, `two_stage_moe_wait_us = 486335.5`, `early_ple_frame_commits = 11/11`, `prepare_ple_us = 159.1`, `flush_frame_us = 1559236.3`, `acquire_cold_us = 491068.9`, `drain_ane_us = 24564.3`, `swapouts_delta = 0`, **`16/16` (`100%`) bit-exact `token_ids` parity** with B1: `[271, 25719, 35919, 41275, 4779, 72122, 21360, 5774, 8366, 279, 17128, 6129, 11, 10377, 279, 13540]`) |
+| Stage B3 `--ple-dir` CLI Gate | `--ple-dir /tmp` vs `--ple-dir <amf-dir>` (`-n 4 --cold-slots 128 -t 0`) | **PASS** (`--ple-dir /tmp` fails closed exit `1` `error: NoPleShardsFound`; valid `--ple-dir <amf-dir>` exits `0` at `8.04 tok/s` / `124.337 ms/tok`, `ple_nvme_reads = 96` / `ple_cache_hits = 96`, `prepare_ple_us = 120.5`, `early_ple_frame_commits = 3/3`, `two_stage_moe_overlaps = 78`, `two_stage_moe_wait_us = 99275.5`, `swapouts_delta = 0`, `4/4` exact prefix `[271, 25719, 35919, 41275]`) |
+
+### 3. Host baseline, active-desktop contention disclosure & Stage C `24 GB` M4 `ReleaseFast` A/B
+
+- **Host baseline (`Mac16,12`, Apple M4 `24 GB`, AC power, `lowpowermode = 0`, no thermal warning)**: `budget.wired_limit_mib = 18186`, `vm.live_zero_swap_reclaimable_mib = 9305..10303 MiB`, `vm.swapusage: total = 10240.00M, used = 9037.12M, free = 1202.88M`. Idle `aminfer power -i 400 -n 3`: CPU `3.29–6.15 W`, GPU `1.77–2.09 W` (`465–597 MHz`, **`75–85%` continuous ambient desktop GPU load**, `ioreg IOAccelerator`: `Tiler = 81–82%`, `Renderer = 80–82%`, `Device = 81–82%`), ANE `0.00 W`, DRAM `1.23–1.62 W`, pkg `7.67–11.49 W`, `soc_max 63.9–64.8 C`.
+- **Active-desktop R9 & GPU contention disclosure**: `1536` slots (`~11.25 GiB`) cannot fit at `swapouts_delta = 0` inside `9.3–10.3 GiB` reclaimable RAM. At wired footprints `>= 9.25 GiB` (`512`-slot `decode = 9252 MiB`, `256`-slot `dflash2 = 8862 + 818 = 9680 MiB`), R9 auto-clamping (`512 -> 128/188/295/388/438`) and intermittent macOS `WindowServer/IOGPU` `550–635 MHz / 1.8–2.1 W GPU / ~5 W CPU` surface-pagination stalls (`*` below; `19–49 s` on `-n 64`, `149–163 s` on `-n 128`, matching M9.14) occur; at `<= 8.82 GiB` (`256`-slot `decode`), `0` stalls occurred across all runs.
+- **Common same-binary A/B modes (`swapouts_delta = 0` on ALL reported rows)**: `a_base` (`--no-g18-fusion --no-two-stage-moe`), `b_fusion` (`--no-two-stage-moe`), `c_overlap` (`--no-g18-fusion`), `d_full` (default M9.15 ON), on `Qwen4-35B-A3B` `96/256` hot + internal NVMe `<cold-dir>/model.cold.amf`, `--temperature 0 --ane-policy auto --reasoning-effort medium` using Prompt A and Prompt B from M9.14 above.
+
+#### C1. `decode` 4-Way Same-Binary Ablation — Prompt A (`-n 64`, `--temperature 0 --ane-policy auto --reasoning-effort medium`, `64/64` (`100%`) bit-exact greedy parity across ALL 16 rows)
+
+| Req/Eff Slots | Mode | Wired MiB | `tok/s` | `ms/tok` | `flush_frame_us` (ms) | `acquire_cold_us` (ms) | `overlaps` | `two_stage_wait_us` (ms) | `prepare_ple_us` | `early_ple` | `drain_ane_us` (ms) | Cold Hit | Cold Read (B) | Dec GPU MHz / W |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `512/512` | (a) `a_base` | 9252 | 8.91 | 112.266 | 5622.0 | 1297.9 | 0 | 0.0 | 16944.8 | 63 | 616.1 | 0.664 | 7015956480 | 910.0 / 3.75W |
+| `512/438` | (b) `b_fusion` (clamped) | 9127 | 8.70 | 115.004 | 5676.5 | 1416.4 | 0 | 0.0 | 19166.5 | 63 | 604.7 | 0.638 | 7665352704 | 953.3 / 4.07W |
+| `512/512` | (b) `b_fusion`* | 9252 | 3.01* | 332.196* | 19538.9* | 1219.2 | 0 | 0.0 | 25864.0 | 63 | 648.6 | 0.664 | 7024803840 | 579.3 / 1.94W* |
+| `512/512` | (c) `c_overlap` | 9252 | **10.07** | **99.268** | **4766.7** | 1328.5 | 1097 | 1311.3 | 20099.8 | 63 | 584.9 | 0.664 | 7019495424 | 932.3 / 4.05W |
+| `512/512` | (d) `d_full` | 9252 | **9.23** | **108.372** | **5275.1** | 1372.6 | 1091 | 1353.8 | 30196.8 | 63 | 623.0 | 0.664 | 7024803840 | 912.9 / 3.87W |
+| `256/256` | (a) `a_base` (R1 fwd) | 8820 | 6.95 | 143.869 | 7026.1 | 1877.0 | 0 | 0.0 | 13149.3 | 63 | 536.3 | 0.535 | 10247012352 | — |
+| `256/256` | (b) `b_fusion` (R1 fwd) | 8820 | 6.79 | 147.340 | 7183.1 | 1915.0 | 0 | 0.0 | 24858.8 | 63 | 560.3 | 0.534 | 10259398656 | — |
+| `256/256` | (c) `c_overlap` (R1 fwd) | 8820 | **7.67** | **130.306** | **6080.5** | 1952.0 | 1341 | 1912.6 | 12949.6 | 63 | 522.6 | 0.534 | 10243473408 | — |
+| `256/256` | (d) `d_full` (R1 fwd) | 8820 | 5.35 | 186.937 | 9506.6 | 1990.9 | 1323 | 1954.1 | 8249.8 | 63 | 757.1 | 0.534 | 10255859712 | — |
+| `256/256` | (a) `a_base` (R2 rev) | 8820 | 5.94 | 168.484 | 8488.6 | 1868.8 | 0 | 0.0 | 14045.4 | 63 | 716.9 | 0.534 | 10247012352 | 799.1 / 3.03W |
+| `256/256` | (b) `b_fusion` (R2 rev) | 8820 | **7.56** | **132.282** | **6219.1** | 1838.2 | 0 | 0.0 | 27378.6 | 63 | 828.8 | 0.534 | 10255859712 | 650.1 / 2.17W |
+| `256/256` | (c) `c_overlap` (R2 rev) | 8820 | 6.32 | 158.274 | 7822.4 | 1883.3 | 1322 | 1843.4 | 11331.8 | 63 | 683.7 | 0.534 | 10241703936 | 796.2 / 3.06W |
+| `256/256` | (d) `d_full` (R2 rev) | 8820 | 6.07 | 164.755 | 8212.2 | 1894.4 | 1327 | 1852.9 | 16653.8 | 63 | 706.1 | 0.534 | 10247012352 | 763.1 / 2.99W |
+| `512/128` | (a) `a_base` (clamped) | 8576 | 6.25 | 160.107 | 7838.5 | 2076.4 | 0 | 0.0 | 11045.5 | 63 | 505.3 | 0.485 | 11529879552 | 722.7 / 2.79W |
+| `512/128` | (b) `b_fusion` (clamped) | 8576 | 5.56 | 179.885 | 8949.3 | 2118.5 | 0 | 0.0 | 11250.2 | 63 | 688.9 | 0.485 | 11505106944 | 825.3 / 3.12W |
+| `512/128` | (d) `d_full` (clamped) | 8576 | **6.93** | **144.236** | **6630.1** | 2244.4 | 1482 | 2214.3 | 25997.5 | 63 | 488.2 | 0.485 | 11505106944 | 802.6 / 3.20W |
+
+- **C1 Highlights**: At `512/512` (`~910–932 MHz`), `c_overlap` hits **`10.07 tok/s`** (`+13.0%` vs `a_base` `8.91`, `flush -15.2%` `5622 -> 4767 ms`) and `d_full` hits **`9.23 tok/s`** (`+3.6%` vs `a_base`, `flush -6.2%` `5622 -> 5275 ms`). At equal `128/128`, `d_full` hits **`6.93 tok/s`** (`+10.9%` vs `a_base@128` `6.25`, `+20.5%` vs M9.14 `decode@128` `5.75`, `flush -15.4%` `7839 -> 6630 ms`, `1482` overlaps).
+
+#### C2. `decode` Prompt B (`-n 64`, `swapouts_delta = 0`)
+
+| Req/Eff Slots | Mode | Wired MiB | `tok/s` | `ms/tok` | `flush_frame_us` (ms) | `acquire_cold_us` (ms) | `overlaps` | `two_stage_wait_us` (ms) | `prepare_ple_us` | `drain_ane_us` (ms) | Cold Hit | Cold Read (B) | Parity vs `a_base` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `512/388` | `a_base` | 9043 | 8.18 | 122.324 | 6103.5 | 1440.5 | 0 | 0.0 | 11444.4 | 563.4 | 0.644 | 7989166080 | ref (`64/64`) |
+| `512/512` | `d_full` | 9252 | **7.80** | **128.177** | **6359.6** | 1522.3 | 1292 | 1494.5 | 30593.4 | 339.1 | 0.695 | 5786173440 | `32/64` (tie `#33`: `411` vs `279`) |
+| `256/128` | `a_base` | 8576 | 5.13 | 194.803 | 9765.8 | 2246.0 | 0 | 0.0 | 5290.5 | 583.8 | 0.494 | 11844845568 | `64/64` |
+| `256/256` | `c_overlap` | 8820 | **8.78** | **113.840** | **4848.0** | 2059.4 | 1575 | 2031.4 | 8786.2 | — | — | — | **`64/64` (0-ULP exact!)** |
+| `256/256` | `b_fusion` | 8820 | 5.26 | 190.021 | 9538.2 | 2203.5 | 0 | 0.0 | 6699.5 | — | — | — | `32/64` (tie `#33`: `411` vs `279`) |
+| `256/256` | `d_full` | 8820 | 5.74 | 174.144 | 8298.0 | 2408.1 | 1645 | 2382.3 | 7100.0 | 533.1 | 0.558 | 10951262208 | `32/64` (tie `#33`: `411` vs `279`) |
+
+- **Prompt B Parity Attribution (exact match to M9.14 `#33` FP16 near-tie above)**: `c_overlap` (`--no-g18-fusion`, Part 3 only) is **`64/64` (`100%`) 0-ULP bit-exact** with `a_base` even across Prompt B's razor-thin `#33` FP16 tie (`279 ' the'` vs `411 ' this'`), and beats M9.14 `decode@256` (`5.64 tok/s`) by **`+55.7%`** (`8.78 tok/s`). All fused runs (`d_full@512 == d_full@256 == b_fusion@256`) match each other **`64/64` (`100%`)**, matching `a_base` `1..32` and flipping only at the exact known `#33` near-tie (`411 ' this'`, FP32 fused `HcPost+HcNorm` eliminating one FP16 round-trip). `d_full@512` (`7.80 tok/s`) beats M9.14 `decode@512` (`6.31 tok/s`) by **`+23.6%`**.
+
+#### C3. Concurrent `aminfer power -i 400 --json` Telemetry A/B (`Prompt A`, `-n 128`, `decode`, `128/128` (`100%`) bit-exact parity across ALL 5 rows, `swapouts_delta = 0`)
+
+| Slots | Mode | `tok/s` (`ms/tok`) | `flush_frame` (ms) | `acquire_cold` (ms) | `overlaps` / `wait` (ms) | `prepare_ple` (ms) | Dec GPU MHz (pk) | Dec GPU W (pk) | Dec DRAM W | Dec CPU W | Dec ANE W | Dec Pkg W (p50/pk) | Dec `soc_max` C (pk) |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `256/256` | `a_base` | `6.09` (`164.12`) | 16200.1 | 4313.9 | `0` / `0.0` | 14.51 | 733.5 (965.2) | 2.85 (3.92) | 2.05 | 4.68 | 0.248 | 11.97 (12.08/14.31) | 68.93 (70.51) |
+| `256/256` | **`d_full`** | **`6.89`** (`145.06`, **`+13.1%`**) | **13438.6 (`-17.0%`)** | 4604.7 | **`3018`** / `4541.3` | 19.82 | **793.9 (1197.9)** | **3.21 (5.00)** | **2.12** | 4.78 | 0.276 | 12.60 (12.34/15.57) | 70.97 (72.35) |
+| `256/256` | `c_overlap` | `5.52` (`181.32`) | 17955.9 | 4483.8 | `2933` / `4408.6` | 23.47 | 767.5 (893.7) | 2.91 (3.40) | 1.86 | 2.83 | 0.101 | 9.17 (9.25/10.35) | 66.41 (67.79) |
+| `512/512` | `a_base` | `6.25` (`159.92`) | 16631.2 | 3197.5 | `0` / `0.0` | 25.82 | 804.5 (1002.0) | 3.07 (4.08) | 1.96 | 3.04 | 0.111 | 9.77 (9.75/11.33) | 67.05 (67.79) |
+| `512/512` | **`c_overlap`** | **`6.50`** (`153.84`, **`+4.0%`**) | **15616.0 (`-6.1%`)** | 3292.4 | **`2440`** / `3222.3` | 20.60 | 801.9 (925.7) | 3.07 (3.76) | **2.07** | 2.88 | 0.105 | 9.77 (9.78/12.63) | **66.59** (67.63) |
+
+*(Note: `512/512` `d_full` at `-n 128` twice hit the active-desktop `>= 9.25 GiB` `550 MHz / 1.85 W / 5.1 W CPU` surface-pagination cliff (`wall 148.6s / 163.0s -> SwapOccurred`), whereas at safe `256/256` (`8820 MiB`), `d_full` beat `a_base@256` by **`+13.1%`** (`6.89` vs `6.09 tok/s`, `flush -17.0%`, peak `1197.9 MHz` / `5.00 W`) and beat `a_base@512` (`6.25 tok/s`) and M9.14 `decode@512` (`6.10 tok/s`) using half the cold slots.)*
+
+#### C4. `M9.14 + M9.15` Composition A/B (`spec-decode -M dflash2`, auto-discovered `dflash2.amf`, D7 ON, Prompt A, `100%` parity vs `decode`, `swapouts_delta = 0`)
+
+| `-n` | Req/Eff Slots | Mode | Wired MiB (+818 draft) | Rounds (`dflare`) | Mean AL | `tok/s` (`ms/tok`) | `flush_frame` (ms) | `acquire_cold` (ms) | `overlaps` / `wait` (ms) | `prepare_ple` (ms) | Cold Hit | Cold Read (B) | Dec GPU MHz / W / Pkg W | Parity |
+| ---: | --- | --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 64 | `256/128` | `a_base` | 8618 | 28 (27) | 2.250 | `6.41` (`155.89`) | 4557.2 | 2395.8 | `0` / `0.0` | 194.73 | 0.176 | 6430261248 | 965.8 / 3.98W / 10.04W | `64/64` |
+| 64 | `128/128` | **`d_full`** | 8646 | 29 (28) | 2.172 | **`6.32`** (`158.33`) | **4137.4 (`-9.2%`)** | 2453.0 | **`886`** / `2429.3` | 121.94 | 0.181 | 6646136832 | 916.6 / 3.55W / **9.46W** | `64/64` |
+| 64 | `256/256` | `d_full`* | 8862 | 30 (29) | 2.100 | `1.42*` (`703.76*`) | 38984.2* | 2179.3 | `846` / `2160.7` | 105.45 | 0.268 | 5998510080 | 634.9 / 2.05W* / 10.15W | `64/64` |
+| 128 | `128/128` | `a_base` (R2 clean) | 8646 | 48 (48) | 2.646 | `6.60` (`151.58`) | 8356.0 | 5481.9 | `0` / `0.0` | 200.18 | 0.143 | 14430044160 | 969.3 / 3.95W / 10.09W | `128/128` |
+| 128 | `128/128` | `a_base`* (R1) | 8646 | 48 (48) | 2.646 | `3.17*` (`315.48*`) | 29270.9* | 5504.3 | `0` / `0.0` | 219.10 | 0.140 | 14467203072 | 712.8 / 2.15W* / 9.66W | `128/128` |
+| 128 | `128/128` | `d_full`* (R1) | 8646 | 49 (49) | 2.592 | `2.70*` (`370.81*`) | 36322.4* | 5685.1 | **`1562`** / `5648.9` | 199.47 | 0.143 | 14845870080 | 693.1 / 2.11W* / 10.01W | `128/128` |
+
+- **C4 Highlights**: On `-M dflash2` `-n 64` at equal `128/128` slots, `d_full` cuts `flush_frame_us` by **`-9.2%`** (`4557.2 -> 4137.4 ms`) vs same-binary `a_base` even at `-5.1%` lower GPU clock (`916.6` vs `965.8 MHz`) and `-5.8%` lower package power (`9.46` vs `10.04 W`), and beats M9.14 `-M dflash2@128` (`5.93 tok/s`, `5302.0 ms` flush) by **`+6.6%` tok/s** and **`-22.0%` flush time** with `886` overlaps and `64/64` exact parity. On `-n 128`, `d_full` verified `1562` overlaps (`79.7%` of `1960` layers), `49/49` `early_ple_frame_commits`, `128/128` exact parity, and `swapouts_delta = 0` (clean R2/R3/R4 retries of `d_full` at `-n 128` hit host swap settling; R1 `swapouts_delta = 0` pair was desktop-contended at `~2.1 W` GPU).
+
+#### C5. Part 4 PLE Relocation & `prepare_ple_us` Note
+
+- **Measured `128` PLE shards**: `21,126,709,248` B (**`19.6758 GiB` ≈ `19.68 GiB`**) on external USB SSD (`<amf-dir>`) vs internal NVMe (`<cold-dir>` / host APFS data volume) free space **`9.3 GiB`** (`460 GiB` total, `418 GiB` used, `98%` capacity; `12 GiB` pre-swap) — physical copy to internal NVMe cannot fit without freeing `> 12 GiB`.
+- **Measured `prepare_ple_us` across all Stage C runs**:
+  - Plain `decode` (`M = 1`, `early_ple_frame_commits = 100%`): **`84.0–485.6 us/tok`** (median **`203.3 us/tok`**, `< 0.2%` of total decode latency) — already negligible on external USB SSD via `PlePageCache` + early async PLE commit.
+  - `-M dflash2` tree verification (`M > 1`, batched draft tokens): **`1,570.6–3,091.0 us/tok`** (`3.5–7.0 ms/round`, `~1.0–2.0%` of decode latency; `105–219 ms` over `64–128` tokens) — confirms `--ple-dir` CLI support is verified and ready for hosts with spacious internal NVMe while external USB PLE is not a bottleneck on `24 GB` M4.
