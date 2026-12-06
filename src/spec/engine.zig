@@ -2091,11 +2091,11 @@ pub const SpecEngine = struct {
         const grammar_mask = try allocator.alloc(u32, mask_words);
         errdefer allocator.free(grammar_mask);
         @memset(grammar_mask, 0xFFFF_FFFF);
-        const router_emb_scratch = try allocator.alloc(f32, @max(@as(usize, 1), target.hiddenSize()));
+        const router_emb_scratch = try allocator.alloc(f32, @as(usize, MAX_TREE_NODES) * @max(@as(usize, 1), target.hiddenSize()));
         errdefer allocator.free(router_emb_scratch);
         const router_dequant_row_scratch = try allocator.alloc(f32, @max(@as(usize, 1), target.hiddenSize()));
         errdefer allocator.free(router_dequant_row_scratch);
-        const router_logits_scratch = try allocator.alloc(f32, tree_mod.ExpertBitset.MAX_EXPERTS);
+        const router_logits_scratch = try allocator.alloc(f32, @as(usize, MAX_TREE_NODES) * tree_mod.ExpertBitset.MAX_EXPERTS);
         errdefer allocator.free(router_logits_scratch);
         const dspark_aux_taps_scratch: []f32 = if (dspark_proposer != null and dspark_proposer.?.is3L())
             try allocator.alloc(f32, 3 * @max(@as(usize, 1), target.hiddenSize()))
@@ -4602,49 +4602,16 @@ pub const SpecEngine = struct {
         return null;
     }
 
-    fn predictQuantizedRouterTopKGrouped(
-        dtype: quant_formats.DType,
-        group_size: u16,
-        qweight: []const u8,
-        params: []const u8,
-        hidden_f32: []const f32,
-        num_experts: u32,
+    fn selectRouterTopKGroupedFromLogits(
+        logits: []f32,
         top_k: u32,
-        score_bias_f32: ?[]const f32,
-        use_sigmoid: bool,
         n_group: u32,
         topk_group: u32,
-        row_scratch: []f32,
-        logits_scratch: []f32,
-    ) quant_formats.CpuRefError!tree_mod.ExpertBitset {
+    ) tree_mod.ExpertBitset {
         var bs = tree_mod.ExpertBitset.empty();
-        const h: usize = hidden_f32.len;
-        const n_exp: usize = @min(@as(usize, num_experts), @min(logits_scratch.len, tree_mod.ExpertBitset.MAX_EXPERTS));
+        const n_exp: usize = @min(logits.len, tree_mod.ExpertBitset.MAX_EXPERTS);
         const eff_k: usize = @min(@as(usize, top_k), n_exp);
-        if (h == 0 or n_exp == 0 or eff_k == 0) return bs;
-        if (row_scratch.len < h) return error.BufferTooSmall;
-
-        for (0..n_exp) |e| {
-            try quant_formats.dequantRowCpuRef(
-                dtype,
-                group_size,
-                qweight,
-                params,
-                e,
-                num_experts,
-                h,
-                row_scratch[0..h],
-            );
-            var dot: f32 = 0.0;
-            for (0..h) |d| {
-                dot = @mulAdd(f32, row_scratch[d], hidden_f32[d], dot);
-            }
-            var score = if (use_sigmoid) 1.0 / (1.0 + @exp(-dot)) else dot;
-            if (score_bias_f32) |sb| {
-                if (e < sb.len) score += sb[e];
-            }
-            logits_scratch[e] = score;
-        }
+        if (n_exp == 0 or eff_k == 0) return bs;
 
         // Mirror `tree_mod.predictRouterTopKGrouped` `group_limited_topk` selection.
         const use_groups = (n_group > 1 and topk_group > 0 and topk_group < n_group and
@@ -4658,7 +4625,7 @@ pub const SpecEngine = struct {
                 var top1: f32 = -std.math.inf(f32);
                 var top2: f32 = -std.math.inf(f32);
                 for (0..group_sz) |off| {
-                    const v = logits_scratch[g_start + off];
+                    const v = logits[g_start + off];
                     if (v >= top1) {
                         top2 = top1;
                         top1 = v;
@@ -4689,7 +4656,7 @@ pub const SpecEngine = struct {
             for (0..n_exp) |e| {
                 const gr: u5 = @intCast(e / group_sz);
                 if (((group_allow_mask >> gr) & 1) == 0) {
-                    logits_scratch[e] = -std.math.inf(f32);
+                    logits[e] = -std.math.inf(f32);
                 }
             }
         }
@@ -4701,7 +4668,7 @@ pub const SpecEngine = struct {
             var found = false;
             for (0..n_exp) |e| {
                 if (bs.contains(@intCast(e))) continue;
-                const sc = logits_scratch[e];
+                const sc = logits[e];
                 if (!std.math.isFinite(sc)) continue;
                 if (!found or sc > best_v) {
                     best_v = sc;
@@ -4713,6 +4680,123 @@ pub const SpecEngine = struct {
             bs.set(@intCast(best_e));
         }
         return bs;
+    }
+
+    fn predictQuantizedRouterTopKGrouped(
+        dtype: quant_formats.DType,
+        group_size: u16,
+        qweight: []const u8,
+        params: []const u8,
+        hidden_f32: []const f32,
+        num_experts: u32,
+        top_k: u32,
+        score_bias_f32: ?[]const f32,
+        use_sigmoid: bool,
+        n_group: u32,
+        topk_group: u32,
+        row_scratch: []f32,
+        logits_scratch: []f32,
+    ) quant_formats.CpuRefError!tree_mod.ExpertBitset {
+        const h: usize = hidden_f32.len;
+        const n_exp: usize = @min(@as(usize, num_experts), @min(logits_scratch.len, tree_mod.ExpertBitset.MAX_EXPERTS));
+        const eff_k: usize = @min(@as(usize, top_k), n_exp);
+        if (h == 0 or n_exp == 0 or eff_k == 0) return tree_mod.ExpertBitset.empty();
+        if (row_scratch.len < h) return error.BufferTooSmall;
+
+        for (0..n_exp) |e| {
+            try quant_formats.dequantRowCpuRef(
+                dtype,
+                group_size,
+                qweight,
+                params,
+                e,
+                num_experts,
+                h,
+                row_scratch[0..h],
+            );
+            var dot: f32 = 0.0;
+            for (0..h) |d| {
+                dot = @mulAdd(f32, row_scratch[d], hidden_f32[d], dot);
+            }
+            var score = if (use_sigmoid) 1.0 / (1.0 + @exp(-dot)) else dot;
+            if (score_bias_f32) |sb| {
+                if (e < sb.len) score += sb[e];
+            }
+            logits_scratch[e] = score;
+        }
+
+        return selectRouterTopKGroupedFromLogits(logits_scratch[0..n_exp], top_k, n_group, topk_group);
+    }
+
+    /// Batched quantized router predictor: dequantizes each expert row `[H]` ONCE
+    /// across all `num_tokens` tokens to avoid `M`-fold redundant dequantization.
+    fn predictQuantizedRouterTopKGroupedBatch(
+        dtype: quant_formats.DType,
+        group_size: u16,
+        qweight: []const u8,
+        params: []const u8,
+        hiddens_f32: []const f32,
+        num_tokens: usize,
+        hidden_size: usize,
+        num_experts: u32,
+        top_k: u32,
+        score_bias_f32: ?[]const f32,
+        use_sigmoid: bool,
+        n_group: u32,
+        topk_group: u32,
+        row_scratch: []f32,
+        logits_batch_scratch: []f32,
+        out_bitsets: []tree_mod.ExpertBitset,
+        out_stride: usize,
+        out_offset: usize,
+    ) quant_formats.CpuRefError!void {
+        if (num_tokens == 0) return;
+        const n_exp: usize = @min(@as(usize, num_experts), tree_mod.ExpertBitset.MAX_EXPERTS);
+        const eff_k: usize = @min(@as(usize, top_k), n_exp);
+        if (out_bitsets.len < (num_tokens - 1) * out_stride + out_offset + 1) return error.BufferTooSmall;
+        if (hidden_size == 0 or n_exp == 0 or eff_k == 0) {
+            for (0..num_tokens) |ni| {
+                out_bitsets[ni * out_stride + out_offset] = tree_mod.ExpertBitset.empty();
+            }
+            return;
+        }
+        if (hiddens_f32.len < num_tokens * hidden_size) return error.BufferTooSmall;
+        if (row_scratch.len < hidden_size) return error.BufferTooSmall;
+        if (logits_batch_scratch.len < num_tokens * n_exp) return error.BufferTooSmall;
+
+        for (0..n_exp) |e| {
+            try quant_formats.dequantRowCpuRef(
+                dtype,
+                group_size,
+                qweight,
+                params,
+                e,
+                num_experts,
+                hidden_size,
+                row_scratch[0..hidden_size],
+            );
+            for (0..num_tokens) |ni| {
+                const hidden_f32 = hiddens_f32[ni * hidden_size ..][0..hidden_size];
+                var dot: f32 = 0.0;
+                for (0..hidden_size) |d| {
+                    dot = @mulAdd(f32, row_scratch[d], hidden_f32[d], dot);
+                }
+                var score = if (use_sigmoid) 1.0 / (1.0 + @exp(-dot)) else dot;
+                if (score_bias_f32) |sb| {
+                    if (e < sb.len) score += sb[e];
+                }
+                logits_batch_scratch[ni * n_exp + e] = score;
+            }
+        }
+
+        for (0..num_tokens) |ni| {
+            out_bitsets[ni * out_stride + out_offset] = selectRouterTopKGroupedFromLogits(
+                logits_batch_scratch[ni * n_exp ..][0..n_exp],
+                top_k,
+                n_group,
+                topk_group,
+            );
+        }
     }
 
     /// Zero-allocation `D7` router predictor for MoE `GraphModel` targets (both dense+MoE
@@ -4865,61 +4949,74 @@ pub const SpecEngine = struct {
             self.cold_masks[s] = cm;
         }
 
-        const emb = self.router_emb_scratch[0..h];
+        const m_tok: usize = @min(tokens.len, @as(usize, MAX_TREE_NODES));
+        if (m_tok == 0) return .{ .sampled = sampled, .has_cold = has_cold };
+        if (self.router_emb_scratch.len < m_tok * h or self.router_logits_scratch.len < m_tok * @as(usize, n_experts)) {
+            return .{ .sampled = 0, .has_cold = false };
+        }
+        const embs = self.router_emb_scratch[0 .. m_tok * h];
+        for (tokens[0..m_tok], 0..) |tid, ni| {
+            try g.readTokenEmbedF32(tid, embs[ni * h ..][0..h]);
+        }
+
         const dequant_row = self.router_dequant_row_scratch[0..h];
         var bias_f32_buf: [tree_mod.ExpertBitset.MAX_EXPERTS]f32 = undefined;
         const use_sigmoid = g.config.moe_scoring_sigmoid;
-        for (tokens, 0..) |tid, ni| {
-            try g.readTokenEmbedF32(tid, emb);
-            for (0..sampled) |s| {
-                const top_k = g.config.layerTopK(@intCast(picked_layers[s]));
-                var bias_opt: ?[]const f32 = null;
-                if (router_bias_slices[s]) |bs| {
-                    switch (router_bias_fmts[s]) {
-                        .f32 => {
-                            const vals: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, bs));
-                            bias_opt = vals[0..n_experts];
-                        },
-                        .f16 => {
-                            const vals: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, bs));
-                            for (0..n_experts) |e| bias_f32_buf[e] = @floatCast(vals[e]);
-                            bias_opt = bias_f32_buf[0..n_experts];
-                        },
-                        .bf16 => {
-                            const vals: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, bs));
-                            for (0..n_experts) |e| bias_f32_buf[e] = quant.bf16ToF32(vals[e]);
-                            bias_opt = bias_f32_buf[0..n_experts];
-                        },
-                    }
+        for (0..sampled) |s| {
+            const top_k = g.config.layerTopK(@intCast(picked_layers[s]));
+            var bias_opt: ?[]const f32 = null;
+            if (router_bias_slices[s]) |bs| {
+                switch (router_bias_fmts[s]) {
+                    .f32 => {
+                        const vals: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, bs));
+                        bias_opt = vals[0..n_experts];
+                    },
+                    .f16 => {
+                        const vals: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, bs));
+                        for (0..n_experts) |e| bias_f32_buf[e] = @floatCast(vals[e]);
+                        bias_opt = bias_f32_buf[0..n_experts];
+                    },
+                    .bf16 => {
+                        const vals: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, bs));
+                        for (0..n_experts) |e| bias_f32_buf[e] = quant.bf16ToF32(vals[e]);
+                        bias_opt = bias_f32_buf[0..n_experts];
+                    },
                 }
-                if (router_quant_dts[s]) |qdt| {
-                    self.node_experts[ni * sampled + s] = predictQuantizedRouterTopKGrouped(
-                        qdt,
-                        router_group_sizes[s],
-                        router_slices[s],
-                        router_param_slices[s],
-                        emb,
-                        n_experts,
-                        top_k,
-                        bias_opt,
-                        use_sigmoid,
-                        g.config.moe_n_group,
-                        g.config.moe_topk_group,
-                        dequant_row,
-                        self.router_logits_scratch,
-                    ) catch return .{ .sampled = 0, .has_cold = false };
-                } else {
+            }
+            if (router_quant_dts[s]) |qdt| {
+                predictQuantizedRouterTopKGroupedBatch(
+                    qdt,
+                    router_group_sizes[s],
+                    router_slices[s],
+                    router_param_slices[s],
+                    embs,
+                    m_tok,
+                    h,
+                    n_experts,
+                    top_k,
+                    bias_opt,
+                    use_sigmoid,
+                    g.config.moe_n_group,
+                    g.config.moe_topk_group,
+                    dequant_row,
+                    self.router_logits_scratch,
+                    &self.node_experts,
+                    sampled,
+                    s,
+                ) catch return .{ .sampled = 0, .has_cold = false };
+            } else {
+                for (0..m_tok) |ni| {
                     self.node_experts[ni * sampled + s] = tree_mod.predictRouterTopKGrouped(
                         router_slices[s],
                         router_fmts[s],
-                        emb,
+                        embs[ni * h ..][0..h],
                         n_experts,
                         top_k,
                         bias_opt,
                         use_sigmoid,
                         g.config.moe_n_group,
                         g.config.moe_topk_group,
-                        self.router_logits_scratch,
+                        self.router_logits_scratch[0..tree_mod.ExpertBitset.MAX_EXPERTS],
                     );
                 }
             }
@@ -4999,7 +5096,7 @@ pub const SpecEngine = struct {
         const emb = self.router_emb_scratch[0..h];
         for (tokens, 0..) |tid, ni| {
             try g.readTokenEmbedF32(tid, emb);
-            self.node_experts[ni] = dh.predictRouterTopK(emb, self.router_logits_scratch) orelse return 0;
+            self.node_experts[ni] = dh.predictRouterTopK(emb, self.router_logits_scratch[0..tree_mod.ExpertBitset.MAX_EXPERTS]) orelse return 0;
         }
         return 1;
     }
@@ -9456,6 +9553,98 @@ test "M9.14 D7 quantized-router (Q4_AFFINE gs=64) prediction and cold-expert-awa
     );
     try std.testing.expectEqual(bs_ref_grp, bs_q_grp);
     try std.testing.expectEqual(@as(u32, 4), bs_q_grp.count());
+
+    // 1b. Batched quantized router (`predictQuantizedRouterTopKGroupedBatch`, dequantizing each
+    //     expert row once across M=8 tokens) matches per-token `predictQuantizedRouterTopKGrouped` bit-for-bit.
+    {
+        const m_batch: usize = 8;
+        const hiddens_batch = try allocator.alloc(f32, m_batch * h);
+        defer allocator.free(hiddens_batch);
+        for (0..m_batch) |ni| {
+            for (0..h) |d| {
+                hiddens_batch[ni * h + d] = @sin(@as(f32, @floatFromInt(d)) * (0.13 + 0.03 * @as(f32, @floatFromInt(ni))) + @as(f32, @floatFromInt(ni)) * 0.7);
+            }
+        }
+        const logits_batch = try allocator.alloc(f32, m_batch * n_exp);
+        defer allocator.free(logits_batch);
+        var batch_out: [m_batch * 2]tree_mod.ExpertBitset = @splat(tree_mod.ExpertBitset.empty());
+
+        try SpecEngine.predictQuantizedRouterTopKGroupedBatch(
+            .q4_affine,
+            gs,
+            qweight,
+            params,
+            hiddens_batch,
+            m_batch,
+            h,
+            n_exp,
+            4,
+            &score_bias,
+            false,
+            0,
+            0,
+            &row_scratch,
+            logits_batch,
+            &batch_out,
+            2,
+            0,
+        );
+        try SpecEngine.predictQuantizedRouterTopKGroupedBatch(
+            .q4_affine,
+            gs,
+            qweight,
+            params,
+            hiddens_batch,
+            m_batch,
+            h,
+            n_exp,
+            4,
+            &score_bias,
+            true,
+            4,
+            2,
+            &row_scratch,
+            logits_batch,
+            &batch_out,
+            2,
+            1,
+        );
+
+        for (0..m_batch) |ni| {
+            const single_std = try SpecEngine.predictQuantizedRouterTopKGrouped(
+                .q4_affine,
+                gs,
+                qweight,
+                params,
+                hiddens_batch[ni * h ..][0..h],
+                n_exp,
+                4,
+                &score_bias,
+                false,
+                0,
+                0,
+                &row_scratch,
+                &logits_q,
+            );
+            const single_grp = try SpecEngine.predictQuantizedRouterTopKGrouped(
+                .q4_affine,
+                gs,
+                qweight,
+                params,
+                hiddens_batch[ni * h ..][0..h],
+                n_exp,
+                4,
+                &score_bias,
+                true,
+                4,
+                2,
+                &row_scratch,
+                &logits_q,
+            );
+            try std.testing.expectEqual(single_std, batch_out[ni * 2 + 0]);
+            try std.testing.expectEqual(single_grp, batch_out[ni * 2 + 1]);
+        }
+    }
 
     // 2. End-to-end `GraphModel` with `Q4_AFFINE (gs=64)` routers + cold experts (`layer.router_quant_dtype == .q4_affine`).
     const tmp_dir = try graph.makeTestTempDir(allocator, "m914_q4_router");

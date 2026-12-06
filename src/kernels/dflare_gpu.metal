@@ -91,6 +91,10 @@ struct DFlareBlockGqaParams {
     uint anchor_pos;
     uint sliding_window;
     uint has_sink_bias;
+    uint is_causal;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
 
 struct DFlarePackCtxTapsParams {
@@ -381,7 +385,7 @@ static_assert(sizeof(DFlareSeedBlockParams) == 32, "DFlareSeedBlockParams size")
 static_assert(sizeof(DFlareRmsNormParams) == 32, "DFlareRmsNormParams size");
 static_assert(sizeof(DFlareQkNormRopeParams) == 48, "DFlareQkNormRopeParams size");
 static_assert(sizeof(DFlareCtxKvStoreParams) == 48, "DFlareCtxKvStoreParams size");
-static_assert(sizeof(DFlareBlockGqaParams) == 48, "DFlareBlockGqaParams size");
+static_assert(sizeof(DFlareBlockGqaParams) == 64, "DFlareBlockGqaParams size");
 static_assert(sizeof(DFlarePackCtxTapsParams) == 32, "DFlarePackCtxTapsParams size");
 static_assert(sizeof(MtpTreeQkNormRopeParams) == 48, "MtpTreeQkNormRopeParams size");
 static_assert(sizeof(MtpKvCommitParams) == 32, "MtpKvCommitParams size");
@@ -910,27 +914,34 @@ kernel void dflare_block_gqa_attn(const device half *q_f16 [[buffer(0)]],
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Causal SWA window over circular context ring + non-causal bidirectional block `[0..seq_len-1]`.
+    // Causal SWA window over circular context ring + causal or bidirectional intra-block keys.
     const uint ctx_base = (p.anchor_pos >= p.active_ctx_len) ? (p.anchor_pos - p.active_ctx_len) : 0u;
-    uint eff_ctx_start = ctx_base;
-    uint eff_ctx_len = p.active_ctx_len;
-    if (p.sliding_window > 0u && p.anchor_pos >= p.active_ctx_len) {
-        const uint q_log_pos = p.anchor_pos + q_pos;
-        const uint min_k_pos = (q_log_pos + 1u > p.sliding_window) ? (q_log_pos + 1u - p.sliding_window) : 0u;
-        eff_ctx_start = max(ctx_base, min_k_pos);
-        eff_ctx_len = (p.anchor_pos > eff_ctx_start) ? (p.anchor_pos - eff_ctx_start) : 0u;
+    const uint swa = p.sliding_window;
+    uint ctx_skip = 0u;
+    if (swa > 0u) {
+        const uint q_rel_end = p.active_ctx_len + q_pos + 1u;
+        if (q_rel_end > swa) {
+            ctx_skip = min(p.active_ctx_len, q_rel_end - swa);
+        }
     }
+    const uint eff_ctx_start = ctx_base + ctx_skip;
+    const uint eff_ctx_len = p.active_ctx_len - ctx_skip;
+
+    const bool causal = (p.is_causal != 0u);
+    const uint blk_end = causal ? (q_pos + 1u) : p.seq_len;
+    const uint blk_start = (causal && swa > 0u && (q_pos + 1u) > swa) ? (q_pos + 1u - swa) : 0u;
+    const uint blk_len = blk_end - blk_start;
 
     float m_sg = -INFINITY;
     float l_sg = 0.0f;
-    const uint total_kv = eff_ctx_len + p.seq_len;
+    const uint total_kv = eff_ctx_len + blk_len;
 
     for (uint kv_idx = sg_id; kv_idx < total_kv; kv_idx += 4u) {
         const bool is_ctx = (kv_idx < eff_ctx_len);
         const uint ctx_slot = (p.max_ctx > 0u) ? ((eff_ctx_start + kv_idx) % p.max_ctx) : (eff_ctx_start + kv_idx);
         const ulong kv_off = is_ctx
             ? (ulong(p.layer_elem_off) + ulong(ctx_slot) * kv_dim + ulong(kvh) * p.head_dim)
-            : (ulong(kv_idx - eff_ctx_len) * kv_dim + ulong(kvh) * p.head_dim);
+            : (ulong(blk_start + (kv_idx - eff_ctx_len)) * kv_dim + ulong(kvh) * p.head_dim);
         const device half *k_head = (is_ctx ? ctx_k_f16 : blk_k_f16) + kv_off;
         const device half *v_head = (is_ctx ? ctx_v_f16 : blk_v_f16) + kv_off;
 

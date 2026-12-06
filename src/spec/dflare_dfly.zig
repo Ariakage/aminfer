@@ -514,6 +514,9 @@ pub const DFlareConfig = struct {
     attention_value_scale: f32 = 1.0,
     /// Optional causal sliding window over prior accepted context KV (`0` => full ctx ring; `1024` on MiMo-V2.6 `DFlash`).
     sliding_window: u32 = 0,
+    /// Whether intra-block self-attention is causal (`true` on `Qwen4-35B-A3B-Dflash2` / `sliding_attention` layers,
+    /// `false` for legacy bidirectional `GLM-5.3-Flash` / `MiMo-V2.6` DFlash blocks).
+    attention_causal: bool = false,
     /// Optional mask token ID (`151675` on MiMo-V2.6 `DFlash`) used to initialize slots `1..B-1` via `embed(mask_token_id)`.
     mask_token_id: ?u32 = null,
     /// Direct block-diffusion refinement passes (`1` = single-pass `8..16` block; `2` = optional 2-iteration refinement).
@@ -661,6 +664,7 @@ pub const DFlareConfig = struct {
         const obj = parsed.value.object;
         const df_obj: ?std.json.ObjectMap = if (obj.get("dflash_config")) |dv| (if (dv == .object) dv.object else null) else null;
         const rope_obj: ?std.json.ObjectMap = if (obj.get("rope_parameters")) |rv| (if (rv == .object) rv.object else null) else null;
+        const rope_scaling_obj: ?std.json.ObjectMap = if (obj.get("rope_scaling")) |rv| (if (rv == .object) rv.object else null) else null;
 
         const explicit_dflash_ver: u8 = @intCast(jsonU32Opt(obj, "dflash_version") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "dflash_version") else null) orelse 0);
@@ -711,13 +715,16 @@ pub const DFlareConfig = struct {
             (if (df_obj) |dfo| jsonBoolOpt(dfo, "rmsnorm_unit_offset") orelse jsonBoolOpt(dfo, "use_gemma_norm") else null) orelse false;
         const rope_theta: f32 = jsonF32Opt(obj, "rope_theta") orelse
             (if (rope_obj) |ro| jsonF32Opt(ro, "rope_theta") else null) orelse
+            (if (rope_scaling_obj) |rs| jsonF32Opt(rs, "rope_theta") else null) orelse
             (if (df_obj) |dfo| jsonF32Opt(dfo, "rope_theta") else null) orelse
             (if (is_dflash_arch) @as(f32, 10_000.0) else 0.0);
         const explicit_rope_dim = jsonU32Opt(obj, "rope_dim") orelse
             jsonU32Opt(obj, "rotary_dim") orelse
-            (if (rope_obj) |ro| jsonU32Opt(ro, "rope_dim") orelse jsonU32Opt(ro, "rotary_dim") else null);
+            (if (rope_obj) |ro| jsonU32Opt(ro, "rope_dim") orelse jsonU32Opt(ro, "rotary_dim") else null) orelse
+            (if (rope_scaling_obj) |rs| jsonU32Opt(rs, "rope_dim") orelse jsonU32Opt(rs, "rotary_dim") else null);
         const partial_rotary_factor: f32 = jsonF32Opt(obj, "partial_rotary_factor") orelse
             (if (rope_obj) |ro| jsonF32Opt(ro, "partial_rotary_factor") else null) orelse
+            (if (rope_scaling_obj) |rs| jsonF32Opt(rs, "partial_rotary_factor") else null) orelse
             (if (df_obj) |dfo| jsonF32Opt(dfo, "partial_rotary_factor") else null) orelse 1.0;
         const rope_dim: u32 = if (explicit_rope_dim) |rd|
             rd
@@ -730,6 +737,25 @@ pub const DFlareConfig = struct {
         const sliding_window: u32 = jsonU32Opt(obj, "sliding_window") orelse
             jsonU32Opt(obj, "sliding_window_size") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "sliding_window") orelse jsonU32Opt(dfo, "sliding_window_size") else null) orelse 0;
+        const explicit_causal: ?bool = jsonBoolOpt(obj, "attention_causal") orelse
+            jsonBoolOpt(obj, "is_causal") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "attention_causal") orelse jsonBoolOpt(dfo, "is_causal") else null);
+        const attention_causal: bool = explicit_causal orelse blk: {
+            const lt_opt = obj.get("layer_types") orelse (if (df_obj) |dfo| dfo.get("layer_types") else null);
+            if (lt_opt) |ltv| {
+                if (ltv == .array and ltv.array.items.len > 0) {
+                    var all_sliding = true;
+                    for (ltv.array.items) |item| {
+                        if (item != .string or !std.mem.eql(u8, item.string, "sliding_attention")) {
+                            all_sliding = false;
+                            break;
+                        }
+                    }
+                    if (all_sliding) break :blk true;
+                }
+            }
+            break :blk false;
+        };
         const mask_token_id: ?u32 = jsonU32Opt(obj, "mask_token_id") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "mask_token_id") else null);
         const refinement_iters: u8 = @intCast(jsonU32Opt(obj, "refinement_iters") orelse 1);
@@ -793,6 +819,7 @@ pub const DFlareConfig = struct {
             .rope_dim = rope_dim,
             .attention_value_scale = v_scale,
             .sliding_window = sliding_window,
+            .attention_causal = attention_causal,
             .mask_token_id = mask_token_id,
             .refinement_iters = refinement_iters,
             .refine_confidence_threshold = refine_conf,
@@ -1538,6 +1565,10 @@ const DFlareBlockGqaParams = extern struct {
     anchor_pos: u32 = 0,
     sliding_window: u32 = 0,
     has_sink_bias: u32 = 0,
+    is_causal: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
 };
 
 const DFlarePackCtxTapsParams = extern struct {
@@ -1712,7 +1743,7 @@ comptime {
     if (@sizeOf(DFlareRmsNormParams) != 32) @compileError("DFlareRmsNormParams size");
     if (@sizeOf(DFlareQkNormRopeParams) != 48) @compileError("DFlareQkNormRopeParams size");
     if (@sizeOf(DFlareCtxKvStoreParams) != 48) @compileError("DFlareCtxKvStoreParams size");
-    if (@sizeOf(DFlareBlockGqaParams) != 48) @compileError("DFlareBlockGqaParams size");
+    if (@sizeOf(DFlareBlockGqaParams) != 64) @compileError("DFlareBlockGqaParams size");
     if (@sizeOf(DFlarePackCtxTapsParams) != 32) @compileError("DFlarePackCtxTapsParams size");
     if (@sizeOf(DFlareElemParams) != 16) @compileError("DFlareElemParams size");
     if (@sizeOf(DFlareGemvF32Params) != 32) @compileError("DFlareGemvF32Params size");
@@ -2980,6 +3011,7 @@ pub const DFlareProposer = struct {
         const block_extras: BlockAttnExtras = .{
             .rope_dim = self.config.effectiveRopeDim(),
             .sliding_window = self.config.sliding_window,
+            .attention_causal = self.config.attention_causal,
             .max_ctx = max_ctx,
             .v_scale = self.config.attention_value_scale,
             .block_size = self.config.block_size,
@@ -4578,6 +4610,7 @@ pub const DFlareProposer = struct {
                 .anchor_pos = anchor_pos,
                 .sliding_window = self.config.sliding_window,
                 .has_sink_bias = if (gl.sink_bias_w != null) 1 else 0,
+                .is_causal = if (self.config.attention_causal) 1 else 0,
             };
             try frame.encodeThreadgroups(
                 gpu.pipes.block_gqa_attn,
@@ -8143,6 +8176,7 @@ fn hasLmHeadHook(hook: LmHeadHook) bool {
 const BlockAttnExtras = struct {
     rope_dim: u32 = 0,
     sliding_window: u32 = 0,
+    attention_causal: bool = false,
     max_ctx: usize = 0,
     v_scale: f32 = 1.0,
     block_size: usize = 0,
@@ -8336,22 +8370,29 @@ fn runTransformerBlock(
         }
     }
 
-    // Bidirectional block-parallel attention over `[ctx_kv (causal SWA over circular ring), block_kv (0..seq_len)]`,
-    // plus optional `sink_bias` softmax column and `attention_value_scale`.
+    // Block-parallel attention over `[ctx_kv (causal SWA over circular ring), block_kv]`,
+    // enforcing causal intra-block masking (`blk_start..q_pos+1` with left SWA) when `extras.attention_causal` is true
+    // or preserving bidirectional `[0..seq_len)` when false, plus optional `sink_bias` and `attention_value_scale`.
     const ctx_base: usize = if (anchor_pos >= ctx_len) (@as(usize, anchor_pos) - ctx_len) else 0;
+    const swa: usize = extras.sliding_window;
+    const is_causal = extras.attention_causal;
     for (0..seq_len) |q_pos| {
         const q_row = q_buf[q_pos * q_dim ..][0..q_dim];
         const out_row = attn_out[q_pos * q_dim ..][0..q_dim];
-        var eff_ctx_start: usize = ctx_base;
-        var eff_ctx_len: usize = ctx_len;
-        if (extras.sliding_window > 0 and anchor_pos >= ctx_len) {
-            const q_log_pos: usize = @as(usize, anchor_pos) + q_pos;
-            const swa: usize = extras.sliding_window;
-            const min_k_pos: usize = if (q_log_pos + 1 > swa) (q_log_pos + 1 - swa) else 0;
-            eff_ctx_start = @max(ctx_base, min_k_pos);
-            eff_ctx_len = if (anchor_pos > eff_ctx_start) (@as(usize, anchor_pos) - eff_ctx_start) else 0;
+        var ctx_skip: usize = 0;
+        if (swa > 0) {
+            const q_rel_end: usize = ctx_len + q_pos + 1;
+            if (q_rel_end > swa) {
+                ctx_skip = @min(ctx_len, q_rel_end - swa);
+            }
         }
-        const total_kv = eff_ctx_len + seq_len;
+        const eff_ctx_start: usize = ctx_base + ctx_skip;
+        const eff_ctx_len: usize = ctx_len - ctx_skip;
+
+        const blk_end: usize = if (is_causal) (q_pos + 1) else seq_len;
+        const blk_start: usize = if (is_causal and swa > 0 and (q_pos + 1) > swa) (q_pos + 1 - swa) else 0;
+        const blk_len: usize = blk_end - blk_start;
+        const total_kv = eff_ctx_len + blk_len;
 
         for (0..num_heads) |qh| {
             const kvh = qh / gqa_group;
@@ -8370,7 +8411,7 @@ fn runTransformerBlock(
                 }
             } else {
                 for (0..eff_ctx_len) |kp| {
-                    const k_head = ctx_k[kp * kv_dim + kvh * hd ..][0..hd];
+                    const k_head = ctx_k[(ctx_skip + kp) * kv_dim + kvh * hd ..][0..hd];
                     var dot: f32 = 0.0;
                     for (0..hd) |d| dot += q_head[d] * k_head[d];
                     const sc = dot * inv_sqrt_hd;
@@ -8378,12 +8419,13 @@ fn runTransformerBlock(
                     if (sc > max_s) max_s = sc;
                 }
             }
-            for (0..seq_len) |kp| {
-                const k_head = k_buf[kp * kv_dim + kvh * hd ..][0..hd];
+            for (0..blk_len) |bi| {
+                const blk_kp = blk_start + bi;
+                const k_head = k_buf[blk_kp * kv_dim + kvh * hd ..][0..hd];
                 var dot: f32 = 0.0;
                 for (0..hd) |d| dot += q_head[d] * k_head[d];
                 const sc = dot * inv_sqrt_hd;
-                attn_scores[eff_ctx_len + kp] = sc;
+                attn_scores[eff_ctx_len + bi] = sc;
                 if (sc > max_s) max_s = sc;
             }
             const sink_opt: ?f32 = if (layer.sink_bias) |sb| sb[qh] else null;
@@ -8414,13 +8456,14 @@ fn runTransformerBlock(
             } else {
                 for (0..eff_ctx_len) |kp| {
                     const p = attn_scores[kp] * inv_sum;
-                    const v_head = ctx_v[kp * kv_dim + kvh * hd ..][0..hd];
+                    const v_head = ctx_v[(ctx_skip + kp) * kv_dim + kvh * hd ..][0..hd];
                     for (0..hd) |d| dst_head[d] += p * v_head[d];
                 }
             }
-            for (0..seq_len) |kp| {
-                const p = attn_scores[eff_ctx_len + kp] * inv_sum;
-                const v_head = v_buf[kp * kv_dim + kvh * hd ..][0..hd];
+            for (0..blk_len) |bi| {
+                const blk_kp = blk_start + bi;
+                const p = attn_scores[eff_ctx_len + bi] * inv_sum;
+                const v_head = v_buf[blk_kp * kv_dim + kvh * hd ..][0..hd];
                 for (0..hd) |d| dst_head[d] += p * v_head[d];
             }
         }
@@ -11696,6 +11739,7 @@ test "M9.1 D15 DFlash 5L direct block-diffusion (B=8 & B=16, markov_rank=0, 5-ta
     try std.testing.expectEqual(@as(u32, 1024), parsed_cfg.sliding_window);
     try std.testing.expectEqual(@as(?u32, 151675), parsed_cfg.mask_token_id);
     try std.testing.expectApproxEqAbs(@as(f32, 0.612), parsed_cfg.attention_value_scale, 1e-5);
+    try std.testing.expect(!parsed_cfg.attention_causal);
 
     // 2. Exercise 5-layer direct block-diffusion (markov_rank=0) with 5-tap fc + hidden_norm,
     //    q_norm, k_norm, sink_bias, v_scale=0.612, partial RoPE (64/128), circular SWA wraparound,
@@ -12067,6 +12111,7 @@ test "DFlareProposer D15 DFlash2 (B=8 & B=16, DFlashGroupedConv + CandidateSelec
     try std.testing.expectEqual(@as(?u32, 154856), parsed_hf.mask_token_id);
     try std.testing.expectEqual(@as(u8, 5), parsed_hf.num_target_taps);
     try std.testing.expectEqualSlices(u16, &.{ 5, 14, 24, 33, 42 }, parsed_hf.target_layer_ids[0..5]);
+    try std.testing.expect(!parsed_hf.attention_causal);
 
     const canon_dflash2_json =
         \\{
@@ -12095,6 +12140,7 @@ test "DFlareProposer D15 DFlash2 (B=8 & B=16, DFlashGroupedConv + CandidateSelec
     try std.testing.expectEqual(@as(u32, 16), parsed_canon.conv_group_size);
     try std.testing.expect(parsed_canon.hasGroupedConv());
     try std.testing.expect(parsed_canon.hasCandidateSelector());
+    try std.testing.expect(!parsed_canon.attention_causal);
 
     // 2. Build compact `5L` `DFlash2` model (`5`-tap `fc`, `DFlashGroupedConv` `taps=2, group_size=16`,
     //    `CandidateSelector` `state_rank=64, top_k=16` with BF16 codebooks) and verify Metal 4 GPU == CPU parity!
@@ -12675,6 +12721,7 @@ test "M9.14 DFlash2 fromJson RadixArk/Qwen4-35B-A3B-Dflash2 schema & nested rope
     try std.testing.expectEqual(@as(u32, 128), cfg.head_dim);
     try std.testing.expectEqual(@as(u32, 0), cfg.markov_rank);
     try std.testing.expectEqual(@as(u32, 2048), cfg.sliding_window);
+    try std.testing.expect(cfg.attention_causal);
     try std.testing.expectApproxEqAbs(@as(f32, 10_000_000.0), cfg.rope_theta, 1.0);
     try std.testing.expectEqual(@as(u32, 128), cfg.rope_dim);
     try std.testing.expectEqual(@as(u8, 5), cfg.num_target_taps);
@@ -12730,6 +12777,95 @@ test "M9.14 DFlash2 fromJson RadixArk/Qwen4-35B-A3B-Dflash2 schema & nested rope
     try std.testing.expectEqual(@as(u8, 16), nested_cfg.selector_top_k);
     try std.testing.expectEqualSlices(u16, &[_]u16{ 19, 23, 27, 31, 35 }, nested_cfg.target_layer_ids[0..nested_cfg.num_target_taps]);
     try std.testing.expect(!nested_cfg.rmsnorm_unit_offset);
+    try std.testing.expect(!nested_cfg.attention_causal);
+
+    // 2b. `layer_types` all `"sliding_attention"` implies `attention_causal = true` (SGLang `_get_dflash_layer_attention_params`),
+    //     and `rope_scaling` fallback resolves `rope_theta` / `partial_rotary_factor`.
+    const sliding_layer_types_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "num_hidden_layers": 5,
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 6144,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 128,
+        \\  "sliding_window": 2048,
+        \\  "layer_types": [
+        \\    "sliding_attention",
+        \\    "sliding_attention",
+        \\    "sliding_attention",
+        \\    "sliding_attention",
+        \\    "sliding_attention"
+        \\  ],
+        \\  "rope_scaling": {
+        \\    "rope_theta": 2500000,
+        \\    "partial_rotary_factor": 0.5
+        \\  },
+        \\  "dflash_config": {
+        \\    "block_size": 8,
+        \\    "target_layer_ids": [19, 23, 27, 31, 35]
+        \\  }
+        \\}
+    ;
+    const swa_lt_cfg = try DFlareConfig.fromJson(allocator, sliding_layer_types_json, 2048, 248320);
+    try std.testing.expect(swa_lt_cfg.attention_causal);
+    try std.testing.expectApproxEqAbs(@as(f32, 2_500_000.0), swa_lt_cfg.rope_theta, 1.0);
+    try std.testing.expectEqual(@as(u32, 64), swa_lt_cfg.rope_dim);
+
+    // 2c. Explicit `is_causal: false` overrides `layer_types`, mixed `layer_types` stays false,
+    //     and nested `dflash_config.attention_causal: true` sets true.
+    const explicit_false_override_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "num_hidden_layers": 5,
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 6144,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 128,
+        \\  "is_causal": false,
+        \\  "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+        \\  "dflash_config": { "block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35] }
+        \\}
+    ;
+    const override_cfg = try DFlareConfig.fromJson(allocator, explicit_false_override_json, 2048, 248320);
+    try std.testing.expect(!override_cfg.attention_causal);
+
+    const mixed_layer_types_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "num_hidden_layers": 5,
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 6144,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 128,
+        \\  "layer_types": ["sliding_attention", "full_attention", "sliding_attention", "sliding_attention", "sliding_attention"],
+        \\  "dflash_config": { "block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35] }
+        \\}
+    ;
+    const mixed_cfg = try DFlareConfig.fromJson(allocator, mixed_layer_types_json, 2048, 248320);
+    try std.testing.expect(!mixed_cfg.attention_causal);
+
+    const nested_causal_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "num_hidden_layers": 5,
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 6144,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 128,
+        \\  "dflash_config": {
+        \\    "block_size": 8,
+        \\    "attention_causal": true,
+        \\    "target_layer_ids": [19, 23, 27, 31, 35]
+        \\  }
+        \\}
+    ;
+    const nested_causal_cfg = try DFlareConfig.fromJson(allocator, nested_causal_json, 2048, 248320);
+    try std.testing.expect(nested_causal_cfg.attention_causal);
 
     // 3. `use_gemma_norm = true` / `rmsnorm_unit_offset = true` is rejected cleanly instead of silently miscomputing.
     const gemma_norm_json =
@@ -12749,4 +12885,976 @@ test "M9.14 DFlash2 fromJson RadixArk/Qwen4-35B-A3B-Dflash2 schema & nested rope
         \\}
     ;
     try std.testing.expectError(error.InvalidConfig, DFlareConfig.fromJson(allocator, gemma_norm_json, 2048, 248320));
+}
+
+test "M9.14 DFlash2 causal and left-SWA block GQA CPU==GPU parity and future-slot invariance" {
+    const allocator = std.testing.allocator;
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+    const gqa_pipe = try metal.Pipeline.init(device, library, "dflare_block_gqa_attn");
+    defer gqa_pipe.close();
+
+    // Part 1: Direct `runTransformerBlock` CPU attention vs Metal `dflare_block_gqa_attn` kernel.
+    // Exercises GQA (4 Q heads / 2 KV heads), RoPE, circular context ring wraparound (`anchor_pos=10`,
+    // `ctx_len=6`, `max_ctx=6`), `sliding_window=4 < seq_len=8`, `v_scale=0.85`, and `sink_bias`.
+    const seq_len: usize = 8;
+    const nh: u32 = 4;
+    const nkvh: u32 = 2;
+    const hd: u32 = 32;
+    const q_dim: usize = @as(usize, nh) * hd;
+    const kv_dim: usize = @as(usize, nkvh) * hd;
+    const h: usize = q_dim;
+    const inter: usize = 64;
+    const ctx_len: usize = 6;
+    const max_ctx: usize = 6;
+    const anchor_pos: u32 = 10; // ctx_base = 4; ring slots for logical [4..9] are [4, 5, 0, 1, 2, 3].
+    const v_scale: f32 = 0.85;
+    const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+
+    const q_w = try allocator.alloc(f32, q_dim * h);
+    defer allocator.free(q_w);
+    const k_w = try allocator.alloc(f32, kv_dim * h);
+    defer allocator.free(k_w);
+    const v_w = try allocator.alloc(f32, kv_dim * h);
+    defer allocator.free(v_w);
+    const o_w = try allocator.alloc(f32, h * q_dim);
+    defer allocator.free(o_w);
+    const gate_w = try allocator.alloc(f32, inter * h);
+    defer allocator.free(gate_w);
+    const up_w = try allocator.alloc(f32, inter * h);
+    defer allocator.free(up_w);
+    const down_w = try allocator.alloc(f32, h * inter);
+    defer allocator.free(down_w);
+    const in_norm = try allocator.alloc(f32, h);
+    defer allocator.free(in_norm);
+    const post_norm = try allocator.alloc(f32, h);
+    defer allocator.free(post_norm);
+    var sink_bias: [nh]f32 = .{ -0.25, 0.1, -0.4, 0.2 };
+
+    fillDetWeight(q_w, 9501, 0.04);
+    fillDetWeight(k_w, 9502, 0.04);
+    fillDetWeight(v_w, 9503, 0.025);
+    @memset(o_w, 0.0);
+    @memset(gate_w, 0.0);
+    @memset(up_w, 0.0);
+    @memset(down_w, 0.0);
+    @memset(in_norm, 1.0);
+    @memset(post_norm, 1.0);
+
+    const layer: TransformerBlockWeights = .{
+        .in_norm_weight = in_norm,
+        .q_proj = q_w,
+        .k_proj = k_w,
+        .v_proj = v_w,
+        .o_proj = o_w,
+        .sink_bias = &sink_bias,
+        .post_norm_weight = post_norm,
+        .mlp_gate_proj = gate_w,
+        .mlp_up_proj = up_w,
+        .mlp_down_proj = down_w,
+    };
+
+    const hiddens_base = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(hiddens_base);
+    fillDetWeight(hiddens_base, 9510, 0.45);
+    const hiddens_alt = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(hiddens_alt);
+    fillDetWeight(hiddens_alt, 9515, 0.45);
+    const hiddens_work = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(hiddens_work);
+
+    const ctx_k_base = try allocator.alloc(f16, max_ctx * kv_dim);
+    defer allocator.free(ctx_k_base);
+    const ctx_v_base = try allocator.alloc(f16, max_ctx * kv_dim);
+    defer allocator.free(ctx_v_base);
+    const ctx_k_alt = try allocator.alloc(f16, max_ctx * kv_dim);
+    defer allocator.free(ctx_k_alt);
+    const ctx_v_alt = try allocator.alloc(f16, max_ctx * kv_dim);
+    defer allocator.free(ctx_v_alt);
+    {
+        const tmp_k = try allocator.alloc(f32, max_ctx * kv_dim);
+        defer allocator.free(tmp_k);
+        const tmp_v = try allocator.alloc(f32, max_ctx * kv_dim);
+        defer allocator.free(tmp_v);
+        fillDetWeight(tmp_k, 9520, 0.25);
+        fillDetWeight(tmp_v, 9521, 0.06);
+        for (0..max_ctx * kv_dim) |i| {
+            ctx_k_base[i] = @floatCast(tmp_k[i]);
+            ctx_v_base[i] = @floatCast(tmp_v[i]);
+        }
+        fillDetWeight(tmp_k, 9525, 0.25);
+        fillDetWeight(tmp_v, 9526, 0.06);
+        for (0..max_ctx * kv_dim) |i| {
+            ctx_k_alt[i] = @floatCast(tmp_k[i]);
+            ctx_v_alt[i] = @floatCast(tmp_v[i]);
+        }
+    }
+    const ctx_k_work = try allocator.alloc(f16, max_ctx * kv_dim);
+    defer allocator.free(ctx_k_work);
+    const ctx_v_work = try allocator.alloc(f16, max_ctx * kv_dim);
+    defer allocator.free(ctx_v_work);
+
+    const norm_buf = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(norm_buf);
+    const q_buf = try allocator.alloc(f32, seq_len * q_dim);
+    defer allocator.free(q_buf);
+    const k_buf = try allocator.alloc(f32, seq_len * kv_dim);
+    defer allocator.free(k_buf);
+    const v_buf = try allocator.alloc(f32, seq_len * kv_dim);
+    defer allocator.free(v_buf);
+    const attn_out_cpu = try allocator.alloc(f32, seq_len * q_dim);
+    defer allocator.free(attn_out_cpu);
+    const attn_scores = try allocator.alloc(f32, max_ctx + seq_len);
+    defer allocator.free(attn_scores);
+    const mlp_gate = try allocator.alloc(f32, seq_len * inter);
+    defer allocator.free(mlp_gate);
+    const mlp_up = try allocator.alloc(f32, seq_len * inter);
+    defer allocator.free(mlp_up);
+    const mlp_down = try allocator.alloc(f32, seq_len * h);
+    defer allocator.free(mlp_down);
+
+    // Zero-copy 16 KiB-aligned WiredArena for direct Metal `dflare_block_gqa_attn` verification.
+    const wired_budget = try defaultWiredBudget();
+    var gpu_arena = try arena_mod.WiredArena.init(page.APPLE_PAGE_SIZE * 4, wired_budget);
+    defer gpu_arena.deinit();
+    const g_q = try allocArenaSlice(f16, &gpu_arena, seq_len * q_dim);
+    const g_ctx_k = try allocArenaSlice(f16, &gpu_arena, max_ctx * kv_dim);
+    const g_ctx_v = try allocArenaSlice(f16, &gpu_arena, max_ctx * kv_dim);
+    const g_blk_k = try allocArenaSlice(f16, &gpu_arena, seq_len * kv_dim);
+    const g_blk_v = try allocArenaSlice(f16, &gpu_arena, seq_len * kv_dim);
+    const g_out = try allocArenaSlice(f16, &gpu_arena, seq_len * q_dim);
+    const g_sink = try allocArenaSlice(f32, &gpu_arena, nh);
+    @memcpy(g_sink, &sink_bias);
+
+    const g_buf = try metal.Buffer.wrap(device, gpu_arena.bytes());
+    defer g_buf.close();
+    try compute.makeResident(&.{g_buf});
+
+    const base_ptr = @intFromPtr(gpu_arena.bytes().ptr);
+    const bindSlice = struct {
+        fn make(buf: metal.Buffer, arena_base: usize, slice: anytype) metal.BufferBinding {
+            return .{ .buffer = buf, .offset = @intFromPtr(slice.ptr) - arena_base };
+        }
+    }.make;
+
+    const RunResult = struct {
+        cpu: []f32,
+        gpu: []f16,
+    };
+    const runDirectPair = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            comp: *metal.Compute,
+            pipe: metal.Pipeline,
+            lyr: TransformerBlockWeights,
+            h_in: []const f32,
+            h_tmp: []f32,
+            ck_in: []const f16,
+            cv_in: []const f16,
+            nb: []f32,
+            qb: []f32,
+            kb: []f32,
+            vb: []f32,
+            ao: []f32,
+            as: []f32,
+            mg: []f32,
+            mu: []f32,
+            md: []f32,
+            gq: []f16,
+            gck: []f16,
+            gcv: []f16,
+            gbk: []f16,
+            gbv: []f16,
+            go: []f16,
+            gsink: []const f32,
+            gb: metal.Buffer,
+            abase: usize,
+            is_causal: bool,
+            swa: u32,
+        ) !RunResult {
+            @memcpy(h_tmp, h_in);
+            try runTransformerBlock(
+                lyr,
+                h_tmp,
+                seq_len,
+                h,
+                inter,
+                nh,
+                nkvh,
+                hd,
+                1e-6,
+                &.{},
+                &.{},
+                ctx_len,
+                nb,
+                qb,
+                kb,
+                vb,
+                ao,
+                as,
+                mg,
+                mu,
+                md,
+                10_000.0,
+                anchor_pos,
+                ck_in,
+                cv_in,
+                null,
+                .{
+                    .rope_dim = hd,
+                    .sliding_window = swa,
+                    .attention_causal = is_causal,
+                    .max_ctx = max_ctx,
+                    .v_scale = v_scale,
+                    .block_size = seq_len,
+                },
+            );
+
+            for (0..seq_len * q_dim) |i| gq[i] = @floatCast(qb[i]);
+            @memcpy(gck, ck_in);
+            @memcpy(gcv, cv_in);
+            for (0..seq_len * kv_dim) |i| {
+                gbk[i] = @floatCast(kb[i]);
+                gbv[i] = @floatCast(vb[i]);
+            }
+            @memset(go, @as(f16, 0.0));
+
+            const gp: DFlareBlockGqaParams = .{
+                .seq_len = seq_len,
+                .active_ctx_len = ctx_len,
+                .num_q_heads = nh,
+                .num_kv_heads = nkvh,
+                .head_dim = hd,
+                .layer_elem_off = 0,
+                .scale = attn_scale,
+                .v_scale = v_scale,
+                .max_ctx = max_ctx,
+                .anchor_pos = anchor_pos,
+                .sliding_window = swa,
+                .has_sink_bias = 1,
+                .is_causal = if (is_causal) 1 else 0,
+            };
+            var frame = try comp.beginFrame(5_000);
+            errdefer frame.abort();
+            try frame.encodeThreadgroups(
+                pipe,
+                &.{
+                    bindSlice(gb, abase, gq),
+                    bindSlice(gb, abase, gck),
+                    bindSlice(gb, abase, gcv),
+                    bindSlice(gb, abase, gbk),
+                    bindSlice(gb, abase, gbv),
+                    bindSlice(gb, abase, go),
+                    bindSlice(gb, abase, gsink),
+                },
+                std.mem.asBytes(&gp),
+                .{ nh, seq_len, 1 },
+                .{ 128, 1, 1 },
+                false,
+            );
+            const sig = try frame.commit();
+            try comp.wait(sig, 5_000);
+
+            const cpu_copy = try alloc.dupe(f32, ao);
+            errdefer alloc.free(cpu_copy);
+            const gpu_copy = try alloc.dupe(f16, go);
+            return .{ .cpu = cpu_copy, .gpu = gpu_copy };
+        }
+    }.run;
+
+    const assertCpuGpuTight = struct {
+        fn check(r: RunResult) !void {
+            var max_diff: f32 = 0.0;
+            for (0..seq_len * q_dim) |i| {
+                const diff = @abs(r.cpu[i] - @as(f32, @floatCast(r.gpu[i])));
+                if (diff > max_diff) max_diff = diff;
+            }
+            try std.testing.expect(max_diff < 1e-4);
+        }
+    }.check;
+
+    const assertPosBitExact = struct {
+        fn check(a: RunResult, b: RunResult, pos: usize) !void {
+            const off = pos * q_dim;
+            for (0..q_dim) |d| {
+                try std.testing.expectEqual(@as(u32, @bitCast(a.cpu[off + d])), @as(u32, @bitCast(b.cpu[off + d])));
+                try std.testing.expectEqual(@as(u16, @bitCast(a.gpu[off + d])), @as(u16, @bitCast(b.gpu[off + d])));
+            }
+        }
+    }.check;
+
+    const assertPosChanged = struct {
+        fn check(a: RunResult, b: RunResult, pos: usize) !void {
+            const off = pos * q_dim;
+            var cpu_max: f32 = 0.0;
+            var gpu_max: f32 = 0.0;
+            for (0..q_dim) |d| {
+                cpu_max = @max(cpu_max, @abs(a.cpu[off + d] - b.cpu[off + d]));
+                gpu_max = @max(gpu_max, @abs(@as(f32, @floatCast(a.gpu[off + d])) - @as(f32, @floatCast(b.gpu[off + d]))));
+            }
+            try std.testing.expect(cpu_max > 1e-3);
+            try std.testing.expect(gpu_max > 1e-3);
+        }
+    }.check;
+
+    // 1A. Causal (`is_causal = true`), full context (`sliding_window = 0`):
+    //     mutating future slots `4..7` leaves slots `0..3` bit-for-bit identical on CPU & GPU,
+    //     and CPU matches GPU within `< 1e-4`.
+    {
+        const base = try runDirectPair(
+            allocator,
+            &compute,
+            gqa_pipe,
+            layer,
+            hiddens_base,
+            hiddens_work,
+            ctx_k_base,
+            ctx_v_base,
+            norm_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_out_cpu,
+            attn_scores,
+            mlp_gate,
+            mlp_up,
+            mlp_down,
+            g_q,
+            g_ctx_k,
+            g_ctx_v,
+            g_blk_k,
+            g_blk_v,
+            g_out,
+            g_sink,
+            g_buf,
+            base_ptr,
+            true,
+            0,
+        );
+        defer allocator.free(base.cpu);
+        defer allocator.free(base.gpu);
+        try assertCpuGpuTight(base);
+
+        const h_mut = try allocator.dupe(f32, hiddens_base);
+        defer allocator.free(h_mut);
+        for (4..seq_len) |pos| {
+            @memcpy(h_mut[pos * h ..][0..h], hiddens_alt[pos * h ..][0..h]);
+        }
+        const mut = try runDirectPair(
+            allocator,
+            &compute,
+            gqa_pipe,
+            layer,
+            h_mut,
+            hiddens_work,
+            ctx_k_base,
+            ctx_v_base,
+            norm_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_out_cpu,
+            attn_scores,
+            mlp_gate,
+            mlp_up,
+            mlp_down,
+            g_q,
+            g_ctx_k,
+            g_ctx_v,
+            g_blk_k,
+            g_blk_v,
+            g_out,
+            g_sink,
+            g_buf,
+            base_ptr,
+            true,
+            0,
+        );
+        defer allocator.free(mut.cpu);
+        defer allocator.free(mut.gpu);
+        try assertCpuGpuTight(mut);
+
+        for (0..4) |pos| try assertPosBitExact(base, mut, pos);
+        try assertPosChanged(base, mut, 4);
+    }
+
+    // 1B. Causal + Left-SWA (`is_causal = true`, `sliding_window = 4`, circular ring `anchor_pos=10, ctx_len=6, max_ctx=6`):
+    //     - For `q_pos = 1`: attends to logical ctx `[8, 9]` (ring slots `[2, 3]`) + blk `[0, 1]`.
+    //     - For `q_pos = 5`: attends to 0 ctx + blk `[2, 3, 4, 5]`.
+    {
+        const base = try runDirectPair(
+            allocator,
+            &compute,
+            gqa_pipe,
+            layer,
+            hiddens_base,
+            hiddens_work,
+            ctx_k_base,
+            ctx_v_base,
+            norm_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_out_cpu,
+            attn_scores,
+            mlp_gate,
+            mlp_up,
+            mlp_down,
+            g_q,
+            g_ctx_k,
+            g_ctx_v,
+            g_blk_k,
+            g_blk_v,
+            g_out,
+            g_sink,
+            g_buf,
+            base_ptr,
+            true,
+            4,
+        );
+        defer allocator.free(base.cpu);
+        defer allocator.free(base.gpu);
+        try assertCpuGpuTight(base);
+
+        // Mutate future block slots `2..7`: positions `0..1` MUST be bit-for-bit identical.
+        {
+            const h_mut = try allocator.dupe(f32, hiddens_base);
+            defer allocator.free(h_mut);
+            for (2..seq_len) |pos| {
+                @memcpy(h_mut[pos * h ..][0..h], hiddens_alt[pos * h ..][0..h]);
+            }
+            const mut = try runDirectPair(
+                allocator,
+                &compute,
+                gqa_pipe,
+                layer,
+                h_mut,
+                hiddens_work,
+                ctx_k_base,
+                ctx_v_base,
+                norm_buf,
+                q_buf,
+                k_buf,
+                v_buf,
+                attn_out_cpu,
+                attn_scores,
+                mlp_gate,
+                mlp_up,
+                mlp_down,
+                g_q,
+                g_ctx_k,
+                g_ctx_v,
+                g_blk_k,
+                g_blk_v,
+                g_out,
+                g_sink,
+                g_buf,
+                base_ptr,
+                true,
+                4,
+            );
+            defer allocator.free(mut.cpu);
+            defer allocator.free(mut.gpu);
+            try assertCpuGpuTight(mut);
+            try assertPosBitExact(base, mut, 0);
+            try assertPosBitExact(base, mut, 1);
+            try assertPosChanged(base, mut, 2);
+        }
+
+        // Mutate out-of-window context positions `[4, 5, 6, 7]` (ring slots `[4, 5, 0, 1]`):
+        // `q_pos = 1` (window `[8..11]`) and `q_pos = 5` (window `[12..15]`) MUST stay bit-for-bit identical.
+        {
+            @memcpy(ctx_k_work, ctx_k_base);
+            @memcpy(ctx_v_work, ctx_v_base);
+            for ([_]usize{ 4, 5, 0, 1 }) |slot| {
+                @memcpy(ctx_k_work[slot * kv_dim ..][0..kv_dim], ctx_k_alt[slot * kv_dim ..][0..kv_dim]);
+                @memcpy(ctx_v_work[slot * kv_dim ..][0..kv_dim], ctx_v_alt[slot * kv_dim ..][0..kv_dim]);
+            }
+            const mut = try runDirectPair(
+                allocator,
+                &compute,
+                gqa_pipe,
+                layer,
+                hiddens_base,
+                hiddens_work,
+                ctx_k_work,
+                ctx_v_work,
+                norm_buf,
+                q_buf,
+                k_buf,
+                v_buf,
+                attn_out_cpu,
+                attn_scores,
+                mlp_gate,
+                mlp_up,
+                mlp_down,
+                g_q,
+                g_ctx_k,
+                g_ctx_v,
+                g_blk_k,
+                g_blk_v,
+                g_out,
+                g_sink,
+                g_buf,
+                base_ptr,
+                true,
+                4,
+            );
+            defer allocator.free(mut.cpu);
+            defer allocator.free(mut.gpu);
+            try assertCpuGpuTight(mut);
+            try assertPosBitExact(base, mut, 1);
+            try assertPosBitExact(base, mut, 5);
+            // `q_pos = 0` has window `[7..10]`, so logical pos `7` (ring slot `1`) IS in-window and MUST change `q_pos = 0`!
+            try assertPosChanged(base, mut, 0);
+        }
+
+        // Mutate boundary in-window context position `8` (ring slot `2`):
+        // MUST change `q_pos = 1` (window `[8..11]`), while leaving `q_pos = 5` (window `[12..15]`, 0 ctx) bit-exact!
+        {
+            @memcpy(ctx_k_work, ctx_k_base);
+            @memcpy(ctx_v_work, ctx_v_base);
+            const slot: usize = 2; // logical pos 8 % 6 == 2
+            @memcpy(ctx_k_work[slot * kv_dim ..][0..kv_dim], ctx_k_alt[slot * kv_dim ..][0..kv_dim]);
+            @memcpy(ctx_v_work[slot * kv_dim ..][0..kv_dim], ctx_v_alt[slot * kv_dim ..][0..kv_dim]);
+            const mut = try runDirectPair(
+                allocator,
+                &compute,
+                gqa_pipe,
+                layer,
+                hiddens_base,
+                hiddens_work,
+                ctx_k_work,
+                ctx_v_work,
+                norm_buf,
+                q_buf,
+                k_buf,
+                v_buf,
+                attn_out_cpu,
+                attn_scores,
+                mlp_gate,
+                mlp_up,
+                mlp_down,
+                g_q,
+                g_ctx_k,
+                g_ctx_v,
+                g_blk_k,
+                g_blk_v,
+                g_out,
+                g_sink,
+                g_buf,
+                base_ptr,
+                true,
+                4,
+            );
+            defer allocator.free(mut.cpu);
+            defer allocator.free(mut.gpu);
+            try assertCpuGpuTight(mut);
+            try assertPosChanged(base, mut, 1);
+            try assertPosBitExact(base, mut, 5);
+        }
+
+        // Mutate too-old block slots `0, 1` AND future block slots `6, 7`:
+        // `q_pos = 5` (left-SWA window `blk [2..5]`) MUST remain bit-for-bit identical!
+        {
+            const h_mut = try allocator.dupe(f32, hiddens_base);
+            defer allocator.free(h_mut);
+            for ([_]usize{ 0, 1, 6, 7 }) |pos| {
+                @memcpy(h_mut[pos * h ..][0..h], hiddens_alt[pos * h ..][0..h]);
+            }
+            const mut = try runDirectPair(
+                allocator,
+                &compute,
+                gqa_pipe,
+                layer,
+                h_mut,
+                hiddens_work,
+                ctx_k_base,
+                ctx_v_base,
+                norm_buf,
+                q_buf,
+                k_buf,
+                v_buf,
+                attn_out_cpu,
+                attn_scores,
+                mlp_gate,
+                mlp_up,
+                mlp_down,
+                g_q,
+                g_ctx_k,
+                g_ctx_v,
+                g_blk_k,
+                g_blk_v,
+                g_out,
+                g_sink,
+                g_buf,
+                base_ptr,
+                true,
+                4,
+            );
+            defer allocator.free(mut.cpu);
+            defer allocator.free(mut.gpu);
+            try assertCpuGpuTight(mut);
+            try assertPosBitExact(base, mut, 5);
+        }
+
+        // Mutate boundary in-window block slot `2` (`blk_start = 5 + 1 - 4 = 2`):
+        // MUST change `q_pos = 5` (confirming left-SWA bound is exact, not off-by-one)!
+        {
+            const h_mut = try allocator.dupe(f32, hiddens_base);
+            defer allocator.free(h_mut);
+            @memcpy(h_mut[2 * h ..][0..h], hiddens_alt[2 * h ..][0..h]);
+            const mut = try runDirectPair(
+                allocator,
+                &compute,
+                gqa_pipe,
+                layer,
+                h_mut,
+                hiddens_work,
+                ctx_k_base,
+                ctx_v_base,
+                norm_buf,
+                q_buf,
+                k_buf,
+                v_buf,
+                attn_out_cpu,
+                attn_scores,
+                mlp_gate,
+                mlp_up,
+                mlp_down,
+                g_q,
+                g_ctx_k,
+                g_ctx_v,
+                g_blk_k,
+                g_blk_v,
+                g_out,
+                g_sink,
+                g_buf,
+                base_ptr,
+                true,
+                4,
+            );
+            defer allocator.free(mut.cpu);
+            defer allocator.free(mut.gpu);
+            try assertCpuGpuTight(mut);
+            try assertPosChanged(base, mut, 5);
+        }
+    }
+
+    // 1C. Non-causal (`is_causal = false`, `sliding_window = 4`, legacy bidirectional block):
+    //     mutating future slots `4..7` DOES change earlier positions `0..3` on BOTH CPU and GPU,
+    //     and CPU matches GPU within `< 1e-4`.
+    {
+        const base = try runDirectPair(
+            allocator,
+            &compute,
+            gqa_pipe,
+            layer,
+            hiddens_base,
+            hiddens_work,
+            ctx_k_base,
+            ctx_v_base,
+            norm_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_out_cpu,
+            attn_scores,
+            mlp_gate,
+            mlp_up,
+            mlp_down,
+            g_q,
+            g_ctx_k,
+            g_ctx_v,
+            g_blk_k,
+            g_blk_v,
+            g_out,
+            g_sink,
+            g_buf,
+            base_ptr,
+            false,
+            4,
+        );
+        defer allocator.free(base.cpu);
+        defer allocator.free(base.gpu);
+        try assertCpuGpuTight(base);
+
+        const h_mut = try allocator.dupe(f32, hiddens_base);
+        defer allocator.free(h_mut);
+        for (4..seq_len) |pos| {
+            @memcpy(h_mut[pos * h ..][0..h], hiddens_alt[pos * h ..][0..h]);
+        }
+        const mut = try runDirectPair(
+            allocator,
+            &compute,
+            gqa_pipe,
+            layer,
+            h_mut,
+            hiddens_work,
+            ctx_k_base,
+            ctx_v_base,
+            norm_buf,
+            q_buf,
+            k_buf,
+            v_buf,
+            attn_out_cpu,
+            attn_scores,
+            mlp_gate,
+            mlp_up,
+            mlp_down,
+            g_q,
+            g_ctx_k,
+            g_ctx_v,
+            g_blk_k,
+            g_blk_v,
+            g_out,
+            g_sink,
+            g_buf,
+            base_ptr,
+            false,
+            4,
+        );
+        defer allocator.free(mut.cpu);
+        defer allocator.free(mut.gpu);
+        try assertCpuGpuTight(mut);
+
+        for (0..4) |pos| try assertPosChanged(base, mut, pos);
+    }
+
+    // Part 2: End-to-end 2-layer `DFlash2` `DFlareProposer` (with `DFlashGroupedConv` + `sliding_window = 4`)
+    // verifying `attention_causal = true` keeps slots `0..3` bit-for-bit identical on CPU & GPU when
+    // future slots `4..7` are mutated, while `attention_causal = false` propagates future mutations backward.
+    {
+        const dh: usize = 64;
+        const dinter: usize = 128;
+        const dnh: u32 = 2;
+        const dnkvh: u32 = 1;
+        const dhd: u32 = 32;
+        const dq_dim: usize = @as(usize, dnh) * dhd;
+        const dkv_dim: usize = @as(usize, dnkvh) * dhd;
+        const dv: usize = 32;
+        const dtaps: usize = 2;
+        const dnl: usize = 2;
+        const conv_taps: u8 = 2;
+        const conv_gs: u32 = 16;
+        const conv_ng: usize = dh / conv_gs;
+        const conv_proj_rows: usize = 2 * @as(usize, conv_taps) * conv_ng;
+
+        const fc = try allocator.alloc(f32, dh * dtaps * dh);
+        defer allocator.free(fc);
+        const hidden_norm = try allocator.alloc(f32, dh);
+        defer allocator.free(hidden_norm);
+        const tok_embed = try allocator.alloc(f32, dv * dh);
+        defer allocator.free(tok_embed);
+        const lm_head = try allocator.alloc(f32, dv * dh);
+        defer allocator.free(lm_head);
+        const final_norm = try allocator.alloc(f32, dh);
+        defer allocator.free(final_norm);
+        const mask_a = try allocator.alloc(f32, seq_len * dh);
+        defer allocator.free(mask_a);
+        const mask_b = try allocator.alloc(f32, seq_len * dh);
+        defer allocator.free(mask_b);
+
+        fillDetWeight(fc, 9601, 0.08);
+        @memset(hidden_norm, 1.0);
+        fillDetWeight(tok_embed, 9602, 0.35);
+        fillDetWeight(lm_head, 9603, 0.25);
+        @memset(final_norm, 1.0);
+        fillDetWeight(mask_a, 9604, 0.35);
+        @memcpy(mask_b, mask_a);
+        for (4..seq_len) |pos| {
+            for (0..dh) |d| mask_b[pos * dh + d] = -mask_a[pos * dh + d] * 3.0 + 1.1;
+        }
+
+        const l_q = try allocator.alloc(f32, dnl * dq_dim * dh);
+        defer allocator.free(l_q);
+        const l_k = try allocator.alloc(f32, dnl * dkv_dim * dh);
+        defer allocator.free(l_k);
+        const l_v = try allocator.alloc(f32, dnl * dkv_dim * dh);
+        defer allocator.free(l_v);
+        const l_o = try allocator.alloc(f32, dnl * dh * dq_dim);
+        defer allocator.free(l_o);
+        const l_gate = try allocator.alloc(f32, dnl * dinter * dh);
+        defer allocator.free(l_gate);
+        const l_up = try allocator.alloc(f32, dnl * dinter * dh);
+        defer allocator.free(l_up);
+        const l_down = try allocator.alloc(f32, dnl * dh * dinter);
+        defer allocator.free(l_down);
+        const l_in_norm = try allocator.alloc(f32, dnl * dh);
+        defer allocator.free(l_in_norm);
+        const l_post_norm = try allocator.alloc(f32, dnl * dh);
+        defer allocator.free(l_post_norm);
+        const l_q_norm = try allocator.alloc(f32, dnl * dhd);
+        defer allocator.free(l_q_norm);
+        const l_k_norm = try allocator.alloc(f32, dnl * dhd);
+        defer allocator.free(l_k_norm);
+        const l_ac_proj = try allocator.alloc(f32, dnl * conv_proj_rows * dh);
+        defer allocator.free(l_ac_proj);
+        const l_ac_base = try allocator.alloc(f32, dnl * 2 * conv_taps * dh);
+        defer allocator.free(l_ac_base);
+
+        fillDetWeight(l_q, 9610, 0.12);
+        fillDetWeight(l_k, 9611, 0.12);
+        fillDetWeight(l_v, 9612, 0.12);
+        fillDetWeight(l_o, 9613, 0.12);
+        fillDetWeight(l_gate, 9614, 0.10);
+        fillDetWeight(l_up, 9615, 0.10);
+        fillDetWeight(l_down, 9616, 0.10);
+        @memset(l_in_norm, 1.0);
+        @memset(l_post_norm, 1.0);
+        @memset(l_q_norm, 1.0);
+        @memset(l_k_norm, 1.0);
+        fillDetWeight(l_ac_proj, 9617, 0.08);
+        fillDetWeight(l_ac_base, 9618, 0.25);
+
+        var dlayers: [dnl]TransformerBlockWeights = undefined;
+        for (0..dnl) |li| {
+            dlayers[li] = .{
+                .in_norm_weight = l_in_norm[li * dh ..][0..dh],
+                .q_proj = l_q[li * dq_dim * dh ..][0 .. dq_dim * dh],
+                .k_proj = l_k[li * dkv_dim * dh ..][0 .. dkv_dim * dh],
+                .v_proj = l_v[li * dkv_dim * dh ..][0 .. dkv_dim * dh],
+                .o_proj = l_o[li * dh * dq_dim ..][0 .. dh * dq_dim],
+                .q_norm_weight = l_q_norm[li * dhd ..][0..dhd],
+                .k_norm_weight = l_k_norm[li * dhd ..][0..dhd],
+                .attn_conv = .{
+                    .kernel_proj = l_ac_proj[li * conv_proj_rows * dh ..][0 .. conv_proj_rows * dh],
+                    .base_kernel = l_ac_base[li * 2 * conv_taps * dh ..][0 .. 2 * conv_taps * dh],
+                    .taps = conv_taps,
+                    .group_size = conv_gs,
+                },
+                .post_norm_weight = l_post_norm[li * dh ..][0..dh],
+                .mlp_gate_proj = l_gate[li * dinter * dh ..][0 .. dinter * dh],
+                .mlp_up_proj = l_up[li * dinter * dh ..][0 .. dinter * dh],
+                .mlp_down_proj = l_down[li * dh * dinter ..][0 .. dh * dinter],
+            };
+        }
+
+        const dhist_f32 = try allocator.alloc(f32, 7 * dtaps * dh);
+        defer allocator.free(dhist_f32);
+        fillDetWeight(dhist_f32, 9630, 0.35);
+
+        const DHook = struct {
+            tok: []const f32,
+            hist: []const f32,
+            fn readTok(c: ?*anyopaque, token_id: u32, dst: []f32) Error!void {
+                const self_p: *const @This() = @ptrCast(@alignCast(c.?));
+                @memcpy(dst[0..dh], self_p.tok[@as(usize, token_id) * dh ..][0..dh]);
+            }
+            fn readHist(c: *const anyopaque, out_len: *u32, out_epoch: *u64, pos: u32, tap_idx: usize, dst: []f32) bool {
+                const self_p: *const @This() = @ptrCast(@alignCast(c));
+                out_len.* = 7;
+                out_epoch.* = 1;
+                if (pos >= 7 or tap_idx >= dtaps or dst.len < dh) return false;
+                const off = (@as(usize, pos) * dtaps + tap_idx) * dh;
+                @memcpy(dst[0..dh], self_p.hist[off..][0..dh]);
+                return true;
+            }
+        };
+        var dhook: DHook = .{ .tok = tok_embed, .hist = dhist_f32 };
+        registerContextHistoryProvider(&dhook, DHook.readHist);
+        defer unregisterContextHistoryProvider(&dhook);
+
+        var tap_slices: [dtaps][]const f32 = undefined;
+        for (0..dtaps) |ti| tap_slices[ti] = dhist_f32[(6 * dtaps + ti) * dh ..][0..dh];
+
+        for ([_]bool{ true, false }) |is_causal| {
+            const cfg: DFlareConfig = .{
+                .variant = .dflash2,
+                .dflash_version = 2,
+                .num_layers = dnl,
+                .block_size = seq_len,
+                .top_k_per_pos = 1,
+                .max_tree_nodes = 16,
+                .hidden_size = dh,
+                .intermediate_size = dinter,
+                .num_attention_heads = dnh,
+                .num_key_value_heads = dnkvh,
+                .head_dim = dhd,
+                .rope_theta = 10_000.0,
+                .sliding_window = 4,
+                .attention_causal = is_causal,
+                .vocab_size = dv,
+                .markov_rank = 0,
+                .num_target_taps = dtaps,
+                .target_layer_ids = .{ 1, 2, 0, 0, 0, 0, 0, 0 },
+                .conv_kernel_size = conv_taps,
+                .conv_group_size = conv_gs,
+                .rms_eps = 1e-5,
+            };
+
+            const w_a: DFlareWeights = .{
+                .target_fusion_proj = fc,
+                .target_fusion_norm = hidden_norm,
+                .mask_embed = mask_a,
+                .tok_embed_hook = .{ .callback = .{ .ctx = &dhook, .read_fn = DHook.readTok } },
+                .layers = &dlayers,
+                .final_norm = final_norm,
+                .lm_head = .{ .dense_f32 = lm_head },
+            };
+            var w_b = w_a;
+            w_b.mask_embed = mask_b;
+
+            var ws_cpu_a = try DFlareWorkspace.init(cfg, null);
+            defer ws_cpu_a.deinit();
+            var ws_cpu_b = try DFlareWorkspace.init(cfg, null);
+            defer ws_cpu_b.deinit();
+            var ws_gpu_a = try DFlareWorkspace.init(cfg, null);
+            defer ws_gpu_a.deinit();
+            var ws_gpu_b = try DFlareWorkspace.init(cfg, null);
+            defer ws_gpu_b.deinit();
+
+            var cpu_a = try DFlareProposer.init(allocator, cfg, w_a, &ws_cpu_a);
+            defer cpu_a.deinit();
+            var cpu_b = try DFlareProposer.init(allocator, cfg, w_b, &ws_cpu_b);
+            defer cpu_b.deinit();
+            var gpu_a = try DFlareProposer.init(allocator, cfg, w_a, &ws_gpu_a);
+            try gpu_a.attachGpu(.{ .device = device, .library = library });
+            defer gpu_a.deinit();
+            var gpu_b = try DFlareProposer.init(allocator, cfg, w_b, &ws_gpu_b);
+            try gpu_b.attachGpu(.{ .device = device, .library = library });
+            defer gpu_b.deinit();
+
+            try cpu_a.runBlockBackboneOnceForRoot(3, &tap_slices);
+            try cpu_b.runBlockBackboneOnceForRoot(3, &tap_slices);
+            try gpu_a.runBlockBackboneOnceForRoot(3, &tap_slices);
+            try gpu_b.runBlockBackboneOnceForRoot(3, &tap_slices);
+
+            // Verify CPU == GPU cosine parity >= 0.9999 on both runs.
+            for ([_][2]*const DFlareWorkspace{ .{ &ws_cpu_a, &ws_gpu_a }, .{ &ws_cpu_b, &ws_gpu_b } }) |pair| {
+                var dot_s: f64 = 0.0;
+                var na_s: f64 = 0.0;
+                var nb_s: f64 = 0.0;
+                for (0..seq_len * dh) |idx| {
+                    const ca: f64 = pair[0].slot_hiddens[idx];
+                    const gb: f64 = @floatCast(pair[1].gpu_slot_hiddens_f16[idx]);
+                    dot_s += ca * gb;
+                    na_s += ca * ca;
+                    nb_s += gb * gb;
+                }
+                const cos_sim = dot_s / (@sqrt(na_s) * @sqrt(nb_s));
+                try std.testing.expect(cos_sim >= 0.9999);
+            }
+
+            if (is_causal) {
+                for (0..4 * dh) |idx| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(ws_cpu_a.slot_hiddens[idx])), @as(u32, @bitCast(ws_cpu_b.slot_hiddens[idx])));
+                    try std.testing.expectEqual(@as(u16, @bitCast(ws_gpu_a.gpu_slot_hiddens_f16[idx])), @as(u16, @bitCast(ws_gpu_b.gpu_slot_hiddens_f16[idx])));
+                }
+            } else {
+                var cpu_diff: f32 = 0.0;
+                var gpu_diff: f32 = 0.0;
+                for (0..4 * dh) |idx| {
+                    cpu_diff = @max(cpu_diff, @abs(ws_cpu_a.slot_hiddens[idx] - ws_cpu_b.slot_hiddens[idx]));
+                    gpu_diff = @max(gpu_diff, @abs(@as(f32, @floatCast(ws_gpu_a.gpu_slot_hiddens_f16[idx])) - @as(f32, @floatCast(ws_gpu_b.gpu_slot_hiddens_f16[idx]))));
+                }
+                try std.testing.expect(cpu_diff > 1e-3);
+                try std.testing.expect(gpu_diff > 1e-3);
+            }
+        }
+    }
 }
