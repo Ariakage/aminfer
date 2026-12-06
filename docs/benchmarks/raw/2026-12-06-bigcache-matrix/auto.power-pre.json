@@ -1,0 +1,1 @@
+{"window_ns":1060620375,"power_w":{"cpu":0.338,"gpu":1.244,"ane":0.000,"dram":0.527,"dcs":0.124,"package":2.549,"cpu_e":0.359,"cpu_p":0.092,"ave":null,"isp":null},"freq_mhz":{"ecpu":2073.14,"pcpu":1960.85,"gpu":473.04},"active_ratio":{"ecpu":0.13,"pcpu":0.03,"gpu":0.65},"temp_c":{"cpu":45.96,"gpu":null,"soc_max":48.92}}

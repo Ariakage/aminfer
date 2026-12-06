@@ -8036,4 +8036,68 @@ on future verification, same as the two facts above):
 | P14 | bigcache matrix at risk of measurement contamination if launched during flake-verification sweeps | sequencing decision: hold matrix until sweeps complete — GPU/memory contention would invalidate BOTH measurements | coordinator decision log | sequencing rule applied |
 | P15 | **`zig build test` prints `failed command` blocks for PASSING tests' expected stderr** (zig 0.17.1: serve-bind policy assertion output, G21 latency prints) even at overall `exit 0` — counting `failed command` occurrences is itself a harness trap | correct judgment rule: exit code + `error: '<name>' failed` lines ONLY, never the noise blocks; verified with a minimal single-test reproduction (rc=0 while `failed command` prints). **Retroactive correction**: the day's repeated `2 failed` gate readings on merged main (item-2, CLPC-26, TUI merges) were this noise-block artifact — the corresponding gates were green all along at exit 0 with zero real failure lines. Genuine intermittent assertion failures (P5: `g18_canary`, `m92/m825` `swapouts_delta`) remain real — they show `FAIL (TestUnexpectedResult)` in per-test terminal output, a different signature | capture-align worker forensics + minimal reproduction; coordinator verification on capture-merge gate (exit 0, zero error lines, both noise blocks matching known passing-test stderr) | methodology binding; grep-count method deprecated |
 
+## Big-cache regime matrix: `Qwen4-35B-A3B` cold-slot scaling on the quiet 24 GB M4 desktop (2026-12-06)
 
+Standard greedy Rust probe, `-n 48 -t 0`, `--cold-media` NVMe, ANE predictor ON
+(production default). Regime: desktop quieted by the user (browsers/apps
+closed), reclaimable memory `7.1 -> 11.8 GiB` during the session. All runs
+`swapouts_delta = 0` — every data point valid. Raw logs:
+`raw/2026-12-06-bigcache-matrix/` (replicates + first-pass + power samples).
+
+### Mechanism counters — deterministic across replicates, the decision-grade evidence
+
+| config | slots | `sync_misses` | `hit_rate` | `prefetch_hits` | `bytes_read` | `sync_miss_wait` | `unused_prefetched` | wired |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `auto` (semi-busy, 7 GiB reclaimable) | `128` | `1088` | `0.460` | `563` | `6.63 GB` | `1.78 s` | `2075` | `8.60 GiB` |
+| `--cold-slots 512` | `512` | `755` | `0.625` | `383` | `4.06 GB` | `0.92 s` | `1065` | `9.25 GiB` |
+| `--cold-slots 1024` | `1024` | `539` | `0.733` | `326` | `2.66 GB` | `0.58 s` | `419` | `10.12 GiB` |
+| `--cold-slots 2048` | `2048` | **`433`** | **`0.785`** | `292` | **`2.17 GB`** | **`0.42 s`** | **`0`** | `11.84 GiB` |
+| `auto` (genuinely quiet, 11.8 GiB reclaimable) | **`1998`** | `433` | `0.785` | `292` | `2.17 GB` | `0.43 s` | `0` | `11.76 GiB` |
+
+Replicate confirmation: two additional `--cold-slots 2048` runs reproduced
+`misses 433 / hit_rate 0.785 / bytes 2,174,681,088` **bit-identically** — all
+mechanism counters are exact deterministic functions of configuration.
+
+### Findings
+
+1. **Cache scaling wins are real and large**: misses `-60%` (1088→433),
+   miss-stall time `-76%` (1.78 s→0.42 s), cold bytes `-67%` (6.63→2.17 GB)
+   at 16x slots vs the busy-desktop 128-slot baseline. Predictor hit rate
+   rises with cache size (`0.460 -> 0.785`) — prefetch becomes *relatively
+   more* valuable per remaining cold activation, the opposite of dilution.
+2. **`unused_prefetched` hits exact zero at 2048 slots** (2075→1065→419→0) —
+   when cold activations are rare, rank-2 cold-masked admissions stop
+   misfiring entirely. The bandwidth-cost objection to prefetching
+   evaporates in the big-cache regime; the trade becomes nearly free.
+3. **Auto-sizing vindicated — the morning's "too conservative" reading is
+   retracted**: given a genuinely quiet desktop (11.8 GiB reclaimable), auto
+   expansion converged to `1998` slots ≈ the manual `2048` optimum, with
+   bit-identical mechanism counters. Its 128-slot conservatism at 7 GiB was
+   correct behavior under memory pressure, not a tuning defect. No
+   auto-expansion tuning follow-up is needed.
+4. **tok/s is NOT measurable to point precision in any desktop regime**:
+   byte-identical 2048-slot work measured `3.81 / 11.60 / 14.04 tok/s`
+   across three runs minutes apart. The honest claim is distributional —
+   quiet-desktop big-cache throughput sits in the `~11-14+ tok/s` range —
+   and any tighter claim requires interleaved-median methodology on an idle
+   machine. `sync_miss_wait` (the deterministic proxy) is the reliable
+   throughput-relevant column.
+5. **Power pairs (mid-decode samples)**: package `7.16 W` @128 slots →
+   `~5.9-6.2 W` @1024-2048 slots — less I/O stall time means less total
+   energy per token; ANE reads `0.0 W` in all decode windows (predictor
+   inference cost is below measurement granularity at this duty cycle, an
+   honest measurement-limit note rather than a zero-cost claim).
+6. `2048` slots wire successfully at `11.84 GiB` on the 24 GB M4 — the
+   practical ceiling for desktop coexistence; no `WireLimitExceeded` was hit
+   at any tested size in the quiet regime.
+
+### Corrections of record
+
+- Morning reading "`auto` stays at 128 even on a quiet desktop — too
+  conservative" — **retracted**: that measurement was taken at 7 GiB
+  reclaimable with workers still active; on a genuinely quiet desktop auto
+  converges to ~2000 slots (finding 3).
+- First-pass tok/s ordering (non-monotonic `10.77/7.92/5.95/14.04`) — noise,
+  not a regime effect; replicate spread on identical work is wider than any
+  inter-config difference (finding 4). Mechanism counters carry all
+  conclusions.

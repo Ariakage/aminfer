@@ -14,7 +14,17 @@ Virtualization.framework guests) cannot validate physical-chip PMU counters
 since hypervisors do not pass the host silicon's AppleCLPC/PMP channels
 through, so only bare-metal macOS 26 could ever validate the mapping; the
 macOS-27-only table with fail-closed availability semantics is the correct
-shipping state. **Capture-vs-live alignment completed same day** (`3cefbab` + `23fc3d`):
+shipping state. **Big-cache regime matrix completed same day** (quiet desktop, all
+`swapouts_delta = 0`): 2048 slots are the practical 24 GB ceiling
+(`11.84 GiB` wired) delivering misses `1088 -> 433` (-60%), miss-stall
+`1.78 -> 0.42 s` (-76%), hit_rate `0.460 -> 0.785`, unused-prefetch exactly
+zero, and bit-identical counters under auto-expansion (`1998` slots) on a
+genuinely quiet desktop — auto-sizing vindicated, no tuning follow-up.
+tok/s proven unmeasurable to point precision on desktops (3.81/11.60/14.04
+spread on byte-identical work); distributional claim `~11-14+ tok/s` only.
+Full analysis in results.md.
+
+**Capture-vs-live alignment completed same day** (`3cefbab` + `23fc3d`):
 harness now bit-exact with live trace-mode trajectories (`920/920` layers,
 `7360/7360` top-8 overlap) after root-causing PLE-never-loaded, chunked-vs-
 stepwise prefill, warmup offset, and a severe latent `--prompt-file` JSON
