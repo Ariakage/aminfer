@@ -2813,26 +2813,31 @@ fn runBenchA2Graph(allocator: std.mem.Allocator, raw_args: []const [:0]const u8,
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
-            // Extract the "prompt" JSON string field with a minimal scan; the
-            // corpus writer emits compact single-line objects. Fallback: raw line.
-            var text: []const u8 = trimmed;
-            if (std.mem.indexOf(u8, trimmed, "\"prompt\":\"")) |pp| {
-                const start = pp + "\"prompt\":\"".len;
-                var end = start;
-                var esc = false;
-                while (end < trimmed.len) : (end += 1) {
-                    const ch = trimmed[end];
-                    if (esc) {
-                        esc = false;
-                    } else if (ch == '\\') {
-                        esc = true;
-                    } else if (ch == '\"') {
-                        break;
+            // Extract the "prompt" JSON string field with the real parser —
+            // a substring scan misses `"prompt": "` (whitespace after the
+            // colon, as emitted by standard JSON writers) and never unescapes
+            // \n/\t/\", silently corrupting capture corpora into tokenizing
+            // the raw JSON line instead of the intended prompt text.
+            // Fallback: raw line for non-JSON input files.
+            var ids_opt: ?[]u32 = null;
+            var parsed_ok = false;
+            if (std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{})) |parsed| {
+                defer parsed.deinit();
+                parsed_ok = true;
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("prompt")) |pv| {
+                        if (pv == .string) ids_opt = try tok.encodeAlloc(allocator, pv.string);
                     }
                 }
-                text = trimmed[start..end];
-            }
-            const ids = try tok.encodeAlloc(allocator, text);
+            } else |_| {}
+            // Fallback: raw line when the line is not JSON at all (plain-text
+            // corpus files). A successfully parsed object without a string
+            // "prompt" field is skipped — tokenizing raw JSON as the prompt
+            // is exactly the corruption this parsing exists to prevent.
+            const ids = ids_opt orelse if (!parsed_ok)
+                try tok.encodeAlloc(allocator, trimmed)
+            else
+                continue;
             if (ids.len == 0) {
                 allocator.free(ids);
                 continue;
