@@ -246,6 +246,12 @@ pub const DecodePhaseTimings = struct {
     ane_bypass_layers: u64 = 0,
     ane_bypass_transitions: u64 = 0,
     early_ple_frame_commits: u64 = 0,
+    /// `M9.15` (`G31`/`C5`): cold-MoE layers executed via two-stage async overlap
+    /// (Stage-1 resident GPU work concurrent with Stage-2 NVMe miss/inflight wait).
+    two_stage_moe_overlaps: u64 = 0,
+    /// `M9.15`: cumulative CPU wait time inside `finishAcquireLayerBatch` during
+    /// two-stage overlap (overlapped with in-flight Stage-1 GPU execution).
+    two_stage_moe_wait_ns: u64 = 0,
 
     pub fn flushFrameUs(self: DecodePhaseTimings) f64 {
         return @as(f64, @floatFromInt(self.flush_frame_ns)) / 1000.0;
@@ -261,6 +267,10 @@ pub const DecodePhaseTimings = struct {
 
     pub fn drainAneUs(self: DecodePhaseTimings) f64 {
         return @as(f64, @floatFromInt(self.drain_ane_ns)) / 1000.0;
+    }
+
+    pub fn twoStageMoeWaitUs(self: DecodePhaseTimings) f64 {
+        return @as(f64, @floatFromInt(self.two_stage_moe_wait_ns)) / 1000.0;
     }
 };
 
@@ -1230,6 +1240,15 @@ pub const GraphModel = struct {
     /// `M9.13`: enables early non-blocking frame commit before `prepareQwen4PleLayer`
     /// storage waits (default `true`; toggleable for A/B parity tests).
     enable_early_ple_frame_commit: bool = true,
+    /// `M9.15` (`G31`/`C5`): enables two-stage async MoE overlap (Stage-1 resident
+    /// GPU work committed asynchronously while CPU/NVMe awaits Stage-2 cold experts;
+    /// default `true`, toggleable for bit-exact A/B parity tests and CLI).
+    enable_two_stage_moe_overlap: bool = true,
+    /// `M9.15` Hazard #3 guard: true while the currently open `frame_opt` references
+    /// pinned cold experts (Stage-2 or single-stage cold MoE). Prevents
+    /// `commitEarlyFrameBeforePle` from releasing pins when awaiting an earlier
+    /// `pending_async_frame_sig` (e.g., Stage 1) before the open frame executes.
+    open_frame_has_cold_pins: bool = false,
     canary_result: ?dequant.CanaryResult = null,
     live_admission: budget_mod.LiveAdmissionPlan = std.mem.zeroes(budget_mod.LiveAdmissionPlan),
     aliased_scratch_saved_bytes: usize = 0,

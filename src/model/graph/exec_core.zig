@@ -2069,6 +2069,7 @@ pub fn runForwardInternalEx(
     if (self.decode_step_gen == 0) self.decode_step_gen = 1;
     self.active_ane_drain_layer = 0;
     self.active_ane_drain_allow_admit = false;
+    self.open_frame_has_cold_pins = false;
 
     var frame_opt: ?metal.Compute.Frame = null;
     errdefer {
@@ -2081,6 +2082,7 @@ pub fn runForwardInternalEx(
             graph_predictor.settleAneInflight(crt);
         }
         self.frame_has_qwen4_ple_read = false;
+        self.open_frame_has_cold_pins = false;
         self.active_ane_drain_allow_admit = false;
         self.releasePendingColdPins();
     }
@@ -4203,12 +4205,12 @@ pub fn execMoeFfn(
             }
         }
 
+        const ed_opt: ?[]const quant.WeightDType = if (layer.is_hetero_moe and layer.expert_dtypes_host.len >= n_exp)
+            layer.expert_dtypes_host
+        else
+            null;
         if (self.cold_expert_min_weight > 0.0) {
             var ws_mut = layer_ws;
-            const ed_opt: ?[]const quant.WeightDType = if (layer.is_hetero_moe and layer.expert_dtypes_host.len >= n_exp)
-                layer.expert_dtypes_host
-            else
-                null;
             _ = crt.expert_cache.filterColdTailWorkspace(
                 @intCast(l),
                 &ws_mut,
@@ -4228,51 +4230,8 @@ pub fn execMoeFfn(
         else
             0;
         const before_layer_misses: u64 = if (observe_ane_layer) crt.expert_cache.stats.sync_misses else 0;
-        if (num_unique > 0) {
-            std.debug.assert(self.pending_async_frame_sig == 0);
-            const acq_t0 = monotonicNowNs();
-            try crt.expert_cache.acquireLayerBatchPinned(
-                @intCast(l),
-                layer_ws.unique_experts[0..num_unique],
-                layer_ws.expert_token_offsets[0 .. num_unique + 1],
-                layer.expert_table_host,
-            );
-            if (acq_t0) |s| {
-                if (monotonicNowNs()) |e| {
-                    self.decode_phase_timings.acquire_cold_ns += (e -| s);
-                }
-            }
-            self.decode_phase_timings.acquire_cold_count += 1;
-            crt.pending_frame_pins = true;
-        }
 
-        // `M9.13.1` (`A4`): update deterministic hit-rate auto-bypass gate using exact
-        // per-layer `(d_hits, d_misses)` deltas from `acquireLayerBatchPinned` (isolated
-        // from `m > 1` prefill/tree passes and `loop_step >= 1` pinned re-routes), and
-        // opportunistically reap any ANE prediction that already completed during cold-miss
-        // NVMe I/O via non-blocking `tryPollAsync` (0 futex wait; full `T_gpu` lead time).
-        if (observe_ane_layer) {
-            const after_layer_hits = crt.expert_cache.stats.cache_hits + crt.expert_cache.stats.prefetch_hits;
-            const d_hits = after_layer_hits -| before_layer_hits;
-            const d_misses = crt.expert_cache.stats.sync_misses -| before_layer_misses;
-            if (crt.ane_gate.observeLayerDelta(d_hits, d_misses)) {
-                self.decode_phase_timings.ane_bypass_transitions += 1;
-            }
-            if (crt.ane_inflight) {
-                try drainPendingAne(self, true, false, @intCast(l + 1), true);
-            }
-        }
-
-        if (loop_step >= 1) {
-            const after_misses = crt.expert_cache.stats.sync_misses;
-            self.loop_stats.moe_r_ge1_cold_stalls += (after_misses - before_misses);
-        }
-
-        // 3. Execute deduplicated SwiGLU FFN + optional `shared_expert` on GPU using pinned slots!
-        //    P3.1: Leave `frame_opt` open across `[HC Post + Layer l+1 Attn/GDN + Router + RouteTopK]`;
-        //    `flushFrame` releases `pending_frame_pins` right after GPU completion so two layers'
-        //    cold pins NEVER coexist!
-        const moe_args: moe.MoELayerArgs = .{
+        var moe_args: moe.MoELayerArgs = .{
             .x = self.x_norm_bind,
             .router = .{ .logits = .{ .binding = logits_bind, .dtype = .f32 } },
             .weights_base = .{ .buffer = layer.expert_weights_buf, .offset = 0 },
@@ -4297,9 +4256,207 @@ pub fn execMoeFfn(
             .shared_swiglu_limit = self.config.layerSharedSwigluLimit(l),
             .skip_routing = true,
         };
-        {
-            const f = try self.ensureFrame(frame_opt);
-            try self.encodeMoEFfnOnlyDispatch(f, layer, moe_args, false);
+        if (moe_args.swiglu_limit == 0.0) {
+            moe_args.swiglu_limit = self.config.swiglu_limit;
+        }
+        const use_bkt = layer.is_hetero_moe and layer.expert_dtypes_binding != null;
+
+        var executed_two_stage = false;
+        var acquired_cold_pins = false;
+        if (num_unique > 0) {
+            if (self.pending_async_frame_sig != 0) {
+                try self.flushFrame(frame_opt);
+            }
+            const begin_t0 = monotonicNowNs();
+            var batch = try crt.expert_cache.beginAcquireLayerBatch(
+                @intCast(l),
+                layer_ws.unique_experts[0..num_unique],
+                layer_ws.expert_token_offsets[0 .. num_unique + 1],
+                layer.expert_table_host,
+            );
+            // CRITICAL SAFETY #2: arm `pending_frame_pins` BEFORE Stage 1 encodes
+            // or `finishAcquireLayerBatch` runs so `runForwardInternalEx`'s `errdefer`
+            // always runs `waitIdleBestEffort()` first and `releasePendingColdPins()` second.
+            crt.pending_frame_pins = true;
+            acquired_cold_pins = true;
+            var acq_elapsed_ns: u64 = 0;
+            if (begin_t0) |s| {
+                if (monotonicNowNs()) |e| {
+                    acq_elapsed_ns += (e -| s);
+                }
+            }
+
+            // `M9.15` (`G31`, `C5`) profitability & safety gate: enter two-stage
+            // async MoE overlap iff enabled, r=0, pending cold reads exist and
+            // were all submitted (`expert_table_host` is read-only across
+            // `finishAcquireLayerBatch`), at least 1 expert is already resident,
+            // and `partitionTwoStageCpu` succeeds without touching `layer_sched_hdr_raw[l]`.
+            const can_try_two_stage = self.enable_two_stage_moe_overlap and
+                loop_step == 0 and
+                batch.hasPending() and
+                batch.allSubmitted() and
+                batch.resident_count > 0 and
+                (!use_bkt or ed_opt != null);
+
+            const part_opt: ?moe.TwoStagePartition = if (can_try_two_stage)
+                layer_ws.partitionTwoStageCpu(batch.resident_mask[0..n_exp], ed_opt)
+            else
+                null;
+
+            if (part_opt) |part_val| {
+                var part = part_val;
+                const qf_ptr: ?*const quant_formats.QuantFormatPipelines = if (self.qf_pipes) |*qfp| qfp else null;
+                const act_b: ?metal.BufferBinding = if (self.act_quant_buf) |ab| .{ .buffer = ab, .offset = 0 } else null;
+                var multi_args: moe.MoELayerMultiFormatArgs = .{
+                    .base = moe_args,
+                    .is_heterogeneous = use_bkt,
+                    .expert_schemes = if (use_bkt) layer.expert_dtypes_binding else null,
+                    .scheme_counts = layer.expert_scheme_counts,
+                    .scheme_descs = layer.expert_scheme_descs,
+                    .qf_pipes = qf_ptr,
+                    .act_quant_policy = self.act_quant_policy,
+                    .act_scratch = act_b,
+                    .act_scratch_bytes = self.act_quant_bytes,
+                    .shared_expert_amf_dtype = layer.shared_expert_amf_dtype,
+                    .shared_expert_group_size = layer.shared_expert_group_size,
+                    .shared_expert_tensor_scale_per_row = layer.shared_expert_tensor_scale_per_row,
+                    .shared_expert_up_amf_dtype = layer.shared_expert_up_amf_dtype,
+                    .shared_expert_up_group_size = layer.shared_expert_up_group_size,
+                    .shared_expert_up_tensor_scale_per_row = layer.shared_expert_up_tensor_scale_per_row,
+                    .shared_expert_down_amf_dtype = layer.shared_expert_down_amf_dtype,
+                    .shared_expert_down_group_size = layer.shared_expert_down_group_size,
+                    .shared_expert_down_tensor_scale_per_row = layer.shared_expert_down_tensor_scale_per_row,
+                };
+                const se_needs_qf = moe.MoePipelines.sharedExpertNeedsQuantFormats(multi_args);
+                const default_shared_dt: quant.WeightDType = if (layer.uses_quant_formats_moe or
+                    self.act_quant_policy.isEnabled() or
+                    se_needs_qf or
+                    self.config.moe_scoring_sigmoid or
+                    self.config.moe_scoring_sqrtsoftplus or
+                    layer.router_bias != null)
+                    dequant.legacyWeightDTypeForAmf(layer.expert_scheme_descs[0].gate_up_dtype)
+                else if (layer.is_hetero_moe)
+                    .q4_affine
+                else
+                    layer.expert_weight_dtype;
+
+                var stage1_args = moe_args;
+                stage1_args.workspace = &part.stage1_ws;
+                const do_shared_pre = moe.MoePipelines.canSplitSharedExpertPreReduce(stage1_args, se_needs_qf);
+
+                // Stage 1 (open Metal 4 frame slot 0): optional 0-ULP shared-expert
+                // pre-reduce + resident routed GateUp/DownProj, then async non-blocking
+                // commit so Stage-1 GPU executes concurrently with Stage-2 NVMe I/O.
+                {
+                    const f1 = try self.ensureFrame(frame_opt);
+                    self.open_frame_has_cold_pins = true;
+                    if (do_shared_pre) {
+                        try self.moe_pipes.encodeSharedExpertPreReduce(f1, stage1_args, default_shared_dt, false);
+                    }
+                    try self.encodeMoERoutedDownOnlyDispatch(f1, layer, stage1_args, false);
+                }
+                try commitAsyncFrame(self, frame_opt);
+
+                // Overlap window (CPU / NVMe parallel with Stage-1 GPU):
+                // Do NOT call `drainPendingAne` before `finishAcquireLayerBatch`
+                // (prevents `ExpertCache` re-entrancy and E-core contention with
+                // Layer `l` critical-path demand reads).
+                const fin_t0 = monotonicNowNs();
+                try crt.expert_cache.finishAcquireLayerBatch(&batch, layer.expert_table_host);
+                var fin_elapsed_ns: u64 = 0;
+                if (fin_t0) |s| {
+                    if (monotonicNowNs()) |e| {
+                        fin_elapsed_ns = e -| s;
+                    }
+                }
+                acq_elapsed_ns += fin_elapsed_ns;
+                self.decode_phase_timings.acquire_cold_ns += acq_elapsed_ns;
+                self.decode_phase_timings.acquire_cold_count += 1;
+                self.decode_phase_timings.two_stage_moe_overlaps += 1;
+                self.decode_phase_timings.two_stage_moe_wait_ns += fin_elapsed_ns;
+
+                // `M9.13.1` (`A4`): deterministic `AneAutoGate` delta observation and
+                // non-blocking `tryPollAsync` after `finishAcquireLayerBatch`.
+                if (observe_ane_layer) {
+                    const after_layer_hits = crt.expert_cache.stats.cache_hits + crt.expert_cache.stats.prefetch_hits;
+                    const d_hits = after_layer_hits -| before_layer_hits;
+                    const d_misses = crt.expert_cache.stats.sync_misses -| before_layer_misses;
+                    if (crt.ane_gate.observeLayerDelta(d_hits, d_misses)) {
+                        self.decode_phase_timings.ane_bypass_transitions += 1;
+                    }
+                    if (crt.ane_inflight) {
+                        try drainPendingAne(self, true, false, @intCast(l + 1), true);
+                    }
+                }
+
+                // Stage 2 (open Metal 4 frame slot 1 with automatic `needs_queue_barrier`):
+                // newly loaded pending experts -> FP32 reduce -> optional shared down accum.
+                // Leaves slot 1 open into `applyFfnResidual` (`HcPost`) and Layer `l + 1`!
+                var stage2_args = moe_args;
+                stage2_args.workspace = &part.stage2_ws;
+                {
+                    const f2 = try self.ensureFrame(frame_opt);
+                    self.open_frame_has_cold_pins = true;
+                    try self.encodeMoERoutedDownOnlyDispatch(f2, layer, stage2_args, false);
+                    if (moe_args.shared_expert != null and se_needs_qf) {
+                        multi_args.base = stage2_args;
+                        try self.moe_pipes.encodeReduceAndOptionalSharedMultiFormat(f2, multi_args, false, true);
+                    } else {
+                        try self.moe_pipes.encodeReduceAndOptionalSharedPost(f2, stage2_args, default_shared_dt, do_shared_pre, true);
+                    }
+                }
+                executed_two_stage = true;
+            } else {
+                // Single-stage fallback (all-resident fast path, `!allSubmitted()`,
+                // `resident_count == 0`, `loop_step >= 1`, disabled, or partition ineligible).
+                if (batch.hasPending()) {
+                    const fin_t0 = monotonicNowNs();
+                    try crt.expert_cache.finishAcquireLayerBatch(&batch, layer.expert_table_host);
+                    if (fin_t0) |s| {
+                        if (monotonicNowNs()) |e| {
+                            acq_elapsed_ns += (e -| s);
+                        }
+                    }
+                }
+                self.decode_phase_timings.acquire_cold_ns += acq_elapsed_ns;
+                self.decode_phase_timings.acquire_cold_count += 1;
+            }
+        }
+
+        if (!executed_two_stage) {
+            // `M9.13.1` (`A4`): update deterministic hit-rate auto-bypass gate using exact
+            // per-layer `(d_hits, d_misses)` deltas from cold acquire (isolated from `m > 1`
+            // prefill/tree passes and `loop_step >= 1` pinned re-routes), and opportunistically
+            // reap any ANE prediction that already completed during cold-miss NVMe I/O via
+            // non-blocking `tryPollAsync` (0 futex wait; full `T_gpu` lead time).
+            if (observe_ane_layer) {
+                const after_layer_hits = crt.expert_cache.stats.cache_hits + crt.expert_cache.stats.prefetch_hits;
+                const d_hits = after_layer_hits -| before_layer_hits;
+                const d_misses = crt.expert_cache.stats.sync_misses -| before_layer_misses;
+                if (crt.ane_gate.observeLayerDelta(d_hits, d_misses)) {
+                    self.decode_phase_timings.ane_bypass_transitions += 1;
+                }
+                if (crt.ane_inflight) {
+                    try drainPendingAne(self, true, false, @intCast(l + 1), true);
+                }
+            }
+
+            if (loop_step >= 1) {
+                const after_misses = crt.expert_cache.stats.sync_misses;
+                self.loop_stats.moe_r_ge1_cold_stalls += (after_misses - before_misses);
+            }
+
+            // 3. Execute deduplicated SwiGLU FFN + optional `shared_expert` on GPU using pinned slots!
+            //    P3.1: Leave `frame_opt` open across `[HC Post + Layer l+1 Attn/GDN + Router + RouteTopK]`;
+            //    `flushFrame` releases `pending_frame_pins` right after GPU completion so two layers'
+            //    cold pins NEVER coexist!
+            {
+                const f = try self.ensureFrame(frame_opt);
+                if (acquired_cold_pins) {
+                    self.open_frame_has_cold_pins = true;
+                }
+                try self.encodeMoEFfnOnlyDispatch(f, layer, moe_args, false);
+            }
         }
 
         // `M9.13.1` (`A4`): do NOT block on `waitAsync` here before the open
@@ -5556,14 +5713,61 @@ fn drainPendingAne(
     }
 }
 
+/// Commits the currently open Metal 4 frame asynchronously without blocking CPU
+/// on GPU completion (`M9.15` Stage-1 two-stage async MoE overlap).
+///
+/// Safety invariants:
+/// - Does NOT call `drainPendingAne` (invoked between `beginAcquireLayerBatch`
+///   and `finishAcquireLayerBatch`, preventing `ExpertCache` re-entrancy and
+///   E-core contention with Layer `l` critical-path demand reads).
+/// - Never releases `pending_frame_pins` for the newly committed frame; pins
+///   remain held until a subsequent `flushFrame` (or `commitEarlyFrameBeforePle`
+///   when `!open_frame_has_cold_pins`) awaits GPU completion of `sig` (or a
+///   monotonically later signal on the same FIFO queue).
+/// - Bounds in-flight async frames to at most 1 by awaiting any still-pending
+///   earlier `pending_async_frame_sig` before issuing a new async commit.
+fn commitAsyncFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) GraphStepError!void {
+    if (frame_opt.* == null) return;
+    if (self.pending_async_frame_sig != 0) {
+        const t0 = monotonicNowNs();
+        const prev_sig = self.pending_async_frame_sig;
+        try self.waitWithTimeoutDrain(prev_sig);
+        self.pending_async_frame_sig = 0;
+        if (!self.open_frame_has_cold_pins) {
+            self.releasePendingColdPins();
+        }
+        if (t0) |s| {
+            if (monotonicNowNs()) |e| {
+                self.decode_phase_timings.flush_frame_ns += (e -| s);
+            }
+        }
+        self.decode_phase_timings.flush_frame_count += 1;
+    }
+    if (frame_opt.*) |*f| {
+        if (self.pre_commit_bench_hook) |hook| {
+            hook(self.pre_commit_bench_ctx);
+        }
+        const sig = try f.commit();
+        frame_opt.* = null;
+        self.open_frame_has_cold_pins = false;
+        self.pending_async_frame_sig = sig;
+    }
+}
+
 /// Commits any open Metal 4 frame asynchronously before `prepareQwen4PleLayer`
 /// enters blocking PLE storage I/O (`M9.13`), overlapping the previous layer's
 /// GPU work (e.g., Layer `l-1` MoE FFN + HC post) with storage tail latency.
 ///
 /// Safety invariants:
-/// - Never releases `pending_frame_pins` here; cold-expert cache pins remain
-///   held until a subsequent `flushFrame` awaits GPU completion of `sig` (or
-///   a later monotonically ordered frame signal on the same FIFO queue).
+/// - Never releases `pending_frame_pins` for the newly committed frame; cold-expert
+///   cache pins remain held until a subsequent `flushFrame` awaits GPU completion
+///   of `sig` (or a later monotonically ordered frame signal on the same FIFO queue).
+/// - Hazard #3 (`M9.15`): when awaiting an earlier `prev_sig` (e.g., Layer `l-1`
+///   Stage 1) while `frame_opt` (e.g., Layer `l-1` Stage 2) still holds cold pins
+///   (`open_frame_has_cold_pins == true`), MUST NOT call `releasePendingColdPins()`
+///   before committing `frame_opt`! Clears `open_frame_has_cold_pins = false` only
+///   after `frame_opt` commits (`sig2 > prev_sig`), keeping Stage-2 pins alive until
+///   a later `flushFrame` awaits `>= sig2`.
 /// - If the currently open frame already encoded `execQwen4PleLayer` (so GPU
 ///   still reads `qwen4_ple_scratch.emb_bind`), falls back to synchronous
 ///   `flushFrame` so CPU cannot overwrite `emb_host` while GPU reads it.
@@ -5587,7 +5791,9 @@ pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.F
         };
         try self.waitWithTimeoutDrain(prev_sig);
         self.pending_async_frame_sig = 0;
-        self.releasePendingColdPins();
+        if (!self.open_frame_has_cold_pins) {
+            self.releasePendingColdPins();
+        }
         if (t0) |s| {
             if (monotonicNowNs()) |e| {
                 self.decode_phase_timings.flush_frame_ns += (e -| s);
@@ -5602,6 +5808,7 @@ pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.F
         }
         const sig = try f.commit();
         frame_opt.* = null;
+        self.open_frame_has_cold_pins = false;
         self.pending_async_frame_sig = sig;
         self.decode_phase_timings.early_ple_frame_commits += 1;
         try drainPendingAne(self, true, true, self.active_ane_drain_layer, self.active_ane_drain_allow_admit);
@@ -5624,6 +5831,7 @@ pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) GraphStep
         try self.waitWithTimeoutDrain(sig);
         self.pending_async_frame_sig = 0;
         self.frame_has_qwen4_ple_read = false;
+        self.open_frame_has_cold_pins = false;
         self.releasePendingColdPins();
         if (t0) |s| {
             if (monotonicNowNs()) |e| {
@@ -5642,6 +5850,7 @@ pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) GraphStep
         try self.waitWithTimeoutDrain(sig);
         self.pending_async_frame_sig = 0;
         self.frame_has_qwen4_ple_read = false;
+        self.open_frame_has_cold_pins = false;
         self.releasePendingColdPins();
         if (t0) |s| {
             if (monotonicNowNs()) |e| {

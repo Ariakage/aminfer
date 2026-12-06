@@ -2984,3 +2984,596 @@ test "M9.13.1 post-commit async ANE drain ordering, PLE boundary, and AnePolicy 
     try std.testing.expectEqual(@as(u64, 0), pt_off.drain_ane_count);
     try std.testing.expectEqual(@as(u64, 0), pt_off.ane_active_layers);
 }
+
+fn buildSynthQwen4M915OverlapBundle(
+    allocator: std.mem.Allocator,
+    tmp_dir: []const u8,
+    tag: []const u8,
+    cold_experts_per_layer: u32,
+    cold_layer_mask: u8,
+    ple_layer_mask: u8,
+) !struct {
+    cfg: GraphConfig,
+    amf_path: [:0]u8,
+    ple_path: [:0]u8,
+    fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.cfg.deinit(alloc);
+        removeTestFile(self.amf_path);
+        alloc.free(self.amf_path);
+        removeTestFile(self.ple_path);
+        alloc.free(self.ple_path);
+    }
+} {
+    const amf = @import("../../format/amf.zig");
+    const n_layers: u32 = 3;
+    const h: u32 = 64;
+    const vocab: u32 = 64;
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 1;
+    const head_dim: u32 = 32;
+    const q_dim: u32 = n_heads * head_dim;
+    const kv_dim: u32 = n_kv * head_dim;
+    // `num_experts = 8`, `top_k = 6`, `cold_experts_per_layer = 5` (3 hot + 5 cold):
+    // by pigeonhole principle every layer selects >= 1 hot (`6 - 5 = 1`) AND >= 3 cold
+    // (`6 - 3 = 3`). Across 3 layers (>= 9 distinct cold experts), a 5-slot cache can
+    // hold any single layer (`5 >= 5`) while guaranteeing cross-layer misses on every step,
+    // and a 16-slot cache holds all 15 cold experts after warmup (for `AneAutoGate`).
+    const num_experts: u32 = 8;
+    const top_k: u32 = 6;
+    const moe_inter: u32 = 64;
+    const shared_inter: u32 = 64;
+    const hc_lr: u32 = 16;
+    const ple_num_heads: u32 = 2;
+    const ple_shard_dim: u32 = 32;
+    const ple_in_dim: u32 = ple_num_heads * ple_shard_dim;
+    const ple_rows: u64 = 64;
+
+    const layer_attns = try allocator.alloc(config_mod.AttentionKind, n_layers);
+    @memset(layer_attns, .gqa_full);
+
+    const cfg: GraphConfig = .{
+        .axes = .{
+            .backbone_kind = .decoder_only,
+            .layer_attention_kinds = layer_attns,
+            .ffn_kind = .moe_swiglu,
+            .has_shared_expert = true,
+            .residual_kind = .gated_4branch,
+            .residual_branches = 4,
+            .memory_lookup_kind = .ple_ngram,
+            .loop_schedule = .{
+                .mode = .single_pass,
+                .start_layer = 0,
+                .end_layer = n_layers,
+                .max_loops = 1,
+            },
+        },
+        .vocab_size = vocab,
+        .hidden_size = h,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .moe_intermediate_size = moe_inter,
+        .shared_expert_intermediate_size = shared_inter,
+        .num_experts = num_experts,
+        .num_experts_per_tok = top_k,
+        .norm_topk_prob = true,
+        .hc_lowrank = hc_lr,
+        .is_qwen4_exp = true,
+        .ple_num_rows = ple_rows,
+        .ple_embed_dim = ple_shard_dim,
+        .ple_ngram_order = 3,
+        .ple_num_shards = 1,
+        .ple_number_of_conv_states = 1,
+    };
+
+    var blobs: std.ArrayListUnmanaged(synth_fixtures_mod.TestTensorBlob) = .empty;
+    var owned_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (blobs.items) |b| allocator.free(b.bytes);
+        blobs.deinit(allocator);
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+    }
+
+    const addBlob = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(synth_fixtures_mod.TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            dt: amf.DType,
+            layer: u16,
+            expert_id: u16,
+            shape: [4]u32,
+            ndim: u8,
+            data: []u8,
+        ) !void {
+            const dup = try alloc.dupe(u8, nm);
+            try names.append(alloc, dup);
+            try list.append(alloc, .{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layer = layer,
+                .expert = expert_id,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = data,
+            });
+        }
+    }.call;
+
+    const packU64AsU32Pairs = struct {
+        fn call(alloc: std.mem.Allocator, vals: []const u64) ![]u8 {
+            const out = try alloc.alloc(u8, vals.len * 8);
+            for (vals, 0..) |v, i| {
+                std.mem.writeInt(u32, out[i * 8 + 0 ..][0..4], @truncate(v), .little);
+                std.mem.writeInt(u32, out[i * 8 + 4 ..][0..4], @truncate(v >> 32), .little);
+            }
+            return out;
+        }
+    }.call;
+
+    try addBlob(allocator, &blobs, &owned_names, "embed_tokens", .embedding, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, 9151, vocab * h, 0.18));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.in_mix_dn", .dense, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ hc_lr, 4 * h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, 9152, hc_lr * 4 * h, 0.06));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.in_mix_up", .dense, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ 4 * h, hc_lr, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, 9153, 4 * h * hc_lr, 0.06));
+    try addBlob(allocator, &blobs, &owned_names, "lm_head", .dense, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, 9154, vocab * h, 0.12));
+
+    var nbuf: [160]u8 = undefined;
+    for (0..n_layers) |l| {
+        const sb: u64 = 15000 + l * 100;
+        for ([_][]const u8{ "attn_hc", "mlp_hc" }, 0..) |sub, si| {
+            const s0 = sb + si * 10;
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.hc_norm.weight", .{ l, sub }), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_dn", .{ l, sub }), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ hc_lr, 4 * h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, s0 + 1, hc_lr * 4 * h, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_up", .{ l, sub }), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, hc_lr, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, s0 + 2, 4 * h * hc_lr, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.blk_inj", .{ l, sub }), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ 4, 4 * h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, s0 + 3, 4 * 4 * h, 0.08));
+        }
+
+        if ((ple_layer_mask & (@as(u8, 1) << @intCast(l))) != 0) {
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.key_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, ple_in_dim, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 20, 4 * h * ple_in_dim, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.value_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ h, ple_in_dim, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 21, h * ple_in_dim, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_key.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_query.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_conv.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.conv1d.weight", .{l}), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 3, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicBf16(allocator, sb + 22, 4 * h * 3, 0.1));
+            const lmult = [_]u64{ 1315423911, 2654435761, 2246822519 };
+            const noff = [_]u64{ 0, 32 };
+            const nvoc = [_]u64{ 32, 32 };
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.layer_mult", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 3, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &lmult));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.ngram_offsets", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 2, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &noff));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.ngram_vocabs", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 2, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &nvoc));
+        }
+
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ q_dim, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 30, q_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ kv_dim, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 31, kv_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.v_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ kv_dim, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 32, kv_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.o_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ h, q_dim, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 33, h * q_dim, 0.08));
+
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate.weight", .{l}), .router, .bf16, @intCast(l), amf.NO_EXPERT, .{ num_experts, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicBf16(allocator, sb + 40, num_experts * h, 0.18));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.shared_expert.gate_proj", .{l}), .shared_expert, .f16, @intCast(l), amf.NO_EXPERT, .{ shared_inter, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 45, shared_inter * h, 0.06));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.shared_expert.up_proj", .{l}), .shared_expert, .f16, @intCast(l), amf.NO_EXPERT, .{ shared_inter, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 46, shared_inter * h, 0.06));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.shared_expert.down_proj", .{l}), .shared_expert, .f16, @intCast(l), amf.NO_EXPERT, .{ h, shared_inter, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 47, h * shared_inter, 0.06));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.shared_expert_gate.weight", .{l}), .shared_expert, .bf16, @intCast(l), amf.NO_EXPERT, .{ 1, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicBf16(allocator, sb + 48, h, 0.10));
+
+        for (0..num_experts) |e| {
+            const layer_has_cold = (cold_layer_mask & (@as(u8, 1) << @intCast(l))) != 0;
+            const is_cold = (layer_has_cold and cold_experts_per_layer > 0 and e >= num_experts - cold_experts_per_layer);
+            const ekind: amf.TensorKind = if (is_cold) .cold_expert else .hot_expert;
+            const es = sb * 100 + e * 7;
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.gate_proj", .{ l, e }), ekind, .f16, @intCast(l), @intCast(e), .{ moe_inter, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, es + 1, moe_inter * h, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.up_proj", .{ l, e }), ekind, .f16, @intCast(l), @intCast(e), .{ moe_inter, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, es + 2, moe_inter * h, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.down_proj", .{ l, e }), ekind, .f16, @intCast(l), @intCast(e), .{ h, moe_inter, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, es + 3, h * moe_inter, 0.06));
+        }
+    }
+
+    const amf_bytes = try synth_fixtures_mod.buildTestAmf(allocator, "test-m915-qwen4-overlap", blobs.items);
+    defer allocator.free(amf_bytes);
+    const amf_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}_model.amf", .{ tmp_dir, tag }, 0);
+    errdefer allocator.free(amf_path);
+    try writeBytesFile(amf_path, amf_bytes);
+
+    var pblobs: std.ArrayListUnmanaged(synth_fixtures_mod.TestTensorBlob) = .empty;
+    var pnames: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (pblobs.items) |b| allocator.free(b.bytes);
+        pblobs.deinit(allocator);
+        for (pnames.items) |n| allocator.free(n);
+        pnames.deinit(allocator);
+    }
+    for (0..n_layers) |l| {
+        if ((ple_layer_mask & (@as(u8, 1) << @intCast(l))) == 0) continue;
+        const pnm = try std.fmt.bufPrint(&nbuf, "ple.layers.{d}.weight", .{l});
+        try addBlob(allocator, &pblobs, &pnames, pnm, .sparse_table, .bf16, @intCast(l), amf.NO_EXPERT, .{ @intCast(ple_rows), ple_shard_dim, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicBf16(allocator, 91500 + l * 31, @intCast(ple_rows * ple_shard_dim), 0.12));
+    }
+    const pbytes = try synth_fixtures_mod.buildTestAmf(allocator, "test-m915-ple-shard", pblobs.items);
+    defer allocator.free(pbytes);
+    const ple_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}_ple.amf", .{ tmp_dir, tag }, 0);
+    errdefer allocator.free(ple_path);
+    try writeBytesFile(ple_path, pbytes);
+
+    return .{ .cfg = cfg, .amf_path = amf_path, .ple_path = ple_path };
+}
+
+test "M9.15 Part 3: two-stage async MoE overlap 0-ULP A/B parity (m=1 decode, m=4 verifyTree) and Layer-1->2 PLE pin safety" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "m915_overlap_parity");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    // 3-layer Qwen4 HC + gated shared_expert + cold MoE (3 hot + 5 cold/layer, top_k=6 ->
+    // pigeonhole guarantees >= 1 resident hot + >= 3 cold on every layer) + Layer-2 Qwen4 PLE.
+    var bundle = try buildSynthQwen4M915OverlapBundle(allocator, tmp_dir, "overlap_l2ple", 5, 0b111, 0b100);
+    defer bundle.deinit(allocator);
+    const ple_paths = [_][:0]const u8{bundle.ple_path};
+
+    // Tight 5-slot cold cache (< 3 * 4 = 12 cold experts) guarantees cold misses on every layer,
+    // exercising Stage-1 async commit + Stage-2 overlap on L0, L1 (into L2 PLE early commit), and L2.
+    var m_single = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 5,
+        .enable_ane_predictor = false,
+        .startup_canary = false,
+    });
+    defer m_single.deinit(allocator);
+    m_single.enable_two_stage_moe_overlap = false;
+
+    var m_overlap = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 5,
+        .enable_ane_predictor = false,
+        .startup_canary = false,
+    });
+    defer m_overlap.deinit(allocator);
+    try std.testing.expect(m_overlap.enable_two_stage_moe_overlap);
+    try std.testing.expect(m_overlap.has_qwen4_hc);
+    try std.testing.expect(m_overlap.has_qwen4_ple);
+    try std.testing.expect(m_overlap.layers[1].shared_expert != null);
+    try std.testing.expect(m_overlap.layers[1].shared_gate_weight != null);
+
+    // Hazard #3 live proof hook: observe `commitEarlyFrameBeforePle` at Layer 2 right AFTER
+    // `waitWithTimeoutDrain(sig1)` and right BEFORE Stage-2 slot 1 commits (`f.commit()`).
+    // If `open_frame_has_cold_pins` failed to guard `releasePendingColdPins()`, `pinnedCount()`
+    // would drop to 0 prematurely before Layer-1 Stage 2 ever executed!
+    const PinHookState = struct {
+        model: *GraphModel,
+        l1_stage1_committed: bool = false,
+        l2_ple_commits_with_live_stage2_pins: u64 = 0,
+        premature_unpins: u64 = 0,
+        fn onPreCommit(ctx: ?*anyopaque) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            const m = st.model;
+            if (m.active_ane_drain_layer == 1 and m.open_frame_has_cold_pins and m.pending_async_frame_sig == 0) {
+                st.l1_stage1_committed = true;
+            } else if (m.active_ane_drain_layer == 2 and st.l1_stage1_committed and m.open_frame_has_cold_pins and m.pending_async_frame_sig == 0) {
+                st.l1_stage1_committed = false;
+                if (m.cold_rt) |crt| {
+                    if (crt.pending_frame_pins and crt.expert_cache.pinnedCount() > 0) {
+                        st.l2_ple_commits_with_live_stage2_pins += 1;
+                    } else {
+                        st.premature_unpins += 1;
+                    }
+                }
+            }
+        }
+    };
+    var pin_hook: PinHookState = .{ .model = &m_overlap };
+    m_overlap.pre_commit_bench_hook = PinHookState.onPreCommit;
+    m_overlap.pre_commit_bench_ctx = &pin_hook;
+
+    try m_single.prefillToken(3, 0);
+    try m_overlap.prefillToken(3, 0);
+    try m_single.prefillToken(11, 1);
+    try m_overlap.prefillToken(11, 1);
+
+    m_single.resetDecodePhaseTimings();
+    m_overlap.resetDecodePhaseTimings();
+    pin_hook.l1_stage1_committed = false;
+    pin_hook.l2_ple_commits_with_live_stage2_pins = 0;
+    pin_hook.premature_unpins = 0;
+
+    // 1. `m = 1` decode: 4 steps, 0-ULP bit-exact parity + Layer-1->2 PLE Hazard #3 pin safety.
+    var cur: u32 = 17;
+    for (0..4) |s| {
+        const pos: u32 = @intCast(2 + s);
+        const tok_s = try m_single.stepDecode(cur, pos);
+        const tok_o = try m_overlap.stepDecode(cur, pos);
+        try std.testing.expectEqual(tok_s, tok_o);
+        for (m_single.readLastLogitsF16(), m_overlap.readLastLogitsF16()) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        try std.testing.expect(!m_overlap.cold_rt.?.pending_frame_pins);
+        try std.testing.expectEqual(@as(usize, 0), m_overlap.cold_rt.?.expert_cache.pinnedCount());
+        try std.testing.expectEqual(@as(u64, 0), m_overlap.pending_async_frame_sig);
+        try std.testing.expect(!m_overlap.open_frame_has_cold_pins);
+        try std.testing.expect(!m_overlap.frame_has_qwen4_ple_read);
+        cur = tok_s;
+    }
+
+    const t_single = m_single.decodePhaseTimings();
+    const t_overlap = m_overlap.decodePhaseTimings();
+    try std.testing.expectEqual(@as(u64, 0), t_single.two_stage_moe_overlaps);
+    try std.testing.expectEqual(@as(u64, 0), t_single.two_stage_moe_wait_ns);
+    try std.testing.expect(t_overlap.two_stage_moe_overlaps >= 4);
+    try std.testing.expect(t_overlap.two_stage_moe_wait_ns > 0);
+    try std.testing.expect(t_overlap.twoStageMoeWaitUs() > 0.0);
+    try std.testing.expectEqual(@as(u64, 4), t_overlap.early_ple_frame_commits);
+    try std.testing.expect(pin_hook.l2_ple_commits_with_live_stage2_pins >= 1);
+    try std.testing.expectEqual(@as(u64, 0), pin_hook.premature_unpins);
+
+    // Verify `resetDecodePhaseTimings()` zeroes M9.15 overlap counters cleanly.
+    m_overlap.resetDecodePhaseTimings();
+    const t_reset = m_overlap.decodePhaseTimings();
+    try std.testing.expectEqual(@as(u64, 0), t_reset.two_stage_moe_overlaps);
+    try std.testing.expectEqual(@as(u64, 0), t_reset.two_stage_moe_wait_ns);
+    try std.testing.expectEqual(@as(f64, 0.0), t_reset.twoStageMoeWaitUs());
+    pin_hook.l1_stage1_committed = false;
+
+    // 2. `m = 4` `verifyTree`: 0-ULP parity, untouched `layer_sched_hdr_raw[l]` telemetry
+    //    (`total_unique_experts` & `actual_bytes_moved`), and active two-stage overlap.
+    const vocab = bundle.cfg.vocab_size;
+    const base_pos: u32 = 6;
+    const tree_toks = [_]u32{ cur, (cur + 5) % vocab, (cur + 9) % vocab, (cur + 13) % vocab };
+    const tree_pos = [_]u32{ base_pos, base_pos + 1, base_pos + 2, base_pos + 1 };
+    const tree_masks = [_]u64{ 0b0001, 0b0011, 0b0111, 0b1001 };
+
+    const vr_s = try m_single.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    const vr_o = try m_overlap.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    try std.testing.expectEqualSlices(u32, vr_s.argmax_tokens, vr_o.argmax_tokens);
+    for (vr_s.logits_f16, vr_o.logits_f16) |a, b| {
+        try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+    }
+    try std.testing.expect(vr_s.total_unique_experts > 0);
+    try std.testing.expectEqual(vr_s.total_unique_experts, vr_o.total_unique_experts);
+    try std.testing.expectEqual(vr_s.actual_bytes_moved, vr_o.actual_bytes_moved);
+    try std.testing.expect(m_overlap.decodePhaseTimings().two_stage_moe_overlaps > 0);
+    try std.testing.expect(!m_overlap.cold_rt.?.pending_frame_pins);
+    try std.testing.expectEqual(@as(usize, 0), m_overlap.cold_rt.?.expert_cache.pinnedCount());
+    try std.testing.expectEqual(@as(u64, 0), m_overlap.pending_async_frame_sig);
+    try std.testing.expect(!m_overlap.open_frame_has_cold_pins);
+
+    const accepted = [_]u16{ 0, 1, 2 };
+    try m_single.commitTreeKv(base_pos, &accepted);
+    try m_overlap.commitTreeKv(base_pos, &accepted);
+    const post_s = try m_single.stepDecode(vr_s.argmax_tokens[2], base_pos + 3);
+    const post_o = try m_overlap.stepDecode(vr_o.argmax_tokens[2], base_pos + 3);
+    try std.testing.expectEqual(post_s, post_o);
+    for (m_single.readLastLogitsF16(), m_overlap.readLastLogitsF16()) |a, b| {
+        try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+    }
+}
+
+test "M9.15 Part 3: two-stage overlap preserves A2 ANE (auto/always/off) determinism and error-rollback pin safety" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "m915_ane_rollback");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    // Part A: `A2` ANE (`auto` / `always` / `off`) non-regression under two-stage overlap.
+    {
+        var bundle = try buildSynthQwen4M915OverlapBundle(allocator, tmp_dir, "ane_overlap", 5, 0b111, 0b100);
+        defer bundle.deinit(allocator);
+        const ple_paths = [_][:0]const u8{bundle.ple_path};
+
+        var m_single = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 4,
+            .ple_paths = &ple_paths,
+            .cold_slot_count = 16,
+            .enable_ane_predictor = true,
+            .ane_policy = .off,
+            .startup_canary = false,
+        });
+        defer m_single.deinit(allocator);
+        m_single.enable_two_stage_moe_overlap = false;
+
+        var m_always = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 4,
+            .ple_paths = &ple_paths,
+            .cold_slot_count = 16,
+            .enable_ane_predictor = true,
+            .ane_admit_ranks = 2,
+            .ane_policy = .always,
+            .startup_canary = false,
+        });
+        defer m_always.deinit(allocator);
+
+        var m_auto = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 4,
+            .ple_paths = &ple_paths,
+            .cold_slot_count = 16,
+            .enable_ane_predictor = true,
+            .ane_admit_ranks = 2,
+            .ane_policy = .auto,
+            .startup_canary = false,
+        });
+        defer m_auto.deinit(allocator);
+
+        var m_off = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 4,
+            .ple_paths = &ple_paths,
+            .cold_slot_count = 16,
+            .enable_ane_predictor = true,
+            .ane_policy = .off,
+            .startup_canary = false,
+        });
+        defer m_off.deinit(allocator);
+
+        m_auto.cold_rt.?.ane_gate.fast_media = true;
+        m_auto.cold_rt.?.ane_gate.warmup_layers = 6;
+        m_auto.cold_rt.?.ane_gate.window_layers = 3;
+
+        // Decode directly from cold start so early steps trigger two-stage overlap AND later
+        // warm steps trigger deterministic `AneAutoGate` auto-bypass in the 16-slot cache.
+        var cur: u32 = 5;
+        const steps: usize = 8;
+        for (0..steps) |s| {
+            const pos: u32 = @intCast(s);
+            const tok_ref = try m_single.stepDecode(cur, pos);
+            const tok_off = try m_off.stepDecode(cur, pos);
+            const tok_always = try m_always.stepDecode(cur, pos);
+            const tok_auto = try m_auto.stepDecode(cur, pos);
+            try std.testing.expectEqual(tok_ref, tok_off);
+            try std.testing.expectEqual(tok_ref, tok_always);
+            try std.testing.expectEqual(tok_ref, tok_auto);
+            for (m_single.readLastLogitsF16(), m_off.readLastLogitsF16(), m_always.readLastLogitsF16(), m_auto.readLastLogitsF16()) |lr, lo, la, lu| {
+                try std.testing.expectEqual(@as(u16, @bitCast(lr)), @as(u16, @bitCast(lo)));
+                try std.testing.expectEqual(@as(u16, @bitCast(lr)), @as(u16, @bitCast(la)));
+                try std.testing.expectEqual(@as(u16, @bitCast(lr)), @as(u16, @bitCast(lu)));
+            }
+            for ([_]*GraphModel{ &m_off, &m_always, &m_auto }) |gm| {
+                try std.testing.expect(!gm.cold_rt.?.ane_inflight);
+                try std.testing.expect(!gm.cold_rt.?.pending_frame_pins);
+                try std.testing.expectEqual(@as(usize, 0), gm.cold_rt.?.expert_cache.pinnedCount());
+                try std.testing.expectEqual(@as(u64, 0), gm.pending_async_frame_sig);
+                try std.testing.expect(!gm.open_frame_has_cold_pins);
+            }
+            cur = tok_ref;
+        }
+
+        const pt_always = m_always.decodePhaseTimings();
+        const pt_auto = m_auto.decodePhaseTimings();
+        const pt_off = m_off.decodePhaseTimings();
+        try std.testing.expect(pt_off.two_stage_moe_overlaps > 0);
+        try std.testing.expect(pt_always.two_stage_moe_overlaps > 0);
+        try std.testing.expect(pt_auto.two_stage_moe_overlaps > 0);
+        try std.testing.expectEqual(@as(u64, 0), pt_off.ane_active_layers);
+        try std.testing.expectEqual(@as(u64, 0), pt_off.drain_ane_count);
+        if (m_always.cold_rt.?.ane_predictor != null) {
+            try std.testing.expectEqual(@as(u64, 2 * steps), pt_always.ane_active_layers);
+            try std.testing.expectEqual(@as(u64, 2 * steps), pt_always.drain_ane_count);
+            try std.testing.expectEqual(pt_always.drain_ane_count, pt_always.drain_ane_overlapped_count);
+            try std.testing.expect(m_auto.aneAutoBypassed());
+            try std.testing.expect(pt_auto.ane_bypass_transitions >= 1);
+            try std.testing.expect(pt_auto.ane_bypass_layers > 0);
+            try std.testing.expectEqual(pt_auto.ane_active_layers, pt_auto.drain_ane_count);
+            try std.testing.expectEqual(pt_auto.drain_ane_count, pt_auto.drain_ane_overlapped_count);
+        }
+    }
+
+    // Part B: Error-rollback pin safety while Stage-1 GPU is in flight reading a live pinned
+    // `.ready` cold slot and Stage-2 `finishAcquireLayerBatch` fails with `error.ShortRead`.
+    {
+        // `cold_experts_per_layer = 5` (3 hot: e=0..2, 5 cold: e=3..7) with `top_k = 6` ->
+        // pigeonhole guarantees >= 1 hot and >= 3 cold experts selected at Layer 0 for EVERY token!
+        var bundle = try buildSynthQwen4M915OverlapBundle(allocator, tmp_dir, "err_rollback", 5, 0b111, 0b100);
+        defer bundle.deinit(allocator);
+        const ple_paths = [_][:0]const u8{bundle.ple_path};
+
+        var m_ref = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+            .max_seq_len = 32,
+            .max_tree_nodes = 4,
+            .ple_paths = &ple_paths,
+            .cold_slot_count = 6,
+            .enable_ane_predictor = false,
+            .enable_router_trace = true,
+            .startup_canary = false,
+        });
+        defer m_ref.deinit(allocator);
+        m_ref.enable_two_stage_moe_overlap = false;
+
+        const test_tok: u32 = 15;
+        const ref_next = try m_ref.stepDecode(test_tok, 0);
+        const l0_topk = m_ref.lastStepRouterTopKForStep(0) orelse return error.TestUnexpectedResult;
+        var cold_selected: [6]u16 = undefined;
+        var cold_selected_len: usize = 0;
+        for (l0_topk) |eid| {
+            if (eid >= 3) {
+                cold_selected[cold_selected_len] = @intCast(eid);
+                cold_selected_len += 1;
+            }
+        }
+        try std.testing.expect(cold_selected_len >= 2);
+        const c_ready: u16 = cold_selected[0];
+        const c_fail: u16 = cold_selected[1];
+
+        var m_err = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+            .max_seq_len = 32,
+            .max_tree_nodes = 4,
+            .ple_paths = &ple_paths,
+            .cold_slot_count = 6,
+            .enable_ane_predictor = true,
+            .ane_policy = .always,
+            .startup_canary = false,
+        });
+        defer m_err.deinit(allocator);
+
+        const crt = m_err.cold_rt.?;
+        // 1. Pre-load `c_ready` into cache (`.ready`, unpinned) so Stage-1 pins a LIVE cold slot.
+        _ = try crt.expert_cache.acquirePinned(0, c_ready);
+        crt.expert_cache.releasePins();
+        try std.testing.expectEqual(@as(usize, 0), crt.expert_cache.pinnedCount());
+
+        // 2. Corrupt `c_fail` to an out-of-EOF 16 KiB-aligned offset so Stage-2 `finishAcquireLayerBatch`
+        //    fails with `error.ShortRead` while Stage-1 GPU is actively in flight!
+        const rec_idx: usize = @as(usize, c_fail);
+        const orig_cold = crt.expert_cache.records[rec_idx].placement.?.local_nvme_ssd;
+        var bad_cold = orig_cold;
+        const bad_base: u64 = 128 * 1024 * 1024;
+        bad_cold.gate.offset = bad_base;
+        bad_cold.up.offset = bad_base + bad_cold.gate.len;
+        bad_cold.down.offset = bad_cold.up.offset + bad_cold.up.len;
+        try crt.expert_cache.registerCold(0, c_fail, bad_cold);
+
+        // Hook Stage-1 async commit to prove Stage-1 actually committed onto Metal 4 GPU
+        // holding live cold pins (`c_ready` + `c_fail`) BEFORE `ShortRead` triggers rollback!
+        const ErrHookState = struct {
+            model: *GraphModel,
+            stage1_commits: u64 = 0,
+            max_pins_at_stage1_commit: usize = 0,
+            fn onPreCommit(ctx: ?*anyopaque) void {
+                const st: *@This() = @ptrCast(@alignCast(ctx.?));
+                if (st.model.open_frame_has_cold_pins and st.model.pending_async_frame_sig == 0) {
+                    st.stage1_commits += 1;
+                    if (st.model.cold_rt) |c| {
+                        st.max_pins_at_stage1_commit = @max(st.max_pins_at_stage1_commit, c.expert_cache.pinnedCount());
+                    }
+                }
+            }
+        };
+        var err_hook: ErrHookState = .{ .model = &m_err };
+        m_err.pre_commit_bench_hook = ErrHookState.onPreCommit;
+        m_err.pre_commit_bench_ctx = &err_hook;
+
+        try std.testing.expectError(error.ShortRead, m_err.stepDecode(test_tok, 0));
+
+        // Prove Stage-1 was in flight with >= 2 pinned cold slots, AND errdefer ran
+        // `waitIdleBestEffort()` before `releasePendingColdPins()` with 0 leaked / double-unpinned slots!
+        try std.testing.expectEqual(@as(u64, 1), err_hook.stage1_commits);
+        try std.testing.expect(err_hook.max_pins_at_stage1_commit >= 2);
+        try std.testing.expectEqual(@as(usize, 0), crt.expert_cache.pinnedCount());
+        try std.testing.expect(!crt.pending_frame_pins);
+        try std.testing.expect(!crt.ane_inflight);
+        try std.testing.expectEqual(@as(u64, 0), m_err.pending_async_frame_sig);
+        try std.testing.expect(!m_err.open_frame_has_cold_pins);
+        try std.testing.expect(!m_err.frame_has_qwen4_ple_read);
+        try std.testing.expect(crt.expert_cache.telemetry().io_errors >= 1);
+
+        // 3. Restore valid `c_fail` placement and verify clean 0-ULP recovery on retry!
+        m_err.pre_commit_bench_hook = null;
+        try crt.expert_cache.registerCold(0, c_fail, orig_cold);
+        const recovered_next = try m_err.stepDecode(test_tok, 0);
+        try std.testing.expectEqual(ref_next, recovered_next);
+        for (m_ref.readLastLogitsF16(), m_err.readLastLogitsF16()) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        try std.testing.expectEqual(@as(usize, 0), crt.expert_cache.pinnedCount());
+        try std.testing.expect(!crt.pending_frame_pins);
+        try std.testing.expectEqual(@as(u64, 0), m_err.pending_async_frame_sig);
+        try std.testing.expect(!m_err.open_frame_has_cold_pins);
+    }
+}
