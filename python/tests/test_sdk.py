@@ -1382,9 +1382,11 @@ print("APPENDIX_A1_SAFE_OK")
         self.assertEqual(opts_c.struct_size, ctypes.sizeof(EngineOptionsC))
         self.assertIsNone(opts_c.cold_media_path)
 
-        # 2. Empty cold_media_path rejected as InvalidArgumentError.
-        with self.assertRaises(InvalidArgumentError):
-            Engine(self.amf_path, max_seq_len=64, startup_canary=False, cold_media_path="")
+        # 2. Empty and embedded-NUL cold_media_path rejected as InvalidArgumentError (no C-string truncation).
+        for bad_cm in ("", "\x00", "foo\x00bar"):
+            with self.subTest(bad_cm=bad_cm):
+                with self.assertRaises(InvalidArgumentError):
+                    Engine(self.amf_path, max_seq_len=64, startup_canary=False, cold_media_path=bad_cm)
 
         # 3. Non-graph Qwen3 model rejects cold_media_path fail-closed with AMI_SDK_ERR_UNSUPPORTED.
         with self.assertRaises(AminferError) as cm_unsup:
@@ -1463,7 +1465,35 @@ print("APPENDIX_A1_SAFE_OK")
             )
         self.assertEqual(cm_io.exception.status, AMI_SDK_ERR_IO)
 
-        # Corrupted identity in coldmap.json -> fail-closed AMI_SDK_ERR_FORMAT.
+        # Embedded NUL after a valid sidecar path must be rejected, never silently truncated.
+        with self.assertRaises(InvalidArgumentError):
+            Engine(
+                q4_bundle.amf_path,
+                config_json_path=q4_bundle.config_path,
+                tokenizer_json_path=q4_bundle.tokenizer_path,
+                max_seq_len=64,
+                startup_canary=False,
+                cold_media_path=f"{sidecar_path}\x00ignored",
+            )
+
+        # Missing derived coldmap.json when sidecar exists -> fail-closed AMI_SDK_ERR_IO.
+        saved_cm = coldmap_path.with_suffix(".json.bak")
+        coldmap_path.rename(saved_cm)
+        try:
+            with self.assertRaises(AminferError) as cm_missing_map:
+                Engine(
+                    q4_bundle.amf_path,
+                    config_json_path=q4_bundle.config_path,
+                    tokenizer_json_path=q4_bundle.tokenizer_path,
+                    max_seq_len=64,
+                    startup_canary=False,
+                    cold_media_path=sidecar_path,
+                )
+            self.assertEqual(cm_missing_map.exception.status, AMI_SDK_ERR_IO)
+        finally:
+            saved_cm.rename(coldmap_path)
+
+        # Corrupted identity & invalid JSON in coldmap.json -> fail-closed AMI_SDK_ERR_FORMAT.
         orig_cm = coldmap_path.read_text(encoding="utf-8")
         try:
             bad_cm = json.loads(orig_cm)
@@ -1479,8 +1509,50 @@ print("APPENDIX_A1_SAFE_OK")
                     cold_media_path=sidecar_path,
                 )
             self.assertEqual(cm_fmt.exception.status, AMI_SDK_ERR_FORMAT)
+
+            coldmap_path.write_text("{not-valid-json", encoding="utf-8")
+            with self.assertRaises(AminferError) as cm_badjson:
+                Engine(
+                    q4_bundle.amf_path,
+                    config_json_path=q4_bundle.config_path,
+                    tokenizer_json_path=q4_bundle.tokenizer_path,
+                    max_seq_len=64,
+                    startup_canary=False,
+                    cold_media_path=sidecar_path,
+                )
+            self.assertEqual(cm_badjson.exception.status, AMI_SDK_ERR_FORMAT)
         finally:
             coldmap_path.write_text(orig_cm, encoding="utf-8")
+
+        # Repeated fail-closed cold_media_path rejections must not leak sdk_arena wired RAM.
+        from aminfer._bindings import HostVmInfoC
+
+        vm0 = HostVmInfoC()
+        vm1 = HostVmInfoC()
+        lib.ami_sdk_host_vm_snapshot(ctypes.byref(vm0))
+        for _ in range(16):
+            with self.assertRaises(AminferError):
+                Engine(
+                    self.amf_path,
+                    max_seq_len=1024,
+                    startup_canary=False,
+                    cold_media_path=sidecar_path,
+                )
+            with self.assertRaises(AminferError):
+                Engine(
+                    q4_bundle.amf_path,
+                    config_json_path=q4_bundle.config_path,
+                    tokenizer_json_path=q4_bundle.tokenizer_path,
+                    max_seq_len=1024,
+                    startup_canary=False,
+                    cold_media_path=q4_dir / "does-not-exist.cold.amf",
+                )
+        lib.ami_sdk_host_vm_snapshot(ctypes.byref(vm1))
+        self.assertLess(
+            int(vm1.phys_footprint_bytes) - int(vm0.phys_footprint_bytes),
+            16 * 1024 * 1024,
+            "repeated fail-closed Engine(..., cold_media_path=...) calls leaked memory/wired arena",
+        )
 
         # Stale struct_size (e.g. old 88-byte EngineOptions) rejected with ABI_MISMATCH.
         stale = EngineOptionsC()

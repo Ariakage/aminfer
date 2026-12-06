@@ -1949,6 +1949,12 @@ fn mapRuntimeError(err: anytype) Status {
         error.ColdmapTooLarge,
         error.ColdmapInvalid,
         error.ColdMediaMismatch,
+        error.BadMagic,
+        error.UnsupportedDelta,
+        error.UnsupportedFlags,
+        error.DimensionMismatch,
+        error.InvalidData,
+        error.Truncated,
         => AMI_SDK_ERR_FORMAT,
         error.PositionOutOfRange,
         error.SequenceFull,
@@ -2476,8 +2482,9 @@ pub export fn ami_sdk_engine_create(
         const s = std.mem.span(tp);
         break :blk if (s.len > 0) s else null;
     } else null;
+    var committed = false;
     var owned_tokenizer: ?*SdkTokenizer = null;
-    errdefer if (owned_tokenizer) |t| t.destroy(gpa);
+    defer if (!committed) if (owned_tokenizer) |t| t.destroy(gpa);
 
     if (amf_mod.resolveTokenizerJsonAlloc(gpa, &amf_file, amf_path, explicit_tok)) |resolved_tok_val| {
         var resolved_tok = resolved_tok_val;
@@ -2494,7 +2501,7 @@ pub export fn ami_sdk_engine_create(
 
     const is_graph = graph.GraphConfig.isGraphConfigJson(cfg_bytes);
     var maybe_gcfg: ?graph.GraphConfig = null;
-    errdefer if (maybe_gcfg) |*gc| gc.deinit(gpa);
+    defer if (!committed) if (maybe_gcfg) |*gc| gc.deinit(gpa);
     var qcfg: qwen3.ModelConfig = undefined;
 
     var vocab_size: u32 = 0;
@@ -2511,6 +2518,9 @@ pub export fn ami_sdk_engine_create(
         maybe_gcfg = gcfg;
     } else {
         qcfg = qwen3.ModelConfig.fromJson(gpa, cfg_bytes) catch |err| return mapQwen3ConfigError(err);
+        if (cold_media_path != null) {
+            return fail(AMI_SDK_ERR_UNSUPPORTED, "cold_media_path is only supported on graph models");
+        }
         vocab_size = qcfg.vocab_size;
         hidden_size = qcfg.hidden_size;
         num_layers = qcfg.num_hidden_layers;
@@ -2581,7 +2591,7 @@ pub export fn ami_sdk_engine_create(
     }) catch |err| return mapBudgetPlanError(err);
 
     var sdk_arena = arena_mod.WiredArena.init(sdk_arena_bytes, full_budget) catch |err| return mapRuntimeError(err);
-    errdefer sdk_arena.deinit();
+    defer if (!committed) sdk_arena.deinit();
 
     const rem_limit = full_budget.limit_bytes - sdk_arena.bytes().len;
     const rem_budget: budget_mod.Budget = .{
@@ -2596,7 +2606,7 @@ pub export fn ami_sdk_engine_create(
 
     const amf_path_owned = std.fmt.allocPrintSentinel(gpa, "{s}", .{amf_path}, 0) catch
         return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "amf_path alloc failed");
-    errdefer gpa.free(amf_path_owned);
+    defer if (!committed) gpa.free(amf_path_owned);
 
     var backend: ModelBackend = undefined;
     if (is_graph) {
@@ -2659,9 +2669,6 @@ pub export fn ami_sdk_engine_create(
         }) catch |err| return mapRuntimeError(err);
         backend = .{ .graph = gmodel };
     } else {
-        if (cold_media_path != null) {
-            return fail(AMI_SDK_ERR_UNSUPPORTED, "cold_media_path is only supported on graph models");
-        }
         const qmodel = qwen3.Qwen3Model.loadFromFile(gpa, amf_path, qcfg, .{
             .max_seq_len = max_seq_len,
             .max_tree_nodes = tree_nodes,
@@ -2676,13 +2683,13 @@ pub export fn ami_sdk_engine_create(
         }) catch |err| return mapRuntimeError(err);
         backend = .{ .qwen3 = qmodel };
     }
-    errdefer switch (backend) {
+    defer if (!committed) switch (backend) {
         .qwen3 => |*m| m.deinit(gpa),
         .graph => |*m| m.deinit(gpa),
     };
 
     var qwen3_vision_opt: ?Qwen3SdkVisionState = null;
-    errdefer if (qwen3_vision_opt) |*qv| qv.deinit(&backend.qwen3.compute);
+    defer if (!committed) if (qwen3_vision_opt) |*qv| qv.deinit(&backend.qwen3.compute);
     if (!is_graph) {
         qwen3_vision_opt = initQwen3SdkVisionFromAmf(
             &amf_file,
@@ -2722,19 +2729,23 @@ pub export fn ami_sdk_engine_create(
     };
 
     var sdk_buf_opt: ?metal.Buffer = null;
-    errdefer if (sdk_buf_opt) |sb| {
-        b_comp.removeResident(&.{sb}) catch |err| {
-            std.debug.panic("removeResident(sdk_buf) failed: {}", .{err});
-        };
+    var sdk_buf_resident = false;
+    defer if (!committed) if (sdk_buf_opt) |sb| {
+        if (sdk_buf_resident) {
+            b_comp.removeResident(&.{sb}) catch |err| {
+                std.debug.panic("removeResident(sdk_buf) failed: {}", .{err});
+            };
+        }
         sb.close();
     };
     var gpu_sampler_opt: ?sampler_mod.GpuSampler = null;
-    errdefer if (gpu_sampler_opt) |*gs| gs.close();
+    defer if (!committed) if (gpu_sampler_opt) |*gs| gs.close();
 
     if (vocab_size > 0 and vocab_size <= sampler_mod.MAX_VOCAB_SIZE) {
         const sb = metal.Buffer.wrap(b_dev, sdk_arena.bytes()) catch |err| return mapRuntimeError(err);
         sdk_buf_opt = sb;
         b_comp.makeResident(&.{sb}) catch |err| return mapRuntimeError(err);
+        sdk_buf_resident = true;
         gpu_sampler_opt = sampler_mod.GpuSampler.initInArena(b_dev, b_lib, &sdk_arena, sb, .{
             .max_vocab_size = vocab_size,
             .max_batch_slots = 1,
@@ -2775,6 +2786,7 @@ pub export fn ami_sdk_engine_create(
         .gpu_sampler = gpu_sampler_opt,
     };
 
+    committed = true;
     out.* = eng;
     return AMI_SDK_OK;
 }

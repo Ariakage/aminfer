@@ -1182,15 +1182,21 @@ class Engine:
         opts.abi_version = AMI_SDK_ABI_VERSION
 
         amf_bytes = os.fsencode(os.fspath(amf_path))
+        if not amf_bytes or b"\x00" in amf_bytes:
+            raise _invalid_arg("amf_path must be a non-empty path without NUL bytes")
         cfg_bytes = os.fsencode(os.fspath(config_json_path)) if config_json_path is not None else None
+        if cfg_bytes is not None and b"\x00" in cfg_bytes:
+            raise _invalid_arg("config_json_path must not contain NUL bytes")
         tok_bytes = (
             os.fsencode(os.fspath(tokenizer_json_path)) if tokenizer_json_path is not None else None
         )
+        if tok_bytes is not None and b"\x00" in tok_bytes:
+            raise _invalid_arg("tokenizer_json_path must not contain NUL bytes")
         cold_media_bytes: bytes | None = None
         if cold_media_path is not None:
             cold_media_bytes = os.fsencode(os.fspath(cold_media_path))
-            if not cold_media_bytes:
-                raise _invalid_arg("cold_media_path must be a non-empty path")
+            if not cold_media_bytes or b"\x00" in cold_media_bytes:
+                raise _invalid_arg("cold_media_path must be a non-empty path without NUL bytes")
 
         opts.amf_path = amf_bytes
         opts.config_json_path = cfg_bytes
