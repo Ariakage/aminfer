@@ -2792,6 +2792,12 @@ fn runBenchA2Graph(allocator: std.mem.Allocator, raw_args: []const [:0]const u8,
     var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(allocator, meta.tokenizer.bytes);
     defer tok.deinit(allocator);
 
+    // Capture-vs-live alignment: PLE shards must load exactly like the
+    // `decode` CLI — without them the forward function itself diverges.
+    const m6_empty: M6GraphCliFlags = .{};
+    const ple_paths = try resolvePlePathsAlloc(allocator, &m6_empty, cli.config_path, cli.amf_path, &gcfg);
+    defer freePlePaths(allocator, ple_paths);
+
     if (cli.prompt_file) |pf| {
         // Multi-prompt training-data capture: JSONL with a string "prompt"
         // field per line (or raw text per line as fallback). Every prompt is
@@ -2842,6 +2848,7 @@ fn runBenchA2Graph(allocator: std.mem.Allocator, raw_args: []const [:0]const u8,
             .capture_in = cli.capture_in,
             .xlp_path = cli.xlp_path,
             .verify_crcs = cli.verify_crcs,
+            .ple_paths = ple_paths,
         });
         try report.write(out);
         return;
@@ -2863,6 +2870,7 @@ fn runBenchA2Graph(allocator: std.mem.Allocator, raw_args: []const [:0]const u8,
         .capture_in = cli.capture_in,
         .xlp_path = cli.xlp_path,
         .verify_crcs = cli.verify_crcs,
+        .ple_paths = ple_paths,
     });
     try report.write(out);
 }

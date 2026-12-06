@@ -3911,7 +3911,11 @@ pub const GraphA2Options = struct {
     max_lookahead: u32 = 3,
     timed_iters: u32 = 200,
     verify_crcs: bool = true,
-    max_seq_len: u32 = 2048,
+    /// 0 = auto: live-decode-matched sizing `min(max_position_embeddings,
+    /// max(512, max_prompt_len + capture_steps + 16))`, so the capture model
+    /// instance is shaped exactly like the `decode` CLI's (same prompt,
+    /// `max_tokens = capture_steps`).
+    max_seq_len: u32 = 0,
     cold_media_path: ?[:0]const u8 = null,
     /// Write the raw captured hidden/topk traces to this binary file for
     /// offline iteration (layout documented in `runGraphA2Eval`).
@@ -3929,6 +3933,12 @@ pub const GraphA2Options = struct {
     /// (fp16 weights, input standardization, SiLU MLP), validating parity
     /// against the offline training metrics.
     xlp_path: ?[:0]const u8 = null,
+    /// PLE (N-gram embedding) shard paths, resolved exactly like the `decode`
+    /// CLI does. REQUIRED for capture-vs-live alignment on PLE-carrying
+    /// models (`qwen4` hybrids): without them the forward function itself
+    /// differs from production — the per-layer PLE contribution injected
+    /// into the hyper-connection stream is missing entirely.
+    ple_paths: []const [:0]const u8 = &.{},
 };
 
 pub const GraphA2DeltaMetrics = struct {
@@ -4023,8 +4033,16 @@ pub const GraphA2Error = error{
 
 /// Capture binary layout (`capture_out`/`capture_in`), all little-endian:
 ///   magic 8B `"gra2cap\x01"` | num_layers u32 | num_experts u32 | top_k u32 |
-///   hidden_size u32 | capture_steps u32 | pad u32 |
-///   hidden fp16 `steps * layers * hidden` | topk u32 `steps * layers * top_k`.
+///   hidden_size u32 | capture_steps u32 | per_prompt_steps u32 | pad u32 |
+///   hidden fp16 `steps * layers * hidden` | topk u32 `steps * layers * top_k` |
+///   input_token_ids u32 `steps` (trailing extension — readers detect it by
+///   file size; absent in captures written before the alignment fix).
+///
+/// `input_token_ids[s]` is the token the forward pass of capture step `s`
+/// consumed. With the stepwise-prefill driver the mapping to a same-prompt
+/// `--dump-router-trace` live run is exact: capture step `s` of prompt block
+/// `p` == live forward pass `prompt_len_p + (s mod per_prompt_steps)`, where
+/// a live trace file stores `num_layers` JSON lines per forward pass.
 const GRAPH_A2_CAPTURE_MAGIC = "gra2cap\x01";
 
 fn writeGraphA2Capture(
@@ -4034,13 +4052,15 @@ fn writeGraphA2Capture(
     top_k: u32,
     hidden_size: u32,
     capture_steps: u32,
+    per_prompt_steps: u32,
     hidden_trace: []const f16,
     topk_trace: []const u32,
+    input_ids: []const u32,
 ) error{IoFailed}!void {
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
     if (fd < 0) return error.IoFailed;
     defer _ = std.c.close(fd);
-    const hdr: [8]u32 = .{ num_layers, num_experts, top_k, hidden_size, capture_steps, 0, 0, 0 };
+    const hdr: [8]u32 = .{ num_layers, num_experts, top_k, hidden_size, capture_steps, per_prompt_steps, 0, 0 };
     const writeAll = struct {
         fn call(f: std.c.fd_t, bytes: []const u8) error{IoFailed}!void {
             var off: usize = 0;
@@ -4055,6 +4075,7 @@ fn writeGraphA2Capture(
     try writeAll(fd, std.mem.asBytes(&hdr));
     try writeAll(fd, std.mem.sliceAsBytes(hidden_trace));
     try writeAll(fd, std.mem.sliceAsBytes(topk_trace));
+    try writeAll(fd, std.mem.sliceAsBytes(input_ids));
 }
 
 fn readGraphA2Capture(
@@ -4062,7 +4083,8 @@ fn readGraphA2Capture(
     path: [:0]const u8,
     hidden_out: *[]f16,
     topk_out: *[]u32,
-) error{ IoFailed, InvalidConfig, OutOfMemory }!struct { layers: u32, experts: u32, top_k: u32, hidden_size: u32, steps: u32 } {
+    input_ids_out: *[]u32,
+) error{ IoFailed, InvalidConfig, OutOfMemory }!struct { layers: u32, experts: u32, top_k: u32, hidden_size: u32, steps: u32, per_prompt_steps: u32 } {
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) return error.IoFailed;
     defer _ = std.c.close(fd);
@@ -4076,6 +4098,18 @@ fn readGraphA2Capture(
             }
         }
     }.call;
+    const readRest = struct {
+        fn call(f: std.c.fd_t, bytes: []u8) error{IoFailed}!usize {
+            var off: usize = 0;
+            while (off < bytes.len) {
+                const rc = std.c.read(f, bytes[off..].ptr, bytes.len - off);
+                if (rc < 0) return error.IoFailed;
+                if (rc == 0) break;
+                off += @intCast(rc);
+            }
+            return off;
+        }
+    }.call;
     var magic: [8]u8 = undefined;
     try readAll(fd, &magic);
     if (!std.mem.eql(u8, &magic, GRAPH_A2_CAPTURE_MAGIC)) return error.InvalidConfig;
@@ -4086,6 +4120,7 @@ fn readGraphA2Capture(
     const top_k = hdr[2];
     const h = hdr[3];
     const steps = hdr[4];
+    const per_prompt_steps = hdr[5];
     if (n_layers == 0 or n_layers > 256 or n_exp == 0 or n_exp > predictor_mod.MAX_EXPERTS or
         top_k == 0 or top_k > 16 or h == 0 or h > 16384 or steps == 0 or steps > 4096)
     {
@@ -4097,9 +4132,96 @@ fn readGraphA2Capture(
     errdefer allocator.free(topk);
     try readAll(fd, std.mem.sliceAsBytes(hidden));
     try readAll(fd, std.mem.sliceAsBytes(topk));
+    // Trailing input-token-id extension (absent in pre-alignment-fix captures):
+    // tolerate both EOF and a fully present `steps` u32 array.
+    const input_ids = try allocator.alloc(u32, steps);
+    errdefer allocator.free(input_ids);
+    @memset(input_ids, 0);
+    const got = try readRest(fd, std.mem.sliceAsBytes(input_ids));
+    if (got != 0 and got != steps * @sizeOf(u32)) return error.InvalidConfig;
     hidden_out.* = hidden;
     topk_out.* = topk;
-    return .{ .layers = n_layers, .experts = n_exp, .top_k = top_k, .hidden_size = h, .steps = steps };
+    input_ids_out.* = input_ids;
+    return .{ .layers = n_layers, .experts = n_exp, .top_k = top_k, .hidden_size = h, .steps = steps, .per_prompt_steps = per_prompt_steps };
+}
+
+test "graph-a2 capture binary roundtrips hidden/topk/input-ids with trailing extension" {
+    const alloc = std.testing.allocator;
+    const nl: u32 = 2;
+    const ne: u32 = 8;
+    const tk: u32 = 2;
+    const h: u32 = 4;
+    const steps: u32 = 3;
+    const spp: u32 = 3;
+    var hidden: [steps * nl * h]f16 = undefined;
+    var topk: [steps * nl * tk]u32 = undefined;
+    var ids: [steps]u32 = .{ 101, 202, 303 };
+    for (&hidden, 0..) |*v, i| v.* = @floatFromInt(i % 7);
+    for (&topk, 0..) |*v, i| v.* = @intCast(i % ne);
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/gra2cap-test-{d}.bin", .{std.c.getpid()}, 0);
+    defer _ = std.c.unlink(path.ptr);
+
+    try writeGraphA2Capture(path, nl, ne, tk, h, steps, spp, &hidden, &topk, &ids);
+
+    var hid_out: []f16 = &.{};
+    var tk_out: []u32 = &.{};
+    var ids_out: []u32 = &.{};
+    const meta = try readGraphA2Capture(alloc, path, &hid_out, &tk_out, &ids_out);
+    defer {
+        alloc.free(hid_out);
+        alloc.free(tk_out);
+        alloc.free(ids_out);
+    }
+    try std.testing.expectEqual(nl, meta.layers);
+    try std.testing.expectEqual(ne, meta.experts);
+    try std.testing.expectEqual(tk, meta.top_k);
+    try std.testing.expectEqual(h, meta.hidden_size);
+    try std.testing.expectEqual(steps, meta.steps);
+    try std.testing.expectEqual(spp, meta.per_prompt_steps);
+    try std.testing.expectEqualSlices(f16, &hidden, hid_out);
+    try std.testing.expectEqualSlices(u32, &topk, tk_out);
+    try std.testing.expectEqualSlices(u32, &ids, ids_out);
+
+    // Legacy truncation compatibility: a file without the trailing ids must
+    // still read, yielding zeroed input ids (pre-alignment-fix captures).
+    const legacy_bytes: usize = 8 + 32 + hidden.len * 2 + topk.len * 4;
+    {
+        const f2 = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        try std.testing.expect(f2 >= 0);
+        var all_buf: [4096]u8 = undefined;
+        var total: usize = 0;
+        while (total < all_buf.len) {
+            const rc = std.c.read(f2, all_buf[total..].ptr, all_buf.len - total);
+            if (rc <= 0) break;
+            total += @intCast(rc);
+        }
+        _ = std.c.close(f2);
+        try std.testing.expect(total > legacy_bytes);
+        const f3 = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(f3 >= 0);
+        var off: usize = 0;
+        while (off < legacy_bytes) {
+            const rc = std.c.write(f3, all_buf[off..legacy_bytes].ptr, legacy_bytes - off);
+            if (rc <= 0) break;
+            off += @intCast(rc);
+        }
+        try std.testing.expectEqual(legacy_bytes, off);
+        _ = std.c.close(f3);
+    }
+    var hid2: []f16 = &.{};
+    var tk2: []u32 = &.{};
+    var ids2: []u32 = &.{};
+    const meta2 = try readGraphA2Capture(alloc, path, &hid2, &tk2, &ids2);
+    defer {
+        alloc.free(hid2);
+        alloc.free(tk2);
+        alloc.free(ids2);
+    }
+    try std.testing.expectEqual(steps, meta2.steps);
+    try std.testing.expectEqualSlices(f16, &hidden, hid2);
+    for (ids2) |v| try std.testing.expectEqual(@as(u32, 0), v);
 }
 
 /// qwen4-family graph-runtime variant of `runRealA2Eval`: captures per-decode-step
@@ -4151,10 +4273,12 @@ pub fn runGraphA2EvalMulti(
 
     var hidden_trace: []f16 = &.{};
     var topk_trace: []u32 = &.{};
+    var input_ids: []u32 = &.{};
     var capture_owned = false;
     defer if (capture_owned) {
         if (hidden_trace.len > 0) allocator.free(hidden_trace);
         if (topk_trace.len > 0) allocator.free(topk_trace);
+        if (input_ids.len > 0) allocator.free(input_ids);
     };
 
     var routers: [][]f16 = &.{};
@@ -4170,13 +4294,15 @@ pub fn runGraphA2EvalMulti(
     if (opts.capture_in) |cin| {
         var hid: []f16 = &.{};
         var tk: []u32 = &.{};
-        const meta = readGraphA2Capture(allocator, cin, &hid, &tk) catch |err| switch (err) {
+        var ids: []u32 = &.{};
+        const meta = readGraphA2Capture(allocator, cin, &hid, &tk, &ids) catch |err| switch (err) {
             error.IoFailed => return error.IoFailed,
             error.InvalidConfig => return error.InvalidConfig,
             error.OutOfMemory => return error.OutOfMemory,
         };
         hidden_trace = hid;
         topk_trace = tk;
+        input_ids = ids;
         capture_owned = true;
         n_layers = meta.layers;
         n_exp = meta.experts;
@@ -4188,10 +4314,21 @@ pub fn runGraphA2EvalMulti(
         // checkpoint below unless a future iteration embeds weights.
     }
 
+    // Live-decode-matched KV sizing (mirrors `runDecodeGraph`):
+    // `min(max_position_embeddings, max(512, prompt_tokens + max_tokens + 16))`.
+    var max_prompt_len: usize = 0;
+    for (prompts) |p| max_prompt_len = @max(max_prompt_len, p.len);
+    const auto_seq_len: u32 = @min(
+        gcfg.max_position_embeddings,
+        @max(@as(u32, 512), @as(u32, @intCast(max_prompt_len)) + @as(u32, @intCast(capture_steps)) + 16),
+    );
+    const effective_seq_len: u32 = if (opts.max_seq_len == 0) auto_seq_len else opts.max_seq_len;
+
     {
         var model = try graph.GraphModel.loadFromFile(allocator, amf_path, gcfg, .{
-            .max_seq_len = opts.max_seq_len,
+            .max_seq_len = effective_seq_len,
             .cold_media_path = opts.cold_media_path,
+            .ple_paths = opts.ple_paths,
             .enable_router_trace = true,
             .enable_hidden_capture = true,
             // The predictor itself is under evaluation here — compiling it at
@@ -4208,41 +4345,60 @@ pub fn runGraphA2EvalMulti(
             capture_owned = true;
             @memset(hidden_trace, 0);
             @memset(topk_trace, 0);
+            // Input-token ids per captured step: which token the forward pass
+            // processed. This is the exact alignment key against `--dump-router-trace`
+            // live runs (see `writeGraphA2Capture` for the file layout).
+            input_ids = try allocator.alloc(u32, total_steps);
+            @memset(input_ids, 0);
 
-            // Greedy decode capture per prompt: `stepDecode` per prompt token
-            // (same driving pattern as `--dump-router-trace`) then per
-            // generated token. Capture slots are read only after each step's
-            // final frame flush. KV cache resets between prompts; every prompt
-            // contributes exactly `capture_steps` captured decode steps.
+            // Greedy decode capture per prompt, driving EXACTLY like the
+            // `--dump-router-trace` live decode path (`runDecodeGraph` in
+            // main.zig): prefill is a per-token `stepDecode` loop, decode is
+            // one `stepDecode` per generated token. Chunked `prefillChunk`
+            // must NOT be used here: the wide/tree-chunked prefill forward is
+            // not numerically bit-identical to the per-token m=1 forwards
+            // (different GEMM shapes, attention tiling and scan batching), and
+            // the resulting microscopic KV/GDN-state differences flip router
+            // top-8 near-ties, diverging capture trajectories from live ones
+            // (measured: capture-vs-live top-8 overlap collapses to the noise
+            // floor ~0.16 when prefill is chunked). Capture slots are read
+            // only after each step's final frame flush. KV cache resets
+            // between prompts; every prompt contributes exactly
+            // `capture_steps` captured decode steps, and capture step index 0
+            // is the FIRST decode step (forward pass index = prompt_len).
             var write_step: usize = 0;
+            var gl_t0: u64 = 0;
+            var gl_elapsed: u64 = 0;
+            var gl_iters: u32 = 0;
             for (prompts, 0..) |pids, pi| {
                 if (write_step >= total_steps) break;
                 if (pi > 0) model.resetKvCache();
-                // Chunked prefill (production-faithful driver, same as decode):
-                // much faster than per-token stepping and exercises the real
-                // prefill path; capture only starts with decode steps anyway.
+                // Per-token stepwise prefill — identical call sequence to the
+                // trace-mode live driver, so the decode trajectory starts from
+                // a bit-identical state.
                 var pos: u32 = @intCast(pids.len);
-                var next_tok: u32 = try model.prefillChunk(pids, 0, true);
-
-                // Measure true per-layer decode latency once (first prompt only).
-                if (pi == 0) {
-                    const gl_t0 = try vmstat.nowNs();
-                    const body_iters: u32 = 4;
-                    for (0..body_iters) |_| {
-                        next_tok = try model.stepDecode(next_tok, pos);
-                        pos += 1;
-                    }
-                    const gl_t1 = try vmstat.nowNs();
-                    measured_layer_us = (@as(f64, @floatFromInt(gl_t1 -| gl_t0)) /
-                        (@as(f64, @floatFromInt(body_iters)) * @as(f64, @floatFromInt(n_layers)))) / 1000.0;
+                var next_tok: u32 = 0;
+                for (pids, 0..) |ptid, pidx| {
+                    next_tok = try model.stepDecode(ptid, @intCast(pidx));
                 }
 
                 var sc: usize = 0;
                 while (sc < capture_steps and write_step < total_steps) : (sc += 1) {
+                    const in_tok = next_tok;
+                    // Measure true per-layer decode latency on the first 4
+                    // captured steps of the first prompt (the steps are
+                    // captured like any other — no warmup burn-in offset).
+                    const time_this = (pi == 0 and sc < 4);
+                    if (time_this) gl_t0 = try vmstat.nowNs();
                     next_tok = try model.stepDecode(next_tok, pos);
+                    if (time_this) {
+                        gl_elapsed +%= (try vmstat.nowNs()) -| gl_t0;
+                        gl_iters += 1;
+                    }
                     pos += 1;
                     const s_idx = write_step;
                     write_step += 1;
+                    input_ids[s_idx] = in_tok;
                     const h_dst = hidden_trace[s_idx * n_layers * h .. (s_idx + 1) * n_layers * h];
                     const k_dst = topk_trace[s_idx * n_layers * top_k .. (s_idx + 1) * n_layers * top_k];
                     for (0..n_layers) |l| {
@@ -4254,12 +4410,16 @@ pub fn runGraphA2EvalMulti(
                     }
                 }
             }
+            if (gl_iters > 0) {
+                measured_layer_us = (@as(f64, @floatFromInt(gl_elapsed)) /
+                    (@as(f64, @floatFromInt(gl_iters)) * @as(f64, @floatFromInt(n_layers)))) / 1000.0;
+            }
             // Unfilled tail steps (fewer prompts than planned) stay zero;
             // recall evaluation below uses `steps` as the effective count.
             steps = write_step;
 
             if (opts.capture_out) |cout| {
-                writeGraphA2Capture(cout, @intCast(n_layers), @intCast(n_exp), @intCast(top_k), @intCast(h), @intCast(steps), hidden_trace, topk_trace) catch |err| switch (err) {
+                writeGraphA2Capture(cout, @intCast(n_layers), @intCast(n_exp), @intCast(top_k), @intCast(h), @intCast(steps), @intCast(capture_steps), hidden_trace, topk_trace, input_ids[0..steps]) catch |err| switch (err) {
                     error.IoFailed => return error.IoFailed,
                 };
             }
