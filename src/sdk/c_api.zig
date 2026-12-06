@@ -3279,13 +3279,14 @@ pub export fn ami_sdk_engine_configure_speculative(
     const max_nodes: u16 = @intCast(@min(max_nodes_u32, @as(u32, spec_engine.MAX_TREE_NODES)));
     const enable_pruning = (opts.enable_pruning != 0);
 
+    var committed = false;
     var new_dflare: ?*spec_engine.LoadedDFlareProposer = null;
-    errdefer if (new_dflare) |dl| dl.deinit(gpa);
+    defer if (!committed) if (new_dflare) |dl| dl.deinit(gpa);
     var new_dfly2: ?*spec_engine.LoadedDFly2Proposer = null;
-    errdefer if (new_dfly2) |dl| dl.deinit(gpa);
+    defer if (!committed) if (new_dfly2) |dl| dl.deinit(gpa);
 
     const new_se = gpa.create(spec_engine.SpecEngine) catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "SpecEngine alloc failed");
-    errdefer gpa.destroy(new_se);
+    defer if (!committed) gpa.destroy(new_se);
 
     switch (resolved_mode) {
         .l1 => {
@@ -3391,6 +3392,7 @@ pub export fn ami_sdk_engine_configure_speculative(
     eng.dfly2_loaded = new_dfly2;
     eng.spec_eng = new_se;
     eng.spec_mode = resolved_mode;
+    committed = true;
     return AMI_SDK_OK;
 }
 
@@ -5362,9 +5364,11 @@ pub export fn ami_sdk_vision_from_cvpixelbuffer(
         error.OutOfMemory => return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "vision handle alloc failed"),
         error.VisionFailed => return fail(AMI_SDK_ERR_VISION, "CVPixelBuffer must be 16 KiB-aligned IOSurface-backed"),
     };
-    errdefer frame.close();
 
-    const vis = gpa.create(SdkVisionInput) catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "SdkVisionInput alloc failed");
+    const vis = gpa.create(SdkVisionInput) catch {
+        frame.close();
+        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "SdkVisionInput alloc failed");
+    };
     vis.* = .{ .frame = frame };
     out.* = vis;
     return AMI_SDK_OK;
@@ -5446,9 +5450,11 @@ pub export fn ami_sdk_vision_create_iosurface(
     defer eng.endSharedRef();
 
     const frame = metal.VisionFrame.init(eng.metalDevice(), fmt, width, height) catch |err| return mapRuntimeError(err);
-    errdefer frame.close();
 
-    const vis = gpa.create(SdkVisionInput) catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "SdkVisionInput alloc failed");
+    const vis = gpa.create(SdkVisionInput) catch {
+        frame.close();
+        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "SdkVisionInput alloc failed");
+    };
     vis.* = .{ .frame = frame };
     out.* = vis;
     return AMI_SDK_OK;
@@ -5472,9 +5478,11 @@ pub export fn ami_sdk_vision_load_image(
     defer eng.endSharedRef();
 
     const frame = metal.VisionFrame.loadImage(eng.metalDevice(), std.mem.span(raw_path)) catch |err| return mapRuntimeError(err);
-    errdefer frame.close();
 
-    const vis = gpa.create(SdkVisionInput) catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "SdkVisionInput alloc failed");
+    const vis = gpa.create(SdkVisionInput) catch {
+        frame.close();
+        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "SdkVisionInput alloc failed");
+    };
     vis.* = .{ .frame = frame };
     out.* = vis;
     return AMI_SDK_OK;
@@ -8848,4 +8856,88 @@ test "sdk.c_api: W33 cold_media_path EngineOptions ABI, error mapping, and fail-
         try std.testing.expectEqual(AMI_SDK_ERR_FORMAT, ami_sdk_engine_create(&opts, &eng));
         try std.testing.expect(eng == null);
     }
+}
+
+test "sdk.c_api: ami_sdk_engine_configure_speculative frees allocations on fail-closed paths" {
+    const ta = std.testing.allocator;
+    const pid: u64 = @intCast(std.c.getpid());
+    const tmp_root: []const u8 = if (std.c.getenv("TMPDIR")) |p|
+        std.mem.trimEnd(u8, std.mem.span(p), "/")
+    else
+        "/tmp";
+
+    var loop_bundle = try graph.buildSynthLoopDenseBundle(ta, .{
+        .vocab_size = 264,
+        .mode = .native_recurrent,
+        .max_loops = 2,
+    });
+    defer loop_bundle.deinit(ta);
+    const cfg_json =
+        \\{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"vocab_size":264,"hidden_size":64,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"rms_norm_eps":1e-6,"rope_theta":10000.0,"max_position_embeddings":256,"tie_word_embeddings":false,"loop_schedule":{"mode":"native_recurrent","start_layer":1,"end_layer":3,"max_loops":2,"inject_x_init":true}}
+    ;
+    const sf_bytes = try amf_mod.embedMetadataIntoAmfBytes(ta, loop_bundle.amf_bytes, &.{
+        .{ .name = amf_mod.META_CONFIG_JSON, .payload = cfg_json },
+    });
+    defer ta.free(sf_bytes);
+
+    var amf_path_buf: [512:0]u8 = undefined;
+    const ap = try std.fmt.bufPrint(&amf_path_buf, "{s}/ami_sdk_spec_noleak_{d}.amf", .{ tmp_root, pid });
+    amf_path_buf[ap.len] = 0;
+    {
+        const fd = std.c.open(&amf_path_buf, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        try std.testing.expect(fd >= 0);
+        defer _ = std.c.close(fd);
+        var w: usize = 0;
+        while (w < sf_bytes.len) {
+            const rc = std.c.write(fd, sf_bytes.ptr + w, sf_bytes.len - w);
+            try std.testing.expect(rc > 0);
+            w += @intCast(rc);
+        }
+    }
+    defer _ = std.c.unlink(&amf_path_buf);
+
+    var opts: EngineOptions = undefined;
+    ami_sdk_engine_options_init(&opts);
+    opts.amf_path = &amf_path_buf;
+    opts.max_seq_len = 64;
+    opts.startup_canary = 0;
+
+    var eng: ?*SdkEngine = null;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_create(&opts, &eng));
+    defer ami_sdk_engine_destroy(eng);
+
+    // Enable L1 speculative decoding first so we also verify failed reconfigurations
+    // leave the active speculative state intact.
+    var sopts: SpecOptions = undefined;
+    ami_sdk_spec_options_init(&sopts);
+    sopts.draft_mode = 2; // l1
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_configure_speculative(eng, &sopts));
+
+    var missing_dflare: SpecOptions = undefined;
+    ami_sdk_spec_options_init(&missing_dflare);
+    missing_dflare.draft_mode = 3; // dflare
+    missing_dflare.draft_amf_path = "/tmp/ami_sdk_nonexistent_dflare_draft.amf";
+
+    var missing_dfly2: SpecOptions = undefined;
+    ami_sdk_spec_options_init(&missing_dfly2);
+    missing_dfly2.draft_mode = 4; // dfly2
+    missing_dfly2.draft_amf_path = "/tmp/ami_sdk_nonexistent_dfly2_draft.amf";
+
+    // Prime any one-time error-buffer / runtime allocations before capturing heap baseline.
+    try std.testing.expectEqual(AMI_SDK_ERR_IO, ami_sdk_engine_configure_speculative(eng, &missing_dflare));
+    try std.testing.expectEqual(AMI_SDK_ERR_IO, ami_sdk_engine_configure_speculative(eng, &missing_dfly2));
+
+    const snap0 = try vmstat.Snapshot.capture();
+    for (0..32) |_| {
+        try std.testing.expectEqual(AMI_SDK_ERR_IO, ami_sdk_engine_configure_speculative(eng, &missing_dflare));
+        try std.testing.expectEqual(AMI_SDK_ERR_IO, ami_sdk_engine_configure_speculative(eng, &missing_dfly2));
+    }
+    const snap1 = try vmstat.Snapshot.capture();
+    const hdelta = vmstat.heapDelta(snap0, snap1);
+    // Without the defer-on-uncommitted fix, 64 failed calls leak 64 SpecEngine structs (64 blocks).
+    try std.testing.expect(hdelta.blocks_in_use < 16);
+
+    var stats: SpecStats = undefined;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_query_spec_stats(eng, &stats));
+    try std.testing.expectEqual(@as(u32, 2), stats.active_draft_mode);
 }
