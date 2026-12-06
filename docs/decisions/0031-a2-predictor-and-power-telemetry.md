@@ -185,9 +185,10 @@ Code inspection of the `M9.13` (`C32`) phase-timing finding (`decode.phase.drain
   macOS-26 table derivation likewise completed same day (item 6 path).
   Remaining open items: aligned-capture recall re-measurement,
   oracle-vs-raw recall headroom (no known method captures it without
-  memorization — documented open research problem), and milestone **`M9.13.1`**
-  (`A4`, tracked in [process.md](../process.md#milestones) and
-  [status.md](../status.md#neural-engine)): post-`commit()` async ANE drain
-  with negative-optimization verification + benchmark-gated hit-rate /
-  cost-benefit ANE auto-bypass, plus a clean quiet-desktop `M9.13` /
-  `M9.13.1` `tok/s` re-baseline once host GPU/swap load is idle.
+  memorization — documented open research problem), and an optional clean
+  `0%`-GPU quiet-desktop `M9.13` / `M9.13.1` `tok/s` re-baseline. Milestone
+  **`M9.13.1`** (`A4`, `ca66408`, tracked in [process.md](../process.md#milestones)
+  and [status.md](../status.md#neural-engine)) shipped post-`commit()` async ANE
+  drain + deterministic per-layer-delta `AneAutoGate` (`--ane-policy auto|always|off`)
+  and archived active-desktop `24 GB` M4 A/B verification in
+  [benchmarks/results.md](../benchmarks/results.md#m9131-a4-post-commit-async-ane-drain-and-adaptive-hit-rate-auto-bypass-ab-on-24-gb-m4-2026-12-06).
