@@ -355,10 +355,31 @@ pub const FusedQkvParams = extern struct {
     _pad1: u32 = 0,
 };
 
+/// Uniform payload matching `struct FusedQuadParams` in `dequant_gemm.metal`.
+pub const FusedQuadParams = extern struct {
+    m: u32,
+    n0: u32,
+    n1: u32,
+    n2: u32,
+    n3: u32,
+    k: u32,
+    num_groups: u32,
+    row_bytes: u32,
+    tgs0: u32,
+    tgs1: u32,
+    tgs2: u32,
+    tgs3: u32,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
+    _pad3: u32 = 0,
+};
+
 comptime {
     if (@sizeOf(DequantParams) != 20) @compileError("DequantParams must be 20 bytes");
     if (@sizeOf(DenseParams) != 16) @compileError("DenseParams must be 16 bytes");
     if (@sizeOf(FusedQkvParams) != 48) @compileError("FusedQkvParams must be 48 bytes");
+    if (@sizeOf(FusedQuadParams) != 64) @compileError("FusedQuadParams must be 64 bytes");
 }
 
 /// Dense FP16 / BF16 GEMV: `x` is `f16 [k]`, `weight` is `f16` or `bf16`
@@ -423,6 +444,78 @@ pub fn canFuseGateUp(gate_dtype: amf.DType, up_dtype: amf.DType) bool {
     return gate_dtype == up_dtype and isFusableLinearDType(gate_dtype);
 }
 
+/// Lightweight projection metadata validated by `canFuseQuad` (`G31`, `G18`).
+pub const QuadProjSpec = struct {
+    dtype: amf.DType,
+    /// Quantization group size (`0` or `64` for fusable legacy affine formats;
+    /// any other non-zero group size routes through `QuantFormatPipelines`).
+    group_size: u16 = 0,
+    n: u32,
+    k: u32,
+    /// Byte offset of `weight` inside its Metal buffer.
+    weight_offset: u64 = 0,
+    /// Byte offset of `scale_bias` (`half2`, 4B-aligned) inside its Metal buffer.
+    scale_bias_offset: u64 = 0,
+    /// Must be `true` for `q2_affine`/`q3_affine`/`q4_affine`; ignored for `f16`/`bf16`.
+    has_scale_bias: bool = true,
+    /// Byte offset of output `y` (`half`, 2B-aligned) inside its Metal buffer.
+    y_offset: u64 = 0,
+
+    pub fn fromBinding(b: QuadProjBinding, fallback_k: u32) QuadProjSpec {
+        return .{
+            .dtype = b.dtype,
+            .group_size = b.group_size,
+            .n = b.n,
+            .k = if (b.k != 0) b.k else fallback_k,
+            .weight_offset = b.weight.offset,
+            .scale_bias_offset = if (b.scale_bias) |sb| sb.offset else 0,
+            .has_scale_bias = b.scale_bias != null,
+            .y_offset = b.y.offset,
+        };
+    }
+};
+
+fn isQuadSlotAlignmentValid(spec: QuadProjSpec) bool {
+    if ((spec.y_offset & 1) != 0) return false;
+    return switch (spec.dtype) {
+        .f16, .bf16 => if ((spec.k & 3) == 0) (spec.weight_offset & 7) == 0 else (spec.weight_offset & 1) == 0,
+        .q4_affine => (spec.k % 64) == 0 and spec.has_scale_bias and (spec.weight_offset & 3) == 0 and (spec.scale_bias_offset & 3) == 0,
+        .q3_affine => (spec.k % 64) == 0 and spec.has_scale_bias and (spec.scale_bias_offset & 3) == 0,
+        .q2_affine => (spec.k % 64) == 0 and spec.has_scale_bias and (spec.weight_offset & 1) == 0 and (spec.scale_bias_offset & 3) == 0,
+        else => false,
+    };
+}
+
+/// Multi-pointer 2/3/4-way fusion guard (`G31`, `G18`): returns `true` strictly
+/// when all active projections (`p0`, `p1`, and optional `p2`/`p3` with `n > 0`)
+/// share one homogeneous fusable legacy `DType` (`!usesQuantFormats(d, gs)`),
+/// share the same positive `k`, have `n0 > 0` and `n1 > 0`, and satisfy buffer
+/// alignment and scale/bias requirements. Inactive slots (`null` or `n == 0`)
+/// are ignored and safely dummy-bound during dispatch.
+pub fn canFuseQuad(
+    p0: QuadProjSpec,
+    p1: QuadProjSpec,
+    p2: ?QuadProjSpec,
+    p3: ?QuadProjSpec,
+) bool {
+    if (p0.n == 0 or p1.n == 0 or p0.k == 0) return false;
+    if (!isFusableLinearDType(p0.dtype) or usesQuantFormats(p0.dtype, p0.group_size)) return false;
+    if (!isQuadSlotAlignmentValid(p0)) return false;
+
+    if (p1.dtype != p0.dtype or usesQuantFormats(p1.dtype, p1.group_size)) return false;
+    if (p1.k != p0.k or !isQuadSlotAlignmentValid(p1)) return false;
+
+    for ([_]?QuadProjSpec{ p2, p3 }) |opt_slot| {
+        if (opt_slot) |slot| {
+            if (slot.n > 0) {
+                if (slot.dtype != p0.dtype or usesQuantFormats(slot.dtype, slot.group_size)) return false;
+                if (slot.k != p0.k or !isQuadSlotAlignmentValid(slot)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 /// Reports whether a G18 guarded fusion helper executed the fused single-pass
 /// kernel or fell back to the unfused path for a mixed-DType GSQ layer.
 pub const FusionPath = enum(u8) {
@@ -464,6 +557,53 @@ pub const FusedQkvGemmArgs = struct {
     /// 3 unfused projection dispatches instead of returning `error.HeterogeneousDType`.
     allow_unfused_fallback: bool = true,
 };
+
+/// Single projection descriptor for `FusedQuadGemvArgs` / `FusedQuadGemvBatchArgs`
+/// / `FusedQuadGemmArgs` (`G31`, `G18`).
+///
+/// Unused optional slots (`null` or `n == 0`) are bound to `p0`'s valid
+/// resident buffers with `n_i = 0, tgs_i = 0` so Metal 4 shader validation
+/// never sees null bindings while zero threadgroups touch inactive slots.
+pub const QuadProjBinding = struct {
+    dtype: amf.DType,
+    group_size: u16 = 0,
+    weight: metal.BufferBinding,
+    /// Required for `q2_affine`/`q3_affine`/`q4_affine`; ignored (`null`) for `f16`/`bf16`.
+    scale_bias: ?metal.BufferBinding = null,
+    y: metal.BufferBinding,
+    n: u32,
+    /// Optional per-projection `k`; when non-zero, must equal the enclosing `args.k`.
+    k: u32 = 0,
+};
+
+/// Arguments for multi-pointer 2/3/4-way homogeneous fused GEMV (`M = 1`, `G31`, `G18`).
+pub const FusedQuadGemvArgs = struct {
+    x: metal.BufferBinding,
+    p0: QuadProjBinding,
+    p1: QuadProjBinding,
+    p2: ?QuadProjBinding = null,
+    p3: ?QuadProjBinding = null,
+    k: u32,
+    /// When `true` (default), mixed-DType GSQ layers automatically route to
+    /// individual unfused `M = 1` dispatches instead of returning `error.HeterogeneousDType`.
+    allow_unfused_fallback: bool = true,
+};
+
+/// Arguments for multi-pointer 2/3/4-way homogeneous fused batched GEMV / wide GEMM (`M >= 1`, `G31`, `G18`).
+pub const FusedQuadGemmArgs = struct {
+    x: metal.BufferBinding,
+    p0: QuadProjBinding,
+    p1: QuadProjBinding,
+    p2: ?QuadProjBinding = null,
+    p3: ?QuadProjBinding = null,
+    m: u32,
+    k: u32,
+    /// When `true` (default), mixed-DType GSQ layers automatically route to
+    /// individual unfused dispatches instead of returning `error.HeterogeneousDType`.
+    allow_unfused_fallback: bool = true,
+};
+
+pub const FusedQuadGemvBatchArgs = FusedQuadGemmArgs;
 
 /// Arguments for homogeneous-DType fused dense FFN `Gate + Up + SwiGLU` (`G18`,
 /// ADR-0023): computes `y = SiLU(x @ W_gate^T) * (x @ W_up^T)` without writing
@@ -633,6 +773,11 @@ pub const DequantPipelines = struct {
     /// M7.8 (`G18`, ADR-0023): homogeneous-DType fused QKV and dense Gate+Up+SwiGLU.
     fused_qkv_gemv: HomogeneousLinearSet,
     fused_qkv_gemm: HomogeneousLinearSet,
+    /// M9.15 (`G31`, `G18`): multi-pointer 2/3/4-way homogeneous-DType fused
+    /// projections (`M = 1` GEMV, `M = 2..15` batched GEMV, `M >= 16` wide GEMM).
+    fused_quad_gemv: HomogeneousLinearSet,
+    fused_quad_gemv_batch: HomogeneousLinearSet,
+    fused_quad_gemm: HomogeneousLinearSet,
     dense_swiglu_gemv: HomogeneousLinearSet,
     dense_swiglu_gemm: HomogeneousLinearSet,
     /// Lazily instantiated Apple10+ NAX TensorOps pipelines (null on Apple9 / M4).
@@ -1110,6 +1255,16 @@ pub const DequantPipelines = struct {
         const fused_qkv_gemm = try HomogeneousLinearSet.init(device, library, "ami_fused_qkv_gemm");
         errdefer fused_qkv_gemm.close();
 
+        // M9.15 (G31, G18): multi-pointer 2/3/4-way fused quad projection PSOs.
+        const fused_quad_gemv = try HomogeneousLinearSet.init(device, library, "ami_fused_quad_gemv");
+        errdefer fused_quad_gemv.close();
+
+        const fused_quad_gemv_batch = try HomogeneousLinearSet.init(device, library, "ami_fused_quad_gemv_batch");
+        errdefer fused_quad_gemv_batch.close();
+
+        const fused_quad_gemm = try HomogeneousLinearSet.init(device, library, "ami_fused_quad_gemm");
+        errdefer fused_quad_gemm.close();
+
         const dense_swiglu_gemv = try HomogeneousLinearSet.init(device, library, "ami_dense_gate_up_swiglu");
         errdefer dense_swiglu_gemv.close();
 
@@ -1205,6 +1360,9 @@ pub const DequantPipelines = struct {
             .gemv_batch_bf16_res = gemv_batch_bf16_res,
             .fused_qkv_gemv = fused_qkv_gemv,
             .fused_qkv_gemm = fused_qkv_gemm,
+            .fused_quad_gemv = fused_quad_gemv,
+            .fused_quad_gemv_batch = fused_quad_gemv_batch,
+            .fused_quad_gemm = fused_quad_gemm,
             .dense_swiglu_gemv = dense_swiglu_gemv,
             .dense_swiglu_gemm = dense_swiglu_gemm,
             .gemm_nax_q4 = if (nax_set) |ns| ns.gemm_nax_q4 else null,
@@ -1261,6 +1419,9 @@ pub const DequantPipelines = struct {
         if (self.gemm_nax_q4) |p| p.close();
         self.dense_swiglu_gemm.close();
         self.dense_swiglu_gemv.close();
+        self.fused_quad_gemm.close();
+        self.fused_quad_gemv_batch.close();
+        self.fused_quad_gemv.close();
         self.fused_qkv_gemm.close();
         self.fused_qkv_gemv.close();
         self.gemv_batch_bf16_res.close();
@@ -1910,6 +2071,280 @@ pub const DequantPipelines = struct {
             .q2_affine => try self.encodeGemm(frame, .q2, .{ .x = x, .qweight = proj.weight, .scale_bias = proj.scale_bias orelse return error.InvalidArgument, .y = proj.y, .m = m, .n = proj.n, .k = k }, insert_barrier_before),
             else => return error.UnsupportedDType,
         }
+    }
+
+    fn encodeSingleProjGemvBatch(
+        self: DequantPipelines,
+        frame: *metal.Compute.Frame,
+        x: metal.BufferBinding,
+        proj: QkvProjBinding,
+        m: u32,
+        k: u32,
+        insert_barrier_before: bool,
+    ) FusedEncodeError!void {
+        switch (proj.dtype) {
+            .f16 => try self.encodeDenseGemvBatch(frame, .f16, .{ .x = x, .weight = proj.weight, .y = proj.y, .m = m, .n = proj.n, .k = k }, insert_barrier_before),
+            .bf16 => try self.encodeDenseGemvBatch(frame, .bf16, .{ .x = x, .weight = proj.weight, .y = proj.y, .m = m, .n = proj.n, .k = k }, insert_barrier_before),
+            .q4_affine => try self.encodeGemvBatch(frame, .q4, .{ .x = x, .qweight = proj.weight, .scale_bias = proj.scale_bias orelse return error.InvalidArgument, .y = proj.y, .m = m, .n = proj.n, .k = k }, insert_barrier_before),
+            .q3_affine => try self.encodeGemvBatch(frame, .q3, .{ .x = x, .qweight = proj.weight, .scale_bias = proj.scale_bias orelse return error.InvalidArgument, .y = proj.y, .m = m, .n = proj.n, .k = k }, insert_barrier_before),
+            .q2_affine => try self.encodeGemvBatch(frame, .q2, .{ .x = x, .qweight = proj.weight, .scale_bias = proj.scale_bias orelse return error.InvalidArgument, .y = proj.y, .m = m, .n = proj.n, .k = k }, insert_barrier_before),
+            else => return error.UnsupportedDType,
+        }
+    }
+
+    fn activeQuadProj(opt: ?QuadProjBinding) ?QuadProjBinding {
+        const p = opt orelse return null;
+        return if (p.n > 0) p else null;
+    }
+
+    fn toQkvProjBinding(p: QuadProjBinding) QkvProjBinding {
+        return .{
+            .dtype = p.dtype,
+            .weight = p.weight,
+            .scale_bias = p.scale_bias,
+            .y = p.y,
+            .n = p.n,
+        };
+    }
+
+    fn quadTgsForTile(n: u32, tile_n: u32) u32 {
+        return if (n == 0) 0 else @intCast((@as(u64, n) + tile_n - 1) / tile_n);
+    }
+
+    const QuadDispatchKind = enum { gemv, gemv_batch, gemm_wide };
+
+    fn encodeFusedQuadCommon(
+        self: DequantPipelines,
+        frame: *metal.Compute.Frame,
+        kind: QuadDispatchKind,
+        x: metal.BufferBinding,
+        p0: QuadProjBinding,
+        p1: QuadProjBinding,
+        p2_opt: ?QuadProjBinding,
+        p3_opt: ?QuadProjBinding,
+        m: u32,
+        k: u32,
+        allow_unfused_fallback: bool,
+        insert_barrier_before: bool,
+    ) FusedEncodeError!FusionPath {
+        if (m == 0 or k == 0 or p0.n == 0 or p1.n == 0) {
+            return error.ZeroDimension;
+        }
+        const p2_act = activeQuadProj(p2_opt);
+        const p3_act = activeQuadProj(p3_opt);
+
+        if (p0.k != 0 and p0.k != k) return error.InvalidArgument;
+        if (p1.k != 0 and p1.k != k) return error.InvalidArgument;
+        if (p2_act) |p2| {
+            if (p2.k != 0 and p2.k != k) return error.InvalidArgument;
+        }
+        if (p3_act) |p3| {
+            if (p3.k != 0 and p3.k != k) return error.InvalidArgument;
+        }
+
+        const x_align_mask: u64 = if ((k & 3) == 0) 7 else 1;
+        if ((x.offset & x_align_mask) != 0) return error.InvalidArgument;
+
+        for ([_]?QuadProjBinding{ p0, p1, p2_act, p3_act }) |opt_slot| {
+            if (opt_slot) |slot| {
+                if (!isFusableLinearDType(slot.dtype) or usesQuantFormats(slot.dtype, slot.group_size)) {
+                    return error.UnsupportedDType;
+                }
+            }
+        }
+
+        var homogeneous = (p1.dtype == p0.dtype);
+        if (p2_act) |p2| homogeneous = homogeneous and (p2.dtype == p0.dtype);
+        if (p3_act) |p3| homogeneous = homogeneous and (p3.dtype == p0.dtype);
+
+        if (!homogeneous) {
+            if (!allow_unfused_fallback) return error.HeterogeneousDType;
+            var first = true;
+            for ([_]?QuadProjBinding{ p0, p1, p2_act, p3_act }) |opt_slot| {
+                if (opt_slot) |slot| {
+                    const barrier = if (first) insert_barrier_before else false;
+                    first = false;
+                    const qkv_b = toQkvProjBinding(slot);
+                    switch (kind) {
+                        .gemv => try self.encodeSingleProjGemv(frame, x, qkv_b, k, barrier),
+                        .gemv_batch => try self.encodeSingleProjGemvBatch(frame, x, qkv_b, m, k, barrier),
+                        .gemm_wide => try self.encodeSingleProjGemm(frame, x, qkv_b, m, k, barrier),
+                    }
+                }
+            }
+            return .unfused_heterogeneous;
+        }
+
+        const qshape = try quantShapeForDType(p0.dtype, k);
+        const s0 = QuadProjSpec.fromBinding(p0, k);
+        const s1 = QuadProjSpec.fromBinding(p1, k);
+        const s2: ?QuadProjSpec = if (p2_act) |p2| QuadProjSpec.fromBinding(p2, k) else null;
+        const s3: ?QuadProjSpec = if (p3_act) |p3| QuadProjSpec.fromBinding(p3, k) else null;
+        if (!canFuseQuad(s0, s1, s2, s3)) {
+            return error.InvalidArgument;
+        }
+
+        const pipe_set = switch (kind) {
+            .gemv => self.fused_quad_gemv,
+            .gemv_batch => self.fused_quad_gemv_batch,
+            .gemm_wide => self.fused_quad_gemm,
+        };
+        const pipe = pipe_set.select(p0.dtype) orelse return error.UnsupportedDType;
+
+        const tile_n: u32 = switch (kind) {
+            .gemv => 16,
+            .gemv_batch => 8,
+            .gemm_wide => 64,
+        };
+        const n2: u32 = if (p2_act) |p2| p2.n else 0;
+        const n3: u32 = if (p3_act) |p3| p3.n else 0;
+        const tgs0 = quadTgsForTile(p0.n, tile_n);
+        const tgs1 = quadTgsForTile(p1.n, tile_n);
+        const tgs2 = quadTgsForTile(n2, tile_n);
+        const tgs3 = quadTgsForTile(n3, tile_n);
+        const total_tgs_x: u64 = @as(u64, tgs0) + @as(u64, tgs1) + @as(u64, tgs2) + @as(u64, tgs3);
+        if (total_tgs_x > std.math.maxInt(u32)) return error.Overflow;
+
+        const params: FusedQuadParams = .{
+            .m = m,
+            .n0 = p0.n,
+            .n1 = p1.n,
+            .n2 = n2,
+            .n3 = n3,
+            .k = k,
+            .num_groups = qshape.num_groups,
+            .row_bytes = qshape.row_bytes,
+            .tgs0 = tgs0,
+            .tgs1 = tgs1,
+            .tgs2 = tgs2,
+            .tgs3 = tgs3,
+        };
+
+        const sb0 = p0.scale_bias orelse p0.weight;
+        const sb1 = p1.scale_bias orelse p1.weight;
+        const w2 = if (p2_act) |p2| p2.weight else p0.weight;
+        const sb2 = if (p2_act) |p2| (p2.scale_bias orelse p2.weight) else sb0;
+        const y2 = if (p2_act) |p2| p2.y else p0.y;
+        const w3 = if (p3_act) |p3| p3.weight else p0.weight;
+        const sb3 = if (p3_act) |p3| (p3.scale_bias orelse p3.weight) else sb0;
+        const y3 = if (p3_act) |p3| p3.y else p0.y;
+
+        const groups_y: u64 = switch (kind) {
+            .gemv => 1,
+            .gemv_batch => (@as(u64, m) + 7) / 8,
+            .gemm_wide => (@as(u64, m) + 63) / 64,
+        };
+        const tg_threads: u64 = switch (kind) {
+            .gemv, .gemv_batch => 128,
+            .gemm_wide => 256,
+        };
+
+        try frame.encodeThreadgroups(
+            pipe,
+            &.{
+                x,
+                p0.weight,
+                sb0,
+                p1.weight,
+                sb1,
+                w2,
+                sb2,
+                w3,
+                sb3,
+                p0.y,
+                p1.y,
+                y2,
+                y3,
+            },
+            std.mem.asBytes(&params),
+            .{ total_tgs_x, groups_y, 1 },
+            .{ tg_threads, 1, 1 },
+            insert_barrier_before,
+        );
+        return .fused;
+    }
+
+    /// Encodes `ami_fused_quad_gemv` (`M = 1`, `G31`, `G18`): multi-pointer
+    /// 2/3/4-way homogeneous-DType fused GEMV (0-ULP bit-exact with unfused
+    /// `ami_dequant_gemv` / `ami_dense_gemv`).
+    pub fn encodeFusedQuadGemv(
+        self: DequantPipelines,
+        frame: *metal.Compute.Frame,
+        args: FusedQuadGemvArgs,
+        insert_barrier_before: bool,
+    ) FusedEncodeError!FusionPath {
+        return self.encodeFusedQuadCommon(
+            frame,
+            .gemv,
+            args.x,
+            args.p0,
+            args.p1,
+            args.p2,
+            args.p3,
+            1,
+            args.k,
+            args.allow_unfused_fallback,
+            insert_barrier_before,
+        );
+    }
+
+    /// Encodes `ami_fused_quad_gemv_batch` (`M = 2..15` / `.batched_gemv`,
+    /// covering `verifyTree` `M = 2..8`, `G31`, `G18`): multi-pointer 2/3/4-way
+    /// homogeneous-DType weight-stationary batched GEMV (0-ULP bit-exact with
+    /// unfused `ami_dequant_gemv_batch` / `ami_dense_gemv_batch`).
+    pub fn encodeFusedQuadGemvBatch(
+        self: DequantPipelines,
+        frame: *metal.Compute.Frame,
+        args: FusedQuadGemvBatchArgs,
+        insert_barrier_before: bool,
+    ) FusedEncodeError!FusionPath {
+        return self.encodeFusedQuadCommon(
+            frame,
+            .gemv_batch,
+            args.x,
+            args.p0,
+            args.p1,
+            args.p2,
+            args.p3,
+            args.m,
+            args.k,
+            args.allow_unfused_fallback,
+            insert_barrier_before,
+        );
+    }
+
+    /// Encodes `ami_fused_quad_gemm` (`M >= 1`, wide `64x64` prefill tile,
+    /// `G31`, `G18`). Dispatches `ami_fused_quad_gemv` when `args.m == 1`.
+    pub fn encodeFusedQuadGemm(
+        self: DequantPipelines,
+        frame: *metal.Compute.Frame,
+        args: FusedQuadGemmArgs,
+        insert_barrier_before: bool,
+    ) FusedEncodeError!FusionPath {
+        if (args.m == 1) {
+            return self.encodeFusedQuadGemv(frame, .{
+                .x = args.x,
+                .p0 = args.p0,
+                .p1 = args.p1,
+                .p2 = args.p2,
+                .p3 = args.p3,
+                .k = args.k,
+                .allow_unfused_fallback = args.allow_unfused_fallback,
+            }, insert_barrier_before);
+        }
+        return self.encodeFusedQuadCommon(
+            frame,
+            .gemm_wide,
+            args.x,
+            args.p0,
+            args.p1,
+            args.p2,
+            args.p3,
+            args.m,
+            args.k,
+            args.allow_unfused_fallback,
+            insert_barrier_before,
+        );
     }
 
     /// Encodes `ami_fused_qkv_gemv` (`M = 1`, `G18`, ADR-0023 §1) for layers
@@ -4145,5 +4580,720 @@ test "G18: homogeneous fused QKV and dense Gate+Up+SwiGLU match unfused paths an
         try std.testing.expectEqual(FusionPath.unfused_heterogeneous, fallback_path);
         const sig = try frame.commit();
         try compute.wait(sig, 5000);
+    }
+}
+
+fn expectF16BitExact(expected: []const f16, actual: []const f16) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| {
+        const eb: u16 = @bitCast(e);
+        const ab: u16 = @bitCast(a);
+        try std.testing.expectEqual(eb, ab);
+    }
+}
+
+fn expectF16Parity(expected: []const f16, actual: []const f16, require_bit_exact: bool, tol: f32) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    if (require_bit_exact) {
+        try expectF16BitExact(expected, actual);
+        return;
+    }
+    for (expected, actual) |e, a| {
+        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(e)), @as(f32, @floatCast(a)), tol);
+    }
+}
+
+test "G31: canFuseQuad validates homogeneous dtypes, quant_formats, k, dims, alignment, and inactive slots" {
+    // 1. All 5 fusable homogeneous dtypes succeed in 4-way, 3-way, 2-way, and n==0 inactive-slot modes.
+    for ([_]struct { dt: amf.DType, gs: u16 }{
+        .{ .dt = .f16, .gs = 0 },
+        .{ .dt = .bf16, .gs = 0 },
+        .{ .dt = .q4_affine, .gs = 64 },
+        .{ .dt = .q4_affine, .gs = 0 },
+        .{ .dt = .q3_affine, .gs = 64 },
+        .{ .dt = .q2_affine, .gs = 64 },
+    }) |tc| {
+        const s0: QuadProjSpec = .{ .dtype = tc.dt, .group_size = tc.gs, .n = 2048, .k = 2048 };
+        const s1: QuadProjSpec = .{ .dtype = tc.dt, .group_size = tc.gs, .n = 2048, .k = 2048 };
+        const s2: QuadProjSpec = .{ .dtype = tc.dt, .group_size = tc.gs, .n = 4096, .k = 2048 };
+        const s3: QuadProjSpec = .{ .dtype = tc.dt, .group_size = tc.gs, .n = 4096, .k = 2048 };
+        try std.testing.expect(canFuseQuad(s0, s1, s2, s3));
+        try std.testing.expect(canFuseQuad(s0, s1, s2, null));
+        try std.testing.expect(canFuseQuad(s0, s1, null, null));
+        try std.testing.expect(canFuseQuad(s0, s1, null, s3));
+
+        // Inactive slots (`n == 0`) with placeholder metadata are safely ignored.
+        const inactive_dummy: QuadProjSpec = .{
+            .dtype = .q8_affine,
+            .group_size = 32,
+            .n = 0,
+            .k = 99,
+            .weight_offset = 1,
+            .scale_bias_offset = 1,
+            .has_scale_bias = false,
+            .y_offset = 1,
+        };
+        try std.testing.expect(canFuseQuad(s0, s1, inactive_dummy, inactive_dummy));
+        try std.testing.expect(canFuseQuad(s0, s1, s2, inactive_dummy));
+    }
+
+    // Dense f16/bf16 also allow non-multiple-of-64 and non-multiple-of-4 k (with 2B weight alignment).
+    try std.testing.expect(canFuseQuad(
+        .{ .dtype = .f16, .n = 17, .k = 67, .weight_offset = 2, .y_offset = 2 },
+        .{ .dtype = .f16, .n = 31, .k = 67, .weight_offset = 2, .y_offset = 2 },
+        null,
+        null,
+    ));
+
+    // 2. Reject heterogeneous dtypes in any active slot.
+    const q4_ok: QuadProjSpec = .{ .dtype = .q4_affine, .group_size = 64, .n = 128, .k = 128 };
+    const q3_ok: QuadProjSpec = .{ .dtype = .q3_affine, .group_size = 64, .n = 128, .k = 128 };
+    const f16_ok: QuadProjSpec = .{ .dtype = .f16, .n = 128, .k = 128 };
+    const bf16_ok: QuadProjSpec = .{ .dtype = .bf16, .n = 128, .k = 128 };
+    try std.testing.expect(!canFuseQuad(q4_ok, q3_ok, null, null));
+    try std.testing.expect(!canFuseQuad(q4_ok, q4_ok, q3_ok, null));
+    try std.testing.expect(!canFuseQuad(q4_ok, q4_ok, q4_ok, q3_ok));
+    try std.testing.expect(!canFuseQuad(f16_ok, bf16_ok, null, null));
+
+    // 3. Reject `usesQuantFormats == true` (`q8_affine`, `q5_affine`, `q6_affine`, non-64 group_size) and non-fusable dtypes.
+    for ([_]struct { dt: amf.DType, gs: u16 }{
+        .{ .dt = .q8_affine, .gs = 64 },
+        .{ .dt = .q5_affine, .gs = 64 },
+        .{ .dt = .q6_affine, .gs = 64 },
+        .{ .dt = .gguf_q4_k, .gs = 256 },
+        .{ .dt = .q4_affine, .gs = 32 },
+        .{ .dt = .q4_affine, .gs = 128 },
+        .{ .dt = .q3_affine, .gs = 128 },
+        .{ .dt = .q2_affine, .gs = 32 },
+        .{ .dt = .f32, .gs = 0 },
+        .{ .dt = .u32, .gs = 0 },
+    }) |bad| {
+        const s: QuadProjSpec = .{ .dtype = bad.dt, .group_size = bad.gs, .n = 128, .k = 256 };
+        try std.testing.expect(!canFuseQuad(s, s, null, null));
+    }
+    // Single active slot with non-64 group_size must also be rejected even when dtype matches.
+    const q4_g32: QuadProjSpec = .{ .dtype = .q4_affine, .group_size = 32, .n = 128, .k = 128 };
+    try std.testing.expect(!canFuseQuad(q4_ok, q4_g32, null, null));
+    try std.testing.expect(!canFuseQuad(q4_ok, q4_ok, q4_g32, null));
+    try std.testing.expect(!canFuseQuad(q4_ok, q4_ok, q4_ok, q4_g32));
+
+    // 4. Reject mismatched k, zero dimensions, and non-multiple-of-64 quant k.
+    try std.testing.expect(!canFuseQuad(q4_ok, .{ .dtype = .q4_affine, .group_size = 64, .n = 128, .k = 256 }, null, null));
+    try std.testing.expect(!canFuseQuad(q4_ok, q4_ok, .{ .dtype = .q4_affine, .group_size = 64, .n = 128, .k = 256 }, null));
+    try std.testing.expect(!canFuseQuad(q4_ok, q4_ok, q4_ok, .{ .dtype = .q4_affine, .group_size = 64, .n = 128, .k = 256 }));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 0, .k = 128 }, q4_ok, null, null));
+    try std.testing.expect(!canFuseQuad(q4_ok, .{ .dtype = .q4_affine, .group_size = 64, .n = 0, .k = 128 }, null, null));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .f16, .n = 64, .k = 0 }, .{ .dtype = .f16, .n = 64, .k = 0 }, null, null));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 96 }, .{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 96 }, null, null));
+
+    // 5. Reject missing scale_bias and misaligned offsets.
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 128, .has_scale_bias = false }, q4_ok, null, null));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 128, .weight_offset = 2 }, q4_ok, null, null));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 128, .scale_bias_offset = 2 }, q4_ok, null, null));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 128, .y_offset = 1 }, q4_ok, null, null));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .f16, .n = 64, .k = 128, .weight_offset = 4 }, f16_ok, null, null));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .q2_affine, .group_size = 64, .n = 64, .k = 128, .weight_offset = 1 }, .{ .dtype = .q2_affine, .group_size = 64, .n = 64, .k = 128 }, null, null));
+}
+
+test "G31: multi-pointer fused quad GEMV/batch/GEMM 0-ULP parity across all 5 dtypes, 2/3/4-way modes, tail shapes, and fallback" {
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try DequantPipelines.init(device, library);
+    defer pipes.close();
+
+    // Non-multiple-of-16 and non-multiple-of-64 tail shapes across all 4 slots.
+    const max_m: usize = 65;
+    const k_quant: usize = 192; // 3 quant groups
+    const k_scalar: usize = 67; // dense scalar tail (k % 4 != 0)
+    const n0: usize = 131;
+    const n1: usize = 73;
+    const n2: usize = 17;
+    const n3: usize = 65;
+    const max_n: usize = n0;
+
+    const w_bytes = max_n * k_quant * @sizeOf(u16);
+    const Q4 = quant.QuantOps(.{ .bits = .q4, .group_size = 64 });
+    const sb_bytes = max_n * (try Q4.groupsPerRow(k_quant)) * @sizeOf(u32);
+    const x_bytes = max_m * k_quant * @sizeOf(f16);
+    const y_bytes = max_m * max_n * @sizeOf(f16);
+
+    const arena_cap = 4 * try page.alignUp(w_bytes + 256) +
+        4 * try page.alignUp(sb_bytes + 256) +
+        try page.alignUp(x_bytes + 256) +
+        8 * try page.alignUp(y_bytes + 256) +
+        2 * page.APPLE_PAGE_SIZE;
+    const budget = budget_mod.Budget.compute(.{
+        .memory_bytes = arena_cap + 4 * page.APPLE_PAGE_SIZE,
+        .user_wire_limit = arena_cap,
+        .global_user_wire_limit = arena_cap,
+        .gpu_working_set_bytes = arena_cap,
+        .configured_cap = null,
+        .headroom_bytes = page.APPLE_PAGE_SIZE,
+    });
+    var arena = try arena_mod.WiredArena.init(arena_cap, budget);
+    defer arena.deinit();
+
+    const w_raws = [4][]u8{
+        try arena.allocPages(w_bytes),
+        try arena.allocPages(w_bytes),
+        try arena.allocPages(w_bytes),
+        try arena.allocPages(w_bytes),
+    };
+    const sb_raws = [4][]u8{
+        try arena.allocPages(sb_bytes),
+        try arena.allocPages(sb_bytes),
+        try arena.allocPages(sb_bytes),
+        try arena.allocPages(sb_bytes),
+    };
+    const x_raw = try arena.allocAligned(x_bytes, 64);
+    const yu_raws = [4][]u8{
+        try arena.allocAligned(y_bytes, 64),
+        try arena.allocAligned(y_bytes, 64),
+        try arena.allocAligned(y_bytes, 64),
+        try arena.allocAligned(y_bytes, 64),
+    };
+    const yf_raws = [4][]u8{
+        try arena.allocAligned(y_bytes, 64),
+        try arena.allocAligned(y_bytes, 64),
+        try arena.allocAligned(y_bytes, 64),
+        try arena.allocAligned(y_bytes, 64),
+    };
+
+    const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_raw));
+    for (x_f16, 0..) |*v, i| {
+        v.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 19 + 5) % 29)) - 14)) * 0.0625);
+    }
+
+    const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer gpu_buf.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+    try compute.makeResident(&.{gpu_buf});
+
+    const x_b: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) };
+    const w_bs = [4]metal.BufferBinding{
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_raws[0].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_raws[1].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_raws[2].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_raws[3].ptr) },
+    };
+    const sb_bs = [4]metal.BufferBinding{
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(sb_raws[0].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(sb_raws[1].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(sb_raws[2].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(sb_raws[3].ptr) },
+    };
+    const yu_bs = [4]metal.BufferBinding{
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(yu_raws[0].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(yu_raws[1].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(yu_raws[2].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(yu_raws[3].ptr) },
+    };
+    const yf_bs = [4]metal.BufferBinding{
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(yf_raws[0].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(yf_raws[1].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(yf_raws[2].ptr) },
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(yf_raws[3].ptr) },
+    };
+    const yu_f16 = [4][]f16{
+        @alignCast(std.mem.bytesAsSlice(f16, yu_raws[0])),
+        @alignCast(std.mem.bytesAsSlice(f16, yu_raws[1])),
+        @alignCast(std.mem.bytesAsSlice(f16, yu_raws[2])),
+        @alignCast(std.mem.bytesAsSlice(f16, yu_raws[3])),
+    };
+    const yf_f16 = [4][]f16{
+        @alignCast(std.mem.bytesAsSlice(f16, yf_raws[0])),
+        @alignCast(std.mem.bytesAsSlice(f16, yf_raws[1])),
+        @alignCast(std.mem.bytesAsSlice(f16, yf_raws[2])),
+        @alignCast(std.mem.bytesAsSlice(f16, yf_raws[3])),
+    };
+    const ns = [4]usize{ n0, n1, n2, n3 };
+    const gemm_exact = !pipes.useNaxPrefill();
+
+    // 1. All 5 fusable dtypes at M = 1 (0-ULP), M = 5 & M = 8 (0-ULP), M = 64 & M = 65 (wide GEMM).
+    for ([_]amf.DType{ .f16, .bf16, .q4_affine, .q3_affine, .q2_affine }) |dt| {
+        const gs: u16 = if (dt == .f16 or dt == .bf16) 0 else 64;
+        if (dt == .f16 or dt == .bf16) {
+            const fdt: quant.FloatDType = if (dt == .bf16) .bf16 else .f16;
+            for (w_raws, 0..) |wbuf, wi| {
+                const ws: []u16 = @alignCast(std.mem.bytesAsSlice(u16, wbuf[0..w_bytes]));
+                for (ws, 0..) |*v, i| {
+                    v.* = quant.f32ToFloatBits(fdt, @as(f32, @floatFromInt(@as(i32, @intCast((i * (13 + wi * 5) + 3 + wi) % 31)) - 15)) * 0.015625);
+                }
+            }
+        } else {
+            for (w_raws, sb_raws, 0..) |wbuf, sbuf, wi| {
+                for (wbuf[0..w_bytes], 0..) |*b, i| b.* = @intCast((i * (29 + wi * 11) + 7 + wi * 3) & 0xFF);
+                const sbu16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, sbuf[0..sb_bytes]));
+                for (0..sbu16.len / 2) |gi| {
+                    const s_val: f16 = @floatCast(0.03125 + @as(f32, @floatFromInt((gi + wi) % 5)) * 0.015625);
+                    const b_val: f16 = @floatCast(-0.25 + @as(f32, @floatFromInt((gi * 3 + wi) % 7)) * 0.0625);
+                    sbu16[gi * 2 + 0] = @bitCast(s_val);
+                    sbu16[gi * 2 + 1] = @bitCast(b_val);
+                }
+            }
+        }
+
+        const sb_opt: [4]?metal.BufferBinding = if (gs == 0)
+            .{ null, null, null, null }
+        else
+            .{ sb_bs[0], sb_bs[1], sb_bs[2], sb_bs[3] };
+
+        // 4-way: M = 1 (GEMV), M = 5 & M = 8 (batched GEMV), M = 64 & M = 65 (wide GEMM).
+        for ([_]struct { m: usize, mode: UnifiedLinearMode }{
+            .{ .m = 1, .mode = .gemv },
+            .{ .m = 5, .mode = .batched },
+            .{ .m = 8, .mode = .batched },
+            .{ .m = 64, .mode = .gemm_wide },
+            .{ .m = 65, .mode = .gemm_wide },
+        }) |tc| {
+            for (0..4) |s| {
+                @memset(yu_raws[s][0 .. tc.m * ns[s] * 2], 0xAA);
+                @memset(yf_raws[s][0 .. tc.m * ns[s] * 2], 0x55);
+            }
+
+            var frame = try compute.beginFrame(5000);
+            errdefer frame.abort();
+
+            for (0..4) |s| {
+                try pipes.encodeLinearUnified(&frame, .{
+                    .amf_dtype = dt,
+                    .group_size = gs,
+                    .x = x_b,
+                    .weight = w_bs[s],
+                    .params = sb_opt[s],
+                    .y = yu_bs[s],
+                    .m = @intCast(tc.m),
+                    .n = @intCast(ns[s]),
+                    .k = @intCast(k_quant),
+                    .mode = tc.mode,
+                }, false);
+            }
+
+            const p0: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[0], .scale_bias = sb_opt[0], .y = yf_bs[0], .n = @intCast(n0), .k = @intCast(k_quant) };
+            const p1: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[1], .scale_bias = sb_opt[1], .y = yf_bs[1], .n = @intCast(n1), .k = @intCast(k_quant) };
+            const p2: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[2], .scale_bias = sb_opt[2], .y = yf_bs[2], .n = @intCast(n2), .k = @intCast(k_quant) };
+            const p3: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[3], .scale_bias = sb_opt[3], .y = yf_bs[3], .n = @intCast(n3), .k = @intCast(k_quant) };
+
+            const path = switch (tc.mode) {
+                .gemv => try pipes.encodeFusedQuadGemv(&frame, .{
+                    .x = x_b,
+                    .p0 = p0,
+                    .p1 = p1,
+                    .p2 = p2,
+                    .p3 = p3,
+                    .k = @intCast(k_quant),
+                    .allow_unfused_fallback = false,
+                }, false),
+                .batched => try pipes.encodeFusedQuadGemvBatch(&frame, .{
+                    .x = x_b,
+                    .p0 = p0,
+                    .p1 = p1,
+                    .p2 = p2,
+                    .p3 = p3,
+                    .m = @intCast(tc.m),
+                    .k = @intCast(k_quant),
+                    .allow_unfused_fallback = false,
+                }, false),
+                .gemm_wide, .gemm32 => try pipes.encodeFusedQuadGemm(&frame, .{
+                    .x = x_b,
+                    .p0 = p0,
+                    .p1 = p1,
+                    .p2 = p2,
+                    .p3 = p3,
+                    .m = @intCast(tc.m),
+                    .k = @intCast(k_quant),
+                    .allow_unfused_fallback = false,
+                }, false),
+            };
+            try std.testing.expectEqual(FusionPath.fused, path);
+
+            const sig = try frame.commit();
+            try compute.wait(sig, 5000);
+
+            for (0..4) |s| {
+                const count = tc.m * ns[s];
+                switch (tc.mode) {
+                    .gemv, .batched => try expectF16BitExact(yu_f16[s][0..count], yf_f16[s][0..count]),
+                    .gemm_wide, .gemm32 => try expectF16Parity(yu_f16[s][0..count], yf_f16[s][0..count], gemm_exact, 1e-3),
+                }
+            }
+        }
+
+        // Cross-check M=1 GEMV row 0 == M=5 batched GEMV row 0 bit-exact (0-ULP).
+        {
+            var frame = try compute.beginFrame(5000);
+            errdefer frame.abort();
+            const p0_u: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[0], .scale_bias = sb_opt[0], .y = yu_bs[0], .n = @intCast(n0) };
+            const p1_u: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[1], .scale_bias = sb_opt[1], .y = yu_bs[1], .n = @intCast(n1) };
+            const p2_u: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[2], .scale_bias = sb_opt[2], .y = yu_bs[2], .n = @intCast(n2) };
+            const p3_u: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[3], .scale_bias = sb_opt[3], .y = yu_bs[3], .n = @intCast(n3) };
+            const p0_f: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[0], .scale_bias = sb_opt[0], .y = yf_bs[0], .n = @intCast(n0) };
+            const p1_f: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[1], .scale_bias = sb_opt[1], .y = yf_bs[1], .n = @intCast(n1) };
+            const p2_f: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[2], .scale_bias = sb_opt[2], .y = yf_bs[2], .n = @intCast(n2) };
+            const p3_f: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[3], .scale_bias = sb_opt[3], .y = yf_bs[3], .n = @intCast(n3) };
+            _ = try pipes.encodeFusedQuadGemv(&frame, .{ .x = x_b, .p0 = p0_u, .p1 = p1_u, .p2 = p2_u, .p3 = p3_u, .k = @intCast(k_quant), .allow_unfused_fallback = false }, false);
+            _ = try pipes.encodeFusedQuadGemvBatch(&frame, .{ .x = x_b, .p0 = p0_f, .p1 = p1_f, .p2 = p2_f, .p3 = p3_f, .m = 5, .k = @intCast(k_quant), .allow_unfused_fallback = false }, false);
+            const sig = try frame.commit();
+            try compute.wait(sig, 5000);
+            for (0..4) |s| {
+                try expectF16BitExact(yu_f16[s][0..ns[s]], yf_f16[s][0..ns[s]]);
+            }
+        }
+
+        // 2-way (null + n==0) and 3-way (null + n==0) modes across GEMV (M=1), batch (M=5), GEMM (M=64).
+        for ([_]struct { m: usize, mode: UnifiedLinearMode }{
+            .{ .m = 1, .mode = .gemv },
+            .{ .m = 5, .mode = .batched },
+            .{ .m = 64, .mode = .gemm_wide },
+        }) |tc| {
+            const p0_f: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[0], .scale_bias = sb_opt[0], .y = yf_bs[0], .n = @intCast(n0) };
+            const p1_f: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[1], .scale_bias = sb_opt[1], .y = yf_bs[1], .n = @intCast(n1) };
+            const p2_f: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[2], .scale_bias = sb_opt[2], .y = yf_bs[2], .n = @intCast(n2) };
+            const inactive_zero: QuadProjBinding = .{ .dtype = dt, .group_size = gs, .weight = w_bs[3], .scale_bias = null, .y = yf_bs[3], .n = 0 };
+
+            // First capture unfused reference for slots 0..2.
+            var ref_frame = try compute.beginFrame(5000);
+            errdefer ref_frame.abort();
+            for (0..3) |s| {
+                try pipes.encodeLinearUnified(&ref_frame, .{
+                    .amf_dtype = dt,
+                    .group_size = gs,
+                    .x = x_b,
+                    .weight = w_bs[s],
+                    .params = sb_opt[s],
+                    .y = yu_bs[s],
+                    .m = @intCast(tc.m),
+                    .n = @intCast(ns[s]),
+                    .k = @intCast(k_quant),
+                    .mode = tc.mode,
+                }, false);
+            }
+            const ref_sig = try ref_frame.commit();
+            try compute.wait(ref_sig, 5000);
+
+            // 2-way via `p2 = null, p3 = null`, then via `p2.n = 0, p3.n = 0`; 3-way via `p3 = null`, then `p3.n = 0`.
+            for ([_]struct { active: usize, p2: ?QuadProjBinding, p3: ?QuadProjBinding }{
+                .{ .active = 2, .p2 = null, .p3 = null },
+                .{ .active = 2, .p2 = inactive_zero, .p3 = inactive_zero },
+                .{ .active = 3, .p2 = p2_f, .p3 = null },
+                .{ .active = 3, .p2 = p2_f, .p3 = inactive_zero },
+            }) |variant| {
+                // Fill unused output slots with sentinel 0x5A so any stray write is caught.
+                for (0..4) |s| @memset(yf_raws[s][0 .. tc.m * ns[s] * 2], 0x5A);
+
+                var frame = try compute.beginFrame(5000);
+                errdefer frame.abort();
+                const path = switch (tc.mode) {
+                    .gemv => try pipes.encodeFusedQuadGemv(&frame, .{ .x = x_b, .p0 = p0_f, .p1 = p1_f, .p2 = variant.p2, .p3 = variant.p3, .k = @intCast(k_quant), .allow_unfused_fallback = false }, false),
+                    .batched => try pipes.encodeFusedQuadGemvBatch(&frame, .{ .x = x_b, .p0 = p0_f, .p1 = p1_f, .p2 = variant.p2, .p3 = variant.p3, .m = @intCast(tc.m), .k = @intCast(k_quant), .allow_unfused_fallback = false }, false),
+                    .gemm_wide, .gemm32 => try pipes.encodeFusedQuadGemm(&frame, .{ .x = x_b, .p0 = p0_f, .p1 = p1_f, .p2 = variant.p2, .p3 = variant.p3, .m = @intCast(tc.m), .k = @intCast(k_quant), .allow_unfused_fallback = false }, false),
+                };
+                try std.testing.expectEqual(FusionPath.fused, path);
+                const sig = try frame.commit();
+                try compute.wait(sig, 5000);
+
+                for (0..variant.active) |s| {
+                    const count = tc.m * ns[s];
+                    switch (tc.mode) {
+                        .gemv, .batched => try expectF16BitExact(yu_f16[s][0..count], yf_f16[s][0..count]),
+                        .gemm_wide, .gemm32 => try expectF16Parity(yu_f16[s][0..count], yf_f16[s][0..count], gemm_exact, 1e-3),
+                    }
+                }
+                for (variant.active..4) |s| {
+                    for (yf_raws[s][0 .. tc.m * ns[s] * 2]) |byte| {
+                        try std.testing.expectEqual(@as(u8, 0x5A), byte);
+                    }
+                }
+            }
+        }
+
+        // Dense scalar K-tail (k = 67, k % 4 != 0) parity for f16 / bf16 across GEMV, batch, GEMM.
+        if (dt == .f16 or dt == .bf16) {
+            for ([_]struct { m: usize, mode: UnifiedLinearMode }{
+                .{ .m = 1, .mode = .gemv },
+                .{ .m = 5, .mode = .batched },
+                .{ .m = 64, .mode = .gemm_wide },
+            }) |tc| {
+                var frame = try compute.beginFrame(5000);
+                errdefer frame.abort();
+                for (0..4) |s| {
+                    try pipes.encodeLinearUnified(&frame, .{
+                        .amf_dtype = dt,
+                        .group_size = 0,
+                        .x = x_b,
+                        .weight = w_bs[s],
+                        .params = null,
+                        .y = yu_bs[s],
+                        .m = @intCast(tc.m),
+                        .n = @intCast(ns[s]),
+                        .k = @intCast(k_scalar),
+                        .mode = tc.mode,
+                    }, false);
+                }
+                const p0: QuadProjBinding = .{ .dtype = dt, .weight = w_bs[0], .y = yf_bs[0], .n = @intCast(n0) };
+                const p1: QuadProjBinding = .{ .dtype = dt, .weight = w_bs[1], .y = yf_bs[1], .n = @intCast(n1) };
+                const p2: QuadProjBinding = .{ .dtype = dt, .weight = w_bs[2], .y = yf_bs[2], .n = @intCast(n2) };
+                const p3: QuadProjBinding = .{ .dtype = dt, .weight = w_bs[3], .y = yf_bs[3], .n = @intCast(n3) };
+                const path = switch (tc.mode) {
+                    .gemv => try pipes.encodeFusedQuadGemv(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .k = @intCast(k_scalar), .allow_unfused_fallback = false }, false),
+                    .batched => try pipes.encodeFusedQuadGemvBatch(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .m = @intCast(tc.m), .k = @intCast(k_scalar), .allow_unfused_fallback = false }, false),
+                    .gemm_wide, .gemm32 => try pipes.encodeFusedQuadGemm(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .m = @intCast(tc.m), .k = @intCast(k_scalar), .allow_unfused_fallback = false }, false),
+                };
+                try std.testing.expectEqual(FusionPath.fused, path);
+                const sig = try frame.commit();
+                try compute.wait(sig, 5000);
+
+                for (0..4) |s| {
+                    const count = tc.m * ns[s];
+                    switch (tc.mode) {
+                        .gemv, .batched => try expectF16BitExact(yu_f16[s][0..count], yf_f16[s][0..count]),
+                        .gemm_wide, .gemm32 => try expectF16Parity(yu_f16[s][0..count], yf_f16[s][0..count], gemm_exact, 1e-3),
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Heterogeneous fallback parity & strict error guard tests.
+    {
+        // Populate mixed weights: slot 0 = q4, slot 1 = q3, slot 2 = q2, slot 3 = f16.
+        for (0..3) |wi| {
+            for (w_raws[wi][0..w_bytes], 0..) |*b, i| b.* = @intCast((i * (23 + wi * 9) + 5) & 0xFF);
+            const sbu16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, sb_raws[wi][0..sb_bytes]));
+            for (0..sbu16.len / 2) |gi| {
+                sbu16[gi * 2 + 0] = @bitCast(@as(f16, 0.0625));
+                sbu16[gi * 2 + 1] = @bitCast(@as(f16, -0.25));
+            }
+        }
+        const ws3: []u16 = @alignCast(std.mem.bytesAsSlice(u16, w_raws[3][0..w_bytes]));
+        for (ws3, 0..) |*v, i| v.* = quant.f32ToFloatBits(.f16, @as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 1) % 27)) - 13)) * 0.015625);
+
+        const mix_dts = [4]amf.DType{ .q4_affine, .q3_affine, .q2_affine, .f16 };
+        const mix_gs = [4]u16{ 64, 64, 64, 0 };
+        const mix_sb = [4]?metal.BufferBinding{ sb_bs[0], sb_bs[1], sb_bs[2], null };
+
+        for ([_]struct { m: usize, mode: UnifiedLinearMode }{
+            .{ .m = 1, .mode = .gemv },
+            .{ .m = 5, .mode = .batched },
+            .{ .m = 64, .mode = .gemm_wide },
+        }) |tc| {
+            var frame = try compute.beginFrame(5000);
+            errdefer frame.abort();
+            for (0..4) |s| {
+                try pipes.encodeLinearUnified(&frame, .{
+                    .amf_dtype = mix_dts[s],
+                    .group_size = mix_gs[s],
+                    .x = x_b,
+                    .weight = w_bs[s],
+                    .params = mix_sb[s],
+                    .y = yu_bs[s],
+                    .m = @intCast(tc.m),
+                    .n = @intCast(ns[s]),
+                    .k = @intCast(k_quant),
+                    .mode = tc.mode,
+                }, false);
+            }
+            const p0: QuadProjBinding = .{ .dtype = mix_dts[0], .group_size = mix_gs[0], .weight = w_bs[0], .scale_bias = mix_sb[0], .y = yf_bs[0], .n = @intCast(n0) };
+            const p1: QuadProjBinding = .{ .dtype = mix_dts[1], .group_size = mix_gs[1], .weight = w_bs[1], .scale_bias = mix_sb[1], .y = yf_bs[1], .n = @intCast(n1) };
+            const p2: QuadProjBinding = .{ .dtype = mix_dts[2], .group_size = mix_gs[2], .weight = w_bs[2], .scale_bias = mix_sb[2], .y = yf_bs[2], .n = @intCast(n2) };
+            const p3: QuadProjBinding = .{ .dtype = mix_dts[3], .group_size = mix_gs[3], .weight = w_bs[3], .scale_bias = mix_sb[3], .y = yf_bs[3], .n = @intCast(n3) };
+
+            // Strict mode rejects heterogeneous dtypes.
+            switch (tc.mode) {
+                .gemv => try std.testing.expectError(error.HeterogeneousDType, pipes.encodeFusedQuadGemv(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .k = @intCast(k_quant), .allow_unfused_fallback = false }, false)),
+                .batched => try std.testing.expectError(error.HeterogeneousDType, pipes.encodeFusedQuadGemvBatch(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .m = @intCast(tc.m), .k = @intCast(k_quant), .allow_unfused_fallback = false }, false)),
+                .gemm_wide, .gemm32 => try std.testing.expectError(error.HeterogeneousDType, pipes.encodeFusedQuadGemm(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .m = @intCast(tc.m), .k = @intCast(k_quant), .allow_unfused_fallback = false }, false)),
+            }
+
+            // Fallback mode executes individual unfused kernels bit-exact.
+            const fb_path = switch (tc.mode) {
+                .gemv => try pipes.encodeFusedQuadGemv(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .k = @intCast(k_quant), .allow_unfused_fallback = true }, false),
+                .batched => try pipes.encodeFusedQuadGemvBatch(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .m = @intCast(tc.m), .k = @intCast(k_quant), .allow_unfused_fallback = true }, false),
+                .gemm_wide, .gemm32 => try pipes.encodeFusedQuadGemm(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .m = @intCast(tc.m), .k = @intCast(k_quant), .allow_unfused_fallback = true }, false),
+            };
+            try std.testing.expectEqual(FusionPath.unfused_heterogeneous, fb_path);
+
+            const sig = try frame.commit();
+            try compute.wait(sig, 5000);
+            for (0..4) |s| {
+                const count = tc.m * ns[s];
+                try expectF16BitExact(yu_f16[s][0..count], yf_f16[s][0..count]);
+            }
+        }
+
+        // Strict guard errors: UnsupportedDType, ZeroDimension, InvalidArgument.
+        var err_frame = try compute.beginFrame(5000);
+        defer err_frame.abort();
+        const q4_p: QuadProjBinding = .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[0], .scale_bias = sb_bs[0], .y = yf_bs[0], .n = 64 };
+        const q8_p: QuadProjBinding = .{ .dtype = .q8_affine, .group_size = 64, .weight = w_bs[1], .scale_bias = sb_bs[1], .y = yf_bs[1], .n = 64 };
+        const q5_p: QuadProjBinding = .{ .dtype = .q5_affine, .group_size = 64, .weight = w_bs[1], .scale_bias = sb_bs[1], .y = yf_bs[1], .n = 64 };
+        const q6_p: QuadProjBinding = .{ .dtype = .q6_affine, .group_size = 64, .weight = w_bs[1], .scale_bias = sb_bs[1], .y = yf_bs[1], .n = 64 };
+        const q4_g32_p: QuadProjBinding = .{ .dtype = .q4_affine, .group_size = 32, .weight = w_bs[1], .scale_bias = sb_bs[1], .y = yf_bs[1], .n = 64 };
+        try std.testing.expectError(error.UnsupportedDType, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = q8_p, .p1 = q8_p, .k = 128 }, false));
+        try std.testing.expectError(error.UnsupportedDType, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = q5_p, .p1 = q5_p, .k = 128 }, false));
+        try std.testing.expectError(error.UnsupportedDType, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = q6_p, .p1 = q6_p, .k = 128 }, false));
+        try std.testing.expectError(error.UnsupportedDType, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = q4_p, .p1 = q4_g32_p, .k = 128 }, false));
+
+        try std.testing.expectError(error.ZeroDimension, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[0], .scale_bias = sb_bs[0], .y = yf_bs[0], .n = 0 }, .p1 = q4_p, .k = 128 }, false));
+        try std.testing.expectError(error.ZeroDimension, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = q4_p, .p1 = .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[1], .scale_bias = sb_bs[1], .y = yf_bs[1], .n = 0 }, .k = 128 }, false));
+        try std.testing.expectError(error.ZeroDimension, pipes.encodeFusedQuadGemvBatch(&err_frame, .{ .x = x_b, .p0 = q4_p, .p1 = q4_p, .m = 0, .k = 128 }, false));
+        try std.testing.expectError(error.ZeroDimension, pipes.encodeFusedQuadGemm(&err_frame, .{ .x = x_b, .p0 = q4_p, .p1 = q4_p, .m = 64, .k = 0 }, false));
+
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = q4_p, .p1 = .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[1], .scale_bias = sb_bs[1], .y = yf_bs[1], .n = 64, .k = 64 }, .k = 128 }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = .{ .buffer = gpu_buf, .offset = x_b.offset + 2 }, .p0 = q4_p, .p1 = q4_p, .k = 128 }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[0], .scale_bias = null, .y = yf_bs[0], .n = 64 }, .p1 = q4_p, .k = 128 }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeFusedQuadGemv(&err_frame, .{ .x = x_b, .p0 = .{ .dtype = .q4_affine, .group_size = 64, .weight = .{ .buffer = gpu_buf, .offset = w_bs[0].offset + 2 }, .scale_bias = sb_bs[0], .y = yf_bs[0], .n = 64 }, .p1 = q4_p, .k = 128 }, false));
+    }
+}
+
+test "G31: fused quad exact Qwen4 GDN (2048,2048,4096,4096) and QSA (4096,512,512,4096) live shapes 0-ULP parity" {
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try DequantPipelines.init(device, library);
+    defer pipes.close();
+
+    const k: usize = 2048;
+    const max_m: usize = 64;
+    const slot_max_n = [4]usize{ 4096, 2048, 4096, 4096 };
+    const Q4 = quant.QuantOps(.{ .bits = .q4, .group_size = 64 });
+    const row_w_bytes = try Q4.rowWeightBytes(k);
+    const groups = try Q4.groupsPerRow(k);
+    const row_sb_bytes = groups * @sizeOf(u32);
+    const x_bytes = max_m * k * @sizeOf(f16);
+
+    var arena_cap: usize = try page.alignUp(x_bytes + 256) + 2 * page.APPLE_PAGE_SIZE;
+    for (slot_max_n) |sn| {
+        arena_cap += try page.alignUp(sn * row_w_bytes + 256);
+        arena_cap += try page.alignUp(sn * row_sb_bytes + 256);
+        arena_cap += 2 * try page.alignUp(max_m * sn * @sizeOf(f16) + 256);
+    }
+
+    const budget = budget_mod.Budget.compute(.{
+        .memory_bytes = arena_cap + 4 * page.APPLE_PAGE_SIZE,
+        .user_wire_limit = arena_cap,
+        .global_user_wire_limit = arena_cap,
+        .gpu_working_set_bytes = arena_cap,
+        .configured_cap = null,
+        .headroom_bytes = page.APPLE_PAGE_SIZE,
+    });
+    var arena = try arena_mod.WiredArena.init(arena_cap, budget);
+    defer arena.deinit();
+
+    var w_raws: [4][]u8 = undefined;
+    var sb_raws: [4][]u8 = undefined;
+    var yu_raws: [4][]u8 = undefined;
+    var yf_raws: [4][]u8 = undefined;
+    for (0..4) |s| {
+        w_raws[s] = try arena.allocPages(slot_max_n[s] * row_w_bytes);
+        sb_raws[s] = try arena.allocPages(slot_max_n[s] * row_sb_bytes);
+        yu_raws[s] = try arena.allocAligned(max_m * slot_max_n[s] * @sizeOf(f16), 64);
+        yf_raws[s] = try arena.allocAligned(max_m * slot_max_n[s] * @sizeOf(f16), 64);
+
+        // Deterministic packed Q4 weights and scale/bias per slot.
+        for (w_raws[s], 0..) |*b, i| {
+            b.* = @intCast(((i * (17 + s * 7)) ^ (i >> 5) ^ (s * 41)) & 0xFF);
+        }
+        const sbu16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, sb_raws[s]));
+        for (0..sbu16.len / 2) |gi| {
+            const s_val: f16 = @floatCast(0.015625 + @as(f32, @floatFromInt((gi + s) % 4)) * 0.0078125);
+            const b_val: f16 = @floatCast(-0.125 + @as(f32, @floatFromInt((gi * 3 + s) % 5)) * 0.03125);
+            sbu16[gi * 2 + 0] = @bitCast(s_val);
+            sbu16[gi * 2 + 1] = @bitCast(b_val);
+        }
+    }
+    const x_raw = try arena.allocAligned(x_bytes, 64);
+    const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_raw));
+    for (x_f16, 0..) |*v, i| {
+        v.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 7) % 25)) - 12)) * 0.03125);
+    }
+
+    const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer gpu_buf.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+    try compute.makeResident(&.{gpu_buf});
+
+    const x_b: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) };
+    var w_bs: [4]metal.BufferBinding = undefined;
+    var sb_bs: [4]metal.BufferBinding = undefined;
+    var yu_bs: [4]metal.BufferBinding = undefined;
+    var yf_bs: [4]metal.BufferBinding = undefined;
+    var yu_f16: [4][]f16 = undefined;
+    var yf_f16: [4][]f16 = undefined;
+    for (0..4) |s| {
+        w_bs[s] = .{ .buffer = gpu_buf, .offset = arena.offsetOf(w_raws[s].ptr) };
+        sb_bs[s] = .{ .buffer = gpu_buf, .offset = arena.offsetOf(sb_raws[s].ptr) };
+        yu_bs[s] = .{ .buffer = gpu_buf, .offset = arena.offsetOf(yu_raws[s].ptr) };
+        yf_bs[s] = .{ .buffer = gpu_buf, .offset = arena.offsetOf(yf_raws[s].ptr) };
+        yu_f16[s] = @alignCast(std.mem.bytesAsSlice(f16, yu_raws[s]));
+        yf_f16[s] = @alignCast(std.mem.bytesAsSlice(f16, yf_raws[s]));
+    }
+    const gemm_exact = !pipes.useNaxPrefill();
+
+    // Test both exact Qwen4-35B-A3B projection profiles:
+    //   - GDN 4-way (`q/k/v/g`: 2048, 2048, 4096, 4096)
+    //   - QSA 4-way (`q/k/v/q_gate`: 4096, 512, 512, 4096)
+    //   - GDN loop_step >= 1 2-way (`q/g`: 2048, 4096, 0, 0)
+    for ([_]struct { ns: [4]usize, active: usize }{
+        .{ .ns = .{ 2048, 2048, 4096, 4096 }, .active = 4 },
+        .{ .ns = .{ 4096, 512, 512, 4096 }, .active = 4 },
+        .{ .ns = .{ 2048, 4096, 0, 0 }, .active = 2 },
+    }) |prof| {
+        // For the 2-way GDN (q=2048, g=4096) case, bind slot 0 (max 4096) & slot 2 (max 4096).
+        const slot_idx = if (prof.active == 2) [4]usize{ 0, 2, 1, 3 } else [4]usize{ 0, 1, 2, 3 };
+        for ([_]struct { m: usize, mode: UnifiedLinearMode }{
+            .{ .m = 1, .mode = .gemv },
+            .{ .m = 5, .mode = .batched },
+            .{ .m = 8, .mode = .batched },
+            .{ .m = 64, .mode = .gemm_wide },
+        }) |tc| {
+            var frame = try compute.beginFrame(5000);
+            errdefer frame.abort();
+
+            for (0..prof.active) |i| {
+                const s = slot_idx[i];
+                try pipes.encodeLinearUnified(&frame, .{
+                    .amf_dtype = .q4_affine,
+                    .group_size = 64,
+                    .x = x_b,
+                    .weight = w_bs[s],
+                    .params = sb_bs[s],
+                    .y = yu_bs[s],
+                    .m = @intCast(tc.m),
+                    .n = @intCast(prof.ns[i]),
+                    .k = @intCast(k),
+                    .mode = tc.mode,
+                }, false);
+            }
+
+            const p0: QuadProjBinding = .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[slot_idx[0]], .scale_bias = sb_bs[slot_idx[0]], .y = yf_bs[slot_idx[0]], .n = @intCast(prof.ns[0]), .k = @intCast(k) };
+            const p1: QuadProjBinding = .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[slot_idx[1]], .scale_bias = sb_bs[slot_idx[1]], .y = yf_bs[slot_idx[1]], .n = @intCast(prof.ns[1]), .k = @intCast(k) };
+            const p2: ?QuadProjBinding = if (prof.active > 2) .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[slot_idx[2]], .scale_bias = sb_bs[slot_idx[2]], .y = yf_bs[slot_idx[2]], .n = @intCast(prof.ns[2]), .k = @intCast(k) } else null;
+            const p3: ?QuadProjBinding = if (prof.active > 3) .{ .dtype = .q4_affine, .group_size = 64, .weight = w_bs[slot_idx[3]], .scale_bias = sb_bs[slot_idx[3]], .y = yf_bs[slot_idx[3]], .n = @intCast(prof.ns[3]), .k = @intCast(k) } else null;
+
+            const path = switch (tc.mode) {
+                .gemv => try pipes.encodeFusedQuadGemv(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .k = @intCast(k), .allow_unfused_fallback = false }, false),
+                .batched => try pipes.encodeFusedQuadGemvBatch(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .m = @intCast(tc.m), .k = @intCast(k), .allow_unfused_fallback = false }, false),
+                .gemm_wide, .gemm32 => try pipes.encodeFusedQuadGemm(&frame, .{ .x = x_b, .p0 = p0, .p1 = p1, .p2 = p2, .p3 = p3, .m = @intCast(tc.m), .k = @intCast(k), .allow_unfused_fallback = false }, false),
+            };
+            try std.testing.expectEqual(FusionPath.fused, path);
+
+            const sig = try frame.commit();
+            try compute.wait(sig, 5000);
+
+            for (0..prof.active) |i| {
+                const s = slot_idx[i];
+                const count = tc.m * prof.ns[i];
+                switch (tc.mode) {
+                    .gemv, .batched => try expectF16BitExact(yu_f16[s][0..count], yf_f16[s][0..count]),
+                    .gemm_wide, .gemm32 => try expectF16Parity(yu_f16[s][0..count], yf_f16[s][0..count], gemm_exact, 1e-3),
+                }
+            }
+        }
     }
 }
