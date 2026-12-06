@@ -230,6 +230,76 @@ Four confirmed design rules govern its `M9.11` alignment:
    disabled for `Qwen4`/`PLE` (`unsupported_batch_arch` in `src/main.zig`),
    automatically resolving to `--batch-mode serial`.
 
+#### Candidate speculative upgrade: `RadixArk/Qwen4-35B-A3B-Dflash2` (block-diffusion draft, planned — not yet integrated)
+
+- **External reference (community-reported, not yet measured in `aminfer`)**:
+  A public benchmark on Apple M5 Pro (`64 GB`, `307 GB/s` unified memory
+  bandwidth, `Apple10` GPU with NAX) running `Qwen4-35B-A3B` `6-bit` fully
+  resident (`cold = 0`, `~25–28 GiB`) reported:
+  - `oMLX 0.8.5` (MTP off): `43.2 tok/s`
+  - `oMLX 0.8.5` (`MTP depth=1`): `56.8 tok/s` (`1.31x`)
+  - `Splash 1.7.7` (C++/Metal engine) + `RadixArk/Qwen4-35B-A3B-Dflash2`
+    (`754 MB`): **`89.5 tok/s`** (`2.07x` vs `oMLX` MTP-off, `3+` accepted
+    tokens per parallel verify step, lossless target distribution; the report
+    also preferred `6-bit` over `4-bit` for perceived quality on `64 GB`).
+- **Verified Hugging Face draft specification (`RadixArk/Qwen4-35B-A3B-Dflash2`)**:
+  `DFlash2DraftModel`, `~395.16M` parameters (`~754 MB` `BF16`/`FP16`), `5`
+  causal GQA layers (`hidden_size = 2048`, `16` Q / `2` KV heads,
+  `sliding_window = 2048`, `max_position_embeddings = 1,048,576`),
+  `block_size = 8` (`1` anchor + `7` parallel draft tokens),
+  `target_layer_ids = [19, 23, 27, 31, 35]`, and `CandidateSelector`
+  (`rank = 256`, `top_k = 16`).
+- **Existing `aminfer` readiness (~90% implemented)**:
+  - `src/spec/dflare_dfly.zig` (`DFlash2DraftModel` / `DFlash2BeamDraftModel`,
+    `5L` GQA, `block_size = 8`, `MAX_TARGET_TAPS = 8`, `target_layer_ids`,
+    `sliding_window <= 2048`, `DFlashGroupedConv`, `CandidateSelector`
+    `rank = 256, top_k = 16`);
+  - `src/kernels/dflare_gpu.metal` and `src/spec/engine.zig`
+    (`LoadedDFlareProposer` zero-copy sharing of target `embed_tokens` via
+    `readTargetTokEmbedCb` and `lm_head` via `evalTargetLmHeadCb`);
+  - `src/model/graph/exec_core.zig` (`has_qwen4_hc` `qwen4_hc_mixer`
+    `dflare_taps` capture, `dflare_ctx_hist` ring buffer, and
+    `verifyTree(M = 8)` -> `commitTreeKv` committing GDN recurrent state, GDN
+    `conv1d`, QSA KV, and `qwen4_ple` conv state);
+  - `src/spec/draft.zig` (`-M dflash2` -> `.dflare`) and
+    `tools/src/aminfer_tools/glm5.py` (`export_glm5_dflash2` safetensors/GGUF
+    -> `.amf`).
+- **Remaining ~10% integration items (planned, unverified)**:
+  1. Download `RadixArk/Qwen4-35B-A3B-Dflash2` and run the mandatory `W28`
+     safetensors key / `config.json` gate to confirm `[19, 23, 27, 31, 35]`
+     tap alignment against `qwen4_hc_mixer` outputs plus `selector`/`conv`/norm
+     key mapping (adding or reusing a converter entrypoint in `tools/` if keys
+     differ from `glm5.py`).
+  2. Add `gcfg.is_qwen4` to `resolveM82DraftSpecAlloc` in `src/main.zig:2048`
+     for automatic sibling `dflash2.amf` discovery (explicit `-M dflash2 -d ...
+     --draft-config ...` already parses).
+  3. Raise default `dflare_ctx_hist_cap` in `src/model/graph/model_types.zig:197`
+     from `1024` to `2048` to match `sliding_window = 2048` (`~+40 MiB` wired).
+  4. Benchmark `spec-decode -M dflash2` vs `decode` on `24 GB` M4 (`100%`
+     greedy `token_ids` parity, `mean_accept_len`, `swapouts_delta = 0`, and
+     net `tok/s`).
+- **Hardware-tier expectations & `24 GB` M4 trade-offs**:
+  - *`64 GB` M5 Pro (`307 GB/s`, `Apple10` NAX)*: full-resident `6-bit`
+    (`cold = 0`, supported by `GSQ-RCO v2` `--min-bits 6`) + `DFlash2` + `G17`
+    NAX `M = 8` parallel verification matches the hardware envelope needed for
+    the `70–90+ tok/s` class.
+  - *`24 GB` M4 (`120 GB/s`, cold-tiered `96/256` or quiet-desktop `160/256`
+    hot)*: cannot hold `~26 GiB` `6-bit` fully wired (`M9.11` hybrid
+    `bf16`/`q5`/`q6`+`q4` backup remains available alongside `ADR-0029`
+    max-4-bit for quality comparisons), so `89.5 tok/s` is physically out of
+    reach. However, because `Qwen4-35B-A3B` spends `~63–65 ms/tok` (`~90%` of
+    quiet-desktop decode time) in `1,276` Metal dispatches + `41` `flushFrame`s
+    ([../benchmarks/results.md](../benchmarks/results.md#adversarial-audit-corrections--revised-engineering-verdict-2026-12-06)),
+    accepting `3+` tokens per `M = 8` verify step amortizes those fixed
+    dispatch/sync costs by `~3x` and should far outperform the current
+    `mtp.amf` (`mean_accept_len = 1.022`). The primary `24 GB` M4 risk to
+    measure empirically is **`M = 8` cold-expert union amplification**
+    (`~20–35` distinct routed experts/layer vs `8` at `M = 1`, while `A2` ANE
+    prefetch runs only at `m == 1` in `src/model/graph/exec_core.zig:3567`),
+    requiring `1536–2048` cold slots (or quiet-desktop `160/256` hot) +
+    internal NVMe `--cold-media` + `G3`/`D7` ([ADR-0009](../decisions/0009-expert-byte-budget-tree-pruning.md))
+    deduplication and byte-budget pruning to secure net speedup.
+
 ## Tier 3: `DeepSeek-V4.1-Flash-1017` (`deepseek41`) shared blocks and unique additions
 
 ### Primitives shared directly with Tier 2
