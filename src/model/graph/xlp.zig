@@ -101,59 +101,102 @@ pub const XlpPredictor = struct {
     pub fn initFromBytes(allocator: std.mem.Allocator, bytes: []const u8) XlpError!*XlpPredictor {
         if (bytes.len < 40) return error.Truncated;
         if (!std.mem.eql(u8, bytes[0..8], &MAGIC)) return error.BadMagic;
-        const hdr: []const u32 = @alignCast(std.mem.bytesAsSlice(u32, bytes[8..40]));
-        const version = hdr[0];
-        const num_layers = hdr[1];
-        const hidden_in = hdr[2];
-        const bottleneck = hdr[3];
-        const num_experts = hdr[4];
-        const delta = hdr[5];
-        const flags = hdr[6];
+        const version = std.mem.readInt(u32, bytes[8..12], .little);
+        const num_layers = std.mem.readInt(u32, bytes[12..16], .little);
+        const hidden_in = std.mem.readInt(u32, bytes[16..20], .little);
+        const bottleneck = std.mem.readInt(u32, bytes[20..24], .little);
+        const num_experts = std.mem.readInt(u32, bytes[24..28], .little);
+        const delta = std.mem.readInt(u32, bytes[28..32], .little);
+        const flags = std.mem.readInt(u32, bytes[32..36], .little);
         if (version != VERSION) return error.UnsupportedVersion;
         if (delta != 1) return error.UnsupportedDelta;
         if (flags != 0) return error.UnsupportedFlags;
         if (num_layers < 2 or hidden_in == 0 or bottleneck == 0 or num_experts == 0) return error.DimensionMismatch;
 
-        const pair_bytes: usize = bottleneck * hidden_in * 2 + bottleneck * 4 +
-            num_experts * bottleneck * 2 + num_experts * 4 + hidden_in * 4 * 2;
-        const need: usize = 40 + pair_bytes * (num_layers - 1);
+        const n_layers: usize = @intCast(num_layers);
+        const n_pairs: usize = n_layers - 1;
+        const h_in: usize = @intCast(hidden_in);
+        const bn: usize = @intCast(bottleneck);
+        const ne: usize = @intCast(num_experts);
+
+        const w1_elems = std.math.mul(usize, bn, h_in) catch return error.Truncated;
+        const w1_bytes = std.math.mul(usize, w1_elems, 2) catch return error.Truncated;
+        const b1_bytes = std.math.mul(usize, bn, 4) catch return error.Truncated;
+        const w2_elems = std.math.mul(usize, ne, bn) catch return error.Truncated;
+        const w2_bytes = std.math.mul(usize, w2_elems, 2) catch return error.Truncated;
+        const b2_bytes = std.math.mul(usize, ne, 4) catch return error.Truncated;
+        const mu_bytes = std.math.mul(usize, h_in, 4) catch return error.Truncated;
+        const sd_bytes = mu_bytes;
+
+        var pair_bytes = std.math.add(usize, w1_bytes, b1_bytes) catch return error.Truncated;
+        pair_bytes = std.math.add(usize, pair_bytes, w2_bytes) catch return error.Truncated;
+        pair_bytes = std.math.add(usize, pair_bytes, b2_bytes) catch return error.Truncated;
+        pair_bytes = std.math.add(usize, pair_bytes, mu_bytes) catch return error.Truncated;
+        pair_bytes = std.math.add(usize, pair_bytes, sd_bytes) catch return error.Truncated;
+
+        const tail_bytes = std.math.mul(usize, pair_bytes, n_pairs) catch return error.Truncated;
+        const need = std.math.add(usize, 40, tail_bytes) catch return error.Truncated;
         if (bytes.len < need) return error.Truncated;
 
         const self = try allocator.create(XlpPredictor);
         errdefer allocator.destroy(self);
 
         // 64-byte aligned backing so vector loads never split cache lines
-        // badly; artifacts are small enough (~1 MiB per pair at bn=128) that
-        // one contiguous copy is the simplest correct layout.
-        const tail_len = need - 40;
-        const backing = try allocator.alignedAlloc(u8, .fromByteUnits(64), tail_len);
+        // badly; pad fp16 slabs to 4-byte alignment so subsequent f32 slices
+        // are always 4-byte aligned even when `bottleneck * hidden_in` or
+        // `num_experts * bottleneck` is odd. `sd` is inverted directly into
+        // `inv_sd_backing` and not duplicated in `backing`, so
+        // `aligned_pair_bytes <= pair_bytes` always holds (`sd_bytes >= 4`).
+        const w1_stride = std.mem.alignForward(usize, w1_bytes, 4);
+        const w2_stride = std.mem.alignForward(usize, w2_bytes, 4);
+        const aligned_pair_bytes = w1_stride + b1_bytes + w2_stride + b2_bytes + mu_bytes;
+        const backing_len = aligned_pair_bytes * n_pairs;
+        const backing = try allocator.alignedAlloc(u8, .fromByteUnits(64), backing_len);
         errdefer allocator.free(backing);
-        @memcpy(backing, bytes[40..need]);
+        @memset(backing, 0);
 
-        const inv_sd_backing = try allocator.alloc(f32, hidden_in * (num_layers - 1));
+        const inv_sd_backing = try allocator.alloc(f32, h_in * n_pairs);
         errdefer allocator.free(inv_sd_backing);
 
-        const pairs = try allocator.alloc(XlpLayerPair, num_layers - 1);
+        const pairs = try allocator.alloc(XlpLayerPair, n_pairs);
         errdefer allocator.free(pairs);
 
-        var off: usize = 0;
-        for (0..num_layers - 1) |li| {
-            const w1_len = bottleneck * hidden_in;
-            const w1: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, backing[off .. off + w1_len * 2]));
-            off += w1_len * 2;
-            const b1: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, backing[off .. off + bottleneck * 4]));
-            off += bottleneck * 4;
-            const w2_len = num_experts * bottleneck;
-            const w2: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, backing[off .. off + w2_len * 2]));
-            off += w2_len * 2;
-            const b2: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, backing[off .. off + num_experts * 4]));
-            off += num_experts * 4;
-            const mu: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, backing[off .. off + hidden_in * 4]));
-            off += hidden_in * 4;
-            const sd: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, backing[off .. off + hidden_in * 4]));
-            off += hidden_in * 4;
-            const inv_sd = inv_sd_backing[li * hidden_in ..][0..hidden_in];
-            for (inv_sd, 0..) |*d, i| d.* = 1.0 / sd[i];
+        var src_off: usize = 40;
+        var dst_off: usize = 0;
+        for (0..n_pairs) |li| {
+            @memcpy(backing[dst_off .. dst_off + w1_bytes], bytes[src_off .. src_off + w1_bytes]);
+            const w1: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, backing[dst_off .. dst_off + w1_bytes]));
+            src_off += w1_bytes;
+            dst_off += w1_stride;
+
+            @memcpy(backing[dst_off .. dst_off + b1_bytes], bytes[src_off .. src_off + b1_bytes]);
+            const b1: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, backing[dst_off .. dst_off + b1_bytes]));
+            src_off += b1_bytes;
+            dst_off += b1_bytes;
+
+            @memcpy(backing[dst_off .. dst_off + w2_bytes], bytes[src_off .. src_off + w2_bytes]);
+            const w2: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, backing[dst_off .. dst_off + w2_bytes]));
+            src_off += w2_bytes;
+            dst_off += w2_stride;
+
+            @memcpy(backing[dst_off .. dst_off + b2_bytes], bytes[src_off .. src_off + b2_bytes]);
+            const b2: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, backing[dst_off .. dst_off + b2_bytes]));
+            src_off += b2_bytes;
+            dst_off += b2_bytes;
+
+            @memcpy(backing[dst_off .. dst_off + mu_bytes], bytes[src_off .. src_off + mu_bytes]);
+            const mu: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, backing[dst_off .. dst_off + mu_bytes]));
+            src_off += mu_bytes;
+            dst_off += mu_bytes;
+
+            const inv_sd = inv_sd_backing[li * h_in ..][0..h_in];
+            for (inv_sd, 0..) |*d, i| {
+                const sd_bits = std.mem.readInt(u32, bytes[src_off + i * 4 ..][0..4], .little);
+                const sd_val: f32 = @bitCast(sd_bits);
+                d.* = 1.0 / sd_val;
+            }
+            src_off += sd_bytes;
+
             pairs[li] = .{
                 .w1 = w1,
                 .b1 = b1,
@@ -164,11 +207,11 @@ pub const XlpPredictor = struct {
             };
         }
 
-        const xn_scratch = try allocator.alloc(f32, hidden_in);
+        const xn_scratch = try allocator.alloc(f32, h_in);
         errdefer allocator.free(xn_scratch);
-        const hidden_scratch = try allocator.alloc(f32, bottleneck);
+        const hidden_scratch = try allocator.alloc(f32, bn);
         errdefer allocator.free(hidden_scratch);
-        const logits_scratch = try allocator.alloc(f32, num_experts);
+        const logits_scratch = try allocator.alloc(f32, ne);
         errdefer allocator.free(logits_scratch);
 
         self.* = .{
@@ -194,13 +237,17 @@ pub const XlpPredictor = struct {
         defer _ = std.c.close(fd);
         var st: std.c.Stat = undefined;
         if (std.c.fstat(fd, &st) != 0) return error.FileReadFailed;
+        if (st.size < 0) return error.FileReadFailed;
         const size: usize = @intCast(st.size);
         const bytes = allocator.alloc(u8, size) catch return error.OutOfMemory;
         defer allocator.free(bytes);
         var read_total: usize = 0;
         while (read_total < bytes.len) {
             const n = std.c.read(fd, bytes.ptr + read_total, bytes.len - read_total);
-            if (n < 0) return error.FileReadFailed;
+            if (n < 0) {
+                if (std.c.errno(n) == .INTR) continue;
+                return error.FileReadFailed;
+            }
             if (n == 0) break;
             read_total += @intCast(n);
         }
@@ -287,47 +334,49 @@ pub const XlpPredictor = struct {
 fn buildTestArtifact(allocator: std.mem.Allocator, num_layers: u32, hidden_in: u32, bottleneck: u32, num_experts: u32) ![]u8 {
     // Deterministic tiny artifact: W1 identity-ish, b1 zeros, W2 selects
     // hidden channels, b2 zeros, mu zero, sd one — inference is then
-    // analytically checkable.
-    const pair_bytes: usize = bottleneck * hidden_in * 2 + bottleneck * 4 +
-        num_experts * bottleneck * 2 + num_experts * 4 + hidden_in * 4 * 2;
-    const total: usize = 40 + pair_bytes * (num_layers - 1);
+    // analytically checkable. Uses unaligned little-endian writes so arbitrary
+    // dimensions (including odd `bottleneck * hidden_in`) work safely.
+    const h_in: usize = @intCast(hidden_in);
+    const bn: usize = @intCast(bottleneck);
+    const ne: usize = @intCast(num_experts);
+    const n_pairs: usize = @intCast(num_layers - 1);
+    const pair_bytes: usize = bn * h_in * 2 + bn * 4 + ne * bn * 2 + ne * 4 + h_in * 4 * 2;
+    const total: usize = 40 + pair_bytes * n_pairs;
     const buf = try allocator.alloc(u8, total);
     @memset(buf, 0);
     @memcpy(buf[0..8], &MAGIC);
-    const hdr: []u32 = @alignCast(std.mem.bytesAsSlice(u32, buf[8..40]));
-    hdr[0] = VERSION;
-    hdr[1] = num_layers;
-    hdr[2] = hidden_in;
-    hdr[3] = bottleneck;
-    hdr[4] = num_experts;
-    hdr[5] = 1; // delta
-    hdr[6] = 0; // flags
-    hdr[7] = 0;
+    const header_words = [8]u32{ VERSION, num_layers, hidden_in, bottleneck, num_experts, 1, 0, 0 };
+    for (header_words, 0..) |w, idx| {
+        std.mem.writeInt(u32, buf[8 + idx * 4 ..][0..4], w, .little);
+    }
 
+    const one_f16_bits: u16 = @bitCast(@as(f16, 1.0));
+    const one_f32_bits: u32 = @bitCast(@as(f32, 1.0));
     var off: usize = 40;
-    for (0..num_layers - 1) |_| {
+    for (0..n_pairs) |_| {
         // W1[o][i] = 1.0 when i == o % hidden_in, else 0 → hidden activation
         // is SiLU of input channel o % hidden_in.
-        const w1: []f16 = @alignCast(std.mem.bytesAsSlice(f16, buf[off .. off + bottleneck * hidden_in * 2]));
-        for (0..bottleneck) |o| {
-            w1[o * hidden_in + (o % hidden_in)] = 1.0;
+        for (0..bn) |o| {
+            const elem_idx = o * h_in + (o % h_in);
+            std.mem.writeInt(u16, buf[off + elem_idx * 2 ..][0..2], one_f16_bits, .little);
         }
-        off += bottleneck * hidden_in * 2;
+        off += bn * h_in * 2;
         // b1 = 0 (already zeroed)
-        off += bottleneck * 4;
+        off += bn * 4;
         // W2[e][j] = 1.0 when j == e % bottleneck → logit e = hidden[e % bn].
-        const w2: []f16 = @alignCast(std.mem.bytesAsSlice(f16, buf[off .. off + num_experts * bottleneck * 2]));
-        for (0..num_experts) |e| {
-            w2[e * bottleneck + (e % bottleneck)] = 1.0;
+        for (0..ne) |e| {
+            const elem_idx = e * bn + (e % bn);
+            std.mem.writeInt(u16, buf[off + elem_idx * 2 ..][0..2], one_f16_bits, .little);
         }
-        off += num_experts * bottleneck * 2;
+        off += ne * bn * 2;
         // b2 = 0
-        off += num_experts * 4;
+        off += ne * 4;
         // mu = 0, sd = 1 → inv_sd = 1.
-        off += hidden_in * 4; // mu stays zero
-        const sd: []f32 = @alignCast(std.mem.bytesAsSlice(f32, buf[off .. off + hidden_in * 4]));
-        for (sd) |*v| v.* = 1.0;
-        off += hidden_in * 4;
+        off += h_in * 4; // mu stays zero
+        for (0..h_in) |i| {
+            std.mem.writeInt(u32, buf[off + i * 4 ..][0..4], one_f32_bits, .little);
+        }
+        off += h_in * 4;
     }
     return buf;
 }
@@ -380,10 +429,12 @@ test "xlp input standardization applied" {
     const pair_w2b2 = num_experts * bottleneck * 2 + num_experts * 4;
     const mu_off: usize = 40 + pair_w1b1 + pair_w2b2;
     const sd_off: usize = mu_off + hidden_in * 4;
-    const mu: []f32 = @alignCast(std.mem.bytesAsSlice(f32, bytes[mu_off .. mu_off + hidden_in * 4]));
-    const sd: []f32 = @alignCast(std.mem.bytesAsSlice(f32, bytes[sd_off .. sd_off + hidden_in * 4]));
-    for (mu) |*v| v.* = 0.05;
-    for (sd) |*v| v.* = 2.0;
+    const mu_bits: u32 = @bitCast(@as(f32, 0.05));
+    const sd_bits: u32 = @bitCast(@as(f32, 2.0));
+    for (0..hidden_in) |i| {
+        std.mem.writeInt(u32, bytes[mu_off + i * 4 ..][0..4], mu_bits, .little);
+        std.mem.writeInt(u32, bytes[sd_off + i * 4 ..][0..4], sd_bits, .little);
+    }
 
     const pred = try XlpPredictor.initFromBytes(allocator, bytes);
     defer pred.deinit(allocator);
@@ -415,9 +466,68 @@ test "xlp rejects malformed inputs fail-closed" {
     // Bad version.
     var badver = try allocator.dupe(u8, bytes);
     defer allocator.free(badver);
-    const hdr: []u32 = @alignCast(std.mem.bytesAsSlice(u32, badver[8..40]));
-    hdr[0] = 99;
+    std.mem.writeInt(u32, badver[8..12], 99, .little);
     try std.testing.expectError(error.UnsupportedVersion, XlpPredictor.initFromBytes(allocator, badver));
     // Truncated tail.
     try std.testing.expectError(error.Truncated, XlpPredictor.initFromBytes(allocator, bytes[0 .. bytes.len - 1]));
+}
+
+test "xlp parses unaligned byte slice and odd dimensions without alignment panic" {
+    const allocator = std.testing.allocator;
+    // Odd dimensions force w1_bytes = 3*3*2 = 18 and w2_bytes = 5*3*2 = 30
+    // (both 2 mod 4), exercising both unaligned input bytes and aligned backing layout.
+    const num_layers: u32 = 3;
+    const hidden_in: u32 = 3;
+    const bottleneck: u32 = 3;
+    const num_experts: u32 = 5;
+
+    const aligned = try buildTestArtifact(allocator, num_layers, hidden_in, bottleneck, num_experts);
+    defer allocator.free(aligned);
+
+    // Copy into an explicitly 1-byte-misaligned slice (`raw[1..]`).
+    const raw = try allocator.alloc(u8, aligned.len + 1);
+    defer allocator.free(raw);
+    raw[0] = 0xAA;
+    @memcpy(raw[1..], aligned);
+    const unaligned: []const u8 = raw[1..];
+    try std.testing.expect((@intFromPtr(unaligned.ptr) % 4) != 0);
+
+    const pred = try XlpPredictor.initFromBytes(allocator, unaligned);
+    defer pred.deinit(allocator);
+
+    var x: [hidden_in]f16 = undefined;
+    for (0..hidden_in) |i| x[i] = @floatCast(@as(f32, @floatFromInt(i + 1)) / 4.0);
+    for (0..num_layers - 1) |li| {
+        const logits = pred.inferDelta1(@intCast(li), &x, null);
+        try std.testing.expectEqual(@as(usize, num_experts), logits.len);
+        for (0..num_experts) |e| {
+            const a: f32 = @as(f32, @floatFromInt((e % bottleneck) + 1)) / 4.0;
+            const want = a / (1.0 + @exp(-a));
+            try std.testing.expectApproxEqAbs(want, logits[e], 2e-3);
+        }
+    }
+}
+
+test "xlp rejects overflowing header dimensions fail-closed" {
+    const allocator = std.testing.allocator;
+    const cases = [_][4]u32{
+        // u32 product wraps to 0: 65536 * 65536 == 2^32
+        .{ 2, 65536, 65536, 1 },
+        .{ 2, 1, 65536, 65536 },
+        // usize multiplication overflow
+        .{ std.math.maxInt(u32), std.math.maxInt(u32), std.math.maxInt(u32), std.math.maxInt(u32) },
+        .{ std.math.maxInt(u32), 1 << 20, 1 << 20, 1 << 20 },
+    };
+    var raw: [41]u8 = undefined;
+    raw[0] = 0x55;
+    for (cases) |dims| {
+        const hdr = raw[1..41];
+        @memset(hdr, 0);
+        @memcpy(hdr[0..8], &MAGIC);
+        const words = [8]u32{ VERSION, dims[0], dims[1], dims[2], dims[3], 1, 0, 0 };
+        for (words, 0..) |w, idx| {
+            std.mem.writeInt(u32, hdr[8 + idx * 4 ..][0..4], w, .little);
+        }
+        try std.testing.expectError(error.Truncated, XlpPredictor.initFromBytes(allocator, hdr));
+    }
 }

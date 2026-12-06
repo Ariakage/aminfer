@@ -209,7 +209,8 @@ test "loadAndValidate accepts a well-formed coldmap" {
     ;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m.coldmap.json", .data = manifest });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/m.coldmap.json", .{tmp.sub_path}) catch unreachable;
+    const path_len = try tmp.dir.realPathFile(std.testing.io, "m.coldmap.json", &path_buf);
+    const path = path_buf[0..path_len];
     var id = try loadAndValidate(allocator, path, "m-test", 12345, 67890);
     defer id.deinit(allocator);
     try std.testing.expectEqual(@as(u64, 2), id.tensor_count);
@@ -226,7 +227,8 @@ test "loadAndValidate rejects identity mismatches fail-closed" {
     ;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "m.coldmap.json", .data = manifest });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/m.coldmap.json", .{tmp.sub_path}) catch unreachable;
+    const path_len = try tmp.dir.realPathFile(std.testing.io, "m.coldmap.json", &path_buf);
+    const path = path_buf[0..path_len];
     // wrong model id
     try std.testing.expectError(error.ColdMediaMismatch, loadAndValidate(allocator, path, "other", 12345, 67890));
     // wrong file bytes
@@ -250,7 +252,8 @@ test "loadAndValidate rejects schema violations" {
         const name = std.fmt.bufPrint(&name_buf, "bad{d}.json", .{i}) catch unreachable;
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bad });
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name }) catch unreachable;
+        const path_len = try tmp.dir.realPathFile(std.testing.io, name, &path_buf);
+        const path = path_buf[0..path_len];
         try std.testing.expectError(error.ColdmapInvalid, loadAndValidate(allocator, path, "m", 1, 1));
     }
 }
