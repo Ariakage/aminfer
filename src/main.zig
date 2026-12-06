@@ -59,7 +59,8 @@ const usage =
     \\                    [-n|--max-tokens N] [-t|--temperature T] [--top-k N] [--top-p F] [--min-p F]
     \\                    [--repetition-penalty F] [--presence-penalty F] [--frequency-penalty F]
     \\                    [--loop-cd|--no-loop-cd] [--loop-cd-max-alpha F] [--loop-cd-beta F]
-    \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking] [--max-loops N]
+    \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking]
+    \\                    [--ple-amf <path>] [--ple-dir <dir>] [--max-loops N]
     \\                    [--seed N] [--image <path>] [--video <path>]
     \\                    [--max-seq-len N] [--prefix-cache-chunks N] [-D|--disk-prefix-cache <dir>]
     \\                    [--cold-slots N] [--cold-media <sidecar.cold.amf>] [--cold-expert-min-weight <float>] [--io-backend auto|aio|pread]
@@ -137,7 +138,7 @@ const usage =
     \\                    [--prefill-matmul-backend auto|simdgroup|nax] [-N|--strict-nax] [--bus-bandwidth-gbs F]
     \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
     \\                    [--kv-retire-q8-after-chunks N]
-    \\                    [--ple-amf <path>] [--max-loops N] [--loop-adapter-amf <path>]
+    \\                    [--ple-amf <path>] [--ple-dir <dir>] [--max-loops N] [--loop-adapter-amf <path>]
     \\                    [-E|--loop-early-exit] [--peer <ip:port>] [--rank N] [--world-size N]
     \\                    [--partition contiguous|round-robin] [--cluster-transport auto|tcp|rdma]
     \\                    [-R|--strict-tb5-rdma] [--cluster-psk <secret|env:VAR>] [-l|--shutdown-peers] [-A|--no-ane-predictor] [-V|--no-verify-crc]
@@ -146,7 +147,7 @@ const usage =
     \\                    -p|--prompt <text> [-n|--max-tokens N] [-t|--temperature T] [--seed N] [-e|--ignore-eos]
     \\                    [--sme-router auto|sme2|gpu] [--kv-retire-q8-after-chunks N]
     \\                    [--image <path.png>] [--vt-test-video hevc|h264]
-    \\                    [--ple-amf <path>] [--max-loops N] [--loop-adapter-amf <path>]
+    \\                    [--ple-amf <path>] [--ple-dir <dir>] [--max-loops N] [--loop-adapter-amf <path>]
     \\                    [--loop-cd|--no-loop-cd] [--loop-cd-max-alpha F] [--loop-cd-beta F]
     \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking]
     \\                    [-E|--loop-early-exit] [--peer <ip:port>] [--rank N] [--world-size N]
@@ -166,7 +167,7 @@ const usage =
     \\                    [-d|--draft-amf <path> --draft-config <path>]
     \\                    [-M|--draft-mode l1|eagle3|eagle2|mtp|small|self-recurrent|dspark|dflare|dflash|dflash2|dfly2]
     \\                    [--placement auto|gpu|ane|sme2] [--kv-retire-q8-after-chunks N]
-    \\                    [--ple-amf <path>] [--max-loops N] [--loop-adapter-amf <path>]
+    \\                    [--ple-amf <path>] [--ple-dir <dir>] [--max-loops N] [--loop-adapter-amf <path>]
     \\                    [--loop-cd|--no-loop-cd] [--loop-cd-max-alpha F] [--loop-cd-beta F]
     \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking]
     \\                    [-E|--loop-early-exit] [--peer <ip:port>] [--rank N] [--world-size N]
@@ -201,7 +202,7 @@ const usage =
     \\                    [-d|--draft-amf <path> --draft-config <path>]
     \\                    [--draft-mode l1|eagle3|eagle2|mtp|small|self-recurrent|dspark|dflare|dflash|dflash2|dfly2]
     \\                    [--placement auto|gpu|ane|sme2]
-    \\                    [--ple-amf <path>] [--max-loops N] [--loop-adapter-amf <path>]
+    \\                    [--ple-amf <path>] [--ple-dir <dir>] [--max-loops N] [--loop-adapter-amf <path>]
     \\                    [--loop-cd|--no-loop-cd] [--loop-cd-max-alpha F] [--loop-cd-beta F]
     \\                    [--loop-cd-exclude-thinking [true|false]] [--no-loop-cd-exclude-thinking]
     \\                    [-E|--loop-early-exit]
@@ -1025,6 +1026,7 @@ fn estimateExternalDraftReserveBytes(draft_path_opt: ?[]const u8) u64 {
 const M6GraphCliFlags = struct {
     ple_amf_paths: [16][:0]const u8 = @splat(""),
     ple_amf_count: usize = 0,
+    ple_dir: ?[]const u8 = null,
     max_loops: ?u32 = null,
     loop_adapter_amf_path: ?[:0]const u8 = null,
     vision_sidecar_path: ?[:0]const u8 = null,
@@ -1034,10 +1036,17 @@ const M6GraphCliFlags = struct {
         return self.ple_amf_paths[0..self.ple_amf_count];
     }
 
-    fn appendPle(self: *M6GraphCliFlags, path: [:0]const u8) error{TooManyPleShards}!void {
+    fn appendPle(self: *M6GraphCliFlags, path: [:0]const u8) error{ TooManyPleShards, InvalidFlagCombination }!void {
+        if (self.ple_dir != null) return error.InvalidFlagCombination;
         if (self.ple_amf_count >= self.ple_amf_paths.len) return error.TooManyPleShards;
         self.ple_amf_paths[self.ple_amf_count] = path;
         self.ple_amf_count += 1;
+    }
+
+    fn setPleDir(self: *M6GraphCliFlags, dir: []const u8) error{ InvalidFlagValue, InvalidFlagCombination }!void {
+        if (dir.len == 0 or std.mem.indexOfScalar(u8, dir, 0) != null) return error.InvalidFlagValue;
+        if (self.ple_amf_count > 0) return error.InvalidFlagCombination;
+        self.ple_dir = dir;
     }
 
     fn tryParseFlag(self: *M6GraphCliFlags, args: []const [:0]const u8, i: *usize) !bool {
@@ -1046,6 +1055,14 @@ const M6GraphCliFlags = struct {
             i.* += 1;
             if (i.* >= args.len) return error.MissingFlagValue;
             try self.appendPle(args[i.*]);
+            return true;
+        } else if (std.mem.eql(u8, flag, "--ple-dir")) {
+            i.* += 1;
+            if (i.* >= args.len) return error.MissingFlagValue;
+            try self.setPleDir(args[i.*]);
+            return true;
+        } else if (std.mem.startsWith(u8, flag, "--ple-dir=")) {
+            try self.setPleDir(flag["--ple-dir=".len..]);
             return true;
         } else if (std.mem.eql(u8, flag, "--max-loops")) {
             i.* += 1;
@@ -1876,7 +1893,7 @@ fn shouldUseGraphModel(
     draft_mode: ?aminfer.draft.DraftMode,
 ) bool {
     if (aminfer.graph.GraphConfig.isGraphConfigJson(cfg_bytes)) return true;
-    if (m6.ple_amf_count > 0) return true;
+    if (m6.ple_amf_count > 0 or m6.ple_dir != null) return true;
     if (m6.loop_adapter_amf_path != null) return true;
     if (m6.loop_early_exit) return true;
     if (m6.max_loops) |ml| {
@@ -2356,6 +2373,193 @@ fn probeShardedFilesAlloc(
     return null;
 }
 
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') end -= 1;
+    return path[0..end];
+}
+
+fn allocJoinDirFileZ(allocator: std.mem.Allocator, dir: []const u8, name: []const u8) ![:0]u8 {
+    const sep: []const u8 = if (std.mem.eql(u8, dir, "/")) "" else "/";
+    return std.fmt.allocPrintSentinel(allocator, "{s}{s}{s}", .{ dir, sep, name }, 0);
+}
+
+fn parseAsciiDigits(s: []const u8) ?usize {
+    if (s.len == 0) return null;
+    var acc: usize = 0;
+    for (s) |ch| {
+        if (ch < '0' or ch > '9') return null;
+        acc = std.math.mul(usize, acc, 10) catch return null;
+        acc = std.math.add(usize, acc, @as(usize, ch - '0')) catch return null;
+    }
+    return acc;
+}
+
+const ParsedShardNumbering = struct {
+    idx: usize,
+    total: usize,
+};
+
+fn parseShardIndexAndTotal(basename: []const u8) ?ParsedShardNumbering {
+    if (!std.mem.endsWith(u8, basename, ".amf")) return null;
+    const stem = basename[0 .. basename.len - ".amf".len];
+    const of_pos = std.mem.lastIndexOf(u8, stem, "-of-") orelse return null;
+    const total = parseAsciiDigits(stem[of_pos + "-of-".len ..]) orelse return null;
+    const idx_dash = std.mem.lastIndexOfScalar(u8, stem[0..of_pos], '-') orelse return null;
+    const idx = parseAsciiDigits(stem[idx_dash + 1 .. of_pos]) orelse return null;
+    return .{ .idx = idx, .total = total };
+}
+
+fn shardPathLessThanByIndex(_: void, a: [:0]u8, b: [:0]u8) bool {
+    const pa = parseShardIndexAndTotal(std.fs.path.basename(a)).?;
+    const pb = parseShardIndexAndTotal(std.fs.path.basename(b)).?;
+    if (pa.idx != pb.idx) return pa.idx < pb.idx;
+    return std.mem.lessThan(u8, a, b);
+}
+
+fn shardPathLessThanLex(_: void, a: [:0]u8, b: [:0]u8) bool {
+    return std.mem.lessThan(u8, a, b);
+}
+
+fn freePlePathList(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([:0]u8)) void {
+    for (list.items) |p| allocator.free(p);
+    list.deinit(allocator);
+}
+
+fn resolvePleDirPathsAlloc(
+    allocator: std.mem.Allocator,
+    raw_ple_dir: []const u8,
+    gcfg: *const aminfer.graph.GraphConfig,
+) ![][:0]u8 {
+    if (raw_ple_dir.len == 0 or std.mem.indexOfScalar(u8, raw_ple_dir, 0) != null) {
+        return error.InvalidFlagValue;
+    }
+    const ple_dir = trimTrailingSlashes(raw_ple_dir);
+    if (ple_dir.len >= std.fs.max_path_bytes) return error.NameTooLong;
+
+    var dir_z_buf: [std.fs.max_path_bytes]u8 = undefined;
+    @memcpy(dir_z_buf[0..ple_dir.len], ple_dir);
+    dir_z_buf[ple_dir.len] = 0;
+    const dir_z: [:0]const u8 = dir_z_buf[0..ple_dir.len :0];
+
+    const dp = std.c.opendir(dir_z.ptr) orelse return error.DirectoryOpenFailed;
+    defer _ = std.c.closedir(dp);
+
+    // Honor explicit shard filenames from config when all of them live inside `ple_dir`,
+    // without ever falling back to `dirname(config_path)` or `dirname(amf_path)`.
+    if (gcfg.ple_shard_files.len > 0) {
+        var all_present = true;
+        for (gcfg.ple_shard_files) |fname| {
+            if (!isSafeRelativeModelPath(fname)) return error.InvalidModelFilePath;
+            if (!try validateRelativeUnderDir(ple_dir, fname)) {
+                all_present = false;
+                break;
+            }
+        }
+        if (all_present) {
+            const out = try allocator.alloc([:0]u8, gcfg.ple_shard_files.len);
+            var built: usize = 0;
+            errdefer {
+                for (0..built) |bi| allocator.free(out[bi]);
+                allocator.free(out);
+            }
+            for (gcfg.ple_shard_files, 0..) |fname, idx| {
+                out[idx] = try allocJoinDirFileZ(allocator, ple_dir, fname);
+                built += 1;
+            }
+            return out;
+        }
+    }
+
+    var ple_shards: std.ArrayListUnmanaged([:0]u8) = .empty;
+    defer freePlePathList(allocator, &ple_shards);
+    var engram_shards: std.ArrayListUnmanaged([:0]u8) = .empty;
+    defer freePlePathList(allocator, &engram_shards);
+    var engram_others: std.ArrayListUnmanaged([:0]u8) = .empty;
+    defer freePlePathList(allocator, &engram_others);
+
+    while (std.c.readdir(dp)) |ent| {
+        const name = ent.name[0..ent.namlen];
+        if (name.len == 0 or name[0] == '.') continue;
+        if (!std.mem.endsWith(u8, name, ".amf")) continue;
+
+        const is_ple_shard = std.mem.startsWith(u8, name, "ple-shard-");
+        const is_engram_shard = std.mem.startsWith(u8, name, "engram-shard-");
+        const is_engram_other = !is_engram_shard and std.mem.startsWith(u8, name, "engram");
+        if (!is_ple_shard and !is_engram_shard and !is_engram_other) continue;
+
+        const full_path = try allocJoinDirFileZ(allocator, ple_dir, name);
+        errdefer allocator.free(full_path);
+
+        var is_reg = (ent.type == std.c.DT.REG);
+        if (ent.type == std.c.DT.UNKNOWN or ent.type == std.c.DT.LNK) {
+            var st: std.c.Stat = undefined;
+            if (std.c.fstatat(std.c.AT.FDCWD, full_path.ptr, &st, 0) == 0) {
+                is_reg = ((st.mode & std.c.S.IFMT) == std.c.S.IFREG);
+            } else {
+                is_reg = false;
+            }
+        }
+        if (!is_reg) {
+            allocator.free(full_path);
+            continue;
+        }
+
+        const bucket: *std.ArrayListUnmanaged([:0]u8) = if (is_ple_shard)
+            &ple_shards
+        else if (is_engram_shard)
+            &engram_shards
+        else
+            &engram_others;
+        try bucket.append(allocator, full_path);
+    }
+
+    const priority: [3]*std.ArrayListUnmanaged([:0]u8) = if (gcfg.m82_family.isHy4() and gcfg.m82_cfg.engram_fp8_embedding)
+        .{ &engram_others, &engram_shards, &ple_shards }
+    else if (gcfg.is_deepseek_v41 or gcfg.axes.memory_lookup_kind == .engram)
+        .{ &engram_shards, &engram_others, &ple_shards }
+    else
+        .{ &ple_shards, &engram_shards, &engram_others };
+
+    var chosen: ?*std.ArrayListUnmanaged([:0]u8) = null;
+    for (priority) |cand| {
+        if (cand.items.len > 0) {
+            chosen = cand;
+            break;
+        }
+    }
+    const winning = chosen orelse return error.NoPleShardsFound;
+
+    const out = try winning.toOwnedSlice(allocator);
+    errdefer freePlePaths(allocator, out);
+
+    var all_numbered = true;
+    var expected_total: usize = 0;
+    for (out, 0..) |p, idx| {
+        const parsed = parseShardIndexAndTotal(std.fs.path.basename(p)) orelse {
+            all_numbered = false;
+            break;
+        };
+        if (parsed.total == 0 or parsed.idx >= parsed.total) return error.IncompletePleShards;
+        if (idx == 0) {
+            expected_total = parsed.total;
+        } else if (parsed.total != expected_total) {
+            return error.IncompletePleShards;
+        }
+    }
+    if (all_numbered) {
+        if (out.len != expected_total) return error.IncompletePleShards;
+        std.mem.sort([:0]u8, out, {}, shardPathLessThanByIndex);
+        for (out, 0..) |p, si| {
+            const parsed = parseShardIndexAndTotal(std.fs.path.basename(p)).?;
+            if (parsed.idx != si) return error.IncompletePleShards;
+        }
+    } else {
+        std.mem.sort([:0]u8, out, {}, shardPathLessThanLex);
+    }
+    return out;
+}
+
 fn resolvePlePathsAlloc(
     allocator: std.mem.Allocator,
     m6: *const M6GraphCliFlags,
@@ -2363,10 +2567,22 @@ fn resolvePlePathsAlloc(
     amf_path: [:0]const u8,
     gcfg: *const aminfer.graph.GraphConfig,
 ) ![][:0]u8 {
+    if (m6.ple_dir != null and m6.ple_amf_count > 0) {
+        return error.InvalidFlagCombination;
+    }
+    if (m6.ple_dir) |raw_ple_dir| {
+        return resolvePleDirPathsAlloc(allocator, raw_ple_dir, gcfg);
+    }
     if (m6.ple_amf_count > 0) {
         const out = try allocator.alloc([:0]u8, m6.ple_amf_count);
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |bi| allocator.free(out[bi]);
+            allocator.free(out);
+        }
         for (m6.pleSlice(), 0..) |p, idx| {
             out[idx] = try std.fmt.allocPrintSentinel(allocator, "{s}", .{p}, 0);
+            built += 1;
         }
         return out;
     }
@@ -9290,6 +9506,7 @@ fn runServeGraph(
         (!has_mla_csa2_batch and (gcfg.axes.memory_lookup_kind != .none or
             gcfg.engram_num_heads > 0 or
             cli.m6.ple_amf_count > 0 or
+            cli.m6.ple_dir != null or
             unsupported_recurrent_batch)) or
         (gcfg.axes.hasGdn() and gcfg.axes.hasQsa() and gcfg.axes.residual_kind == .gated_4branch);
     const use_continuous = try resolveServeGraphUseContinuous(
@@ -15987,5 +16204,280 @@ test "M9.14 split config/AMF directory DFlash2 auto-discovery, -M dflash2/-M mtp
         try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, cfg_dir_res.mode);
         try std.testing.expectEqualStrings(hf_dflash2_p, cfg_dir_res.amf_path.?);
         try std.testing.expectEqualStrings(dflash2_cfg_json, cfg_dir_res.config_bytes.?);
+    }
+}
+
+test "M9.15 --ple-dir CLI parsing, conflict rejection, and fail-closed PLE shard resolution" {
+    const alloc = std.testing.allocator;
+
+    // 1. CLI parsers accept `--ple-dir <dir>` and `--ple-dir=<dir>` across all M6 commands.
+    {
+        const dec = try parseDecodeArgs(&.{ "-m", "qwen4.amf", "-p", "hi", "--ple-dir", "ple_cache" });
+        try std.testing.expectEqualStrings("ple_cache", dec.m6.ple_dir.?);
+        const dec_eq = try parseDecodeArgs(&.{ "-m", "qwen4.amf", "-p", "hi", "--ple-dir=ple_eq" });
+        try std.testing.expectEqualStrings("ple_eq", dec_eq.m6.ple_dir.?);
+
+        const bdec = try parseBenchDecodeArgs(&.{ "-m", "qwen4.amf", "--ple-dir", "ple_bench" });
+        try std.testing.expectEqualStrings("ple_bench", bdec.m6.ple_dir.?);
+
+        const spec = try parseSpecDecodeArgs(&.{ "-m", "qwen4.amf", "-p", "hi", "--ple-dir=ple_spec" });
+        try std.testing.expectEqualStrings("ple_spec", spec.m6.ple_dir.?);
+
+        const srv = try parseServeArgs(&.{ "-m", "qwen4.amf", "--ple-dir", "ple_srv" });
+        try std.testing.expectEqualStrings("ple_srv", srv.m6.ple_dir.?);
+
+        const chat = try parseChatCliArgs(&.{ "-m", "qwen4.amf", "--ple-dir=ple_chat" });
+        try std.testing.expectEqualStrings("ple_chat", chat.m6.ple_dir.?);
+
+        try std.testing.expect(shouldUseGraphModel("{}", dec.m6, .{}, null));
+    }
+
+    // 2. Missing value, empty value, and conflicting `--ple-dir` + `--ple-amf` fail closed.
+    {
+        try std.testing.expectError(error.MissingFlagValue, parseDecodeArgs(&.{ "-m", "m.amf", "--ple-dir" }));
+        try std.testing.expectError(error.InvalidFlagValue, parseDecodeArgs(&.{ "-m", "m.amf", "--ple-dir", "" }));
+        try std.testing.expectError(error.InvalidFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--ple-dir=" }));
+
+        try std.testing.expectError(error.InvalidFlagCombination, parseDecodeArgs(&.{ "-m", "m.amf", "--ple-dir", "d", "--ple-amf", "p.amf" }));
+        try std.testing.expectError(error.InvalidFlagCombination, parseBenchDecodeArgs(&.{ "-m", "m.amf", "--ple-amf", "p.amf", "--ple-dir", "d" }));
+        try std.testing.expectError(error.InvalidFlagCombination, parseSpecDecodeArgs(&.{ "-m", "m.amf", "--ple-amf", "p.amf", "--ple-dir=d" }));
+        try std.testing.expectError(error.InvalidFlagCombination, parseServeArgs(&.{ "-m", "m.amf", "--ple-dir=d", "--ple-amf", "p.amf" }));
+        try std.testing.expectError(error.InvalidFlagCombination, parseChatCliArgs(&.{ "-m", "m.amf", "--ple-dir", "d", "--ple-amf", "p.amf" }));
+    }
+
+    const writeBytes = struct {
+        fn call(path_z: [:0]const u8, body: []const u8) !void {
+            const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) return error.FileCreateFailed;
+            defer _ = std.c.close(fd);
+            var off: usize = 0;
+            while (off < body.len) {
+                const rc = std.c.write(fd, body.ptr + off, body.len - off);
+                if (rc <= 0) return error.WriteFailed;
+                off += @intCast(rc);
+            }
+        }
+    }.call;
+
+    const makeSubdir = struct {
+        fn call(allocator: std.mem.Allocator, base: []const u8, name: []const u8) ![:0]u8 {
+            const sub = try std.fs.path.joinZ(allocator, &.{ base, name });
+            errdefer allocator.free(sub);
+            if (std.c.mkdir(sub.ptr, 0o755) != 0) return error.MkdirFailed;
+            return sub;
+        }
+    }.call;
+
+    const q4_cfg_json =
+        \\{"model_type":"qwen4_exp","vocab_size":512,"hidden_size":128,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":32,"linear_value_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64,"hc_count":4,"hc_lowrank":16,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"]}
+    ;
+    var q4_gcfg = try aminfer.graph.GraphConfig.fromJson(alloc, q4_cfg_json);
+    defer q4_gcfg.deinit(alloc);
+
+    const ds_cfg_json =
+        \\{"model_type":"deepseek_v41","vocab_size":2048,"hidden_size":256,"num_hidden_layers":4,"num_encoder_layers":2,"num_decoder_layers":2,"num_attention_heads":4,"head_dim":64,"kv_lora_rank":64,"q_lora_rank":64,"qk_nope_head_dim":32,"qk_rope_head_dim":32,"v_head_dim":32,"o_lora_rank":64,"o_groups":2,"n_routed_experts":8,"n_shared_experts":1,"num_experts_per_tok":2,"moe_intermediate_size":128,"hc_mult":4,"engram_layer_ids":[1],"engram_n_heads":4}
+    ;
+    var ds_gcfg = try aminfer.graph.GraphConfig.fromJson(alloc, ds_cfg_json);
+    defer ds_gcfg.deinit(alloc);
+
+    const tmp_root = try aminfer.graph.makeTestTempDir(alloc, "m915_ple_dir");
+    defer {
+        aminfer.graph.removeTestDir(alloc, tmp_root);
+        alloc.free(tmp_root);
+    }
+
+    const cfg_dir = try makeSubdir(alloc, tmp_root, "cfg");
+    defer alloc.free(cfg_dir);
+    const amf_dir = try makeSubdir(alloc, tmp_root, "amf");
+    defer alloc.free(amf_dir);
+    const ple_dir = try makeSubdir(alloc, tmp_root, "ple_nvme");
+    defer alloc.free(ple_dir);
+    const empty_ple_dir = try makeSubdir(alloc, tmp_root, "empty_ple");
+    defer alloc.free(empty_ple_dir);
+    const non_ple_dir = try makeSubdir(alloc, tmp_root, "non_ple");
+    defer alloc.free(non_ple_dir);
+    const partial_ple_dir = try makeSubdir(alloc, tmp_root, "partial_ple");
+    defer alloc.free(partial_ple_dir);
+    const engram_dir = try makeSubdir(alloc, tmp_root, "engram_nvme");
+    defer alloc.free(engram_dir);
+    const single_engram_dir = try makeSubdir(alloc, tmp_root, "single_engram");
+    defer alloc.free(single_engram_dir);
+
+    const cfg_p = try std.fs.path.joinZ(alloc, &.{ cfg_dir, "config.json" });
+    defer alloc.free(cfg_p);
+    const model_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "model.amf" });
+    defer alloc.free(model_p);
+    try writeBytes(cfg_p, q4_cfg_json);
+    try writeBytes(model_p, "stub-model");
+
+    // Sibling shards in `amf_dir` and `cfg_dir` must be ignored when `--ple-dir` is set,
+    // and still discovered when `--ple-dir` is omitted.
+    const amf_sib0 = try std.fs.path.joinZ(alloc, &.{ amf_dir, "ple-shard-00-of-02.amf" });
+    defer alloc.free(amf_sib0);
+    const amf_sib1 = try std.fs.path.joinZ(alloc, &.{ amf_dir, "ple-shard-01-of-02.amf" });
+    defer alloc.free(amf_sib1);
+    const cfg_sib0 = try std.fs.path.joinZ(alloc, &.{ cfg_dir, "ple-shard-00-of-02.amf" });
+    defer alloc.free(cfg_sib0);
+    const cfg_sib1 = try std.fs.path.joinZ(alloc, &.{ cfg_dir, "ple-shard-01-of-02.amf" });
+    defer alloc.free(cfg_sib1);
+    try writeBytes(amf_sib0, "stub");
+    try writeBytes(amf_sib1, "stub");
+    try writeBytes(cfg_sib0, "stub");
+    try writeBytes(cfg_sib1, "stub");
+
+    // Populate `ple_dir` with 3-digit `ple-shard-000-of-002.amf` + `001` plus unrelated/hidden files.
+    const override_ple0 = try std.fs.path.joinZ(alloc, &.{ ple_dir, "ple-shard-000-of-002.amf" });
+    defer alloc.free(override_ple0);
+    const override_ple1 = try std.fs.path.joinZ(alloc, &.{ ple_dir, "ple-shard-001-of-002.amf" });
+    defer alloc.free(override_ple1);
+    const hidden_appledouble = try std.fs.path.joinZ(alloc, &.{ ple_dir, "._ple-shard-000-of-002.amf" });
+    defer alloc.free(hidden_appledouble);
+    const unrelated_amf = try std.fs.path.joinZ(alloc, &.{ ple_dir, "model.amf" });
+    defer alloc.free(unrelated_amf);
+    try writeBytes(override_ple1, "stub-1");
+    try writeBytes(override_ple0, "stub-0");
+    try writeBytes(hidden_appledouble, "appledouble");
+    try writeBytes(unrelated_amf, "unrelated");
+
+    // 3. `--ple-dir` discovers shards strictly inside `ple_dir` (even with trailing slash).
+    {
+        const ple_dir_slash = try std.fmt.allocPrint(alloc, "{s}/", .{ple_dir});
+        defer alloc.free(ple_dir_slash);
+        const m6_override: M6GraphCliFlags = .{ .ple_dir = ple_dir_slash };
+        const resolved = try resolvePlePathsAlloc(alloc, &m6_override, cfg_p, model_p, &q4_gcfg);
+        defer freePlePaths(alloc, resolved);
+        try std.testing.expectEqual(@as(usize, 2), resolved.len);
+        try std.testing.expectEqualStrings(override_ple0, resolved[0]);
+        try std.testing.expectEqualStrings(override_ple1, resolved[1]);
+    }
+
+    // 4. Engram shard and single-file `engram.amf` discovery strictly inside `--ple-dir`.
+    {
+        const eng0 = try std.fs.path.joinZ(alloc, &.{ engram_dir, "engram-shard-00-of-02.amf" });
+        defer alloc.free(eng0);
+        const eng1 = try std.fs.path.joinZ(alloc, &.{ engram_dir, "engram-shard-01-of-02.amf" });
+        defer alloc.free(eng1);
+        try writeBytes(eng1, "e1");
+        try writeBytes(eng0, "e0");
+
+        const m6_eng: M6GraphCliFlags = .{ .ple_dir = engram_dir };
+        const resolved_eng = try resolvePlePathsAlloc(alloc, &m6_eng, cfg_p, model_p, &ds_gcfg);
+        defer freePlePaths(alloc, resolved_eng);
+        try std.testing.expectEqual(@as(usize, 2), resolved_eng.len);
+        try std.testing.expectEqualStrings(eng0, resolved_eng[0]);
+        try std.testing.expectEqualStrings(eng1, resolved_eng[1]);
+
+        const single_eng = try std.fs.path.joinZ(alloc, &.{ single_engram_dir, "engram.amf" });
+        defer alloc.free(single_eng);
+        try writeBytes(single_eng, "single");
+        const m6_single: M6GraphCliFlags = .{ .ple_dir = single_engram_dir };
+        const resolved_single = try resolvePlePathsAlloc(alloc, &m6_single, cfg_p, model_p, &ds_gcfg);
+        defer freePlePaths(alloc, resolved_single);
+        try std.testing.expectEqual(@as(usize, 1), resolved_single.len);
+        try std.testing.expectEqualStrings(single_eng, resolved_single[0]);
+    }
+
+    // 5. Fail-closed errors: missing dir, file instead of dir, empty dir, unrelated-only dir,
+    //    incomplete shard set, and direct `--ple-dir` + `--ple-amf` conflict.
+    {
+        const missing_dir = try std.fs.path.join(alloc, &.{ tmp_root, "does_not_exist" });
+        defer alloc.free(missing_dir);
+        const m6_missing: M6GraphCliFlags = .{ .ple_dir = missing_dir };
+        try std.testing.expectError(error.DirectoryOpenFailed, resolvePlePathsAlloc(alloc, &m6_missing, cfg_p, model_p, &q4_gcfg));
+
+        const m6_not_dir: M6GraphCliFlags = .{ .ple_dir = model_p };
+        try std.testing.expectError(error.DirectoryOpenFailed, resolvePlePathsAlloc(alloc, &m6_not_dir, cfg_p, model_p, &q4_gcfg));
+
+        const m6_empty_override: M6GraphCliFlags = .{ .ple_dir = empty_ple_dir };
+        try std.testing.expectError(error.NoPleShardsFound, resolvePlePathsAlloc(alloc, &m6_empty_override, cfg_p, model_p, &q4_gcfg));
+
+        const non_ple_model = try std.fs.path.joinZ(alloc, &.{ non_ple_dir, "model.amf" });
+        defer alloc.free(non_ple_model);
+        try writeBytes(non_ple_model, "not-ple");
+        const m6_non_ple: M6GraphCliFlags = .{ .ple_dir = non_ple_dir };
+        try std.testing.expectError(error.NoPleShardsFound, resolvePlePathsAlloc(alloc, &m6_non_ple, cfg_p, model_p, &q4_gcfg));
+
+        const part0 = try std.fs.path.joinZ(alloc, &.{ partial_ple_dir, "ple-shard-000-of-002.amf" });
+        defer alloc.free(part0);
+        try writeBytes(part0, "only-0");
+        const m6_partial: M6GraphCliFlags = .{ .ple_dir = partial_ple_dir };
+        try std.testing.expectError(error.IncompletePleShards, resolvePlePathsAlloc(alloc, &m6_partial, cfg_p, model_p, &q4_gcfg));
+
+        var m6_conflict: M6GraphCliFlags = .{ .ple_dir = ple_dir };
+        m6_conflict.ple_amf_paths[0] = "explicit.amf";
+        m6_conflict.ple_amf_count = 1;
+        try std.testing.expectError(error.InvalidFlagCombination, resolvePlePathsAlloc(alloc, &m6_conflict, cfg_p, model_p, &q4_gcfg));
+    }
+
+    // 6. Unchanged default behavior when `--ple-dir` is omitted.
+    {
+        const m6_default: M6GraphCliFlags = .{};
+        const resolved_def = try resolvePlePathsAlloc(alloc, &m6_default, cfg_p, model_p, &q4_gcfg);
+        defer freePlePaths(alloc, resolved_def);
+        try std.testing.expectEqual(@as(usize, 2), resolved_def.len);
+        try std.testing.expectEqualStrings(cfg_sib0, resolved_def[0]);
+        try std.testing.expectEqualStrings(cfg_sib1, resolved_def[1]);
+
+        var m6_explicit: M6GraphCliFlags = .{};
+        try m6_explicit.appendPle(override_ple0);
+        try m6_explicit.appendPle(override_ple1);
+        const resolved_exp = try resolvePlePathsAlloc(alloc, &m6_explicit, cfg_p, model_p, &q4_gcfg);
+        defer freePlePaths(alloc, resolved_exp);
+        try std.testing.expectEqual(@as(usize, 2), resolved_exp.len);
+        try std.testing.expectEqualStrings(override_ple0, resolved_exp[0]);
+        try std.testing.expectEqualStrings(override_ple1, resolved_exp[1]);
+
+        const q4_explicit_cfg_json =
+            \\{"model_type":"qwen4_exp","vocab_size":512,"hidden_size":128,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":32,"linear_value_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64,"hc_count":4,"hc_lowrank":16,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"ple":{"shard_files":["ple-shard-00-of-02.amf","ple-shard-01-of-02.amf"]}}
+        ;
+        var q4_explicit_gcfg = try aminfer.graph.GraphConfig.fromJson(alloc, q4_explicit_cfg_json);
+        defer q4_explicit_gcfg.deinit(alloc);
+
+        const m6_override: M6GraphCliFlags = .{ .ple_dir = ple_dir };
+        const resolved_over = try resolvePlePathsAlloc(alloc, &m6_override, cfg_p, model_p, &q4_explicit_gcfg);
+        defer freePlePaths(alloc, resolved_over);
+        try std.testing.expectEqual(@as(usize, 2), resolved_over.len);
+        try std.testing.expectEqualStrings(override_ple0, resolved_over[0]);
+        try std.testing.expectEqualStrings(override_ple1, resolved_over[1]);
+
+        const m6_empty_explicit: M6GraphCliFlags = .{ .ple_dir = empty_ple_dir };
+        try std.testing.expectError(error.NoPleShardsFound, resolvePlePathsAlloc(alloc, &m6_empty_explicit, cfg_p, model_p, &q4_explicit_gcfg));
+    }
+
+    // 7. End-to-end CLI fail-closed guard across decode / bench-decode / spec-decode / serve.
+    {
+        const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
+        defer alloc.free(tok_json);
+        const tok_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "tokenizer.json" });
+        defer alloc.free(tok_p);
+        try writeBytes(tok_p, tok_json);
+
+        var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+            .vocab_size = 264,
+            .mode = .native_recurrent,
+            .max_loops = 2,
+        });
+        defer bundle.deinit(alloc);
+        const graph_amf = try std.fs.path.joinZ(alloc, &.{ amf_dir, "graph.amf" });
+        defer alloc.free(graph_amf);
+        try writeBytes(graph_amf, bundle.amf_bytes);
+
+        const graph_cfg = try std.fs.path.joinZ(alloc, &.{ cfg_dir, "graph_config.json" });
+        defer alloc.free(graph_cfg);
+        try writeBytes(graph_cfg,
+            \\{"vocab_size":264,"hidden_size":64,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"loop_schedule":{"mode":"native_recurrent","start_layer":1,"end_layer":3,"max_loops":2,"inject_x_init":true}}
+        );
+
+        const missing_ple_z = try std.fs.path.joinZ(alloc, &.{ tmp_root, "missing_ple" });
+        defer alloc.free(missing_ple_z);
+
+        var sink_aw: Io.Writer.Allocating = .init(alloc);
+        defer sink_aw.deinit();
+
+        try std.testing.expectError(error.NoPleShardsFound, runDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "--ple-dir", empty_ple_dir }, &sink_aw.writer));
+        try std.testing.expectError(error.DirectoryOpenFailed, runBenchDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "--ple-dir", missing_ple_z }, &sink_aw.writer));
+        try std.testing.expectError(error.NoPleShardsFound, runSpecDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "--ple-dir", empty_ple_dir }, &sink_aw.writer));
+        try std.testing.expectError(error.DirectoryOpenFailed, runServe(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "--ple-dir", missing_ple_z }, &sink_aw.writer));
+        try std.testing.expectError(error.InvalidFlagCombination, runServe(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "--batch-mode", "continuous", "--ple-dir", ple_dir }, &sink_aw.writer));
     }
 }
