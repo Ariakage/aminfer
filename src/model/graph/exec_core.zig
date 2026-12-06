@@ -1229,6 +1229,119 @@ pub fn encodeQkvProj(
     try self.encodeLinearByModeResidual(frame, v_proj, x, v_out, null, m, mode, seq_barrier);
 }
 
+pub const QuadLinearOut = struct {
+    lin: qwen3.LinearBinding,
+    y: metal.BufferBinding,
+};
+
+pub fn quadProjBinding(lin: qwen3.LinearBinding, y: metal.BufferBinding) dequant.QuadProjBinding {
+    return .{
+        .dtype = lin.effectiveAmfDType(),
+        .group_size = lin.group_size,
+        .weight = lin.weight,
+        .scale_bias = lin.scale_bias,
+        .y = y,
+        .n = lin.n,
+        .k = lin.k,
+    };
+}
+
+/// Multi-pointer 2/3/4-way homogeneous projection dispatcher (`M9.15` `G31`, `G18`).
+/// Routes `m == 1` -> `encodeFusedQuadGemv`, `2 <= m < g18_qkv_gemm_min_m` ->
+/// `encodeFusedQuadGemvBatch`, and `m >= g18_qkv_gemm_min_m` (when `!use_nax_wide`)
+/// -> `encodeFusedQuadGemm`, falling back cleanly to individual
+/// `encodeLinearByModeResidual` dispatches when guards are not met.
+pub fn encodeQuadProj(
+    self: *const GraphModel,
+    frame: *metal.Compute.Frame,
+    p0: QuadLinearOut,
+    p1: QuadLinearOut,
+    p2: ?QuadLinearOut,
+    p3: ?QuadLinearOut,
+    x: metal.BufferBinding,
+    m: u32,
+    mode: qwen3.Qwen3Model.LinearDispatchMode,
+    barrier_before: bool,
+) dequant.EncodeError!void {
+    const b0 = quadProjBinding(p0.lin, p0.y);
+    const b1 = quadProjBinding(p1.lin, p1.y);
+    const b2: ?dequant.QuadProjBinding = if (p2) |s2| quadProjBinding(s2.lin, s2.y) else null;
+    const b3: ?dequant.QuadProjBinding = if (p3) |s3| quadProjBinding(s3.lin, s3.y) else null;
+
+    const k = p0.lin.k;
+    const s0 = dequant.QuadProjSpec.fromBinding(b0, k);
+    const s1 = dequant.QuadProjSpec.fromBinding(b1, k);
+    const s2: ?dequant.QuadProjSpec = if (b2) |bb2| dequant.QuadProjSpec.fromBinding(bb2, k) else null;
+    const s3: ?dequant.QuadProjSpec = if (b3) |bb3| dequant.QuadProjSpec.fromBinding(bb3, k) else null;
+
+    const use_nax_wide = mode == .gemm_wide and m >= 64 and self.dequant_pipes.activeBackend().isNax();
+    const x_align_mask: u64 = if ((k & 3) == 0) 7 else 1;
+    const x_aligned = (x.offset & x_align_mask) == 0;
+    const can_fuse = self.enable_g18_fusion and
+        !self.act_quant_policy.isEnabled() and
+        x_aligned and
+        dequant.canFuseQuad(s0, s1, s2, s3);
+
+    if (can_fuse) {
+        if (m == 1) {
+            const path = self.dequant_pipes.encodeFusedQuadGemv(frame, .{
+                .x = x,
+                .p0 = b0,
+                .p1 = b1,
+                .p2 = b2,
+                .p3 = b3,
+                .k = k,
+                .allow_unfused_fallback = false,
+            }, barrier_before) catch |err| switch (err) {
+                error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
+                else => |e| return e,
+            };
+            if (path == .fused) return;
+        } else if (m < self.g18_qkv_gemm_min_m) {
+            const path = self.dequant_pipes.encodeFusedQuadGemvBatch(frame, .{
+                .x = x,
+                .p0 = b0,
+                .p1 = b1,
+                .p2 = b2,
+                .p3 = b3,
+                .m = m,
+                .k = k,
+                .allow_unfused_fallback = false,
+            }, barrier_before) catch |err| switch (err) {
+                error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
+                else => |e| return e,
+            };
+            if (path == .fused) return;
+        } else if (!use_nax_wide) {
+            const path = self.dequant_pipes.encodeFusedQuadGemm(frame, .{
+                .x = x,
+                .p0 = b0,
+                .p1 = b1,
+                .p2 = b2,
+                .p3 = b3,
+                .m = m,
+                .k = k,
+                .allow_unfused_fallback = false,
+            }, barrier_before) catch |err| switch (err) {
+                error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
+                else => |e| return e,
+            };
+            if (path == .fused) return;
+        }
+    }
+
+    var any_qf = dequant.usesQuantFormats(b0.dtype, b0.group_size) or
+        dequant.usesQuantFormats(b1.dtype, b1.group_size);
+    if (b2) |bb2| any_qf = any_qf or dequant.usesQuantFormats(bb2.dtype, bb2.group_size);
+    if (b3) |bb3| any_qf = any_qf or dequant.usesQuantFormats(bb3.dtype, bb3.group_size);
+    const seq_barrier = self.act_quant_policy.isEnabled() or (any_qf and m >= 16);
+
+    try self.encodeLinearByModeResidual(frame, p0.lin, x, p0.y, null, m, mode, barrier_before);
+    try self.encodeLinearByModeResidual(frame, p1.lin, x, p1.y, null, m, mode, seq_barrier);
+    if (p2) |l2| try self.encodeLinearByModeResidual(frame, l2.lin, x, l2.y, null, m, mode, seq_barrier);
+    if (p3) |l3| try self.encodeLinearByModeResidual(frame, l3.lin, x, l3.y, null, m, mode, seq_barrier);
+}
+
 pub fn encodeDenseGateUpAct(
     self: *const GraphModel,
     frame: *metal.Compute.Frame,
@@ -2042,6 +2155,9 @@ pub fn runForwardInternalEx(
     // Save `x_init` after Prelude when `inject_x_init` is active (`LoopLM`).
     if (R > 1 and ls.inject_x_init) {
         const f = try self.ensureFrame(&frame_opt);
+        if (self.has_qwen4_hc) {
+            try self.flushPendingQwen4HcPost(f, false, m, true);
+        }
         if (self.gr_arena) |*gr| {
             try self.hybrid_pipes.encodeGrCollapse(f, .{
                 .stream = gr.binding(self.scratch_buf),
@@ -2125,6 +2241,10 @@ pub fn runForwardInternalEx(
         if (r == 0 and R > 1 and self.enable_loop_early_exit and
             ls.early_exit_gate == .sigmoid_linear and self.early_exit_gate_host != null)
         {
+            if (self.has_qwen4_hc and self.qwen4_hc_scratch.pending_post) {
+                const f = try self.ensureFrame(&frame_opt);
+                try self.flushPendingQwen4HcPost(f, false, m, true);
+            }
             if (self.gr_arena) |*gr| {
                 const f = try self.ensureFrame(&frame_opt);
                 try self.hybrid_pipes.encodeGrCollapse(f, .{
@@ -2161,6 +2281,9 @@ pub fn runForwardInternalEx(
         if (r == 0 and run_loop_cd and !did_early_exit) {
             {
                 const f = try self.ensureFrame(&frame_opt);
+                if (self.has_qwen4_hc) {
+                    try self.flushPendingQwen4HcPost(f, false, m, true);
+                }
                 if (self.gr_arena) |*gr| {
                     try self.hybrid_pipes.encodeGrCollapse(f, .{
                         .stream = gr.binding(self.scratch_buf),
@@ -2303,6 +2426,9 @@ pub fn runForwardInternalEx(
         if (self.qwen4_hc_mixer) |mixer| {
             const f = try self.ensureFrame(&frame_opt);
             try self.encodeQwen4HcPre(f, mixer, false, m, self.x_bind, true);
+        } else if (self.qwen4_hc_scratch.pending_post) {
+            const f = try self.ensureFrame(&frame_opt);
+            try self.flushPendingQwen4HcPost(f, false, m, true);
         }
     } else if (self.gr_arena) |*gr| {
         const f = try self.ensureFrame(&frame_opt);
@@ -2364,7 +2490,7 @@ pub fn runForwardInternalEx(
         self.contrastLoopCdLogits(m, loop_cd_row_mask);
     }
     if (self.has_qwen4_hc and self.last_four_stream_hidden_host.len == 4 * @as(usize, h)) {
-        const st_last = self.qwen4_hc_scratch.stream_host[@as(usize, m - 1) * 4 * h ..][0 .. 4 * h];
+        const st_last = self.qwen4_hc_scratch.activeStreamHost()[@as(usize, m - 1) * 4 * h ..][0 .. 4 * h];
         for (0..4 * @as(usize, h)) |d| self.last_four_stream_hidden_host[d] = @floatCast(st_last[d]);
     }
     if (commit_state_on_final) {
@@ -2478,6 +2604,10 @@ pub fn execLayerEx(
     if (self.has_qwen4_hc) {
         if (layer.qwen4_ple) |ple_w| {
             if (self.ple_rt) |prt| {
+                if (self.qwen4_hc_scratch.pending_post) {
+                    const f = try self.ensureFrame(frame_opt);
+                    try self.flushPendingQwen4HcPost(f, false, m, true);
+                }
                 try self.commitEarlyFrameBeforePle(frame_opt);
                 const ple_t0 = monotonicNowNs();
                 const ple_ready = try self.prepareQwen4PleLayer(prt, l, ple_w, token_ids, ancestor_masks, base_pos, m, loop_step, false);
@@ -2768,6 +2898,8 @@ pub fn execLayerEx(
                 if (self.has_qwen4_hc) {
                     if (self.qwen4_hc_mixer) |mixer| {
                         try self.encodeQwen4HcPre(f, mixer, false, m, self.x_bind, true);
+                    } else {
+                        try self.flushPendingQwen4HcPost(f, false, m, true);
                     }
                 } else if (self.gr_arena) |*gr| {
                     try self.hybrid_pipes.encodeGrCollapse(f, .{
@@ -2807,6 +2939,8 @@ pub fn execLayerEx(
                 if (self.has_qwen4_hc) {
                     if (self.qwen4_hc_mixer) |mixer| {
                         try self.encodeQwen4HcPre(f, mixer, false, m, self.x_bind, true);
+                    } else {
+                        try self.flushPendingQwen4HcPost(f, false, m, true);
                     }
                 } else if (self.gr_arena) |*gr| {
                     try self.hybrid_pipes.encodeGrCollapse(f, .{
@@ -2908,8 +3042,53 @@ pub fn execGdnAttention(
     else
         .{ .buffer = self.scratch_buf, .offset = g.tree_v_off };
 
-    try self.execLinearWithOptionalStepLora(frame_opt, l, loop_step, .q_proj, g.q_proj, self.x_norm_bind, self.x_norm_host, q_proj_out_bind, q_proj_out_host, m, true);
-    {
+    if (!self.hasActiveStepLora(l, loop_step, .q_proj)) {
+        if (self.adapter_rt) |art| {
+            if (art.get(loop_step, @intCast(l), .q_proj)) |adp| {
+                if (adp.alpha == 0.0) self.loop_stats.steplora_zero_alpha_skips += 1;
+            }
+        }
+        const f = try self.ensureFrame(frame_opt);
+        if (loop_step == 0) {
+            try self.encodeQuadProj(
+                f,
+                .{ .lin = g.q_proj, .y = q_proj_out_bind },
+                .{ .lin = g.k_proj, .y = k_raw_r0_bind },
+                .{ .lin = g.v_proj, .y = v_raw_r0_bind },
+                .{ .lin = g.g_proj, .y = self.gdn_z_bind },
+                self.x_norm_bind,
+                m,
+                .batched_gemv,
+                true,
+            );
+            try self.hybrid_pipes.encodeGdnComputeGates(f, .{
+                .x = self.x_norm_bind,
+                .w_a = g.a_proj,
+                .w_b = g.b_proj,
+                .a_log = g.a_log,
+                .dt_bias = g.dt_bias,
+                .g_out = .{ .buffer = self.scratch_buf, .offset = g.tree_g_off },
+                .beta_out = .{ .buffer = self.scratch_buf, .offset = g.tree_beta_off },
+                .m = m,
+                .hidden_dim = self.config.hidden_size,
+                .num_v_heads = self.config.linear_num_value_heads,
+                .weight_dtype = g.ab_dtype,
+            }, false);
+        } else {
+            try self.encodeQuadProj(
+                f,
+                .{ .lin = g.q_proj, .y = q_proj_out_bind },
+                .{ .lin = g.g_proj, .y = self.gdn_z_bind },
+                null,
+                null,
+                self.x_norm_bind,
+                m,
+                .batched_gemv,
+                true,
+            );
+        }
+    } else {
+        try self.execLinearWithOptionalStepLora(frame_opt, l, loop_step, .q_proj, g.q_proj, self.x_norm_bind, self.x_norm_host, q_proj_out_bind, q_proj_out_host, m, true);
         const f = try self.ensureFrame(frame_opt);
         if (loop_step == 0) {
             try self.encodeLinearBatched(f, g.k_proj, self.x_norm_bind, k_raw_r0_bind, m, false);
@@ -2929,6 +3108,9 @@ pub fn execGdnAttention(
             }, false);
         }
         try self.encodeLinearBatched(f, g.g_proj, self.x_norm_bind, self.gdn_z_bind, m, false);
+    }
+    {
+        const f = try self.ensureFrame(frame_opt);
         if (self.hasActiveLora()) {
             _ = try self.encodeLoraSingle(f, l, .q_proj, self.x_norm_bind, q_proj_out_bind, m, g.q_proj.k, g.q_proj.n, true);
             if (loop_step == 0) {
@@ -3095,9 +3277,40 @@ pub fn execQsaAttention(
     loop_step: u32,
     commit_kv: bool,
 ) GraphStepError!void {
+    var q_gate_hoisted = false;
     if (loop_step == 0 and !self.hasActiveStepLora(l, loop_step, .q_proj)) {
+        if (self.adapter_rt) |art| {
+            if (art.get(loop_step, @intCast(l), .q_proj)) |adp| {
+                if (adp.alpha == 0.0) self.loop_stats.steplora_zero_alpha_skips += 1;
+            }
+        }
         const f = try self.ensureFrame(frame_opt);
-        try self.encodeQkvProj(f, qsa.q_proj, qsa.k_proj, qsa.v_proj, self.x_norm_bind, self.q_bind, self.k_bind, self.v_bind, m, .batched_gemv, true);
+        if (qsa.q_gate_proj) |qg_p| {
+            try self.encodeQuadProj(
+                f,
+                .{ .lin = qsa.q_proj, .y = self.q_bind },
+                .{ .lin = qsa.k_proj, .y = self.k_bind },
+                .{ .lin = qsa.v_proj, .y = self.v_bind },
+                .{ .lin = qg_p, .y = self.gdn_z_bind },
+                self.x_norm_bind,
+                m,
+                .batched_gemv,
+                true,
+            );
+            q_gate_hoisted = true;
+        } else {
+            try self.encodeQuadProj(
+                f,
+                .{ .lin = qsa.q_proj, .y = self.q_bind },
+                .{ .lin = qsa.k_proj, .y = self.k_bind },
+                .{ .lin = qsa.v_proj, .y = self.v_bind },
+                null,
+                self.x_norm_bind,
+                m,
+                .batched_gemv,
+                true,
+            );
+        }
         if (self.hasActiveLora()) {
             _ = try self.encodeLoraSingle(f, l, .q_proj, self.x_norm_bind, self.q_bind, m, qsa.q_proj.k, qsa.q_proj.n, true);
             _ = try self.encodeLoraSingle(f, l, .k_proj, self.x_norm_bind, self.k_bind, m, qsa.k_proj.k, qsa.k_proj.n, true);
@@ -3243,7 +3456,9 @@ pub fn execQsaAttention(
         }, true);
 
         if (qsa.q_gate_proj) |qg_p| {
-            try self.encodeLinearBatched(f, qg_p, self.x_norm_bind, self.gdn_z_bind, m, false);
+            if (!q_gate_hoisted) {
+                try self.encodeLinearBatched(f, qg_p, self.x_norm_bind, self.gdn_z_bind, m, false);
+            }
             if (self.hasActiveLoraFor(l, .gate_attn)) {
                 _ = try self.encodeLoraSingle(f, l, .gate_attn, self.x_norm_bind, self.gdn_z_bind, m, qg_p.k, qg_p.n, true);
             }

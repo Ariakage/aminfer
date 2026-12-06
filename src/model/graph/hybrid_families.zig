@@ -3,6 +3,7 @@
 const std = @import("std");
 const metal = @import("../../bridge/metal.zig");
 const quant = @import("../../quant/spec.zig");
+const amf = @import("../../format/amf.zig");
 const moe = @import("../../gpu/moe.zig");
 const hybrid = @import("../../gpu/hybrid.zig");
 const ple_mod = @import("../../storage/ple.zig");
@@ -307,7 +308,7 @@ pub fn encodeMhcCollapseAny(
 }
 
 pub fn encodeQwen4HcInitStreams(
-    self: *const GraphModel,
+    self: *GraphModel,
     frame: *metal.Compute.Frame,
     x_in: metal.BufferBinding,
     is_wide: bool,
@@ -315,7 +316,19 @@ pub fn encodeQwen4HcInitStreams(
     barrier_before: bool,
 ) GraphStepError!void {
     const sc = if (is_wide) &self.wp_qwen4_hc_scratch else &self.qwen4_hc_scratch;
+    sc.stream_parity = 0;
+    sc.inj_parity = 0;
+    sc.pending_post = false;
     const h: u32 = self.config.hidden_size;
+    if (self.enable_g18_fusion) {
+        try self.hybrid_pipes.encodeQwen4HcInitStreams(frame, .{
+            .x_in = x_in,
+            .stream_out = sc.stream_bind,
+            .m = m,
+            .hidden_size = h,
+        }, barrier_before);
+        return;
+    }
     var barrier = barrier_before;
     for (0..4) |b| {
         try self.moe_pipes.encodeCopyStrided(frame, .{
@@ -331,8 +344,28 @@ pub fn encodeQwen4HcInitStreams(
     }
 }
 
+pub fn flushPendingQwen4HcPost(
+    self: *GraphModel,
+    frame: *metal.Compute.Frame,
+    is_wide: bool,
+    m: u32,
+    barrier_before: bool,
+) GraphStepError!void {
+    const sc = if (is_wide) &self.wp_qwen4_hc_scratch else &self.qwen4_hc_scratch;
+    if (!sc.pending_post) return;
+    try self.hybrid_pipes.encodeQwen4HcInject(frame, .{
+        .h_streams = sc.activeStreamBind(),
+        .sub_out = sc.pending_sub_out,
+        .inj = sc.activeInjBind(),
+        .m = m,
+        .hc_count = 4,
+        .hidden_size = self.config.hidden_size,
+    }, barrier_before);
+    sc.pending_post = false;
+}
+
 pub fn encodeQwen4HcPre(
-    self: *const GraphModel,
+    self: *GraphModel,
     frame: *metal.Compute.Frame,
     sub: Qwen4HcSublayerWeights,
     is_wide: bool,
@@ -342,17 +375,105 @@ pub fn encodeQwen4HcPre(
 ) GraphStepError!void {
     const sc = if (is_wide) &self.wp_qwen4_hc_scratch else &self.qwen4_hc_scratch;
     const h: u32 = self.config.hidden_size;
-    try self.hybrid_pipes.encodeQwen4HcNorm(frame, .{
-        .x = sc.stream_bind,
-        .w = sub.hc_norm.binding,
-        .y = sc.normed_bind,
-        .m = m,
-        .num_groups = 4,
-        .group_size = h,
-        .w_dtype = floatToScalarDType(sub.hc_norm.dtype),
-        .unit_offset = true,
-        .rms_eps = self.config.rms_norm_eps,
-    }, barrier_before);
+    const norm_w_dtype = floatToScalarDType(sub.hc_norm.dtype);
+
+    const dn_amf = sub.in_mix_dn.effectiveAmfDType();
+    const up_amf = sub.in_mix_up.effectiveAmfDType();
+    const bi_amf: ?amf.DType = if (sub.blk_inj) |bi| bi.effectiveAmfDType() else null;
+    const bi_gs: u16 = if (sub.blk_inj) |bi| bi.group_size else 64;
+    const can_fuse_small = self.enable_g18_fusion and
+        !self.act_quant_policy.isEnabled() and
+        m < 16 and
+        hybrid.canFuseQwen4Hc(.{
+            .hidden_size = h,
+            .lowrank_dim = sub.in_mix_dn.n,
+            .dn_dtype = dn_amf,
+            .dn_group_size = sub.in_mix_dn.group_size,
+            .up_dtype = up_amf,
+            .up_group_size = sub.in_mix_up.group_size,
+            .blk_inj_dtype = bi_amf,
+            .blk_inj_group_size = bi_gs,
+        });
+
+    if (can_fuse_small) {
+        const has_post = sc.pending_post;
+        const has_inj = (sub.blk_inj != null);
+        try self.hybrid_pipes.encodeQwen4HcStage1(frame, .{
+            .stream_in = sc.activeStreamBind(),
+            .hc_norm_w = sub.hc_norm.binding,
+            .w_dn = sub.in_mix_dn.weight,
+            .sb_dn = sub.in_mix_dn.scale_bias,
+            .w_inj = if (sub.blk_inj) |bi| bi.weight else null,
+            .sb_inj = if (sub.blk_inj) |bi| bi.scale_bias else null,
+            .sub_out = if (has_post) sc.pending_sub_out else null,
+            .prev_inj = if (has_post) sc.activeInjBind() else null,
+            .stream_out = if (has_post) sc.altStreamBind() else null,
+            .h_normed_out = sc.normed_bind,
+            .lowrank_u_out = sc.lowrank_u_bind,
+            .inj_f32_out = if (has_inj) sc.altInjBind() else null,
+            .m = m,
+            .hidden_size = h,
+            .lowrank_dim = sub.in_mix_dn.n,
+            .weight_dtype = dn_amf,
+            .group_size = sub.in_mix_dn.group_size,
+            .norm_w_dtype = norm_w_dtype,
+            .unit_offset = true,
+            .rms_eps = self.config.rms_norm_eps,
+        }, barrier_before);
+        if (has_post) {
+            sc.stream_parity ^= 1;
+            sc.pending_post = false;
+        }
+        if (has_inj) {
+            sc.inj_parity ^= 1;
+        }
+        try self.hybrid_pipes.encodeQwen4HcStage2(frame, .{
+            .lowrank_u = sc.lowrank_u_bind,
+            .w_up = sub.in_mix_up.weight,
+            .sb_up = sub.in_mix_up.scale_bias,
+            .h_normed = sc.normed_bind,
+            .mixed_out = out_bind,
+            .m = m,
+            .hidden_size = h,
+            .lowrank_dim = sub.in_mix_dn.n,
+            .weight_dtype = up_amf,
+            .group_size = sub.in_mix_up.group_size,
+        }, true);
+        return;
+    }
+
+    if (self.enable_g18_fusion and sc.pending_post and m >= 16) {
+        try self.hybrid_pipes.encodeQwen4HcPostNorm(frame, .{
+            .h_streams = sc.activeStreamBind(),
+            .sub_out = sc.pending_sub_out,
+            .inj = sc.activeInjBind(),
+            .hc_norm_w = sub.hc_norm.binding,
+            .h_normed_out = sc.normed_bind,
+            .m = m,
+            .hidden_size = h,
+            .w_dtype = norm_w_dtype,
+            .unit_offset = true,
+            .rms_eps = self.config.rms_norm_eps,
+        }, barrier_before);
+        sc.pending_post = false;
+    } else {
+        var norm_barrier = barrier_before;
+        if (sc.pending_post) {
+            try self.flushPendingQwen4HcPost(frame, is_wide, m, barrier_before);
+            norm_barrier = true;
+        }
+        try self.hybrid_pipes.encodeQwen4HcNorm(frame, .{
+            .x = sc.activeStreamBind(),
+            .w = sub.hc_norm.binding,
+            .y = sc.normed_bind,
+            .m = m,
+            .num_groups = 4,
+            .group_size = h,
+            .w_dtype = norm_w_dtype,
+            .unit_offset = true,
+            .rms_eps = self.config.rms_norm_eps,
+        }, norm_barrier);
+    }
     try self.encodeLinearByWide(frame, sub.in_mix_dn, sc.normed_bind, sc.lowrank_u_bind, m, is_wide, true);
     if (sub.blk_inj) |bi| {
         try self.encodeLinearByWide(frame, bi, sc.normed_bind, sc.inj_raw_bind, m, is_wide, false);
@@ -364,7 +485,7 @@ pub fn encodeQwen4HcPre(
         .w_mix = sc.wmix_bind,
         .inj_raw = if (sub.blk_inj != null) sc.inj_raw_bind else null,
         .mixed_out = out_bind,
-        .inj_out = if (sub.blk_inj != null) sc.inj_f32_bind else null,
+        .inj_out = if (sub.blk_inj != null) sc.activeInjBind() else null,
         .m = m,
         .hc_count = 4,
         .hidden_size = h,
@@ -372,7 +493,7 @@ pub fn encodeQwen4HcPre(
 }
 
 pub fn encodeQwen4HcPost(
-    self: *const GraphModel,
+    self: *GraphModel,
     frame: *metal.Compute.Frame,
     is_wide: bool,
     m: u32,
@@ -380,10 +501,18 @@ pub fn encodeQwen4HcPost(
     barrier_before: bool,
 ) GraphStepError!void {
     const sc = if (is_wide) &self.wp_qwen4_hc_scratch else &self.qwen4_hc_scratch;
+    if (self.enable_g18_fusion) {
+        if (sc.pending_post) {
+            try self.flushPendingQwen4HcPost(frame, is_wide, m, barrier_before);
+        }
+        sc.pending_post = true;
+        sc.pending_sub_out = sub_out;
+        return;
+    }
     try self.hybrid_pipes.encodeQwen4HcInject(frame, .{
-        .h_streams = sc.stream_bind,
+        .h_streams = sc.activeStreamBind(),
         .sub_out = sub_out,
-        .inj = sc.inj_f32_bind,
+        .inj = sc.activeInjBind(),
         .m = m,
         .hc_count = 4,
         .hidden_size = self.config.hidden_size,
@@ -589,7 +718,7 @@ pub fn execQwen4PleLayer(
     try self.encodeLinearByWide(frame, ple_w.key_proj, sc.emb_bind, sc.k_raw_bind, m, is_wide, barrier_before);
     try self.encodeLinearByWide(frame, ple_w.value_proj, sc.emb_bind, sc.val_bind, m, is_wide, false);
     try self.hybrid_pipes.encodeQwen4PleGate(frame, .{
-        .h_streams = hc_sc.stream_bind,
+        .h_streams = hc_sc.activeStreamBind(),
         .k_raw = sc.k_raw_bind,
         .value_in = sc.val_bind,
         .norm_key_w = ple_w.norm_key.binding,
@@ -604,7 +733,7 @@ pub fn execQwen4PleLayer(
         .rms_eps = self.config.rms_norm_eps,
     }, true);
     try self.hybrid_pipes.encodeQwen4PleDilatedConvAdd(frame, .{
-        .h_streams = hc_sc.stream_bind,
+        .h_streams = hc_sc.activeStreamBind(),
         .gv_in = sc.gv_bind,
         .gv_normed = gv_norm_bind,
         .conv_w = ple_w.conv1d_w,

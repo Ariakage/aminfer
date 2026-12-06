@@ -5,6 +5,7 @@ const metal = @import("../../bridge/metal.zig");
 const amf = @import("../../format/amf.zig");
 const lora = @import("../lora.zig");
 const vision_mod = @import("../../gpu/vision.zig");
+const hybrid = @import("../../gpu/hybrid.zig");
 const rng_mod = @import("../../runtime/rng.zig");
 const ink_gpu = @import("../../gpu/inkling2_hy4.zig");
 const loop_cd_mod = @import("../../spec/loop_cd.zig");
@@ -43,6 +44,7 @@ const fillDeterministicF32Slice = synth_fixtures_mod.fillDeterministicF32Slice;
 const fillTestSolidBgra8Frame = synth_fixtures_mod.fillTestSolidBgra8Frame;
 const buildSynthGlm5VisionSidecarAmfBytes = synth_fixtures_mod.buildSynthGlm5VisionSidecarAmfBytes;
 const fillDeterministicQ3 = synth_fixtures_mod.fillDeterministicQ3;
+const fillDeterministicQ4 = synth_fixtures_mod.fillDeterministicQ4;
 const sigmoidF32 = synth_fixtures_mod.sigmoidF32;
 const cosSimF32 = synth_fixtures_mod.cosSimF32;
 const cpuMatvecF16 = synth_fixtures_mod.cpuMatvecF16;
@@ -4483,4 +4485,584 @@ test "M9.14 Qwen4 HC pre-attention tap_l+1 capture parity across prefill, stepDe
             try std.testing.expectApproxEqAbs(tap_w[d], m_wide.dflareTargetTaps()[slot][d], 1e-6);
         }
     }
+}
+
+fn m915CosineSimF16(a: []const f16, b: []const f16) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |av, bv| {
+        const fa: f64 = @floatCast(av);
+        const fb: f64 = @floatCast(bv);
+        dot += fa * fb;
+        na += fa * fa;
+        nb += fb * fb;
+    }
+    if (na == 0.0 and nb == 0.0) return 1.0;
+    if (na == 0.0 or nb == 0.0) return 0.0;
+    return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+fn m915CosineSimF32(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |av, bv| {
+        const fa: f64 = @floatCast(av);
+        const fb: f64 = @floatCast(bv);
+        dot += fa * fb;
+        na += fa * fa;
+        nb += fb * fb;
+    }
+    if (na == 0.0 and nb == 0.0) return 1.0;
+    if (na == 0.0 or nb == 0.0) return 0.0;
+    return dot / (@sqrt(na) * @sqrt(nb));
+}
+
+fn buildSynthM915Qwen4Bundle(
+    allocator: std.mem.Allocator,
+    tmp_dir: []const u8,
+    tag: []const u8,
+    use_q4: bool,
+) !struct {
+    cfg: GraphConfig,
+    amf_path: [:0]u8,
+    ple_path: [:0]u8,
+    fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.cfg.deinit(alloc);
+        removeTestFile(self.amf_path);
+        alloc.free(self.amf_path);
+        removeTestFile(self.ple_path);
+        alloc.free(self.ple_path);
+    }
+} {
+    const n_layers: u32 = 4; // 3:1 GDN:QSA (L0,L1,L2 = GDN, L3 = QSA)
+    const h: u32 = 64; // 4*H = 256, H % 8 == 0, (4*H) % 64 == 0
+    const vocab: u32 = 64;
+    const hc_lr: u32 = 64; // R % 64 == 0 for Q4_AFFINE g=64 Stage 2
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 1;
+    const head_dim: u32 = 32;
+    const q_dim: u32 = n_heads * head_dim; // 64
+    const kv_dim: u32 = n_kv * head_dim; // 32
+    const gdn_kh: u32 = 2;
+    const gdn_vh: u32 = 2;
+    const gdn_kd: u32 = 32;
+    const gdn_vd: u32 = 32;
+    const gdn_qk: u32 = gdn_kh * gdn_kd; // 64
+    const gdn_v: u32 = gdn_vh * gdn_vd; // 64
+    const num_experts: u32 = 4;
+    const top_k: u32 = 2;
+    const moe_inter: u32 = 64;
+    const sh_inter: u32 = 64;
+    const ple_num_heads: u32 = 2;
+    const ple_shard_dim: u32 = 32;
+    const ple_in_dim: u32 = ple_num_heads * ple_shard_dim;
+    const ple_rows: u64 = 64;
+    const idx_n_heads: u32 = 2;
+    const idx_head_dim: u32 = 16;
+
+    const layer_attns = try allocator.alloc(AttentionKind, n_layers);
+    layer_attns[0] = .gated_deltanet;
+    layer_attns[1] = .gated_deltanet;
+    layer_attns[2] = .gated_deltanet;
+    layer_attns[3] = .qsa_sparse;
+
+    const cfg: GraphConfig = .{
+        .axes = .{
+            .backbone_kind = .decoder_only,
+            .layer_attention_kinds = layer_attns,
+            .ffn_kind = .moe_swiglu,
+            .has_shared_expert = true,
+            .residual_kind = .gated_4branch,
+            .residual_branches = 4,
+            .memory_lookup_kind = .ple_ngram,
+            .loop_schedule = .{
+                .mode = .single_pass,
+                .start_layer = 0,
+                .end_layer = n_layers,
+                .max_loops = 1,
+            },
+        },
+        .vocab_size = vocab,
+        .hidden_size = h,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .moe_intermediate_size = moe_inter,
+        .shared_expert_intermediate_size = sh_inter,
+        .num_experts = num_experts,
+        .num_experts_per_tok = top_k,
+        .norm_topk_prob = true,
+        .linear_num_key_heads = gdn_kh,
+        .linear_num_value_heads = gdn_vh,
+        .linear_key_head_dim = gdn_kd,
+        .linear_value_head_dim = gdn_vd,
+        .linear_conv_kernel_dim = 4,
+        .qsa_block_size = 4,
+        .qsa_top_k_blocks = 4,
+        .qsa_idx_compress_ratio = 4,
+        .qsa_idx_budget = 16,
+        .mrope_section = hybrid.MropeSection.text1d(head_dim),
+        .hc_lowrank = hc_lr,
+        .is_qwen4_exp = true,
+        .rmsnorm_unit_offset = true,
+        .gdn_output_gate_sigmoid = true,
+        .ple_num_rows = ple_rows,
+        .ple_embed_dim = ple_shard_dim,
+        .ple_ngram_order = 3,
+        .ple_num_shards = 1,
+        .ple_number_of_conv_states = 1,
+    };
+
+    var blobs: std.ArrayListUnmanaged(TestTensorBlob) = .empty;
+    var owned_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (blobs.items) |b| allocator.free(b.bytes);
+        blobs.deinit(allocator);
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+    }
+
+    const addBlob = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            dt: amf.DType,
+            layer: u16,
+            expert_id: u16,
+            shape: [4]u32,
+            ndim: u8,
+            data: []u8,
+            data_bytes_override: u64,
+            params_offset: u64,
+            params_bytes: u64,
+        ) !void {
+            const dup = try alloc.dupe(u8, nm);
+            try names.append(alloc, dup);
+            try list.append(alloc, .{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layer = layer,
+                .expert = expert_id,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = data,
+                .data_bytes_override = data_bytes_override,
+                .params_offset = params_offset,
+                .params_bytes = params_bytes,
+            });
+        }
+    }.call;
+
+    const addLinear = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            layer: u16,
+            expert_id: u16,
+            n_out: u32,
+            k_in: u32,
+            seed: u64,
+            amp: f32,
+            q4_mode: bool,
+        ) !void {
+            if (q4_mode) {
+                const q = try fillDeterministicQ4(alloc, seed, n_out, k_in, amp);
+                try addBlob(alloc, list, names, nm, kind, .q4_affine, layer, expert_id, .{ n_out, k_in, 0, 0 }, 2, q.bytes, q.data_bytes, q.params_offset, q.params_bytes);
+            } else {
+                const raw = try fillDeterministicBf16(alloc, seed, @as(usize, n_out) * k_in, amp);
+                try addBlob(alloc, list, names, nm, kind, .bf16, layer, expert_id, .{ n_out, k_in, 0, 0 }, 2, raw, 0, 0, 0);
+            }
+        }
+    }.call;
+
+    const packU64AsU32Pairs = struct {
+        fn call(alloc: std.mem.Allocator, vals: []const u64) ![]u8 {
+            const out = try alloc.alloc(u8, vals.len * 8);
+            for (vals, 0..) |v, i| {
+                std.mem.writeInt(u32, out[i * 8 + 0 ..][0..4], @truncate(v), .little);
+                std.mem.writeInt(u32, out[i * 8 + 4 ..][0..4], @truncate(v >> 32), .little);
+            }
+            return out;
+        }
+    }.call;
+
+    try addBlob(allocator, &blobs, &owned_names, "embed_tokens", .embedding, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, 91501, vocab * h, 0.25), 0, 0, 0);
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, 91502, 4 * h, 0.2), 0, 0, 0);
+    try addLinear(allocator, &blobs, &owned_names, "hc_mixer.in_mix_dn", .dense, amf.NO_LAYER, amf.NO_EXPERT, hc_lr, 4 * h, 91503, 0.08, use_q4);
+    try addLinear(allocator, &blobs, &owned_names, "hc_mixer.in_mix_up", .dense, amf.NO_LAYER, amf.NO_EXPERT, 4 * h, hc_lr, 91504, 0.08, use_q4);
+    try addBlob(allocator, &blobs, &owned_names, "lm_head", .lm_head, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, 91505, vocab * h, 0.16), 0, 0, 0);
+
+    var nbuf: [160]u8 = undefined;
+    for (0..n_layers) |l| {
+        const sb: u64 = 93000 + l * 200;
+        for ([_][]const u8{ "attn_hc", "mlp_hc" }, 0..) |sub, si| {
+            const s0 = sb + si * 10;
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.hc_norm.weight", .{ l, sub }), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, s0 + 0, 4 * h, 0.2), 0, 0, 0);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_dn", .{ l, sub }), .dense, @intCast(l), amf.NO_EXPERT, hc_lr, 4 * h, s0 + 1, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_up", .{ l, sub }), .dense, @intCast(l), amf.NO_EXPERT, 4 * h, hc_lr, s0 + 2, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.blk_inj", .{ l, sub }), .dense, @intCast(l), amf.NO_EXPERT, 4, 4 * h, s0 + 3, 0.08, use_q4);
+        }
+
+        // Layer 1 PLE (`layers.1.ple.*`, matching live Qwen4 `ple_layer_ids = [2]`).
+        if (l == 1) {
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.key_proj", .{l}), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, ple_in_dim, 0, 0 }, 2, try fillDeterministicBf16(allocator, sb + 20, 4 * h * ple_in_dim, 0.08), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.value_proj", .{l}), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ h, ple_in_dim, 0, 0 }, 2, try fillDeterministicBf16(allocator, sb + 21, h * ple_in_dim, 0.08), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_key.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, 4 * h, 1.0), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_query.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, 4 * h, 1.0), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_conv.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, 4 * h, 1.0), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.conv1d.weight", .{l}), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 3, 0, 0 }, 2, try fillDeterministicBf16(allocator, sb + 22, 4 * h * 3, 0.1), 0, 0, 0);
+            const lmult = [_]u64{ 1315423911, 2654435761, 2246822519 };
+            const noff = [_]u64{ 0, 32 };
+            const nvoc = [_]u64{ 32, 32 };
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.layer_mult", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 3, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &lmult), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.ngram_offsets", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 2, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &noff), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.ngram_vocabs", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 2, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &nvoc), 0, 0, 0);
+        }
+
+        if (layer_attns[l] == .gated_deltanet) {
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.q_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, gdn_qk, h, sb + 30, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.k_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, gdn_qk, h, sb + 31, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.v_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, gdn_v, h, sb + 32, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.g_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, gdn_v, h, sb + 33, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.o_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, h, gdn_v, sb + 34, 0.08, use_q4);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.a_proj.weight", .{l}), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ gdn_vh, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sb + 35, gdn_vh * h, 0.08), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.b_proj.weight", .{l}), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ gdn_vh, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sb + 36, gdn_vh * h, 0.08), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.A_log", .{l}), .dense, .f32, @intCast(l), amf.NO_EXPERT, .{ gdn_vh, 0, 0, 0 }, 1, try fillDeterministicF32(allocator, sb + 37, gdn_vh, -1.0, 0.0), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.dt_bias", .{l}), .dense, .f32, @intCast(l), amf.NO_EXPERT, .{ gdn_vh, 0, 0, 0 }, 1, try fillDeterministicF32(allocator, sb + 38, gdn_vh, -0.2, 0.2), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.conv1d.weight", .{l}), .dense, .f32, @intCast(l), amf.NO_EXPERT, .{ 2 * gdn_qk + gdn_v, 4, 0, 0 }, 2, try fillDeterministicF32(allocator, sb + 39, (2 * gdn_qk + gdn_v) * 4, -0.2, 0.2), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.linear_attn.norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ gdn_vd, 0, 0, 0 }, 1, try fillConstantBf16(allocator, gdn_vd, 1.0), 0, 0, 0);
+        } else {
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, q_dim, h, sb + 40, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, kv_dim, h, sb + 41, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.v_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, kv_dim, h, sb + 42, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_gate_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, q_dim, h, sb + 43, 0.08, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.o_proj", .{l}), .dense, @intCast(l), amf.NO_EXPERT, h, q_dim, sb + 44, 0.08, use_q4);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ head_dim, 0, 0, 0 }, 1, try fillConstantBf16(allocator, head_dim, 1.0), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ head_dim, 0, 0, 0 }, 1, try fillConstantBf16(allocator, head_dim, 1.0), 0, 0, 0);
+            // Real-HF QSA indexer (`layers.{l}.attn.idx.*`).
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.idx.qk_proj", .{l}), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ (idx_n_heads + 1) * idx_head_dim, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sb + 45, (idx_n_heads + 1) * idx_head_dim * h, 0.08), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.idx.q_norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ idx_head_dim, 0, 0, 0 }, 1, try fillConstantBf16(allocator, idx_head_dim, 1.0), 0, 0, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn.idx.k_norm.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ idx_head_dim, 0, 0, 0 }, 1, try fillConstantBf16(allocator, idx_head_dim, 1.0), 0, 0, 0);
+        }
+
+        // MoE router + shared expert + routed experts.
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate.weight", .{l}), .router, .bf16, @intCast(l), amf.NO_EXPERT, .{ num_experts, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sb + 60, num_experts * h, 0.16), 0, 0, 0);
+        try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.shared_expert.gate_proj", .{l}), .shared_expert, @intCast(l), amf.NO_EXPERT, sh_inter, h, sb + 61, 0.06, use_q4);
+        try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.shared_expert.up_proj", .{l}), .shared_expert, @intCast(l), amf.NO_EXPERT, sh_inter, h, sb + 62, 0.06, use_q4);
+        try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.shared_expert.down_proj", .{l}), .shared_expert, @intCast(l), amf.NO_EXPERT, h, sh_inter, sb + 63, 0.06, use_q4);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.shared_expert_gate.weight", .{l}), .shared_expert, .bf16, @intCast(l), amf.NO_EXPERT, .{ 1, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sb + 64, h, 0.1), 0, 0, 0);
+        for (0..num_experts) |e| {
+            const es = sb * 100 + e * 7;
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.gate_proj", .{ l, e }), .hot_expert, @intCast(l), @intCast(e), moe_inter, h, es + 1, 0.06, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.up_proj", .{ l, e }), .hot_expert, @intCast(l), @intCast(e), moe_inter, h, es + 2, 0.06, use_q4);
+            try addLinear(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.down_proj", .{ l, e }), .hot_expert, @intCast(l), @intCast(e), h, moe_inter, es + 3, 0.06, use_q4);
+        }
+    }
+
+    const amf_bytes = try buildTestAmf(allocator, "test-m915-qwen4-fusion", blobs.items);
+    defer allocator.free(amf_bytes);
+    const amf_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}_model.amf", .{ tmp_dir, tag }, 0);
+    errdefer allocator.free(amf_path);
+    try writeBytesFile(amf_path, amf_bytes);
+
+    var pblobs: std.ArrayListUnmanaged(TestTensorBlob) = .empty;
+    var pnames: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (pblobs.items) |b| allocator.free(b.bytes);
+        pblobs.deinit(allocator);
+        for (pnames.items) |n| allocator.free(n);
+        pnames.deinit(allocator);
+    }
+    try addBlob(allocator, &pblobs, &pnames, "ple.layers.1.weight", .sparse_table, .bf16, 1, amf.NO_EXPERT, .{ @intCast(ple_rows), ple_shard_dim, 0, 0 }, 2, try fillDeterministicBf16(allocator, 99151, @intCast(ple_rows * ple_shard_dim), 0.14), 0, 0, 0);
+    const pbytes = try buildTestAmf(allocator, "test-m915-ple-shard", pblobs.items);
+    defer allocator.free(pbytes);
+    const ple_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}_ple.amf", .{ tmp_dir, tag }, 0);
+    errdefer allocator.free(ple_path);
+    try writeBytesFile(ple_path, pbytes);
+
+    return .{ .cfg = cfg, .amf_path = amf_path, .ple_path = ple_path };
+}
+
+fn runM915Qwen4ParitySuite(
+    allocator: std.mem.Allocator,
+    tmp_dir: []const u8,
+    tag: []const u8,
+    use_q4: bool,
+    g18_qkv_gemm_min_m: u32,
+) !void {
+    var bundle = try buildSynthM915Qwen4Bundle(allocator, tmp_dir, tag, use_q4);
+    defer bundle.deinit(allocator);
+
+    const ple_paths = [_][:0]const u8{bundle.ple_path};
+    const tap_layers = [_]u16{ 0, 1, 2, 3 };
+    const h: usize = bundle.cfg.hidden_size;
+    const vocab: usize = bundle.cfg.vocab_size;
+
+    var m_fused = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .dflare_target_layers = &tap_layers,
+        .dflare_ctx_hist_cap = 64,
+        .enable_g18_fusion = true,
+        .g18_qkv_gemm_min_m = g18_qkv_gemm_min_m,
+        .startup_canary = false,
+    });
+    defer m_fused.deinit(allocator);
+
+    var m_ref = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .dflare_target_layers = &tap_layers,
+        .dflare_ctx_hist_cap = 64,
+        .enable_g18_fusion = false,
+        .g18_qkv_gemm_min_m = g18_qkv_gemm_min_m,
+        .startup_canary = false,
+    });
+    defer m_ref.deinit(allocator);
+
+    // Structural invariants: Qwen4 HC + Layer-1 PLE + QSA real indexer + q_gate_proj.
+    try std.testing.expect(m_fused.has_qwen4_hc);
+    try std.testing.expect(m_fused.has_qwen4_ple);
+    try std.testing.expect(m_fused.has_qsa_real_idx);
+    try std.testing.expect(m_fused.qwen4_hc_mixer != null);
+    try std.testing.expect(m_fused.layers[1].qwen4_ple != null);
+    try std.testing.expect(m_fused.layers[3].attn.qsa.q_gate_proj != null);
+
+    var tap_f: [64]f32 = undefined;
+    var tap_r: [64]f32 = undefined;
+
+    // (a1) Wide prefill M = 16 (exercises `encodeQwen4HcPostNorm` in-place + quad GEMV batch / wide GEMM).
+    const prompt16 = [_]u32{ 1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46 };
+    const t16_f = try m_fused.prefillChunk(&prompt16, 0, true);
+    const t16_r = try m_ref.prefillChunk(&prompt16, 0, true);
+    try std.testing.expectEqual(t16_r, t16_f);
+    try std.testing.expect(!m_fused.wp_qwen4_hc_scratch.pending_post);
+    try std.testing.expectEqual(@as(u1, 0), m_fused.wp_qwen4_hc_scratch.stream_parity);
+    try std.testing.expectEqual(@as(u1, 0), m_fused.wp_qwen4_hc_scratch.inj_parity);
+    const l16_f = m_fused.readLastLogitsF16()[0..vocab];
+    const l16_r = m_ref.readLastLogitsF16()[0..vocab];
+    try m94ExpectAllFiniteF16(l16_f);
+    try m94ExpectAllFiniteF16(l16_r);
+    try std.testing.expect(m915CosineSimF16(l16_f, l16_r) >= 0.999999);
+
+    const hs4_16_f = m_fused.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    const hs4_16_r = m_ref.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(m915CosineSimF32(hs4_16_f, hs4_16_r) >= 0.999999);
+
+    for (0..prompt16.len) |p| {
+        for (0..tap_layers.len) |slot| {
+            try std.testing.expect(m_fused.readDFlareCtxTapF32(@intCast(p), slot, &tap_f));
+            try std.testing.expect(m_ref.readDFlareCtxTapF32(@intCast(p), slot, &tap_r));
+            try std.testing.expect(m915CosineSimF32(tap_f[0..h], tap_r[0..h]) >= 0.999999);
+        }
+    }
+
+    // (a2) Small prefill M = 5 on positions [16..21) (exercises wide-path ping-pong `Stage1_batch + Stage2_batch`
+    //      + Layer-1 PLE flush on `stream_alt_bind` + `activeStreamHost()`).
+    const prompt5 = [_]u32{ 5, 11, 17, 23, 29 };
+    const t5_f = try m_fused.prefillChunk(&prompt5, 16, true);
+    const t5_r = try m_ref.prefillChunk(&prompt5, 16, true);
+    try std.testing.expectEqual(t5_r, t5_f);
+    try std.testing.expect(!m_fused.wp_qwen4_hc_scratch.pending_post);
+    // 4 layers + L1 PLE flush + L3 tap_l==3 `hc_mixer` => odd number of ping-pong post flips -> `stream_parity == 1`.
+    try std.testing.expectEqual(@as(u1, 1), m_fused.wp_qwen4_hc_scratch.stream_parity);
+    try std.testing.expectEqual(@as(u1, 0), m_ref.wp_qwen4_hc_scratch.stream_parity);
+    const l5_f = m_fused.readLastLogitsF16()[0..vocab];
+    const l5_r = m_ref.readLastLogitsF16()[0..vocab];
+    try m94ExpectAllFiniteF16(l5_f);
+    try std.testing.expect(m915CosineSimF16(l5_f, l5_r) >= 0.999999);
+
+    const hs4_5_f = m_fused.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    const hs4_5_r = m_ref.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(m915CosineSimF32(hs4_5_f, hs4_5_r) >= 0.999999);
+
+    for (16..21) |p| {
+        for (0..tap_layers.len) |slot| {
+            try std.testing.expect(m_fused.readDFlareCtxTapF32(@intCast(p), slot, &tap_f));
+            try std.testing.expect(m_ref.readDFlareCtxTapF32(@intCast(p), slot, &tap_r));
+            try std.testing.expect(m915CosineSimF32(tap_f[0..h], tap_r[0..h]) >= 0.999999);
+        }
+    }
+
+    // (b) Multi-step `stepDecode` (M = 1): exercises `Stage1_gemv + Stage2_gemv`, `encodeFusedQuadGemv`,
+    //     Layer-0 deferred post flush BEFORE `commitEarlyFrameBeforePle` at Layer 1, and PLE on `stream_alt_bind`.
+    var next_tok: u32 = t5_r;
+    const early_before = m_fused.decode_phase_timings.early_ple_frame_commits;
+    for (0..3) |si| {
+        const pos: u32 = 21 + @as(u32, @intCast(si));
+        const df = try m_fused.stepDecode(next_tok, pos);
+        const dr = try m_ref.stepDecode(next_tok, pos);
+        try std.testing.expectEqual(dr, df);
+        try std.testing.expect(!m_fused.qwen4_hc_scratch.pending_post);
+        try std.testing.expectEqual(@as(u1, 1), m_fused.qwen4_hc_scratch.stream_parity);
+        try std.testing.expectEqual(@as(u1, 0), m_ref.qwen4_hc_scratch.stream_parity);
+        const lf = m_fused.readLogitsF16()[0..vocab];
+        const lr = m_ref.readLogitsF16()[0..vocab];
+        try m94ExpectAllFiniteF16(lf);
+        try std.testing.expect(m915CosineSimF16(lf, lr) >= 0.999999);
+
+        const hs4_df = m_fused.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+        const hs4_dr = m_ref.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+        try std.testing.expect(m915CosineSimF32(hs4_df, hs4_dr) >= 0.999999);
+
+        for (0..tap_layers.len) |slot| {
+            try std.testing.expect(m_fused.readDFlareCtxTapF32(pos, slot, &tap_f));
+            try std.testing.expect(m_ref.readDFlareCtxTapF32(pos, slot, &tap_r));
+            try std.testing.expect(m915CosineSimF32(tap_f[0..h], tap_r[0..h]) >= 0.999999);
+            try std.testing.expect(m915CosineSimF32(m_fused.dflareTargetTaps()[slot][0..h], m_ref.dflareTargetTaps()[slot][0..h]) >= 0.999999);
+        }
+        next_tok = dr;
+    }
+    try std.testing.expect(m_fused.decode_phase_timings.early_ple_frame_commits >= early_before + 3);
+
+    // (c) Branching `verifyTree(M = 8)` + `commitTreeKv` + subsequent `stepDecode(M = 1)`.
+    const base_pos: u32 = 24;
+    const v_u32: u32 = @intCast(vocab);
+    const tree_toks = [_]u32{
+        next_tok,
+        (next_tok + 3) % v_u32,
+        (next_tok + 7) % v_u32,
+        (next_tok + 11) % v_u32,
+        (next_tok + 17) % v_u32,
+        (next_tok + 23) % v_u32,
+        (next_tok + 29) % v_u32,
+        (next_tok + 31) % v_u32,
+    };
+    const tree_pos = [_]u32{
+        base_pos,
+        base_pos + 1,
+        base_pos + 2,
+        base_pos + 3,
+        base_pos + 4,
+        base_pos + 1,
+        base_pos + 2,
+        base_pos + 2,
+    };
+    // Branch A: 0->1->2->3->4, Branch B: 0->5->6, Branch C: 0->1->7.
+    const tree_masks = [_]u64{
+        0b00000001,
+        0b00000011,
+        0b00000111,
+        0b00001111,
+        0b00011111,
+        0b00100001,
+        0b01100001,
+        0b10000011,
+    };
+    const vr_f = try m_fused.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    const vr_r = try m_ref.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    try std.testing.expect(!m_fused.qwen4_hc_scratch.pending_post);
+    try std.testing.expectEqual(@as(u1, 1), m_fused.qwen4_hc_scratch.stream_parity);
+    for (0..8) |nid| {
+        const nf = vr_f.logits_f16[nid * vocab ..][0..vocab];
+        const nr = vr_r.logits_f16[nid * vocab ..][0..vocab];
+        try m94ExpectAllFiniteF16(nf);
+        try std.testing.expectEqual(vr_r.argmax_tokens[nid], vr_f.argmax_tokens[nid]);
+        try std.testing.expect(m915CosineSimF16(nf, nr) >= 0.999999);
+    }
+    const hs4_vf = m_fused.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    const hs4_vr = m_ref.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(m915CosineSimF32(hs4_vf, hs4_vr) >= 0.999999);
+
+    try m_fused.commitTreeKv(base_pos, &.{ 0, 1, 2, 3 });
+    try m_ref.commitTreeKv(base_pos, &.{ 0, 1, 2, 3 });
+    try std.testing.expectEqual(base_pos + 4, m_fused.dflare_ctx_hist_len);
+    try std.testing.expectEqual(base_pos + 4, m_ref.dflare_ctx_hist_len);
+    for (0..4) |ci| {
+        const pos = base_pos + @as(u32, @intCast(ci));
+        for (0..tap_layers.len) |slot| {
+            try std.testing.expect(m_fused.readDFlareCtxTapF32(pos, slot, &tap_f));
+            try std.testing.expect(m_ref.readDFlareCtxTapF32(pos, slot, &tap_r));
+            try std.testing.expect(m915CosineSimF32(tap_f[0..h], tap_r[0..h]) >= 0.999999);
+        }
+    }
+    for (0..tap_layers.len) |slot| {
+        try std.testing.expect(m915CosineSimF32(m_fused.dflareTargetTaps()[slot][0..h], m_ref.dflareTargetTaps()[slot][0..h]) >= 0.999999);
+    }
+
+    // Post-commit `stepDecode(M = 1)` verifies committed GDN/QSA/PLE state parity.
+    const post_in = vr_r.argmax_tokens[3];
+    const post_f = try m_fused.stepDecode(post_in, base_pos + 4);
+    const post_r = try m_ref.stepDecode(post_in, base_pos + 4);
+    try std.testing.expectEqual(post_r, post_f);
+    try std.testing.expect(m915CosineSimF16(m_fused.readLogitsF16()[0..vocab], m_ref.readLogitsF16()[0..vocab]) >= 0.999999);
+    const hs4_pf = m_fused.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    const hs4_pr = m_ref.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(m915CosineSimF32(hs4_pf, hs4_pr) >= 0.999999);
+}
+
+test "M9.15 G31 G18: Qwen4 HC ping-pong + quad GDN/QSA fusion parity (Q4_AFFINE g=64, PLE L1, DFlash2 taps, prefill/decode/verifyTree/R=2)" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "m915_q4");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    try runM915Qwen4ParitySuite(allocator, tmp_dir, "q4", true, 64);
+
+    // Also verify looped `R = 2` (exercises 2-way GDN `(q_proj, g_proj)` in `loop_step >= 1`).
+    var bundle_r2 = try buildSynthM915Qwen4Bundle(allocator, tmp_dir, "q4_r2", true);
+    defer bundle_r2.deinit(allocator);
+    const ple_paths = [_][:0]const u8{bundle_r2.ple_path};
+    const vocab: usize = bundle_r2.cfg.vocab_size;
+
+    var m_f = try GraphModel.loadFromFile(allocator, bundle_r2.amf_path, bundle_r2.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .max_loops_override = 2,
+        .enable_g18_fusion = true,
+        .startup_canary = false,
+    });
+    defer m_f.deinit(allocator);
+
+    var m_r = try GraphModel.loadFromFile(allocator, bundle_r2.amf_path, bundle_r2.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .max_loops_override = 2,
+        .enable_g18_fusion = false,
+        .startup_canary = false,
+    });
+    defer m_r.deinit(allocator);
+
+    const prompt = [_]u32{ 2, 8, 14, 20, 26 };
+    const tp_f = try m_f.prefillChunk(&prompt, 0, true);
+    const tp_r = try m_r.prefillChunk(&prompt, 0, true);
+    try std.testing.expectEqual(tp_r, tp_f);
+    try std.testing.expect(m915CosineSimF16(m_f.readLastLogitsF16()[0..vocab], m_r.readLastLogitsF16()[0..vocab]) >= 0.999999);
+
+    const td_f = try m_f.stepDecode(tp_r, @intCast(prompt.len));
+    const td_r = try m_r.stepDecode(tp_r, @intCast(prompt.len));
+    try std.testing.expectEqual(td_r, td_f);
+    try std.testing.expect(m915CosineSimF16(m_f.readLogitsF16()[0..vocab], m_r.readLogitsF16()[0..vocab]) >= 0.999999);
+}
+
+test "M9.15 G31 G18: Qwen4 HC ping-pong + quad GDN/QSA fusion parity (BF16, wide quad GEMM M=16, PLE L1, DFlash2 taps)" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "m915_bf16");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    // `g18_qkv_gemm_min_m = 16` exercises `encodeFusedQuadGemm` (`64x64` MMA) on `prefill(M = 16)` as well!
+    try runM915Qwen4ParitySuite(allocator, tmp_dir, "bf16", false, 16);
 }

@@ -1139,11 +1139,13 @@ pub fn loadInternal(
     var tree_scratch_bytes: usize = 0;
     if (has_qwen4_hc) {
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * h * 2); // stream
+        addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * h * 2); // stream_alt (M9.15 ping-pong)
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * h * 2); // normed
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * qwen4_hc_lowrank * 2); // lowrank_u
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * h * 2); // wmix
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * 2); // inj_raw
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * 4); // inj_f32
+        addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * 4); // inj_f32_alt (M9.15 ping-pong)
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * 4); // gr placeholders
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * 4);
         addAligned(&tree_scratch_bytes, @as(usize, max_m) * 4 * 4);
@@ -1375,12 +1377,15 @@ pub fn loadInternal(
     var wide_scratch_bytes: usize = 0;
     if (wide_enabled) {
         if (has_qwen4_hc) {
+            const wp_hc_alt_cap: usize = @min(w_cap, 15);
             addAligned(&wide_scratch_bytes, w_cap * 4 * h * 2); // wp_stream
+            addAligned(&wide_scratch_bytes, wp_hc_alt_cap * 4 * h * 2); // wp_stream_alt (M9.15 ping-pong, m < 16)
             addAligned(&wide_scratch_bytes, w_cap * 4 * h * 2); // wp_normed
             addAligned(&wide_scratch_bytes, w_cap * qwen4_hc_lowrank * 2); // wp_lowrank_u
             addAligned(&wide_scratch_bytes, w_cap * 4 * h * 2); // wp_wmix
             addAligned(&wide_scratch_bytes, w_cap * 4 * 2); // wp_inj_raw
             addAligned(&wide_scratch_bytes, w_cap * 4 * 4); // wp_inj_f32
+            addAligned(&wide_scratch_bytes, wp_hc_alt_cap * 4 * 4); // wp_inj_f32_alt (M9.15 ping-pong, m < 16)
         } else if (config.axes.residual_kind == .gated_4branch) {
             wide_scratch_bytes += try hybrid.GrStreamArena.requiredBytes(.{
                 .max_tokens = wide_prefill_max_tokens,
@@ -1997,20 +2002,26 @@ pub fn loadInternal(
     var wp_ds_attn_scratch: DsV41AttnScratchBindings = .{};
     if (wide_enabled) {
         if (has_qwen4_hc) {
+            const wp_hc_alt_cap: usize = @min(w_cap, 15);
             const ws_raw = try wp_arena.allocAligned(w_cap * 4 * h * 2, 64);
+            const wsa_raw = try wp_arena.allocAligned(wp_hc_alt_cap * 4 * h * 2, 64);
             const wn_raw = try wp_arena.allocAligned(w_cap * 4 * h * 2, 64);
             const wu_raw = try wp_arena.allocAligned(w_cap * qwen4_hc_lowrank * 2, 64);
             const wm_raw = try wp_arena.allocAligned(w_cap * 4 * h * 2, 64);
             const wir_raw = try wp_arena.allocAligned(w_cap * 4 * 2, 64);
             const wif_raw = try wp_arena.allocAligned(w_cap * 4 * 4, 64);
+            const wifa_raw = try wp_arena.allocAligned(wp_hc_alt_cap * 4 * 4, 64);
             wp_qwen4_hc_scratch = .{
                 .stream_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(ws_raw.ptr) },
                 .stream_host = @alignCast(std.mem.bytesAsSlice(f16, ws_raw[0 .. w_cap * 4 * h * 2])),
+                .stream_alt_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(wsa_raw.ptr) },
+                .stream_alt_host = @alignCast(std.mem.bytesAsSlice(f16, wsa_raw[0 .. wp_hc_alt_cap * 4 * h * 2])),
                 .normed_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(wn_raw.ptr) },
                 .lowrank_u_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(wu_raw.ptr) },
                 .wmix_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(wm_raw.ptr) },
                 .inj_raw_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(wir_raw.ptr) },
                 .inj_f32_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(wif_raw.ptr) },
+                .inj_f32_alt_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(wifa_raw.ptr) },
             };
         } else if (config.axes.residual_kind == .gated_4branch) {
             wp_gr_arena = try hybrid.GrStreamArena.init(wp_arena, .{
@@ -2262,19 +2273,24 @@ pub fn loadInternal(
     var qwen4_hc_scratch: Qwen4HcScratchBindings = .{};
     if (has_qwen4_hc) {
         const ts_raw = try tr_arena.allocAligned(@as(usize, max_m) * 4 * h * 2, 64);
+        const tsa_raw = try tr_arena.allocAligned(@as(usize, max_m) * 4 * h * 2, 64);
         const tn_raw = try tr_arena.allocAligned(@as(usize, max_m) * 4 * h * 2, 64);
         const tu_raw = try tr_arena.allocAligned(@as(usize, max_m) * qwen4_hc_lowrank * 2, 64);
         const tm_raw = try tr_arena.allocAligned(@as(usize, max_m) * 4 * h * 2, 64);
         const tir_raw = try tr_arena.allocAligned(@as(usize, max_m) * 4 * 2, 64);
         const tif_raw = try tr_arena.allocAligned(@as(usize, max_m) * 4 * 4, 64);
+        const tifa_raw = try tr_arena.allocAligned(@as(usize, max_m) * 4 * 4, 64);
         qwen4_hc_scratch = .{
             .stream_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(ts_raw.ptr) },
             .stream_host = @alignCast(std.mem.bytesAsSlice(f16, ts_raw[0 .. @as(usize, max_m) * 4 * h * 2])),
+            .stream_alt_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(tsa_raw.ptr) },
+            .stream_alt_host = @alignCast(std.mem.bytesAsSlice(f16, tsa_raw[0 .. @as(usize, max_m) * 4 * h * 2])),
             .normed_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(tn_raw.ptr) },
             .lowrank_u_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(tu_raw.ptr) },
             .wmix_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(tm_raw.ptr) },
             .inj_raw_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(tir_raw.ptr) },
             .inj_f32_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(tif_raw.ptr) },
+            .inj_f32_alt_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(tifa_raw.ptr) },
         };
     }
     const gr_arena: ?hybrid.GrStreamArena = if (!has_qwen4_hc and config.axes.residual_kind == .gated_4branch)

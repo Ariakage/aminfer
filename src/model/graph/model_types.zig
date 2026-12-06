@@ -637,11 +637,40 @@ pub const Qwen4HcLayerWeights = struct {
 pub const Qwen4HcScratchBindings = struct {
     stream_bind: metal.BufferBinding = undefined,
     stream_host: []f16 = &.{},
+    stream_alt_bind: metal.BufferBinding = undefined,
+    stream_alt_host: []f16 = &.{},
     normed_bind: metal.BufferBinding = undefined,
     lowrank_u_bind: metal.BufferBinding = undefined,
     wmix_bind: metal.BufferBinding = undefined,
     inj_raw_bind: metal.BufferBinding = undefined,
     inj_f32_bind: metal.BufferBinding = undefined,
+    inj_f32_alt_bind: metal.BufferBinding = undefined,
+    /// `M9.15` (`G31`) ping-pong parity (`0` = primary, `1` = alt) and deferred
+    /// post-sublayer injection state so `HcPost` fuses race-free into the next `HcPre`.
+    stream_parity: u1 = 0,
+    inj_parity: u1 = 0,
+    pending_post: bool = false,
+    pending_sub_out: metal.BufferBinding = undefined,
+
+    pub inline fn activeStreamBind(self: *const Qwen4HcScratchBindings) metal.BufferBinding {
+        return if (self.stream_parity == 0) self.stream_bind else self.stream_alt_bind;
+    }
+
+    pub inline fn altStreamBind(self: *const Qwen4HcScratchBindings) metal.BufferBinding {
+        return if (self.stream_parity == 0) self.stream_alt_bind else self.stream_bind;
+    }
+
+    pub inline fn activeStreamHost(self: *const Qwen4HcScratchBindings) []f16 {
+        return if (self.stream_parity == 0) self.stream_host else self.stream_alt_host;
+    }
+
+    pub inline fn activeInjBind(self: *const Qwen4HcScratchBindings) metal.BufferBinding {
+        return if (self.inj_parity == 0) self.inj_f32_bind else self.inj_f32_alt_bind;
+    }
+
+    pub inline fn altInjBind(self: *const Qwen4HcScratchBindings) metal.BufferBinding {
+        return if (self.inj_parity == 0) self.inj_f32_alt_bind else self.inj_f32_bind;
+    }
 };
 
 pub const Qwen4PleLayerWeights = struct {
@@ -1895,6 +1924,8 @@ pub const GraphModel = struct {
     pub const encodeLinearByModeResidual = exec_core_mod.encodeLinearByModeResidual;
     pub const qkvProjBinding = exec_core_mod.qkvProjBinding;
     pub const encodeQkvProj = exec_core_mod.encodeQkvProj;
+    pub const quadProjBinding = exec_core_mod.quadProjBinding;
+    pub const encodeQuadProj = exec_core_mod.encodeQuadProj;
     pub const encodeDenseGateUpAct = exec_core_mod.encodeDenseGateUpAct;
     pub const encodeResidualThenRmsNorm = exec_core_mod.encodeResidualThenRmsNorm;
     pub const prefillToken = exec_core_mod.prefillToken;
@@ -1955,6 +1986,7 @@ pub const GraphModel = struct {
     pub const encodeQwen4HcInitStreams = hybrid_families_mod.encodeQwen4HcInitStreams;
     pub const encodeQwen4HcPre = hybrid_families_mod.encodeQwen4HcPre;
     pub const encodeQwen4HcPost = hybrid_families_mod.encodeQwen4HcPost;
+    pub const flushPendingQwen4HcPost = hybrid_families_mod.flushPendingQwen4HcPost;
     pub const resolvePleStoreLayer = hybrid_families_mod.resolvePleStoreLayer;
     pub const buildNodeCausalContext = hybrid_families_mod.buildNodeCausalContext;
     pub const fillQwen4PleRowIds = hybrid_families_mod.fillQwen4PleRowIds;

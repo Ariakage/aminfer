@@ -401,6 +401,9 @@ pub fn prefillWideChunk(
     // Save `x_init` after Prelude when `R > 1 and ls.inject_x_init`.
     if (R > 1 and ls.inject_x_init) {
         try self.maybeFlushWideFrame(&frame, &frame_active, &frame_est_dispatches, 8);
+        if (self.has_qwen4_hc) {
+            try self.flushPendingQwen4HcPost(&frame, true, m, true);
+        }
         if (self.wp_gr_arena) |*gr| {
             try self.hybrid_pipes.encodeGrCollapse(&frame, .{
                 .stream = gr.binding(self.scratch_buf),
@@ -508,6 +511,8 @@ pub fn prefillWideChunk(
         if (self.has_qwen4_hc) {
             if (self.qwen4_hc_mixer) |mixer| {
                 try self.encodeQwen4HcPre(&frame, mixer, true, m, self.wp_x_bind, true);
+            } else {
+                try self.flushPendingQwen4HcPost(&frame, true, m, true);
             }
         } else if (self.wp_gr_arena) |*gr| {
             if (prune_final_last_to_m1) {
@@ -710,13 +715,17 @@ pub fn prefillWideChunk(
         }
     }
 
+    if (self.has_qwen4_hc and self.wp_qwen4_hc_scratch.pending_post) {
+        try self.flushPendingQwen4HcPost(&frame, true, m, true);
+    }
+
     const sig = try frame.commit();
     frame_active = false;
     try self.waitWithTimeoutDrain(sig);
     self.releasePendingColdPins();
 
     if (self.has_qwen4_hc and self.last_four_stream_hidden_host.len == 4 * @as(usize, h)) {
-        const st_last = self.wp_qwen4_hc_scratch.stream_host[@as(usize, m - 1) * 4 * h ..][0 .. 4 * h];
+        const st_last = self.wp_qwen4_hc_scratch.activeStreamHost()[@as(usize, m - 1) * 4 * h ..][0 .. 4 * h];
         for (0..4 * @as(usize, h)) |d| self.last_four_stream_hidden_host[d] = @floatCast(st_last[d]);
     }
     if (self.ced_last_decoder_hidden_host.len == h and !prune_non_final_last) {
@@ -781,6 +790,7 @@ pub fn execLayerWide(
         if (layer.qwen4_ple) |ple_w| {
             if (self.ple_rt) |prt| {
                 if (try self.prepareQwen4PleLayer(prt, l, ple_w, tokens, null, base_pos, m, loop_step, true)) {
+                    try self.flushPendingQwen4HcPost(frame, true, m, true);
                     try self.execQwen4PleLayer(frame, ple_w, m, true, false, is_final_pass, true);
                 }
             }
@@ -949,29 +959,60 @@ pub fn execLayerWide(
             const q_eff_bind: metal.BufferBinding = if (g.conv1d_w != null) self.wp_q_conv_bind else (if (loop_step == 0) q_raw_r0_bind else self.wp_q_bind);
 
             if (loop_step == 0) {
-                const need_q_r0 = (!skip_last_rest) or (g.conv1d_w != null);
-                if (need_q_r0) {
-                    try self.encodeLinearGemmWithTile(frame, g.q_proj, self.wp_x_norm_bind, q_raw_r0_bind, m, true, true);
-                    try self.encodeLinearGemmWithTile(frame, g.k_proj, self.wp_x_norm_bind, k_raw_r0_bind, m, true, false);
+                if (!skip_last_rest and !tail_m1_last) {
+                    try self.encodeQuadProj(
+                        frame,
+                        .{ .lin = g.q_proj, .y = q_raw_r0_bind },
+                        .{ .lin = g.k_proj, .y = k_raw_r0_bind },
+                        .{ .lin = g.v_proj, .y = v_raw_r0_bind },
+                        .{ .lin = g.g_proj, .y = self.wp_gdn_z_bind },
+                        self.wp_x_norm_bind,
+                        m,
+                        .gemm_wide,
+                        true,
+                    );
+                    try self.hybrid_pipes.encodeGdnComputeGates(frame, .{
+                        .x = self.wp_x_norm_bind,
+                        .w_a = g.a_proj,
+                        .w_b = g.b_proj,
+                        .a_log = g.a_log,
+                        .dt_bias = g.dt_bias,
+                        .g_out = g_bind,
+                        .beta_out = beta_bind,
+                        .m = m,
+                        .hidden_dim = h,
+                        .num_v_heads = self.config.linear_num_value_heads,
+                        .weight_dtype = g.ab_dtype,
+                    }, false);
+                    if (self.hasActiveLora()) {
+                        _ = try self.encodeLoraSingle(frame, l, .q_proj, self.wp_x_norm_bind, q_raw_r0_bind, m, g.q_proj.k, g.q_proj.n, true);
+                        _ = try self.encodeLoraSingle(frame, l, .k_proj, self.wp_x_norm_bind, k_raw_r0_bind, m, g.k_proj.k, g.k_proj.n, true);
+                        _ = try self.encodeLoraSingle(frame, l, .v_proj, self.wp_x_norm_bind, v_raw_r0_bind, m, g.v_proj.k, g.v_proj.n, true);
+                        _ = try self.encodeLoraSingle(frame, l, .gate_attn, self.wp_x_norm_bind, self.wp_gdn_z_bind, m, g.g_proj.k, g.g_proj.n, true);
+                    }
                 } else {
-                    try self.encodeLinearGemmWithTile(frame, g.k_proj, self.wp_x_norm_bind, k_raw_r0_bind, m, true, true);
-                }
-                try self.encodeLinearGemmWithTile(frame, g.v_proj, self.wp_x_norm_bind, v_raw_r0_bind, m, true, false);
-                try self.hybrid_pipes.encodeGdnComputeGates(frame, .{
-                    .x = self.wp_x_norm_bind,
-                    .w_a = g.a_proj,
-                    .w_b = g.b_proj,
-                    .a_log = g.a_log,
-                    .dt_bias = g.dt_bias,
-                    .g_out = g_bind,
-                    .beta_out = beta_bind,
-                    .m = m,
-                    .hidden_dim = h,
-                    .num_v_heads = self.config.linear_num_value_heads,
-                    .weight_dtype = g.ab_dtype,
-                }, false);
-                if (!skip_last_rest) {
-                    if (tail_m1_last) {
+                    const need_q_r0 = (!skip_last_rest) or (g.conv1d_w != null);
+                    if (need_q_r0) {
+                        try self.encodeLinearGemmWithTile(frame, g.q_proj, self.wp_x_norm_bind, q_raw_r0_bind, m, true, true);
+                        try self.encodeLinearGemmWithTile(frame, g.k_proj, self.wp_x_norm_bind, k_raw_r0_bind, m, true, false);
+                    } else {
+                        try self.encodeLinearGemmWithTile(frame, g.k_proj, self.wp_x_norm_bind, k_raw_r0_bind, m, true, true);
+                    }
+                    try self.encodeLinearGemmWithTile(frame, g.v_proj, self.wp_x_norm_bind, v_raw_r0_bind, m, true, false);
+                    try self.hybrid_pipes.encodeGdnComputeGates(frame, .{
+                        .x = self.wp_x_norm_bind,
+                        .w_a = g.a_proj,
+                        .w_b = g.b_proj,
+                        .a_log = g.a_log,
+                        .dt_bias = g.dt_bias,
+                        .g_out = g_bind,
+                        .beta_out = beta_bind,
+                        .m = m,
+                        .hidden_dim = h,
+                        .num_v_heads = self.config.linear_num_value_heads,
+                        .weight_dtype = g.ab_dtype,
+                    }, false);
+                    if (!skip_last_rest) {
                         const last_z_bind: metal.BufferBinding = .{
                             .buffer = self.scratch_buf,
                             .offset = self.wp_gdn_z_bind.offset + @as(u64, m - 1) * v_dim * @sizeOf(f16),
@@ -980,19 +1021,14 @@ pub fn execLayerWide(
                         if (self.hasActiveLora()) {
                             _ = try self.encodeLoraSingle(frame, l, .gate_attn, last_x_norm_bind, last_z_bind, 1, g.g_proj.k, g.g_proj.n, true);
                         }
-                    } else {
-                        try self.encodeLinearGemmWithTile(frame, g.g_proj, self.wp_x_norm_bind, self.wp_gdn_z_bind, m, true, false);
-                        if (self.hasActiveLora()) {
-                            _ = try self.encodeLoraSingle(frame, l, .gate_attn, self.wp_x_norm_bind, self.wp_gdn_z_bind, m, g.g_proj.k, g.g_proj.n, true);
+                    }
+                    if (self.hasActiveLora()) {
+                        if (need_q_r0) {
+                            _ = try self.encodeLoraSingle(frame, l, .q_proj, self.wp_x_norm_bind, q_raw_r0_bind, m, g.q_proj.k, g.q_proj.n, true);
                         }
+                        _ = try self.encodeLoraSingle(frame, l, .k_proj, self.wp_x_norm_bind, k_raw_r0_bind, m, g.k_proj.k, g.k_proj.n, true);
+                        _ = try self.encodeLoraSingle(frame, l, .v_proj, self.wp_x_norm_bind, v_raw_r0_bind, m, g.v_proj.k, g.v_proj.n, true);
                     }
-                }
-                if (self.hasActiveLora()) {
-                    if (need_q_r0) {
-                        _ = try self.encodeLoraSingle(frame, l, .q_proj, self.wp_x_norm_bind, q_raw_r0_bind, m, g.q_proj.k, g.q_proj.n, true);
-                    }
-                    _ = try self.encodeLoraSingle(frame, l, .k_proj, self.wp_x_norm_bind, k_raw_r0_bind, m, g.k_proj.k, g.k_proj.n, true);
-                    _ = try self.encodeLoraSingle(frame, l, .v_proj, self.wp_x_norm_bind, v_raw_r0_bind, m, g.v_proj.k, g.v_proj.n, true);
                 }
                 if (g.conv1d_w) |cw| {
                     try self.hybrid_pipes.encodeGdnConv1dSilu(frame, .{
@@ -1015,11 +1051,11 @@ pub fn execLayerWide(
                 }
             } else {
                 if (!skip_last_rest) {
-                    try self.encodeLinearGemmWithTile(frame, g.q_proj, self.wp_x_norm_bind, self.wp_q_bind, m, true, true);
-                    if (self.hasActiveLora()) {
-                        _ = try self.encodeLoraSingle(frame, l, .q_proj, self.wp_x_norm_bind, self.wp_q_bind, m, g.q_proj.k, g.q_proj.n, true);
-                    }
                     if (tail_m1_last) {
+                        try self.encodeLinearGemmWithTile(frame, g.q_proj, self.wp_x_norm_bind, self.wp_q_bind, m, true, true);
+                        if (self.hasActiveLora()) {
+                            _ = try self.encodeLoraSingle(frame, l, .q_proj, self.wp_x_norm_bind, self.wp_q_bind, m, g.q_proj.k, g.q_proj.n, true);
+                        }
                         const last_z_bind: metal.BufferBinding = .{
                             .buffer = self.scratch_buf,
                             .offset = self.wp_gdn_z_bind.offset + @as(u64, m - 1) * v_dim * @sizeOf(f16),
@@ -1029,8 +1065,19 @@ pub fn execLayerWide(
                             _ = try self.encodeLoraSingle(frame, l, .gate_attn, last_x_norm_bind, last_z_bind, 1, g.g_proj.k, g.g_proj.n, true);
                         }
                     } else {
-                        try self.encodeLinearGemmWithTile(frame, g.g_proj, self.wp_x_norm_bind, self.wp_gdn_z_bind, m, true, false);
+                        try self.encodeQuadProj(
+                            frame,
+                            .{ .lin = g.q_proj, .y = self.wp_q_bind },
+                            .{ .lin = g.g_proj, .y = self.wp_gdn_z_bind },
+                            null,
+                            null,
+                            self.wp_x_norm_bind,
+                            m,
+                            .gemm_wide,
+                            true,
+                        );
                         if (self.hasActiveLora()) {
+                            _ = try self.encodeLoraSingle(frame, l, .q_proj, self.wp_x_norm_bind, self.wp_q_bind, m, g.q_proj.k, g.q_proj.n, true);
                             _ = try self.encodeLoraSingle(frame, l, .gate_attn, self.wp_x_norm_bind, self.wp_gdn_z_bind, m, g.g_proj.k, g.g_proj.n, true);
                         }
                     }
@@ -1112,6 +1159,7 @@ pub fn execLayerWide(
             const blk_tok = self.config.qsa_block_size;
 
             if (is_circular_swa) {
+                var q_gate_hoisted = false;
                 const k_chunk_bind: metal.BufferBinding = if (multi_loop)
                     .{ .buffer = self.scratch_buf, .offset = qsa.wp_k_off }
                 else
@@ -1224,7 +1272,32 @@ pub fn execLayerWide(
                             .rope_theta = self.config.rope_theta,
                         }, false);
                     } else {
-                        try self.encodeQkvProj(frame, qsa.q_proj, qsa.k_proj, qsa.v_proj, self.wp_x_norm_bind, self.wp_q_bind, k_chunk_bind, v_chunk_bind, m, .gemm_wide, true);
+                        if (qsa.q_gate_proj) |qg_p| {
+                            try self.encodeQuadProj(
+                                frame,
+                                .{ .lin = qsa.q_proj, .y = self.wp_q_bind },
+                                .{ .lin = qsa.k_proj, .y = k_chunk_bind },
+                                .{ .lin = qsa.v_proj, .y = v_chunk_bind },
+                                .{ .lin = qg_p, .y = self.wp_gdn_z_bind },
+                                self.wp_x_norm_bind,
+                                m,
+                                .gemm_wide,
+                                true,
+                            );
+                            q_gate_hoisted = true;
+                        } else {
+                            try self.encodeQuadProj(
+                                frame,
+                                .{ .lin = qsa.q_proj, .y = self.wp_q_bind },
+                                .{ .lin = qsa.k_proj, .y = k_chunk_bind },
+                                .{ .lin = qsa.v_proj, .y = v_chunk_bind },
+                                null,
+                                self.wp_x_norm_bind,
+                                m,
+                                .gemm_wide,
+                                true,
+                            );
+                        }
                         if (self.hasActiveLora()) {
                             _ = try self.encodeLoraSingle(frame, l, .q_proj, self.wp_x_norm_bind, self.wp_q_bind, m, qsa.q_proj.k, qsa.q_proj.n, true);
                             _ = try self.encodeLoraSingle(frame, l, .k_proj, self.wp_x_norm_bind, k_chunk_bind, m, qsa.k_proj.k, qsa.k_proj.n, true);
@@ -1341,7 +1414,9 @@ pub fn execLayerWide(
                 if (skip_last_rest) return;
                 if (qsa.q_gate_proj) |qg_p| {
                     const qg_src = if (tail_m1_last) last_x_norm_bind else self.wp_x_norm_bind;
-                    try self.encodeLinearGemmWithTile(frame, qg_p, qg_src, self.wp_gdn_z_bind, eff_m, true, false);
+                    if (!q_gate_hoisted) {
+                        try self.encodeLinearGemmWithTile(frame, qg_p, qg_src, self.wp_gdn_z_bind, eff_m, true, false);
+                    }
                     if (self.hasActiveLoraFor(l, .gate_attn)) {
                         _ = try self.encodeLoraSingle(frame, l, .gate_attn, qg_src, self.wp_gdn_z_bind, eff_m, qg_p.k, qg_p.n, true);
                     }
@@ -1360,6 +1435,7 @@ pub fn execLayerWide(
                 }
             } else {
                 // Full-context QSA (`ring_capacity == 0`): write K/V directly to KvTiles at r == 0.
+                var q_gate_hoisted = false;
                 if (loop_step == 0) {
                     if (skip_last_rest) {
                         try self.encodeLinearGemmWithTile(frame, qsa.k_proj, self.wp_x_norm_bind, self.wp_k_bind, m, true, true);
@@ -1469,7 +1545,32 @@ pub fn execLayerWide(
                             .rope_theta = self.config.rope_theta,
                         }, false);
                     } else {
-                        try self.encodeQkvProj(frame, qsa.q_proj, qsa.k_proj, qsa.v_proj, self.wp_x_norm_bind, self.wp_q_bind, self.wp_k_bind, self.wp_v_bind, m, .gemm_wide, true);
+                        if (qsa.q_gate_proj) |qg_p| {
+                            try self.encodeQuadProj(
+                                frame,
+                                .{ .lin = qsa.q_proj, .y = self.wp_q_bind },
+                                .{ .lin = qsa.k_proj, .y = self.wp_k_bind },
+                                .{ .lin = qsa.v_proj, .y = self.wp_v_bind },
+                                .{ .lin = qg_p, .y = self.wp_gdn_z_bind },
+                                self.wp_x_norm_bind,
+                                m,
+                                .gemm_wide,
+                                true,
+                            );
+                            q_gate_hoisted = true;
+                        } else {
+                            try self.encodeQuadProj(
+                                frame,
+                                .{ .lin = qsa.q_proj, .y = self.wp_q_bind },
+                                .{ .lin = qsa.k_proj, .y = self.wp_k_bind },
+                                .{ .lin = qsa.v_proj, .y = self.wp_v_bind },
+                                null,
+                                self.wp_x_norm_bind,
+                                m,
+                                .gemm_wide,
+                                true,
+                            );
+                        }
                         if (self.hasActiveLora()) {
                             _ = try self.encodeLoraSingle(frame, l, .q_proj, self.wp_x_norm_bind, self.wp_q_bind, m, qsa.q_proj.k, qsa.q_proj.n, true);
                             _ = try self.encodeLoraSingle(frame, l, .k_proj, self.wp_x_norm_bind, self.wp_k_bind, m, qsa.k_proj.k, qsa.k_proj.n, true);
@@ -1610,7 +1711,9 @@ pub fn execLayerWide(
                 }, true);
                 if (qsa.q_gate_proj) |qg_p| {
                     const qg_src = if (tail_m1_last) last_x_norm_bind else self.wp_x_norm_bind;
-                    try self.encodeLinearGemmWithTile(frame, qg_p, qg_src, self.wp_gdn_z_bind, eff_m, true, false);
+                    if (!q_gate_hoisted) {
+                        try self.encodeLinearGemmWithTile(frame, qg_p, qg_src, self.wp_gdn_z_bind, eff_m, true, false);
+                    }
                     if (self.hasActiveLoraFor(l, .gate_attn)) {
                         _ = try self.encodeLoraSingle(frame, l, .gate_attn, qg_src, self.wp_gdn_z_bind, eff_m, qg_p.k, qg_p.n, true);
                     }
@@ -2532,6 +2635,8 @@ pub fn execLayerWide(
                 if (self.has_qwen4_hc) {
                     if (self.qwen4_hc_mixer) |mixer| {
                         try self.encodeQwen4HcPre(frame, mixer, true, m, self.wp_x_bind, true);
+                    } else {
+                        try self.flushPendingQwen4HcPost(frame, true, m, true);
                     }
                 } else if (self.wp_gr_arena) |*gr| {
                     try self.hybrid_pipes.encodeGrCollapse(frame, .{
@@ -2570,6 +2675,8 @@ pub fn execLayerWide(
                 if (self.has_qwen4_hc) {
                     if (self.qwen4_hc_mixer) |mixer| {
                         try self.encodeQwen4HcPre(frame, mixer, true, m, self.wp_x_bind, true);
+                    } else {
+                        try self.flushPendingQwen4HcPost(frame, true, m, true);
                     }
                 } else if (self.wp_gr_arena) |*gr| {
                     try self.hybrid_pipes.encodeGrCollapse(frame, .{
