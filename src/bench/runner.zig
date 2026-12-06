@@ -6766,6 +6766,8 @@ pub const GraphDecodeBenchOptions = struct {
     ane_admit_ranks: u32 = 2,
     ane_policy: graph.AnePolicy = .auto,
     cluster_coordinator: ?*expert_parallel.ExpertParallelCoordinator = null,
+    enable_two_stage_moe_overlap: bool = true,
+    enable_g18_fusion: bool = true,
 };
 
 pub const GraphDecodeBenchResult = struct {
@@ -6946,6 +6948,8 @@ pub const GraphDecodeBenchResult = struct {
             \\graph_bench.phase.ane_bypass_layers       {d}
             \\graph_bench.phase.ane_bypass_transitions  {d}
             \\graph_bench.phase.early_ple_frame_commits {d}
+            \\graph_bench.phase.two_stage_moe_overlaps  {d}
+            \\graph_bench.phase.two_stage_moe_wait_us   {d:.1}
             \\graph_bench.ane_policy                    {s}
             \\
         , .{
@@ -6963,6 +6967,8 @@ pub const GraphDecodeBenchResult = struct {
             pt.ane_bypass_layers,
             pt.ane_bypass_transitions,
             pt.early_ple_frame_commits,
+            pt.two_stage_moe_overlaps,
+            pt.twoStageMoeWaitUs(),
             self.ane_policy.label(),
         });
     }
@@ -7003,8 +7009,11 @@ pub fn runGraphDecodeBenchFromFile(
         .ane_admit_ranks = opts.ane_admit_ranks,
         .ane_policy = opts.ane_policy,
         .cluster_coordinator = opts.cluster_coordinator,
+        .enable_g18_fusion = opts.enable_g18_fusion,
     });
     defer model.deinit(allocator);
+    model.enable_two_stage_moe_overlap = opts.enable_two_stage_moe_overlap;
+    model.enable_g18_fusion = opts.enable_g18_fusion;
     const load_t1 = try vmstat.nowNs();
 
     const prompt_toks = try allocator.alloc(u32, opts.prefill_tokens);
@@ -17729,6 +17738,8 @@ test "M9.13 GraphDecodeBenchResult.write and DecodeBenchResult.write emit cold a
             .drain_ane_ns = 4_400,
             .drain_ane_count = 5,
             .early_ple_frame_commits = 1,
+            .two_stage_moe_overlaps = 3,
+            .two_stage_moe_wait_ns = 12_500,
         },
         .cold_stats = cold_stats,
         .heap_delta = std.mem.zeroes(vmstat.HeapDelta),
@@ -17745,6 +17756,8 @@ test "M9.13 GraphDecodeBenchResult.write and DecodeBenchResult.write emit cold a
     try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.drain_ane_overlapped    0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.ane_bypass_layers       0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.early_ple_frame_commits 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.two_stage_moe_overlaps  3\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.two_stage_moe_wait_us   12.5\n") != null);
 
     var d_aw: std.Io.Writer.Allocating = .init(gpa);
     defer d_aw.deinit();
@@ -17775,6 +17788,59 @@ test "M9.13 GraphDecodeBenchResult.write and DecodeBenchResult.write emit cold a
     const d_txt = d_aw.written();
     try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.cold_unused_prefetched_resident 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.cold_acquire_wall_us 3.1\n") != null);
+}
+
+test "M9.15 GraphDecodeBenchOptions defaults, A/B toggles, and two-stage MoE phase telemetry" {
+    const alloc = std.testing.allocator;
+    const def_opts: GraphDecodeBenchOptions = .{};
+    try std.testing.expect(def_opts.enable_two_stage_moe_overlap);
+    try std.testing.expect(def_opts.enable_g18_fusion);
+
+    const tmp_dir = try graph.makeTestTempDir(alloc, "m915_bench_ab");
+    defer {
+        graph.removeTestDir(alloc, tmp_dir);
+        alloc.free(tmp_dir);
+    }
+
+    var bundle = try graph.buildSynthQwen4Bundle(alloc, .{
+        .num_experts = 8,
+        .top_k = 4,
+        .cold_experts_per_layer = 4,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(alloc);
+    const amf_path = bundle.amf_file_path.?;
+
+    // Default `enable_two_stage_moe_overlap = true` + `enable_g18_fusion = true` engages two-stage MoE overlap.
+    const res_on = try runGraphDecodeBenchFromFile(alloc, amf_path, bundle.cfg, .{
+        .prefill_tokens = 4,
+        .decode_steps = 4,
+        .warmup_steps = 1,
+        .max_seq_len = 32,
+        .cold_slot_count = 4,
+        .enable_ane_predictor = false,
+    });
+    try std.testing.expect(res_on.decode_phase_timings.two_stage_moe_overlaps > 0);
+
+    var on_aw: std.Io.Writer.Allocating = .init(alloc);
+    defer on_aw.deinit();
+    try res_on.write(&on_aw.writer);
+    try std.testing.expect(std.mem.indexOf(u8, on_aw.written(), "graph_bench.phase.two_stage_moe_overlaps  ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, on_aw.written(), "graph_bench.phase.two_stage_moe_wait_us   ") != null);
+
+    // Explicitly disabling `enable_two_stage_moe_overlap` and `enable_g18_fusion` yields 0 two-stage overlaps.
+    const res_off = try runGraphDecodeBenchFromFile(alloc, amf_path, bundle.cfg, .{
+        .prefill_tokens = 4,
+        .decode_steps = 4,
+        .warmup_steps = 1,
+        .max_seq_len = 32,
+        .cold_slot_count = 4,
+        .enable_ane_predictor = false,
+        .enable_two_stage_moe_overlap = false,
+        .enable_g18_fusion = false,
+    });
+    try std.testing.expectEqual(@as(u64, 0), res_off.decode_phase_timings.two_stage_moe_overlaps);
+    try std.testing.expectEqual(@as(u64, 0), res_off.decode_phase_timings.two_stage_moe_wait_ns);
 }
 
 test {

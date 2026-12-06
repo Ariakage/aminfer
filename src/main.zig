@@ -64,6 +64,7 @@ const usage =
     \\                    [--seed N] [--image <path>] [--video <path>]
     \\                    [--max-seq-len N] [--prefix-cache-chunks N] [-D|--disk-prefix-cache <dir>]
     \\                    [--cold-slots N] [--cold-media <sidecar.cold.amf>] [--cold-expert-min-weight <float>] [--io-backend auto|aio|pread]
+    \\                    [--no-two-stage-moe] [--no-g18-fusion]
     \\                    [-W|--wired-cap-mib N] [-S|--strict-live-ram] [-V|--no-verify-crc]
     \\  verify-amf <path> validate an .amf v0 file's alignment, CRCs and wired budget fit
     \\  quality-gate      run W24 f64 KL divergence, top-1 agreement and greedy rollout parity gate vs BF16/FP16 reference
@@ -141,6 +142,7 @@ const usage =
     \\                    [--ple-amf <path>] [--ple-dir <dir>] [--max-loops N] [--loop-adapter-amf <path>]
     \\                    [-E|--loop-early-exit] [--peer <ip:port>] [--rank N] [--world-size N]
     \\                    [--partition contiguous|round-robin] [--cluster-transport auto|tcp|rdma]
+    \\                    [--no-two-stage-moe] [--no-g18-fusion]
     \\                    [-R|--strict-tb5-rdma] [--cluster-psk <secret|env:VAR>] [-l|--shutdown-peers] [-A|--no-ane-predictor] [-V|--no-verify-crc]
     \\  decode            run end-to-end native BPE encode -> greedy/stochastic .amf decode -> BPE decode
     \\                    [-AEehlNRSV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>]
@@ -161,7 +163,7 @@ const usage =
     \\                    [--reasoning-effort <none|no_think|minimal|low|medium|high|xhigh|max|0.0..0.99>]
     \\                    [--dump-router-trace <path.jsonl>]
     \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
-    \\                    [-A|--no-ane-predictor] [-V|--no-verify-crc]
+    \\                    [--no-two-stage-moe] [--no-g18-fusion] [-A|--no-ane-predictor] [-V|--no-verify-crc]
     \\  spec-decode       run speculative decoding (L1 SAM + C6 N-gram + EAGLE/MTP/Small/Self-Recurrent/DSpark/DFlare/DFly2)
     \\                    [-AEehlNPRSV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>] -p|--prompt <text>
     \\                    [-d|--draft-amf <path> --draft-config <path>]
@@ -184,6 +186,7 @@ const usage =
     \\                    [--act-quant <none|emulate|mxfp8_g32|fp8_g128|nvfp4_g16|fouroversix_mae>]
     \\                    [--reasoning-effort <none|no_think|minimal|low|medium|high|xhigh|max|0.0..0.99>]
     \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
+    \\                    [--no-two-stage-moe] [--no-g18-fusion]
     \\                    [-A|--no-ane-predictor] [-n|--max-tokens N] [-e|--ignore-eos] [-V|--no-verify-crc]
     \\  serve             start the zero-allocation kqueue HTTP/SSE inference server (C7, C8, C14, C15, C18, C21, C22, C28, W19, W24, R10)
     \\                    [-ABEhMNPSV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>]
@@ -215,7 +218,7 @@ const usage =
     \\                    [--prefill-mode auto|gpu|hybrid] [--gpu-prefill-mode wide|tree64]
     \\                    [--prefill-matmul-backend auto|simdgroup|nax] [-N|--strict-nax] [--bus-bandwidth-gbs F]
     \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
-    \\                    [-A|--no-ane-predictor] [-V|--no-verify-crc]
+    \\                    [--no-two-stage-moe] [--no-g18-fusion] [-A|--no-ane-predictor] [-V|--no-verify-crc]
     \\
 ;
 
@@ -877,6 +880,8 @@ fn writeDecodePhaseTimings(prefix: []const u8, pt: aminfer.graph.DecodePhaseTimi
         \\{s}.phase.ane_bypass_layers        {d}
         \\{s}.phase.ane_bypass_transitions   {d}
         \\{s}.phase.early_ple_frame_commits  {d}
+        \\{s}.phase.two_stage_moe_overlaps   {d}
+        \\{s}.phase.two_stage_moe_wait_us    {d:.1}
         \\
     , .{
         prefix, pt.flushFrameUs(),
@@ -893,6 +898,8 @@ fn writeDecodePhaseTimings(prefix: []const u8, pt: aminfer.graph.DecodePhaseTimi
         prefix, pt.ane_bypass_layers,
         prefix, pt.ane_bypass_transitions,
         prefix, pt.early_ple_frame_commits,
+        prefix, pt.two_stage_moe_overlaps,
+        prefix, pt.twoStageMoeWaitUs(),
     });
 }
 
@@ -1031,6 +1038,8 @@ const M6GraphCliFlags = struct {
     loop_adapter_amf_path: ?[:0]const u8 = null,
     vision_sidecar_path: ?[:0]const u8 = null,
     loop_early_exit: bool = false,
+    no_two_stage_moe: bool = false,
+    no_g18_fusion: bool = false,
 
     fn pleSlice(self: *const M6GraphCliFlags) []const [:0]const u8 {
         return self.ple_amf_paths[0..self.ple_amf_count];
@@ -1089,10 +1098,23 @@ const M6GraphCliFlags = struct {
         } else if (std.mem.eql(u8, flag, "--loop-early-exit")) {
             self.loop_early_exit = true;
             return true;
+        } else if (std.mem.eql(u8, flag, "--no-two-stage-moe")) {
+            self.no_two_stage_moe = true;
+            return true;
+        } else if (std.mem.eql(u8, flag, "--no-g18-fusion")) {
+            self.no_g18_fusion = true;
+            return true;
         }
         return false;
     }
 };
+
+/// Applies `M9.15` (`G31`/`C5`) runtime A/B ablation toggles on a loaded `GraphModel`,
+/// preserving `true` defaults when `--no-two-stage-moe` / `--no-g18-fusion` are omitted.
+fn applyM6GraphRuntimeFlags(model: *aminfer.graph.GraphModel, m6: M6GraphCliFlags) void {
+    model.enable_two_stage_moe_overlap = !m6.no_two_stage_moe;
+    model.enable_g18_fusion = !m6.no_g18_fusion;
+}
 
 const M69CliFlags = struct {
     prefill_backend_mode: aminfer.dequant.PrefillBackendMode = .auto,
@@ -3513,8 +3535,10 @@ fn runDecodeGraph(
         .ane_admit_ranks = cli.ane_admit_ranks,
         .ane_policy = cli.ane_policy,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
+        .enable_g18_fusion = !cli.m6.no_g18_fusion,
     });
     defer model.deinit(allocator);
+    applyM6GraphRuntimeFlags(&model, cli.m6);
 
     const lcd_cfg = loopCdConfigFromCli(cli.loop_cd, cli.m6.max_loops);
     try model.setLoopCdConfig(lcd_cfg);
@@ -4231,6 +4255,8 @@ fn runBenchDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, 
             .ane_admit_ranks = cli.ane_admit_ranks,
             .ane_policy = cli.ane_policy,
             .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
+            .enable_two_stage_moe_overlap = !cli.m6.no_two_stage_moe,
+            .enable_g18_fusion = !cli.m6.no_g18_fusion,
         });
         try res.write(out);
         if (cluster_ctx) |cc| {
@@ -5582,8 +5608,10 @@ fn runSpecDecodeGraph(
         .ane_admit_ranks = cli.ane_admit_ranks,
         .ane_policy = cli.ane_policy,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
+        .enable_g18_fusion = !cli.m6.no_g18_fusion,
     });
     defer model.deinit(allocator);
+    applyM6GraphRuntimeFlags(&model, cli.m6);
 
     const lcd_cfg = loopCdConfigFromCli(cli.loop_cd, cli.m6.max_loops);
     try model.setLoopCdConfig(lcd_cfg);
@@ -9653,8 +9681,10 @@ fn runServeGraph(
         .ane_admit_ranks = cli.ane_admit_ranks,
         .ane_policy = cli.ane_policy,
         .continuous_batch_only = use_continuous,
+        .enable_g18_fusion = !cli.m6.no_g18_fusion,
     });
     defer model.deinit(allocator);
+    applyM6GraphRuntimeFlags(&model, cli.m6);
 
     const srv_loop_cd = loopCdConfigFromCli(cli.loop_cd, cli.m6.max_loops);
     try model.setLoopCdConfig(srv_loop_cd);
@@ -12142,8 +12172,10 @@ fn runChatGraph(
         .io_backend = cli.io_backend,
         .strict_live_ram = cli.strict_live_ram,
         .act_quant_policy = cli.act_quant_policy,
+        .enable_g18_fusion = !cli.m6.no_g18_fusion,
     });
     defer model.deinit(allocator);
+    applyM6GraphRuntimeFlags(&model, cli.m6);
 
     const chat_init_loop_cd: aminfer.loop_cd.LoopCdConfig = .{
         .enabled = cli.chat_cfg.loop_cd,
@@ -16479,5 +16511,187 @@ test "M9.15 --ple-dir CLI parsing, conflict rejection, and fail-closed PLE shard
         try std.testing.expectError(error.NoPleShardsFound, runSpecDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "--ple-dir", empty_ple_dir }, &sink_aw.writer));
         try std.testing.expectError(error.DirectoryOpenFailed, runServe(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "--ple-dir", missing_ple_z }, &sink_aw.writer));
         try std.testing.expectError(error.InvalidFlagCombination, runServe(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "--batch-mode", "continuous", "--ple-dir", ple_dir }, &sink_aw.writer));
+    }
+}
+
+test "M9.15 --no-two-stage-moe, --no-g18-fusion CLI parsing, wiring, and two-stage MoE phase telemetry" {
+    const alloc = std.testing.allocator;
+
+    // 1. Omitted defaults across all 5 commands preserve enabled = true (`no_* == false`).
+    {
+        const dec = try parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi" });
+        try std.testing.expect(!dec.m6.no_two_stage_moe);
+        try std.testing.expect(!dec.m6.no_g18_fusion);
+
+        const bdec = try parseBenchDecodeArgs(&.{ "-m", "m.amf" });
+        try std.testing.expect(!bdec.m6.no_two_stage_moe);
+        try std.testing.expect(!bdec.m6.no_g18_fusion);
+
+        const spec = try parseSpecDecodeArgs(&.{ "-m", "m.amf", "-p", "hi" });
+        try std.testing.expect(!spec.m6.no_two_stage_moe);
+        try std.testing.expect(!spec.m6.no_g18_fusion);
+
+        const srv = try parseServeArgs(&.{ "-m", "m.amf" });
+        try std.testing.expect(!srv.m6.no_two_stage_moe);
+        try std.testing.expect(!srv.m6.no_g18_fusion);
+
+        const chat = try parseChatCliArgs(&.{ "-m", "m.amf" });
+        try std.testing.expect(!chat.m6.no_two_stage_moe);
+        try std.testing.expect(!chat.m6.no_g18_fusion);
+    }
+
+    // 2. Explicit `--no-two-stage-moe` and `--no-g18-fusion` parsing across all 5 commands.
+    {
+        const dec_ts = try parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--no-two-stage-moe" });
+        try std.testing.expect(dec_ts.m6.no_two_stage_moe);
+        try std.testing.expect(!dec_ts.m6.no_g18_fusion);
+        try std.testing.expect(!shouldUseGraphModel("{}", dec_ts.m6, .{}, null));
+
+        const dec_g18 = try parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--no-g18-fusion" });
+        try std.testing.expect(!dec_g18.m6.no_two_stage_moe);
+        try std.testing.expect(dec_g18.m6.no_g18_fusion);
+        try std.testing.expect(!shouldUseGraphModel("{}", dec_g18.m6, .{}, null));
+
+        const bdec = try parseBenchDecodeArgs(&.{ "-m", "m.amf", "--no-two-stage-moe", "--no-g18-fusion" });
+        try std.testing.expect(bdec.m6.no_two_stage_moe);
+        try std.testing.expect(bdec.m6.no_g18_fusion);
+
+        const spec = try parseSpecDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--no-two-stage-moe", "--no-g18-fusion" });
+        try std.testing.expect(spec.m6.no_two_stage_moe);
+        try std.testing.expect(spec.m6.no_g18_fusion);
+
+        const srv = try parseServeArgs(&.{ "-m", "m.amf", "--no-two-stage-moe", "--no-g18-fusion" });
+        try std.testing.expect(srv.m6.no_two_stage_moe);
+        try std.testing.expect(srv.m6.no_g18_fusion);
+
+        const chat = try parseChatCliArgs(&.{ "-m", "m.amf", "--no-two-stage-moe", "--no-g18-fusion" });
+        try std.testing.expect(chat.m6.no_two_stage_moe);
+        try std.testing.expect(chat.m6.no_g18_fusion);
+
+        try std.testing.expect(std.mem.indexOf(u8, usage, "--no-two-stage-moe") != null);
+        try std.testing.expect(std.mem.indexOf(u8, usage, "--no-g18-fusion") != null);
+    }
+
+    // 3. `writeDecodePhaseTimings` formats `two_stage_moe_overlaps` and `two_stage_moe_wait_us`.
+    {
+        var aw_dec: Io.Writer.Allocating = .init(alloc);
+        defer aw_dec.deinit();
+        try writeDecodePhaseTimings("decode", .{
+            .acquire_cold_ns = 15_400,
+            .acquire_cold_count = 2,
+            .two_stage_moe_overlaps = 7,
+            .two_stage_moe_wait_ns = 43_200,
+        }, &aw_dec.writer);
+        const dec_txt = aw_dec.written();
+        try std.testing.expect(std.mem.indexOf(u8, dec_txt, "decode.phase.acquire_cold_us          15.4\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, dec_txt, "decode.phase.two_stage_moe_overlaps   7\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, dec_txt, "decode.phase.two_stage_moe_wait_us    43.2\n") != null);
+
+        var aw_spec: Io.Writer.Allocating = .init(alloc);
+        defer aw_spec.deinit();
+        try writeDecodePhaseTimings("spec", .{
+            .two_stage_moe_overlaps = 5,
+            .two_stage_moe_wait_ns = 18_700,
+        }, &aw_spec.writer);
+        const spec_txt = aw_spec.written();
+        try std.testing.expect(std.mem.indexOf(u8, spec_txt, "spec.phase.two_stage_moe_overlaps   5\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, spec_txt, "spec.phase.two_stage_moe_wait_us    18.7\n") != null);
+    }
+
+    // 4. End-to-end GraphModel wiring across load, `decode`, `spec-decode`, and `bench-decode`.
+    {
+        const tmp_dir = try aminfer.graph.makeTestTempDir(alloc, "m915_cli_telemetry");
+        defer {
+            aminfer.graph.removeTestDir(alloc, tmp_dir);
+            alloc.free(tmp_dir);
+        }
+        const writeBytes = struct {
+            fn call(path_z: [:0]const u8, body: []const u8) !void {
+                const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+                if (fd < 0) return error.FileCreateFailed;
+                defer _ = std.c.close(fd);
+                var off: usize = 0;
+                while (off < body.len) {
+                    const rc = std.c.write(fd, body.ptr + off, body.len - off);
+                    if (rc <= 0) return error.WriteFailed;
+                    off += @intCast(rc);
+                }
+            }
+        }.call;
+
+        const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
+        defer alloc.free(tok_json);
+        const tok_p = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "tokenizer.json" });
+        defer alloc.free(tok_p);
+        try writeBytes(tok_p, tok_json);
+
+        var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+            .vocab_size = 264,
+            .mode = .native_recurrent,
+            .max_loops = 2,
+        });
+        defer bundle.deinit(alloc);
+        const graph_amf = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "graph.amf" });
+        defer alloc.free(graph_amf);
+        try writeBytes(graph_amf, bundle.amf_bytes);
+
+        const cfg_json =
+            \\{"vocab_size":264,"hidden_size":64,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"loop_schedule":{"mode":"native_recurrent","start_layer":1,"end_layer":3,"max_loops":2,"inject_x_init":true}}
+        ;
+        const graph_cfg = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "graph_config.json" });
+        defer alloc.free(graph_cfg);
+        try writeBytes(graph_cfg, cfg_json);
+
+        // Verify `applyM6GraphRuntimeFlags` preserves `true` defaults and applies `serve`/`chat` toggles.
+        var gcfg = try aminfer.graph.GraphConfig.fromJson(alloc, cfg_json);
+        defer gcfg.deinit(alloc);
+        var model = try aminfer.graph.GraphModel.loadFromFile(alloc, graph_amf, gcfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .startup_canary = false,
+        });
+        defer model.deinit(alloc);
+
+        const srv_def = try parseServeArgs(&.{ "-m", graph_amf });
+        applyM6GraphRuntimeFlags(&model, srv_def.m6);
+        try std.testing.expect(model.enable_two_stage_moe_overlap);
+        try std.testing.expect(model.enable_g18_fusion);
+
+        const srv_off = try parseServeArgs(&.{ "-m", graph_amf, "--no-two-stage-moe", "--no-g18-fusion" });
+        applyM6GraphRuntimeFlags(&model, srv_off.m6);
+        try std.testing.expect(!model.enable_two_stage_moe_overlap);
+        try std.testing.expect(!model.enable_g18_fusion);
+
+        const chat_def = try parseChatCliArgs(&.{ "-m", graph_amf });
+        applyM6GraphRuntimeFlags(&model, chat_def.m6);
+        try std.testing.expect(model.enable_two_stage_moe_overlap);
+        try std.testing.expect(model.enable_g18_fusion);
+
+        const chat_off = try parseChatCliArgs(&.{ "-m", graph_amf, "--no-two-stage-moe", "--no-g18-fusion" });
+        applyM6GraphRuntimeFlags(&model, chat_off.m6);
+        try std.testing.expect(!model.enable_two_stage_moe_overlap);
+        try std.testing.expect(!model.enable_g18_fusion);
+
+        // Verify `runDecode`, `runSpecDecode`, and `runBenchDecode` emit phase timings and honor flags.
+        var dec_aw: Io.Writer.Allocating = .init(alloc);
+        defer dec_aw.deinit();
+        try runDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "-n", "2", "--no-two-stage-moe", "--no-g18-fusion" }, &dec_aw.writer);
+        const dec_out = dec_aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, dec_out, "decode.phase.two_stage_moe_overlaps   0\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, dec_out, "decode.phase.two_stage_moe_wait_us    0.0\n") != null);
+
+        var spec_aw: Io.Writer.Allocating = .init(alloc);
+        defer spec_aw.deinit();
+        try runSpecDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "-n", "2", "--no-two-stage-moe", "--no-g18-fusion" }, &spec_aw.writer);
+        const spec_out = spec_aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, spec_out, "spec.phase.two_stage_moe_overlaps   0\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, spec_out, "spec.phase.two_stage_moe_wait_us    0.0\n") != null);
+
+        var bench_aw: Io.Writer.Allocating = .init(alloc);
+        defer bench_aw.deinit();
+        try runBenchDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "--prefill-tokens", "4", "--decode-steps", "2", "--no-two-stage-moe", "--no-g18-fusion" }, &bench_aw.writer);
+        const bench_out = bench_aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, bench_out, "graph_bench.phase.two_stage_moe_overlaps  0\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, bench_out, "graph_bench.phase.two_stage_moe_wait_us   0.0\n") != null);
     }
 }
