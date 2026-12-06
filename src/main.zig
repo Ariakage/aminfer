@@ -2097,17 +2097,115 @@ fn parseExplicitDFlashTargetLayers(
     return buf[0..items.len];
 }
 
+fn buildDraftProbeDirs(
+    amf_path_target: ?[]const u8,
+    config_path: ?[]const u8,
+    buf: *[2][]const u8,
+) []const []const u8 {
+    var count: usize = 0;
+    if (amf_path_target) |ap| {
+        if (ap.len > 0) {
+            buf[count] = std.fs.path.dirname(ap) orelse ".";
+            count += 1;
+        }
+    }
+    if (config_path) |cp| {
+        if (cp.len > 0) {
+            const cfg_dir = std.fs.path.dirname(cp) orelse ".";
+            if (count == 0 or !std.mem.eql(u8, buf[0], cfg_dir)) {
+                buf[count] = cfg_dir;
+                count += 1;
+            }
+        }
+    }
+    if (count == 0) {
+        buf[0] = ".";
+        count = 1;
+    }
+    return buf[0..count];
+}
+
+fn appendUniqueProbeDir(buf: *[3][]const u8, count: *usize, dir: []const u8) void {
+    for (buf[0..count.*]) |existing| {
+        if (std.mem.eql(u8, existing, dir)) return;
+    }
+    if (count.* < buf.len) {
+        buf[count.*] = dir;
+        count.* += 1;
+    }
+}
+
+fn findFirstExistingFileAlloc(
+    allocator: std.mem.Allocator,
+    dirs: []const []const u8,
+    filenames: []const []const u8,
+) !?[:0]u8 {
+    for (dirs) |dir| {
+        for (filenames) |fname| {
+            const cand = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, fname }, 0);
+            if (fileExistsPosix(cand)) return cand;
+            allocator.free(cand);
+        }
+    }
+    return null;
+}
+
+fn readFirstExistingConfigAlloc(
+    allocator: std.mem.Allocator,
+    dirs: []const []const u8,
+    filenames: []const []const u8,
+) !?[]u8 {
+    const cfg_path = (try findFirstExistingFileAlloc(allocator, dirs, filenames)) orelse return null;
+    defer allocator.free(cfg_path);
+    return try readFileAllocPosix(allocator, cfg_path, 4 * 1024 * 1024);
+}
+
+fn readDFlareExternalConfigAlloc(
+    allocator: std.mem.Allocator,
+    amf_path: []const u8,
+    cfg_dirs: []const []const u8,
+    gcfg: *const aminfer.graph.GraphConfig,
+) !?[]u8 {
+    if (std.mem.endsWith(u8, amf_path, ".amf")) {
+        const dstem = amf_path[0 .. amf_path.len - ".amf".len];
+        const exact_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{dstem}, 0);
+        defer allocator.free(exact_cfg);
+        if (fileExistsPosix(exact_cfg)) {
+            return try readFileAllocPosix(allocator, exact_cfg, 4 * 1024 * 1024);
+        }
+        const base_name = std.fs.path.basename(dstem);
+        if (base_name.len > 0) {
+            const stem_cfg_name = try std.fmt.allocPrint(allocator, "{s}_config.json", .{base_name});
+            defer allocator.free(stem_cfg_name);
+            if (try readFirstExistingConfigAlloc(allocator, cfg_dirs, &.{stem_cfg_name})) |raw| {
+                return raw;
+            }
+        }
+    }
+    const cfg_candidates: [3][]const u8 = if (gcfg.is_glm5_next or gcfg.is_qwen4_exp)
+        .{ "dflash2_config.json", "dflare_config.json", "dflash_config.json" }
+    else
+        .{ "dflare_config.json", "dflash_config.json", "dflash2_config.json" };
+    return try readFirstExistingConfigAlloc(allocator, cfg_dirs, &cfg_candidates);
+}
+
 /// Auto-resolves `DFlare` (`dflash2_config.json` / `dflare_config.json` / `dflash2.amf` / `dflare.amf` / `arch=dflash`) and
-/// `DFly2` (`dfly2_config.json` / `dfly2.amf`) from explicit flags or sibling model files.
+/// `DFly2` (`dfly2_config.json` / `dfly2.amf`) from explicit flags or sibling model files across AMF and config directories.
 fn resolveM82DraftSpecAlloc(
     allocator: std.mem.Allocator,
     explicit_mode: ?aminfer.draft.DraftMode,
     draft_amf_override: ?[:0]const u8,
     draft_config_override: ?[:0]const u8,
-    anchor_path: []const u8,
+    config_path: ?[]const u8,
+    amf_path_target: ?[]const u8,
     gcfg: *const aminfer.graph.GraphConfig,
 ) !?ResolvedM82Draft {
-    const dir = std.fs.path.dirname(anchor_path) orelse ".";
+    if (explicit_mode) |em| {
+        if (em != .dflare and em != .dfly2) return null;
+    }
+
+    var cand_dirs_buf: [2][]const u8 = undefined;
+    const cand_dirs = buildDraftProbeDirs(amf_path_target, config_path, &cand_dirs_buf);
 
     var cfg_bytes: ?[]u8 = null;
     errdefer if (cfg_bytes) |b| allocator.free(b);
@@ -2125,111 +2223,95 @@ fn resolveM82DraftSpecAlloc(
         }
     }
 
-    // Check embedded `__meta.config_json` inside explicit `--draft-amf` (e.g. `dflash-Q8` GGUF-packed AMF).
+    // Check sibling `{stem}_config.json` or embedded `__meta.config_json` inside explicit `--draft-amf`.
     if (detected_mode == null) {
         if (draft_amf_override) |da_path| {
-            if (readEmbeddedMetaConfigJsonAlloc(allocator, da_path)) |raw| {
-                if (aminfer.dflare_dfly.detectDraftKindFromJson(raw)) |dk| {
-                    detected_mode = if (dk == .dflare) .dflare else .dfly2;
-                    if (cfg_bytes == null) cfg_bytes = raw else allocator.free(raw);
-                } else {
-                    allocator.free(raw);
+            if (std.mem.endsWith(u8, da_path, ".amf")) {
+                const da_stem = da_path[0 .. da_path.len - ".amf".len];
+                const sib_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{da_stem}, 0);
+                defer allocator.free(sib_cfg);
+                if (fileExistsPosix(sib_cfg)) {
+                    const raw = try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
+                    if (aminfer.dflare_dfly.detectDraftKindFromJson(raw)) |dk| {
+                        detected_mode = if (dk == .dflare) .dflare else .dfly2;
+                        if (cfg_bytes == null) cfg_bytes = raw else allocator.free(raw);
+                    } else {
+                        allocator.free(raw);
+                    }
+                }
+            }
+            if (detected_mode == null) {
+                if (readEmbeddedMetaConfigJsonAlloc(allocator, da_path)) |raw| {
+                    if (aminfer.dflare_dfly.detectDraftKindFromJson(raw)) |dk| {
+                        detected_mode = if (dk == .dflare) .dflare else .dfly2;
+                        if (cfg_bytes == null) cfg_bytes = raw else allocator.free(raw);
+                    } else {
+                        allocator.free(raw);
+                    }
                 }
             }
         }
     }
 
-    // Auto-discover sibling `dflare.amf` / `dflash.amf` / `dfly2.amf` for M8.2 & M9.1 families.
-    if (detected_mode == null) {
+    // Auto-discover sibling `dflare.amf` / `dflash.amf` / `dflash2.amf` / `dfly2.amf` for M8.2 & M9.1 families.
+    var discovered_amf: ?[:0]u8 = null;
+    errdefer if (discovered_amf) |p| allocator.free(p);
+    if (detected_mode == null and draft_amf_override == null and draft_config_override == null) {
         if (gcfg.m82_family.isInkling2()) {
-            const sib_amf = try std.fmt.allocPrintSentinel(allocator, "{s}/dflare.amf", .{dir}, 0);
-            if (fileExistsPosix(sib_amf)) {
-                if (cfg_bytes == null) {
-                    const sib_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}/dflare_config.json", .{dir}, 0);
-                    defer allocator.free(sib_cfg);
-                    if (fileExistsPosix(sib_cfg)) {
-                        cfg_bytes = try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
-                    }
-                }
-                return .{ .mode = .dflare, .amf_path = sib_amf, .config_bytes = cfg_bytes };
+            if (try findFirstExistingFileAlloc(allocator, cand_dirs, &.{"dflare.amf"})) |sib_amf| {
+                discovered_amf = sib_amf;
+                detected_mode = .dflare;
             }
-            allocator.free(sib_amf);
         } else if (gcfg.is_mimo_v2 or gcfg.is_glm5_next or gcfg.is_qwen4_exp) {
-            for ([_][]const u8{ "dflash2", "dflash", "dflare" }) |stem| {
-                const sib_amf = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}.amf", .{ dir, stem }, 0);
-                if (fileExistsPosix(sib_amf)) {
-                    if (cfg_bytes == null) {
-                        const sib_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}_config.json", .{ dir, stem }, 0);
-                        defer allocator.free(sib_cfg);
-                        if (fileExistsPosix(sib_cfg)) {
-                            cfg_bytes = try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
-                        }
-                        if (cfg_bytes == null) {
-                            if (readEmbeddedMetaConfigJsonAlloc(allocator, sib_amf)) |emb| {
-                                cfg_bytes = emb;
-                            }
-                        }
-                    }
-                    return .{ .mode = .dflare, .amf_path = sib_amf, .config_bytes = cfg_bytes };
-                }
-                allocator.free(sib_amf);
+            if (try findFirstExistingFileAlloc(allocator, cand_dirs, &.{ "dflash2.amf", "dflash.amf", "dflare.amf" })) |sib_amf| {
+                discovered_amf = sib_amf;
+                detected_mode = .dflare;
             }
         } else if (gcfg.m82_family.isHy4()) {
-            const sib_amf = try std.fmt.allocPrintSentinel(allocator, "{s}/dfly2.amf", .{dir}, 0);
-            if (fileExistsPosix(sib_amf)) {
-                if (cfg_bytes == null) {
-                    const sib_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}/dfly2_config.json", .{dir}, 0);
-                    defer allocator.free(sib_cfg);
-                    if (fileExistsPosix(sib_cfg)) {
-                        cfg_bytes = try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
-                    }
-                }
-                return .{ .mode = .dfly2, .amf_path = sib_amf, .config_bytes = cfg_bytes };
+            if (try findFirstExistingFileAlloc(allocator, cand_dirs, &.{"dfly2.amf"})) |sib_amf| {
+                discovered_amf = sib_amf;
+                detected_mode = .dfly2;
             }
-            allocator.free(sib_amf);
         }
     }
 
     const mode = detected_mode orelse return null;
     if (mode != .dflare and mode != .dfly2) return null;
 
-    const amf_path: [:0]u8 = if (draft_amf_override) |p|
+    const dflare_candidates: [3][]const u8 = if (gcfg.is_glm5_next or gcfg.is_qwen4_exp)
+        .{ "dflash2.amf", "dflash.amf", "dflare.amf" }
+    else
+        .{ "dflare.amf", "dflash.amf", "dflash2.amf" };
+
+    const amf_path: [:0]u8 = if (discovered_amf) |p| blk: {
+        discovered_amf = null;
+        break :blk p;
+    } else if (draft_amf_override) |p|
         try std.fmt.allocPrintSentinel(allocator, "{s}", .{p}, 0)
-    else if (mode == .dflare) blk: {
-        const candidates: [3][]const u8 = if (gcfg.is_glm5_next or gcfg.is_qwen4_exp)
-            .{ "dflash2.amf", "dflash.amf", "dflare.amf" }
-        else
-            .{ "dflare.amf", "dflash.amf", "dflash2.amf" };
-        for (candidates) |cand| {
-            const p = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, cand }, 0);
-            if (fileExistsPosix(p)) break :blk p;
-            allocator.free(p);
-        }
-        break :blk try std.fmt.allocPrintSentinel(allocator, "{s}/dflare.amf", .{dir}, 0);
-    } else try std.fmt.allocPrintSentinel(allocator, "{s}/dfly2.amf", .{dir}, 0);
+    else if (mode == .dflare)
+        (try findFirstExistingFileAlloc(allocator, cand_dirs, &dflare_candidates)) orelse
+            try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ cand_dirs[0], dflare_candidates[0] }, 0)
+    else
+        (try findFirstExistingFileAlloc(allocator, cand_dirs, &.{"dfly2.amf"})) orelse
+            try std.fmt.allocPrintSentinel(allocator, "{s}/dfly2.amf", .{cand_dirs[0]}, 0);
     errdefer allocator.free(amf_path);
 
     if (cfg_bytes == null) {
+        var cfg_dirs_buf: [3][]const u8 = undefined;
+        var cfg_dir_count: usize = 0;
+        appendUniqueProbeDir(&cfg_dirs_buf, &cfg_dir_count, std.fs.path.dirname(amf_path) orelse ".");
+        for (cand_dirs) |cd| appendUniqueProbeDir(&cfg_dirs_buf, &cfg_dir_count, cd);
+        const cfg_dirs = cfg_dirs_buf[0..cfg_dir_count];
+
         if (mode == .dflare) {
-            for ([_][]const u8{ "dflash2_config.json", "dflare_config.json", "dflash_config.json" }) |cfg_nm| {
-                const p_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir, cfg_nm }, 0);
-                defer allocator.free(p_cfg);
-                if (fileExistsPosix(p_cfg)) {
-                    cfg_bytes = try readFileAllocPosix(allocator, p_cfg, 4 * 1024 * 1024);
-                    break;
-                }
-            }
+            cfg_bytes = try readDFlareExternalConfigAlloc(allocator, amf_path, cfg_dirs, gcfg);
             if (cfg_bytes == null) {
                 if (readEmbeddedMetaConfigJsonAlloc(allocator, amf_path)) |emb| {
                     cfg_bytes = emb;
                 }
             }
         } else {
-            const sib_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}/dfly2_config.json", .{dir}, 0);
-            defer allocator.free(sib_cfg);
-            if (fileExistsPosix(sib_cfg)) {
-                cfg_bytes = try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
-            }
+            cfg_bytes = try readFirstExistingConfigAlloc(allocator, cfg_dirs, &.{"dfly2_config.json"});
         }
     }
     return .{ .mode = mode, .amf_path = amf_path, .config_bytes = cfg_bytes };
@@ -5161,7 +5243,8 @@ fn runSpecDecodeGraph(
         cli.draft_mode,
         cli.draft_amf_path,
         cli.draft_config_path,
-        cli.config_path orelse cli.amf_path,
+        cli.config_path,
+        cli.amf_path,
         &gcfg,
     );
     defer if (m82_draft) |*d| d.deinit(allocator);
@@ -9243,7 +9326,8 @@ fn runServeGraph(
         cli.draft_mode,
         cli.draft_amf_path,
         cli.draft_config_path,
-        cli.config_path orelse cli.amf_path,
+        cli.config_path,
+        cli.amf_path,
         &gcfg,
     ) else null;
     defer if (m82_draft) |*d| d.deinit(allocator);
@@ -11765,7 +11849,7 @@ fn runChatGraph(
     defer freePlePaths(allocator, ple_paths);
 
     var m82_draft = if (cli.draft_mode != null or cli.draft_amf_path != null or cli.draft_config_path != null)
-        try resolveM82DraftSpecAlloc(allocator, cli.draft_mode, cli.draft_amf_path, cli.draft_config_path, cli.config_path orelse amf_path, &gcfg)
+        try resolveM82DraftSpecAlloc(allocator, cli.draft_mode, cli.draft_amf_path, cli.draft_config_path, cli.config_path, amf_path, &gcfg)
     else
         null;
     defer if (m82_draft) |*d| d.deinit(allocator);
@@ -15638,7 +15722,7 @@ test "M9.14 Qwen4 DFlash2 auto-discovery, -M dflash2/-M mtp preference, and embe
         );
 
         // 2a. Auto-discovery (`explicit_mode == null`) picks `dflash2.amf` + `dflash2_config.json`.
-        var auto_res = (try resolveM82DraftSpecAlloc(alloc, null, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        var auto_res = (try resolveM82DraftSpecAlloc(alloc, null, null, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
         defer auto_res.deinit(alloc);
         try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, auto_res.mode);
         try std.testing.expectEqualStrings(dflash2_p, auto_res.amf_path.?);
@@ -15648,14 +15732,14 @@ test "M9.14 Qwen4 DFlash2 auto-discovery, -M dflash2/-M mtp preference, and embe
         try std.testing.expectEqualSlices(u16, &.{ 19, 23, 27, 31, 35 }, auto_taps);
 
         // 2b. Explicit `-M dflash2` prefers `dflash2.amf` over both `dflare.amf` and `mtp.amf`.
-        var exp_res = (try resolveM82DraftSpecAlloc(alloc, dflash2_mode, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        var exp_res = (try resolveM82DraftSpecAlloc(alloc, dflash2_mode, null, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
         defer exp_res.deinit(alloc);
         try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, exp_res.mode);
         try std.testing.expectEqualStrings(dflash2_p, exp_res.amf_path.?);
         try std.testing.expectEqualStrings(dflash2_cfg_json, exp_res.config_bytes.?);
 
         // 2c. Explicit `-M mtp` skips M8.2/DFlash2 and resolves `mtp.amf` cleanly.
-        const m82_for_mtp = try resolveM82DraftSpecAlloc(alloc, .mtp, null, null, model_p, &q4_gcfg);
+        const m82_for_mtp = try resolveM82DraftSpecAlloc(alloc, .mtp, null, null, null, model_p, &q4_gcfg);
         try std.testing.expect(m82_for_mtp == null);
         var std_mtp = (try resolveStandardDraftSpecAlloc(alloc, .mtp, null, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
         defer std_mtp.deinit(alloc);
@@ -15692,14 +15776,14 @@ test "M9.14 Qwen4 DFlash2 auto-discovery, -M dflash2/-M mtp preference, and embe
         try writeBytes(dflash2_p, dflash2_amf_bytes);
 
         // 3a. Auto mode falls back to embedded `__meta.config_json`.
-        var auto_emb = (try resolveM82DraftSpecAlloc(alloc, null, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        var auto_emb = (try resolveM82DraftSpecAlloc(alloc, null, null, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
         defer auto_emb.deinit(alloc);
         try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, auto_emb.mode);
         try std.testing.expectEqualStrings(dflash2_p, auto_emb.amf_path.?);
         try std.testing.expectEqualStrings(dflash2_cfg_json, auto_emb.config_bytes.?);
 
         // 3b. Explicit `-M dflash2` falls back to embedded `__meta.config_json`.
-        var exp_emb = (try resolveM82DraftSpecAlloc(alloc, dflash2_mode, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        var exp_emb = (try resolveM82DraftSpecAlloc(alloc, dflash2_mode, null, null, null, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
         defer exp_emb.deinit(alloc);
         try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, exp_emb.mode);
         try std.testing.expectEqualStrings(dflash2_p, exp_emb.amf_path.?);
@@ -15707,5 +15791,201 @@ test "M9.14 Qwen4 DFlash2 auto-discovery, -M dflash2/-M mtp preference, and embe
         var emb_taps_buf: [aminfer.dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
         const emb_taps = parseExplicitDFlashTargetLayers(alloc, exp_emb.config_bytes, &emb_taps_buf) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualSlices(u16, &.{ 19, 23, 27, 31, 35 }, emb_taps);
+    }
+}
+
+test "M9.14 split config/AMF directory DFlash2 auto-discovery, -M dflash2/-M mtp preference, and wired reserve" {
+    const alloc = std.testing.allocator;
+    const dflash2_mode = try aminfer.draft.DraftMode.parse("dflash2");
+    const ws_overhead: u64 = 96 * 1024 * 1024;
+
+    const writeBytes = struct {
+        fn call(path_z: [:0]const u8, body: []const u8) !void {
+            const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) return error.FileCreateFailed;
+            defer _ = std.c.close(fd);
+            var off: usize = 0;
+            while (off < body.len) {
+                const rc = std.c.write(fd, body.ptr + off, body.len - off);
+                if (rc <= 0) return error.WriteFailed;
+                off += @intCast(rc);
+            }
+        }
+    }.call;
+
+    const makeSubdir = struct {
+        fn call(allocator: std.mem.Allocator, base: []const u8, name: []const u8) ![:0]u8 {
+            const sub = try std.fs.path.joinZ(allocator, &.{ base, name });
+            errdefer allocator.free(sub);
+            if (std.c.mkdir(sub.ptr, 0o755) != 0) return error.MkdirFailed;
+            return sub;
+        }
+    }.call;
+
+    const q4_cfg_json =
+        \\{"model_type":"qwen4_exp","vocab_size":512,"hidden_size":128,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":32,"linear_value_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64,"hc_count":4,"hc_lowrank":16,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"mtp":{"amf_file":"mtp.amf","config_file":"mtp_config.json"}}
+    ;
+    var q4_gcfg = try aminfer.graph.GraphConfig.fromJson(alloc, q4_cfg_json);
+    defer q4_gcfg.deinit(alloc);
+
+    const dflash2_cfg_json =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_hidden_layers":5,"hidden_size":2048,"intermediate_size":6144,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"dflash_config":{"block_size":8,"target_layer_ids":[19,23,27,31,35],"mask_token_id":248077}}
+    ;
+    const mtp_cfg_json =
+        \\{"draft_format":"qwen4_exp_mtp","num_hidden_layers":1,"hidden_size":128,"vocab_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"hc_count":4,"hc_lowrank":16,"output_gate_type":"sigmoid","indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64}
+    ;
+
+    // 1. `-c <hf_dir>/config.json` and `-m <amf_dir>/model.amf` in split dirs with sibling DFlash2/DFlare/MTP in `<amf_dir>`.
+    {
+        const tmp_root = try aminfer.graph.makeTestTempDir(alloc, "m914_cli_split");
+        defer {
+            aminfer.graph.removeTestDir(alloc, tmp_root);
+            alloc.free(tmp_root);
+        }
+        const hf_dir = try makeSubdir(alloc, tmp_root, "hf");
+        defer alloc.free(hf_dir);
+        const amf_dir = try makeSubdir(alloc, tmp_root, "amf");
+        defer alloc.free(amf_dir);
+
+        const hf_cfg_p = try std.fs.path.joinZ(alloc, &.{ hf_dir, "config.json" });
+        defer alloc.free(hf_cfg_p);
+        const model_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "model.amf" });
+        defer alloc.free(model_p);
+        const dflash2_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "dflash2.amf" });
+        defer alloc.free(dflash2_p);
+        const dflash2_cfg_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "dflash2_config.json" });
+        defer alloc.free(dflash2_cfg_p);
+        const dflare_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "dflare.amf" });
+        defer alloc.free(dflare_p);
+        const mtp_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "mtp.amf" });
+        defer alloc.free(mtp_p);
+        const mtp_cfg_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "mtp_config.json" });
+        defer alloc.free(mtp_cfg_p);
+
+        const dflash2_payload = try alloc.alloc(u8, 4096);
+        defer alloc.free(dflash2_payload);
+        @memset(dflash2_payload, 0x5a);
+
+        try writeBytes(hf_cfg_p, q4_cfg_json);
+        try writeBytes(model_p, "stub-model");
+        try writeBytes(dflash2_p, dflash2_payload);
+        try writeBytes(dflash2_cfg_p, dflash2_cfg_json);
+        try writeBytes(dflare_p, "stub-dflare");
+        try writeBytes(mtp_p, "stub-mtp");
+        try writeBytes(mtp_cfg_p, mtp_cfg_json);
+
+        var auto_res = (try resolveM82DraftSpecAlloc(alloc, null, null, null, hf_cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer auto_res.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, auto_res.mode);
+        try std.testing.expectEqualStrings(dflash2_p, auto_res.amf_path.?);
+        try std.testing.expectEqualStrings(dflash2_cfg_json, auto_res.config_bytes.?);
+        try std.testing.expectEqual(@as(u64, dflash2_payload.len) + ws_overhead, estimateExternalDraftReserveBytes(auto_res.amf_path));
+        var auto_taps_buf: [aminfer.dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
+        const auto_taps = parseExplicitDFlashTargetLayers(alloc, auto_res.config_bytes, &auto_taps_buf) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u16, &.{ 19, 23, 27, 31, 35 }, auto_taps);
+
+        var exp_res = (try resolveM82DraftSpecAlloc(alloc, dflash2_mode, null, null, hf_cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer exp_res.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, exp_res.mode);
+        try std.testing.expectEqualStrings(dflash2_p, exp_res.amf_path.?);
+        try std.testing.expectEqualStrings(dflash2_cfg_json, exp_res.config_bytes.?);
+        try std.testing.expectEqual(@as(u64, dflash2_payload.len) + ws_overhead, estimateExternalDraftReserveBytes(exp_res.amf_path));
+
+        const m82_for_mtp = try resolveM82DraftSpecAlloc(alloc, .mtp, null, null, hf_cfg_p, model_p, &q4_gcfg);
+        try std.testing.expect(m82_for_mtp == null);
+        var std_mtp = (try resolveStandardDraftSpecAlloc(alloc, .mtp, null, null, hf_cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer std_mtp.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.mtp, std_mtp.mode);
+        try std.testing.expectEqual(aminfer.draft.MtpArch.qwen4_exp, std_mtp.config.mtp_arch);
+        try std.testing.expectEqualStrings(mtp_p, std_mtp.amf_path);
+
+        // Explicit `-d mtp.amf` without `-M` must NOT be hijacked by sibling `dflash2.amf`.
+        const m82_for_explicit_mtp = try resolveM82DraftSpecAlloc(alloc, null, mtp_p, null, hf_cfg_p, model_p, &q4_gcfg);
+        try std.testing.expect(m82_for_explicit_mtp == null);
+    }
+
+    // 2. Split dirs with embedded `__meta.config_json` fallback when `dflash2_config.json` is absent.
+    {
+        const tmp_root = try aminfer.graph.makeTestTempDir(alloc, "m914_cli_split_emb");
+        defer {
+            aminfer.graph.removeTestDir(alloc, tmp_root);
+            alloc.free(tmp_root);
+        }
+        const hf_dir = try makeSubdir(alloc, tmp_root, "hf");
+        defer alloc.free(hf_dir);
+        const amf_dir = try makeSubdir(alloc, tmp_root, "amf");
+        defer alloc.free(amf_dir);
+
+        const hf_cfg_p = try std.fs.path.joinZ(alloc, &.{ hf_dir, "config.json" });
+        defer alloc.free(hf_cfg_p);
+        const model_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "model.amf" });
+        defer alloc.free(model_p);
+        const dflash2_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "dflash2.amf" });
+        defer alloc.free(dflash2_p);
+
+        const meta_copy = try alloc.dupe(u8, dflash2_cfg_json);
+        defer alloc.free(meta_copy);
+        const dflash2_amf_bytes = try aminfer.graph.buildTestAmf(alloc, "qwen4-dflash2-split-emb", &.{.{
+            .name = aminfer.amf.META_CONFIG_JSON,
+            .kind = .metadata,
+            .dtype = .u32,
+            .shape = .{ @intCast(meta_copy.len), 0, 0, 0 },
+            .ndim = 1,
+            .bytes = meta_copy,
+        }});
+        defer alloc.free(dflash2_amf_bytes);
+
+        try writeBytes(hf_cfg_p, q4_cfg_json);
+        try writeBytes(model_p, "stub-model");
+        try writeBytes(dflash2_p, dflash2_amf_bytes);
+
+        var auto_emb = (try resolveM82DraftSpecAlloc(alloc, null, null, null, hf_cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer auto_emb.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, auto_emb.mode);
+        try std.testing.expectEqualStrings(dflash2_p, auto_emb.amf_path.?);
+        try std.testing.expectEqualStrings(dflash2_cfg_json, auto_emb.config_bytes.?);
+        try std.testing.expectEqual(@as(u64, dflash2_amf_bytes.len) + ws_overhead, estimateExternalDraftReserveBytes(auto_emb.amf_path));
+
+        var exp_emb = (try resolveM82DraftSpecAlloc(alloc, dflash2_mode, null, null, hf_cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer exp_emb.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, exp_emb.mode);
+        try std.testing.expectEqualStrings(dflash2_p, exp_emb.amf_path.?);
+        try std.testing.expectEqualStrings(dflash2_cfg_json, exp_emb.config_bytes.?);
+        var emb_taps_buf: [aminfer.dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
+        const emb_taps = parseExplicitDFlashTargetLayers(alloc, exp_emb.config_bytes, &emb_taps_buf) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u16, &.{ 19, 23, 27, 31, 35 }, emb_taps);
+    }
+
+    // 3. Split dirs where `dflash2.amf` lives in `<hf_dir>` (or `dflash2_config.json` lives across dirs).
+    {
+        const tmp_root = try aminfer.graph.makeTestTempDir(alloc, "m914_cli_split_cfgdir");
+        defer {
+            aminfer.graph.removeTestDir(alloc, tmp_root);
+            alloc.free(tmp_root);
+        }
+        const hf_dir = try makeSubdir(alloc, tmp_root, "hf");
+        defer alloc.free(hf_dir);
+        const amf_dir = try makeSubdir(alloc, tmp_root, "amf");
+        defer alloc.free(amf_dir);
+
+        const hf_cfg_p = try std.fs.path.joinZ(alloc, &.{ hf_dir, "config.json" });
+        defer alloc.free(hf_cfg_p);
+        const model_p = try std.fs.path.joinZ(alloc, &.{ amf_dir, "model.amf" });
+        defer alloc.free(model_p);
+        const hf_dflash2_p = try std.fs.path.joinZ(alloc, &.{ hf_dir, "dflash2.amf" });
+        defer alloc.free(hf_dflash2_p);
+        const hf_dflash2_cfg_p = try std.fs.path.joinZ(alloc, &.{ hf_dir, "dflash2_config.json" });
+        defer alloc.free(hf_dflash2_cfg_p);
+
+        try writeBytes(hf_cfg_p, q4_cfg_json);
+        try writeBytes(model_p, "stub-model");
+        try writeBytes(hf_dflash2_p, "stub-hf-dflash2");
+        try writeBytes(hf_dflash2_cfg_p, dflash2_cfg_json);
+
+        var cfg_dir_res = (try resolveM82DraftSpecAlloc(alloc, dflash2_mode, null, null, hf_cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer cfg_dir_res.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, cfg_dir_res.mode);
+        try std.testing.expectEqualStrings(hf_dflash2_p, cfg_dir_res.amf_path.?);
+        try std.testing.expectEqualStrings(dflash2_cfg_json, cfg_dir_res.config_bytes.?);
     }
 }

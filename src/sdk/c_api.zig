@@ -1316,6 +1316,7 @@ pub const SdkEngine = struct {
     backend: ModelBackend,
     graph_cfg: ?graph.GraphConfig,
     amf_path_owned: [:0]u8,
+    config_path_owned: ?[:0]u8 = null,
     owned_tokenizer: ?*SdkTokenizer,
     chat_template: chat_template_mod.ChatTemplate = chat_template_mod.ChatTemplate.preset(.chatml),
     spec_mode: DraftMode = .none,
@@ -1601,6 +1602,10 @@ pub const SdkEngine = struct {
             gcfg.deinit(allocator);
             self.graph_cfg = null;
         }
+        if (self.config_path_owned) |cp| {
+            allocator.free(cp);
+            self.config_path_owned = null;
+        }
         allocator.free(self.amf_path_owned);
         allocator.destroy(self);
     }
@@ -1687,46 +1692,189 @@ fn isSafeSiblingLeaf(leaf: []const u8) bool {
     return true;
 }
 
-fn resolveSdkSiblingDraftAmfAlloc(
-    allocator: std.mem.Allocator,
+const SdkSiblingDraftKind = enum {
+    dflare,
+    dfly2,
+    standard,
+};
+
+const SdkSiblingDraftResult = struct {
+    kind: SdkSiblingDraftKind,
+    amf_path: [:0]u8,
+
+    fn deinit(self: *SdkSiblingDraftResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.amf_path);
+    }
+};
+
+fn sameParentDir(a: []const u8, b: []const u8) bool {
+    const da = std.fs.path.dirname(a) orelse ".";
+    const db = std.fs.path.dirname(b) orelse ".";
+    return std.mem.eql(u8, da, db);
+}
+
+fn buildSdkProbeAnchors(
     amf_path: []const u8,
-    gcfg: *const graph.GraphConfig,
+    config_path: ?[]const u8,
+    buf: *[2][]const u8,
+) []const []const u8 {
+    buf[0] = amf_path;
+    if (config_path) |cp| {
+        if (cp.len > 0 and !sameParentDir(amf_path, cp)) {
+            buf[1] = cp;
+            return buf[0..2];
+        }
+    }
+    return buf[0..1];
+}
+
+fn appendSdkUniqueAnchor(buf: *[3][]const u8, count: *usize, anchor: []const u8) void {
+    for (buf[0..count.*]) |existing| {
+        if (sameParentDir(existing, anchor)) return;
+    }
+    if (count.* < buf.len) {
+        buf[count.*] = anchor;
+        count.* += 1;
+    }
+}
+
+fn findFirstExistingSiblingAlloc(
+    allocator: std.mem.Allocator,
+    anchors: []const []const u8,
+    leaves: []const []const u8,
 ) error{OutOfMemory}!?[:0]u8 {
-    if (gcfg.m82_family.isInkling2()) {
-        const sib = try buildSiblingPathZ(allocator, amf_path, "dflare.amf");
-        if (fileExistsPosix(sib)) return sib;
-        allocator.free(sib);
-        return null;
-    }
-    if (gcfg.is_mimo_v2 or gcfg.is_glm5_next) {
-        for ([_][]const u8{ "dflash2.amf", "dflash.amf", "dflare.amf" }) |stem| {
-            const sib = try buildSiblingPathZ(allocator, amf_path, stem);
-            if (fileExistsPosix(sib)) return sib;
-            allocator.free(sib);
-        }
-        return null;
-    }
-    if (gcfg.m82_family.isHy4()) {
-        const sib = try buildSiblingPathZ(allocator, amf_path, "dfly2.amf");
-        if (fileExistsPosix(sib)) return sib;
-        allocator.free(sib);
-        return null;
-    }
-    if (gcfg.mtp_amf_file) |mf| {
-        if (isSafeSiblingLeaf(mf)) {
-            const sib = try buildSiblingPathZ(allocator, amf_path, mf);
-            if (fileExistsPosix(sib)) return sib;
-            allocator.free(sib);
-        }
-    }
-    if (gcfg.dspark_amf_file) |df| {
-        if (isSafeSiblingLeaf(df)) {
-            const sib = try buildSiblingPathZ(allocator, amf_path, df);
+    for (anchors) |anc| {
+        for (leaves) |leaf| {
+            const sib = try buildSiblingPathZ(allocator, anc, leaf);
             if (fileExistsPosix(sib)) return sib;
             allocator.free(sib);
         }
     }
     return null;
+}
+
+fn resolveSdkSiblingDraftWithConfigAlloc(
+    allocator: std.mem.Allocator,
+    config_path: ?[]const u8,
+    amf_path: []const u8,
+    gcfg: *const graph.GraphConfig,
+) error{OutOfMemory}!?SdkSiblingDraftResult {
+    var anchor_buf: [2][]const u8 = undefined;
+    const anchors = buildSdkProbeAnchors(amf_path, config_path, &anchor_buf);
+
+    if (gcfg.m82_family.isInkling2()) {
+        if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{"dflare.amf"})) |sib| {
+            return .{ .kind = .dflare, .amf_path = sib };
+        }
+        return null;
+    }
+    if (gcfg.is_mimo_v2 or gcfg.is_glm5_next or gcfg.is_qwen4_exp) {
+        if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{ "dflash2.amf", "dflash.amf", "dflare.amf" })) |sib| {
+            return .{ .kind = .dflare, .amf_path = sib };
+        }
+        return null;
+    }
+    if (gcfg.m82_family.isHy4()) {
+        if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{"dfly2.amf"})) |sib| {
+            return .{ .kind = .dfly2, .amf_path = sib };
+        }
+        return null;
+    }
+    if (gcfg.mtp_amf_file) |mf| {
+        if (isSafeSiblingLeaf(mf)) {
+            if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{mf})) |sib| {
+                return .{ .kind = .standard, .amf_path = sib };
+            }
+        }
+    }
+    if (gcfg.dspark_amf_file) |df| {
+        if (isSafeSiblingLeaf(df)) {
+            if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{df})) |sib| {
+                return .{ .kind = .standard, .amf_path = sib };
+            }
+        }
+    }
+    return null;
+}
+
+fn resolveSdkSiblingDraftAmfAlloc(
+    allocator: std.mem.Allocator,
+    amf_path: []const u8,
+    gcfg: *const graph.GraphConfig,
+) error{OutOfMemory}!?[:0]u8 {
+    const res = (try resolveSdkSiblingDraftWithConfigAlloc(allocator, null, amf_path, gcfg)) orelse return null;
+    return res.amf_path;
+}
+
+fn readSdkDFlareConfigJsonAlloc(
+    allocator: std.mem.Allocator,
+    draft_amf_path: [:0]const u8,
+    config_path: ?[]const u8,
+    target_amf_path: []const u8,
+    gcfg_opt: ?*const graph.GraphConfig,
+) FileIoError!?[]u8 {
+    var anchors_buf: [3][]const u8 = undefined;
+    var anchor_count: usize = 0;
+    appendSdkUniqueAnchor(&anchors_buf, &anchor_count, draft_amf_path);
+    appendSdkUniqueAnchor(&anchors_buf, &anchor_count, target_amf_path);
+    if (config_path) |cp| {
+        if (cp.len > 0) appendSdkUniqueAnchor(&anchors_buf, &anchor_count, cp);
+    }
+    const anchors = anchors_buf[0..anchor_count];
+
+    if (std.mem.endsWith(u8, draft_amf_path, ".amf")) {
+        const dstem = draft_amf_path[0 .. draft_amf_path.len - ".amf".len];
+        const exact_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{dstem}, 0);
+        defer allocator.free(exact_cfg);
+        if (fileExistsPosix(exact_cfg)) {
+            return try readFileAllocPosix(allocator, exact_cfg, 4 * 1024 * 1024);
+        }
+        const base_name = std.fs.path.basename(dstem);
+        if (base_name.len > 0) {
+            const stem_leaf = try std.fmt.allocPrint(allocator, "{s}_config.json", .{base_name});
+            defer allocator.free(stem_leaf);
+            if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{stem_leaf})) |sib_cfg| {
+                defer allocator.free(sib_cfg);
+                return try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
+            }
+        }
+    }
+
+    const prefer_dflash2 = if (gcfg_opt) |gcfg| (gcfg.is_glm5_next or gcfg.is_qwen4_exp) else false;
+    const cfg_candidates: [3][]const u8 = if (prefer_dflash2)
+        .{ "dflash2_config.json", "dflare_config.json", "dflash_config.json" }
+    else
+        .{ "dflare_config.json", "dflash_config.json", "dflash2_config.json" };
+    if (try findFirstExistingSiblingAlloc(allocator, anchors, &cfg_candidates)) |sib_cfg| {
+        defer allocator.free(sib_cfg);
+        return try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
+    }
+    return readEmbeddedMetaConfigJson(allocator, draft_amf_path);
+}
+
+fn parseExplicitDFlashTargetLayers(
+    allocator: std.mem.Allocator,
+    json_bytes: ?[]const u8,
+    buf: *[dflare_dfly.MAX_TARGET_TAPS]u16,
+) ?[]const u16 {
+    const jb = json_bytes orelse return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, jb, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const obj = parsed.value.object;
+    const arr_val = obj.get("target_layer_ids") orelse blk: {
+        const df = obj.get("dflash_config") orelse return null;
+        if (df != .object) return null;
+        break :blk df.object.get("target_layer_ids") orelse return null;
+    };
+    if (arr_val != .array) return null;
+    const items = arr_val.array.items;
+    if (items.len == 0 or items.len > buf.len) return null;
+    for (items, 0..) |item, idx| {
+        if (item != .integer or item.integer < 0 or item.integer > std.math.maxInt(u16)) return null;
+        buf[idx] = @intCast(item.integer);
+    }
+    return buf[0..items.len];
 }
 
 fn buildSiblingPathZ(
@@ -2607,6 +2755,12 @@ pub export fn ami_sdk_engine_create(
     const amf_path_owned = std.fmt.allocPrintSentinel(gpa, "{s}", .{amf_path}, 0) catch
         return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "amf_path alloc failed");
     defer if (!committed) gpa.free(amf_path_owned);
+    const config_path_owned: ?[:0]u8 = if (explicit_cfg) |cp|
+        (std.fmt.allocPrintSentinel(gpa, "{s}", .{cp}, 0) catch
+            return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "config_path alloc failed"))
+    else
+        null;
+    defer if (!committed) if (config_path_owned) |cp| gpa.free(cp);
 
     var backend: ModelBackend = undefined;
     if (is_graph) {
@@ -2647,16 +2801,29 @@ pub export fn ami_sdk_engine_create(
             }
         }
 
-        var auto_draft_owned: ?[:0]u8 = null;
-        defer if (auto_draft_owned) |p| gpa.free(p);
-        auto_draft_owned = resolveSdkSiblingDraftAmfAlloc(gpa, amf_path, &maybe_gcfg.?) catch
+        var auto_draft_res = resolveSdkSiblingDraftWithConfigAlloc(gpa, explicit_cfg, amf_path, &maybe_gcfg.?) catch
             return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "draft path alloc failed");
-        const draft_reserve_bytes = estimateExternalDraftReserveBytes(auto_draft_owned);
+        defer if (auto_draft_res) |*dr| dr.deinit(gpa);
+        const auto_draft_path: ?[:0]u8 = if (auto_draft_res) |dr| dr.amf_path else null;
+        const auto_draft_is_dflare: bool = if (auto_draft_res) |dr| dr.kind == .dflare else false;
+        const draft_reserve_bytes = estimateExternalDraftReserveBytes(auto_draft_path);
+
+        var dflash_taps_buf: [dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
+        var dflash_cfg_owned: ?[]u8 = null;
+        defer if (dflash_cfg_owned) |b| gpa.free(b);
+        if (auto_draft_is_dflare) {
+            if (auto_draft_path) |dap| {
+                dflash_cfg_owned = readSdkDFlareConfigJsonAlloc(gpa, dap, explicit_cfg, amf_path, &maybe_gcfg.?) catch |err| return mapFileIoError(err);
+            }
+        }
+        const explicit_dflash_taps: ?[]const u16 = parseExplicitDFlashTargetLayers(gpa, dflash_cfg_owned, &dflash_taps_buf);
 
         const gmodel = graph.GraphModel.loadFromFile(gpa, amf_path, maybe_gcfg.?, .{
             .max_seq_len = max_seq_len,
             .max_tree_nodes = tree_nodes,
             .enable_feature_taps = true,
+            .enable_dflare_taps = (auto_draft_is_dflare or maybe_gcfg.?.is_qwen4_exp),
+            .dflare_target_layers = explicit_dflash_taps,
             .wired_budget_override = rem_budget,
             .external_wired_reserve_bytes = draft_reserve_bytes,
             .startup_canary = opts.startup_canary != 0,
@@ -2759,6 +2926,7 @@ pub export fn ami_sdk_engine_create(
         .qwen3_vision = qwen3_vision_opt,
         .graph_cfg = maybe_gcfg,
         .amf_path_owned = amf_path_owned,
+        .config_path_owned = config_path_owned,
         .owned_tokenizer = owned_tokenizer,
         .chat_template = resolved_chat_tpl,
         .vocab_size = vocab_size,
@@ -3244,31 +3412,19 @@ pub export fn ami_sdk_engine_configure_speculative(
 
     if (resolved_mode == .auto) {
         if (eng.graph_cfg) |*gcfg| {
-            if (gcfg.m82_family.isInkling2()) {
-                const sib = buildSiblingPathZ(gpa, eng.amf_path_owned, "dflare.amf") catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
-                if (fileExistsPosix(sib)) {
-                    resolved_mode = .dflare;
-                    resolved_amf_owned = sib;
-                } else {
-                    gpa.free(sib);
-                }
-            } else if (gcfg.is_mimo_v2 or gcfg.is_glm5_next) {
-                for ([_][]const u8{ "dflash2.amf", "dflash.amf", "dflare.amf" }) |stem| {
-                    const sib = buildSiblingPathZ(gpa, eng.amf_path_owned, stem) catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
-                    if (fileExistsPosix(sib)) {
+            var sib_res = resolveSdkSiblingDraftWithConfigAlloc(gpa, eng.config_path_owned, eng.amf_path_owned, gcfg) catch
+                return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
+            if (sib_res) |*sr| {
+                switch (sr.kind) {
+                    .dflare => {
                         resolved_mode = .dflare;
-                        resolved_amf_owned = sib;
-                        break;
-                    }
-                    gpa.free(sib);
-                }
-            } else if (gcfg.m82_family.isHy4()) {
-                const sib = buildSiblingPathZ(gpa, eng.amf_path_owned, "dfly2.amf") catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
-                if (fileExistsPosix(sib)) {
-                    resolved_mode = .dfly2;
-                    resolved_amf_owned = sib;
-                } else {
-                    gpa.free(sib);
+                        resolved_amf_owned = sr.amf_path;
+                    },
+                    .dfly2 => {
+                        resolved_mode = .dfly2;
+                        resolved_amf_owned = sr.amf_path;
+                    },
+                    .standard => sr.deinit(gpa),
                 }
             }
         }
@@ -3305,34 +3461,28 @@ pub export fn ami_sdk_engine_configure_speculative(
                 .graph => |*m| m,
                 .qwen3 => return fail(AMI_SDK_ERR_UNSUPPORTED, "DFlare requires a GraphModel target"),
             };
+            const prefer_dflash2 = if (eng.graph_cfg) |gcfg| (gcfg.is_glm5_next or gcfg.is_qwen4_exp) else false;
             const draft_amf: [:0]const u8 = explicit_amf orelse blk: {
                 if (resolved_amf_owned == null) {
-                    for ([_][]const u8{ "dflare.amf", "dflash.amf", "dflash2.amf" }) |stem| {
-                        const sib = buildSiblingPathZ(gpa, eng.amf_path_owned, stem) catch
-                            return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
-                        if (fileExistsPosix(sib)) {
-                            resolved_amf_owned = sib;
-                            break;
-                        }
-                        gpa.free(sib);
-                    }
+                    var anchor_buf: [2][]const u8 = undefined;
+                    const anchors = buildSdkProbeAnchors(eng.amf_path_owned, eng.config_path_owned, &anchor_buf);
+                    const amf_candidates: [3][]const u8 = if (prefer_dflash2)
+                        .{ "dflash2.amf", "dflash.amf", "dflare.amf" }
+                    else
+                        .{ "dflare.amf", "dflash.amf", "dflash2.amf" };
+                    resolved_amf_owned = findFirstExistingSiblingAlloc(gpa, anchors, &amf_candidates) catch
+                        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
                     if (resolved_amf_owned == null) {
-                        resolved_amf_owned = buildSiblingPathZ(gpa, eng.amf_path_owned, "dflare.amf") catch
+                        resolved_amf_owned = buildSiblingPathZ(gpa, eng.amf_path_owned, amf_candidates[0]) catch
                             return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
                     }
                 }
                 break :blk resolved_amf_owned.?;
             };
             if (cfg_bytes_owned == null) {
-                for ([_][]const u8{ "dflare_config.json", "dflash_config.json", "dflash2_config.json" }) |cfg_nm| {
-                    const sib_cfg = buildSiblingPathZ(gpa, eng.amf_path_owned, cfg_nm) catch
-                        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
-                    defer gpa.free(sib_cfg);
-                    if (fileExistsPosix(sib_cfg)) {
-                        cfg_bytes_owned = readFileAllocPosix(gpa, sib_cfg, 4 * 1024 * 1024) catch |err| return mapFileIoError(err);
-                        break;
-                    }
-                }
+                const gcfg_ptr: ?*const graph.GraphConfig = if (eng.graph_cfg) |*gc| gc else null;
+                cfg_bytes_owned = readSdkDFlareConfigJsonAlloc(gpa, draft_amf, eng.config_path_owned, eng.amf_path_owned, gcfg_ptr) catch |err|
+                    return mapFileIoError(err);
             }
             new_dflare = spec_engine.LoadedDFlareProposer.loadFromFile(
                 gpa,
@@ -3353,18 +3503,22 @@ pub export fn ami_sdk_engine_configure_speculative(
                 .graph => |*m| m,
                 .qwen3 => return fail(AMI_SDK_ERR_UNSUPPORTED, "DFly2 requires a GraphModel target"),
             };
+            var dfly_anchor_buf: [2][]const u8 = undefined;
+            const dfly_anchors = buildSdkProbeAnchors(eng.amf_path_owned, eng.config_path_owned, &dfly_anchor_buf);
             const draft_amf: [:0]const u8 = explicit_amf orelse blk: {
                 if (resolved_amf_owned == null) {
-                    resolved_amf_owned = buildSiblingPathZ(gpa, eng.amf_path_owned, "dfly2.amf") catch
-                        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
+                    resolved_amf_owned = (findFirstExistingSiblingAlloc(gpa, dfly_anchors, &.{"dfly2.amf"}) catch
+                        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed")) orelse
+                        (buildSiblingPathZ(gpa, eng.amf_path_owned, "dfly2.amf") catch
+                            return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed"));
                 }
                 break :blk resolved_amf_owned.?;
             };
             if (cfg_bytes_owned == null) {
-                const sib_cfg = buildSiblingPathZ(gpa, eng.amf_path_owned, "dfly2_config.json") catch
+                const sib_cfg_opt = findFirstExistingSiblingAlloc(gpa, dfly_anchors, &.{"dfly2_config.json"}) catch
                     return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed");
-                defer gpa.free(sib_cfg);
-                if (fileExistsPosix(sib_cfg)) {
+                if (sib_cfg_opt) |sib_cfg| {
+                    defer gpa.free(sib_cfg);
                     cfg_bytes_owned = readFileAllocPosix(gpa, sib_cfg, 4 * 1024 * 1024) catch |err| return mapFileIoError(err);
                 }
             }
@@ -8723,6 +8877,153 @@ test "sdk.c_api: P2.3 estimateExternalDraftReserveBytes and sibling draft discov
     defer ta.free(found_opt.?);
     try std.testing.expectEqualStrings(sib_dflare, found_opt.?);
     try std.testing.expectEqual(@as(u64, draft_bytes.len) + ws_overhead, estimateExternalDraftReserveBytes(found_opt));
+}
+
+test "sdk.c_api: M9.14 Qwen4 is_qwen4_exp DFlash2 sibling discovery, split dirs, and target layer taps" {
+    const ta = std.testing.allocator;
+    const ws_overhead: u64 = 96 * 1024 * 1024;
+
+    const writeBytes = struct {
+        fn call(path_z: [:0]const u8, body: []const u8) !void {
+            const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            if (fd < 0) return error.FileCreateFailed;
+            defer _ = std.c.close(fd);
+            var off: usize = 0;
+            while (off < body.len) {
+                const rc = std.c.write(fd, body.ptr + off, body.len - off);
+                if (rc <= 0) return error.WriteFailed;
+                off += @intCast(rc);
+            }
+        }
+    }.call;
+
+    const makeSubdir = struct {
+        fn call(allocator: std.mem.Allocator, base: []const u8, name: []const u8) ![:0]u8 {
+            const sub = try std.fs.path.joinZ(allocator, &.{ base, name });
+            errdefer allocator.free(sub);
+            if (std.c.mkdir(sub.ptr, 0o755) != 0) return error.MkdirFailed;
+            return sub;
+        }
+    }.call;
+
+    const q4_cfg_json =
+        \\{"model_type":"qwen4_exp","vocab_size":512,"hidden_size":128,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":32,"linear_value_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64,"hc_count":4,"hc_lowrank":16,"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"mtp":{"amf_file":"mtp.amf","config_file":"mtp_config.json"}}
+    ;
+    var q4_cfg = try graph.GraphConfig.fromJson(ta, q4_cfg_json);
+    defer q4_cfg.deinit(ta);
+    try std.testing.expect(q4_cfg.is_qwen4_exp);
+
+    const dflash2_cfg_json =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_hidden_layers":5,"hidden_size":2048,"intermediate_size":6144,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"dflash_config":{"block_size":8,"target_layer_ids":[19,23,27,31,35],"mask_token_id":248077}}
+    ;
+
+    // 1. Split config/AMF dirs with `dflash2.amf`, `dflash2_config.json`, `dflare.amf`, and `mtp.amf` in `<amf_dir>`.
+    {
+        const tmp_root = try graph.makeTestTempDir(ta, "sdk_m914_q4_split");
+        defer {
+            graph.removeTestDir(ta, tmp_root);
+            ta.free(tmp_root);
+        }
+        const hf_dir = try makeSubdir(ta, tmp_root, "hf");
+        defer ta.free(hf_dir);
+        const amf_dir = try makeSubdir(ta, tmp_root, "amf");
+        defer ta.free(amf_dir);
+
+        const hf_cfg = try std.fs.path.joinZ(ta, &.{ hf_dir, "config.json" });
+        defer ta.free(hf_cfg);
+        const amf_model = try std.fs.path.joinZ(ta, &.{ amf_dir, "model.amf" });
+        defer ta.free(amf_model);
+        const amf_dflash2 = try std.fs.path.joinZ(ta, &.{ amf_dir, "dflash2.amf" });
+        defer ta.free(amf_dflash2);
+        const amf_dflash2_cfg = try std.fs.path.joinZ(ta, &.{ amf_dir, "dflash2_config.json" });
+        defer ta.free(amf_dflash2_cfg);
+        const amf_dflare = try std.fs.path.joinZ(ta, &.{ amf_dir, "dflare.amf" });
+        defer ta.free(amf_dflare);
+        const amf_mtp = try std.fs.path.joinZ(ta, &.{ amf_dir, "mtp.amf" });
+        defer ta.free(amf_mtp);
+
+        const dflash2_payload = "SDK_QWEN4_DFLASH2_PAYLOAD_BYTES";
+        try writeBytes(hf_cfg, q4_cfg_json);
+        try writeBytes(amf_model, "stub-model");
+        try writeBytes(amf_dflare, "stub-dflare");
+        try writeBytes(amf_mtp, "stub-mtp");
+        try writeBytes(amf_dflash2, dflash2_payload);
+        try writeBytes(amf_dflash2_cfg, dflash2_cfg_json);
+
+        var split_res = (try resolveSdkSiblingDraftWithConfigAlloc(ta, hf_cfg, amf_model, &q4_cfg)) orelse return error.TestUnexpectedResult;
+        defer split_res.deinit(ta);
+        try std.testing.expectEqual(SdkSiblingDraftKind.dflare, split_res.kind);
+        try std.testing.expectEqualStrings(amf_dflash2, split_res.amf_path);
+        try std.testing.expectEqual(@as(u64, dflash2_payload.len) + ws_overhead, estimateExternalDraftReserveBytes(split_res.amf_path));
+
+        const same_dir_path = (try resolveSdkSiblingDraftAmfAlloc(ta, amf_model, &q4_cfg)) orelse return error.TestUnexpectedResult;
+        defer ta.free(same_dir_path);
+        try std.testing.expectEqualStrings(amf_dflash2, same_dir_path);
+
+        const cfg_bytes = (try readSdkDFlareConfigJsonAlloc(ta, split_res.amf_path, hf_cfg, amf_model, &q4_cfg)) orelse return error.TestUnexpectedResult;
+        defer ta.free(cfg_bytes);
+        try std.testing.expectEqualStrings(dflash2_cfg_json, cfg_bytes);
+
+        var taps_buf: [dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
+        const taps = parseExplicitDFlashTargetLayers(ta, cfg_bytes, &taps_buf) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u16, &.{ 19, 23, 27, 31, 35 }, taps);
+    }
+
+    // 2. Config-dir fallback with embedded `__meta.config_json` when `<amf_dir>` has only `model.amf`.
+    {
+        const tmp_root = try graph.makeTestTempDir(ta, "sdk_m914_q4_cfgdir_emb");
+        defer {
+            graph.removeTestDir(ta, tmp_root);
+            ta.free(tmp_root);
+        }
+        const hf_dir = try makeSubdir(ta, tmp_root, "hf");
+        defer ta.free(hf_dir);
+        const amf_dir = try makeSubdir(ta, tmp_root, "amf");
+        defer ta.free(amf_dir);
+
+        const hf_cfg = try std.fs.path.joinZ(ta, &.{ hf_dir, "config.json" });
+        defer ta.free(hf_cfg);
+        const hf_dflash2 = try std.fs.path.joinZ(ta, &.{ hf_dir, "dflash2.amf" });
+        defer ta.free(hf_dflash2);
+        const amf_model = try std.fs.path.joinZ(ta, &.{ amf_dir, "model.amf" });
+        defer ta.free(amf_model);
+        const amf_mtp = try std.fs.path.joinZ(ta, &.{ amf_dir, "mtp.amf" });
+        defer ta.free(amf_mtp);
+
+        const meta_copy = try ta.dupe(u8, dflash2_cfg_json);
+        defer ta.free(meta_copy);
+        const dflash2_amf_bytes = try graph.buildTestAmf(ta, "sdk-q4-dflash2-emb", &.{.{
+            .name = amf_mod.META_CONFIG_JSON,
+            .kind = .metadata,
+            .dtype = .u32,
+            .shape = .{ @intCast(meta_copy.len), 0, 0, 0 },
+            .ndim = 1,
+            .bytes = meta_copy,
+        }});
+        defer ta.free(dflash2_amf_bytes);
+
+        try writeBytes(hf_cfg, q4_cfg_json);
+        try writeBytes(amf_model, "stub-model");
+        try writeBytes(amf_mtp, "stub-mtp");
+
+        // Before placing `dflash2.amf`, having only `mtp.amf` does NOT trigger DFlare sibling discovery.
+        try std.testing.expect((try resolveSdkSiblingDraftWithConfigAlloc(ta, hf_cfg, amf_model, &q4_cfg)) == null);
+
+        try writeBytes(hf_dflash2, dflash2_amf_bytes);
+        var cfgdir_res = (try resolveSdkSiblingDraftWithConfigAlloc(ta, hf_cfg, amf_model, &q4_cfg)) orelse return error.TestUnexpectedResult;
+        defer cfgdir_res.deinit(ta);
+        try std.testing.expectEqual(SdkSiblingDraftKind.dflare, cfgdir_res.kind);
+        try std.testing.expectEqualStrings(hf_dflash2, cfgdir_res.amf_path);
+        try std.testing.expectEqual(@as(u64, dflash2_amf_bytes.len) + ws_overhead, estimateExternalDraftReserveBytes(cfgdir_res.amf_path));
+
+        const emb_cfg = (try readSdkDFlareConfigJsonAlloc(ta, cfgdir_res.amf_path, hf_cfg, amf_model, &q4_cfg)) orelse return error.TestUnexpectedResult;
+        defer ta.free(emb_cfg);
+        try std.testing.expectEqualStrings(dflash2_cfg_json, emb_cfg);
+
+        var taps_buf: [dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
+        const taps = parseExplicitDFlashTargetLayers(ta, emb_cfg, &taps_buf) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(u16, &.{ 19, 23, 27, 31, 35 }, taps);
+    }
 }
 
 test "sdk.c_api: W33 cold_media_path EngineOptions ABI, error mapping, and fail-closed guards" {
