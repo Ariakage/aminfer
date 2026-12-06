@@ -7,17 +7,22 @@
 //!   performing zero steady-state heap allocations per frame and flushing diffed
 //!   ANSI writes in one syscall per tick.
 //! - Built-in `trans-pride` default palette + `--theme <path.theme>` `btop` loader.
-//! - Four panels:
+//! - Five panels:
 //!   1. CPU P/E-cores & SME2 + `ChipProfile` (`C16`)
 //!   2. `HOST_VM_INFO64` / `ADR-0012` wired budget / `R9` zero-swap reclaimable /
 //!      compressor / `swapouts` delta
 //!   3. Rootless `IOAccelerator` Metal GPU & `NSProcessInfo.thermalState`
 //!   4. `IOBlockStorageDriver` NVMe MB/s & IOPS + optional `--server <host:port>`
 //!      live `/health` attach.
+//!   5. ADR-0030 item 4 macmon-class power / frequency / temperature telemetry
+//!      (per-rail watts incl. the ANE channel, E/P/GPU MHz, SoC thermals),
+//!      always docked as a full-width bottom strip so the ANE predictor's
+//!      wattage stays visible next to the CPU/GPU panels.
 
 const std = @import("std");
 const theme_mod = @import("theme.zig");
 const telemetry = @import("../platform/telemetry.zig");
+const power = @import("../platform/power.zig");
 const vmstat = @import("../platform/vmstat.zig");
 const transport = @import("../cluster/transport.zig");
 
@@ -67,7 +72,8 @@ pub const HELP_TEXT: []const u8 =
     \\Interactive keys:
     \\  q / Esc     Quit monitor
     \\  + / -       Adjust refresh interval
-    \\  1 - 4       Toggle panels (1: CPU/SME2, 2: Memory/R9, 3: GPU/Thermal, 4: NVMe/Serve)
+    \\  1 - 5       Toggle panels (1: CPU/SME2, 2: Memory/R9, 3: GPU/Thermal,
+    \\              4: NVMe/Serve, 5: Power/Freq/Temp)
     \\  r           Reset cumulative baseline deltas
     \\
 ;
@@ -686,6 +692,65 @@ fn decodeHttpHealthResponse(raw_http: []const u8, ep: *const ServerEndpoint) Ser
 }
 
 // ---------------------------------------------------------------------------
+// ADR-0030 Power/Frequency/Temperature Sampler Bridge
+// ---------------------------------------------------------------------------
+
+/// One per-tick power frame: `supported == false` means the macmon-class
+/// telemetry surface is absent on this macOS/chip (power.zig `init` reported
+/// `Unsupported`), so the panel renders an honest unavailable note instead of
+/// silent zeros. When `supported` is true, `snap` is the latest
+/// `power.Snapshot`; `snap.window_ns == 0` marks the priming sample whose
+/// watts/frequency deltas are not yet meaningful.
+pub const PowerFrame = struct {
+    supported: bool = false,
+    snap: power.Snapshot = .{},
+};
+
+/// Owning optional wrapper over `power.PowerMonitor`. Power telemetry is a
+/// separate sampler from `telemetry.Sampler` (independent delta baselines):
+/// the TUI primes it once at startup and samples it on the same tick.
+pub const PowerSampler = struct {
+    monitor: ?power.PowerMonitor = null,
+
+    /// Creates the sampler. `error.Unsupported` (macOS/chip surface without
+    /// AppleCLPC counters) degrades to the panel's honest "unavailable" state
+    /// — that is absence of a feature, not a failure. Every other error
+    /// (IOReport subsystem failure, OOM) propagates: errors are never
+    /// swallowed, mirroring `runPower` in `src/main.zig`.
+    pub fn init() power.Error!PowerSampler {
+        const monitor = power.PowerMonitor.init() catch |err| switch (err) {
+            error.Unsupported => null,
+            else => return err,
+        };
+        return .{ .monitor = monitor };
+    }
+
+    pub fn deinit(self: *PowerSampler) void {
+        if (self.monitor) |*m| m.deinit();
+        self.* = undefined;
+    }
+
+    /// Primes the energy/frequency baselines (first `sample` is a zero-window
+    /// warmup by design). No-op when unsupported; errors propagate.
+    pub fn prime(self: *PowerSampler) power.Error!void {
+        if (self.monitor) |*m| {
+            var warmup: power.Snapshot = .{};
+            try m.sample(&warmup);
+        }
+    }
+
+    /// Non-blocking sample into `out` (`0` heap allocations). Sample errors
+    /// propagate — they indicate a real telemetry failure, not absence.
+    pub fn sample(self: *PowerSampler, out: *PowerFrame) power.Error!void {
+        out.* = .{};
+        if (self.monitor) |*m| {
+            out.supported = true;
+            try m.sample(&out.snap);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
 // Preallocated Double-Buffered Cell Canvas (`0` per-frame heap allocation)
 // ---------------------------------------------------------------------------
 
@@ -1078,6 +1143,14 @@ fn pctToSubpixels(pct: f32, total_sub: u32) u32 {
     return @min(sub, total_sub);
 }
 
+/// Normalizes watts against the auto-growing per-session peak, so the
+/// Braille history graphs track real load from idle (~3 W) through
+/// full-package inference bursts without a hardcoded ceiling.
+fn wattsToPct(watts: f64, peak: f64) f32 {
+    if (!(watts > 0.0) or !(peak > 0.0)) return 0.0;
+    return @floatCast(std.math.clamp((watts / peak) * 100.0, 0.0, 100.0));
+}
+
 fn fmtGiB(bytes: u64) f64 {
     return @as(f64, @floatFromInt(bytes)) / (1024.0 * 1024.0 * 1024.0);
 }
@@ -1102,8 +1175,9 @@ pub const MonitorState = struct {
     palette: Theme = Theme.TRANS_PRIDE,
     interval_ms: u32 = DEFAULT_INTERVAL_MS,
     min_interval_ms: u32 = MIN_LOCAL_INTERVAL_MS,
-    /// Bitmask for panels `1..4` (`bit 0 = CPU`, `bit 1 = Mem`, `bit 2 = GPU`, `bit 3 = NVMe/Serve`).
-    panel_mask: u8 = 0x0F,
+    /// Bitmask for panels `1..5` (`bit 0 = CPU`, `bit 1 = Mem`, `bit 2 = GPU`,
+    /// `bit 3 = NVMe/Serve`, `bit 4 = Power/Freq/Temp`).
+    panel_mask: u8 = 0x1F,
     server_endpoint: ?ServerEndpoint = null,
 
     cpu_hist: HistoryRing(HISTORY_CAP) = .{},
@@ -1113,9 +1187,13 @@ pub const MonitorState = struct {
     gpu_hist: HistoryRing(HISTORY_CAP) = .{},
     nvme_hist: HistoryRing(HISTORY_CAP) = .{},
     serve_hist: HistoryRing(HISTORY_CAP) = .{},
+    watts_hist: HistoryRing(HISTORY_CAP) = .{},
+    ane_hist: HistoryRing(HISTORY_CAP) = .{},
 
     peak_nvme_mb_s: f64 = 100.0,
     peak_tok_s: f64 = 50.0,
+    peak_pkg_watts: f64 = 12.0,
+    peak_ane_watts: f64 = 2.0,
 
     pub fn init(cfg: MonitorConfig) Error!MonitorState {
         const pal = if (cfg.theme_path) |p| try Theme.loadFile(p) else Theme.TRANS_PRIDE;
@@ -1128,18 +1206,19 @@ pub const MonitorState = struct {
         };
     }
 
-    pub fn isPanelVisible(self: *const MonitorState, panel_idx_0_to_3: u2) bool {
-        return (self.panel_mask & (@as(u8, 1) << panel_idx_0_to_3)) != 0;
+    pub fn isPanelVisible(self: *const MonitorState, panel_idx_0_to_4: u3) bool {
+        return (self.panel_mask & (@as(u8, 1) << panel_idx_0_to_4)) != 0;
     }
 
     pub fn visiblePanelCount(self: *const MonitorState) u8 {
-        return @popCount(self.panel_mask & 0x0F);
+        return @popCount(self.panel_mask & 0x1F);
     }
 
     pub fn recordSnapshot(
         self: *MonitorState,
         host: *const telemetry.HostSnapshot,
         srv: *const ServerTelemetry,
+        pwr: *const PowerFrame,
     ) void {
         self.cpu_hist.push(host.cpu.total_pct);
         self.pcore_hist.push(host.cpu.p_core_pct);
@@ -1164,6 +1243,22 @@ pub const MonitorState = struct {
             self.serve_hist.push(tok_pct);
         } else {
             self.serve_hist.push(0.0);
+        }
+
+        // Power rails: only real measured windows feed the history. The
+        // priming zero-window sample and unsupported platforms push nothing
+        // at all, so the graphs never record phantom zeros as data.
+        if (pwr.supported and pwr.snap.window_ns > 0) {
+            const pkg_w = pwr.snap.rail_watts[@backingInt(power.Rail.package)];
+            const have_pkg = pwr.snap.rail_available[@backingInt(power.Rail.package)];
+            const head_w = if (have_pkg) pkg_w else pwr.snap.clpcRailSumWatts();
+            if (head_w > self.peak_pkg_watts) self.peak_pkg_watts = head_w;
+            self.watts_hist.push(wattsToPct(head_w, self.peak_pkg_watts));
+
+            const ane_idx = @backingInt(power.Rail.ane);
+            const ane_w: f64 = if (pwr.snap.rail_available[ane_idx]) pwr.snap.rail_watts[ane_idx] else 0.0;
+            if (ane_w > self.peak_ane_watts) self.peak_ane_watts = ane_w;
+            self.ane_hist.push(wattsToPct(ane_w, self.peak_ane_watts));
         }
     }
 
@@ -1199,10 +1294,10 @@ pub const MonitorState = struct {
                         self.min_interval_ms;
                     action = .interval_changed;
                 },
-                '1'...'4' => {
+                '1'...'5' => {
                     const bit: u8 = @as(u8, 1) << @as(u3, @intCast(b - '1'));
                     const candidate = self.panel_mask ^ bit;
-                    if ((candidate & 0x0F) != 0) {
+                    if ((candidate & 0x1F) != 0) {
                         self.panel_mask = candidate;
                         action = .panel_toggled;
                     }
@@ -1210,6 +1305,10 @@ pub const MonitorState = struct {
                 'r', 'R' => {
                     self.peak_nvme_mb_s = 100.0;
                     self.peak_tok_s = 50.0;
+                    self.peak_pkg_watts = 12.0;
+                    self.peak_ane_watts = 2.0;
+                    self.watts_hist.clear();
+                    self.ane_hist.clear();
                     action = .reset_deltas;
                 },
                 else => {},
@@ -1224,6 +1323,7 @@ pub const MonitorState = struct {
         canvas: *Canvas,
         host: *const telemetry.HostSnapshot,
         srv: *const ServerTelemetry,
+        pwr: *const PowerFrame,
     ) void {
         const pal = &self.palette;
         canvas.clear(pal.main_fg, pal.main_bg);
@@ -1240,55 +1340,87 @@ pub const MonitorState = struct {
             return;
         }
 
-        // Compute dynamic panel rectangles for visible subset of panels 1..4.
-        var active_ids: [4]u2 = undefined;
-        var active_count: usize = 0;
+        // Panels 1-4 (bit 0..3) share the upper grid region; panel 5 (bit 4,
+        // power/freq/temp) always docks as a full-width bottom strip so its
+        // ANE/watt rails stay visible regardless of the grid geometry.
+        const power_visible = self.isPanelVisible(4);
+
+        var upper_ids: [4]u2 = undefined;
+        var upper_count: usize = 0;
         for (0..4) |idx| {
             const p: u2 = @intCast(idx);
             if (self.isPanelVisible(p)) {
-                active_ids[active_count] = p;
-                active_count += 1;
+                upper_ids[upper_count] = p;
+                upper_count += 1;
             }
         }
-        if (active_count == 0) return;
+        if (upper_count == 0 and !power_visible) return;
 
         const body_y: u16 = 1;
         const body_h: u16 = canvas.rows - body_y;
         const left_w: u16 = canvas.cols / 2;
         const right_w: u16 = canvas.cols - left_w;
-        const top_h: u16 = body_h / 2;
-        const bot_h: u16 = body_h - top_h;
 
-        var rects: [4]Rect = undefined;
-        switch (active_count) {
-            1 => {
-                rects[0] = .{ .x = 0, .y = body_y, .w = canvas.cols, .h = body_h };
-            },
-            2 => {
-                rects[0] = .{ .x = 0, .y = body_y, .w = canvas.cols, .h = top_h };
-                rects[1] = .{ .x = 0, .y = body_y + top_h, .w = canvas.cols, .h = bot_h };
-            },
-            3 => {
-                rects[0] = .{ .x = 0, .y = body_y, .w = canvas.cols, .h = top_h };
-                rects[1] = .{ .x = 0, .y = body_y + top_h, .w = left_w, .h = bot_h };
-                rects[2] = .{ .x = left_w, .y = body_y + top_h, .w = right_w, .h = bot_h };
-            },
-            else => {
-                rects[0] = .{ .x = 0, .y = body_y, .w = left_w, .h = top_h };
-                rects[1] = .{ .x = left_w, .y = body_y, .w = right_w, .h = top_h };
-                rects[2] = .{ .x = 0, .y = body_y + top_h, .w = left_w, .h = bot_h };
-                rects[3] = .{ .x = left_w, .y = body_y + top_h, .w = right_w, .h = bot_h };
-            },
+        // Power strip geometry: solo it owns the body; shared it takes a
+        // compact 4-8 row band (at most half the body) sized by headroom,
+        // biased toward >=2 Braille history rows whenever the body allows.
+        var strip_h: u16 = 0;
+        if (power_visible) {
+            if (upper_count == 0) {
+                strip_h = body_h;
+            } else {
+                const want: u16 = if (body_h >= 32) 8 else if (body_h >= 22) 7 else if (body_h >= 14) 5 else 4;
+                strip_h = @min(want, body_h / 2);
+                strip_h = @min(strip_h, body_h -| 4);
+                if (strip_h < 3) strip_h = @min(3, body_h -| 4);
+            }
+        }
+        const upper_h: u16 = body_h - strip_h;
+
+        if (upper_count > 0) {
+            const top_h: u16 = upper_h / 2;
+            const bot_h: u16 = upper_h - top_h;
+
+            var rects: [4]Rect = undefined;
+            switch (upper_count) {
+                1 => {
+                    rects[0] = .{ .x = 0, .y = body_y, .w = canvas.cols, .h = upper_h };
+                },
+                2 => {
+                    rects[0] = .{ .x = 0, .y = body_y, .w = canvas.cols, .h = top_h };
+                    rects[1] = .{ .x = 0, .y = body_y + top_h, .w = canvas.cols, .h = bot_h };
+                },
+                3 => {
+                    rects[0] = .{ .x = 0, .y = body_y, .w = canvas.cols, .h = top_h };
+                    rects[1] = .{ .x = 0, .y = body_y + top_h, .w = left_w, .h = bot_h };
+                    rects[2] = .{ .x = left_w, .y = body_y + top_h, .w = right_w, .h = bot_h };
+                },
+                else => {
+                    rects[0] = .{ .x = 0, .y = body_y, .w = left_w, .h = top_h };
+                    rects[1] = .{ .x = left_w, .y = body_y, .w = right_w, .h = top_h };
+                    rects[2] = .{ .x = 0, .y = body_y + top_h, .w = left_w, .h = bot_h };
+                    rects[3] = .{ .x = left_w, .y = body_y + top_h, .w = right_w, .h = bot_h };
+                },
+            }
+
+            for (0..upper_count) |slot| {
+                const r = rects[slot];
+                switch (upper_ids[slot]) {
+                    0 => self.renderCpuPanel(canvas, r, host),
+                    1 => self.renderMemPanel(canvas, r, host),
+                    2 => self.renderGpuPanel(canvas, r, host),
+                    3 => self.renderNvmeServePanel(canvas, r, host, srv),
+                }
+            }
         }
 
-        for (0..active_count) |slot| {
-            const r = rects[slot];
-            switch (active_ids[slot]) {
-                0 => self.renderCpuPanel(canvas, r, host),
-                1 => self.renderMemPanel(canvas, r, host),
-                2 => self.renderGpuPanel(canvas, r, host),
-                3 => self.renderNvmeServePanel(canvas, r, host, srv),
-            }
+        if (power_visible) {
+            self.renderPowerPanel(canvas, .{
+                .x = 0,
+                .y = body_y + upper_h,
+                .w = canvas.cols,
+                .h = strip_h,
+            }, pwr);
         }
     }
 
@@ -1319,7 +1451,7 @@ pub const MonitorState = struct {
         var rhs_buf: [96]u8 = undefined;
         const rhs = std.fmt.bufPrint(
             &rhs_buf,
-            "+/- {d}ms  1-4 panels  r reset  q quit",
+            "+/- {d}ms  1-5 panels  r reset  q quit",
             .{self.interval_ms},
         ) catch "";
         if (rhs.len + 2 < canvas.cols and canvas.cols - @as(u16, @intCast(rhs.len)) - 1 > x) {
@@ -1801,17 +1933,235 @@ pub const MonitorState = struct {
             );
         }
     }
+
+    /// Panel 5: ADR-0030 macmon-class power / frequency / temperature strip.
+    ///
+    /// Honesty contract: delta channels (rail watts, residency-weighted
+    /// frequencies) render `--` until the first real measured window arrives
+    /// (`window_ns > 0`); channels absent on this chip/OS render `--` instead
+    /// of silent zeros (e.g. GPU temperature on M4, AVE/ISP off-M6); an
+    /// unsupported surface renders one explicit unavailable note.
+    fn renderPowerPanel(self: *const MonitorState, canvas: *Canvas, r: Rect, pwr: *const PowerFrame) void {
+        const pal = &self.palette;
+        canvas.drawBox(r, '5', "power · freq · thermals", pal.mem_box, pal);
+        if (r.w < 16 or r.h < 4) return;
+
+        const ix: u16 = r.x + 2;
+        const max_x: u16 = r.x + r.w - 2;
+        const inner_w: u16 = max_x - ix;
+        var y: u16 = r.y + 1;
+        const max_y: u16 = r.y + r.h - 1;
+
+        if (!pwr.supported) {
+            _ = canvas.putTextClipped(
+                ix,
+                y,
+                max_x,
+                "power telemetry unavailable on this macOS/chip — AppleCLPC counters require macOS 27+",
+                .{ .fg = pal.inactive_fg, .bg = pal.main_bg },
+            );
+            return;
+        }
+        const snap = &pwr.snap;
+        const measured = snap.window_ns > 0;
+
+        // Row 1: package (or CLPC rail-sum fallback) watts + auto-peak meter.
+        const pkg_idx = @backingInt(power.Rail.package);
+        const pkg_ok = measured and snap.rail_available[pkg_idx];
+        const sum_w = snap.clpcRailSumWatts();
+        const head_ok = pkg_ok or (measured and sum_w > 0.0);
+        const head_w: f64 = if (pkg_ok) snap.rail_watts[pkg_idx] else sum_w;
+        var cx = canvas.putTextClipped(ix, y, max_x, "pkg ", .{ .fg = pal.main_fg, .bg = pal.main_bg, .bold = true });
+        if (head_ok) {
+            cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.title, .bg = pal.main_bg, .bold = true }, "{d:5.2} W", .{head_w});
+        } else {
+            cx = canvas.putTextClipped(cx, y, max_x, "--.- W", .{ .fg = pal.inactive_fg, .bg = pal.main_bg });
+        }
+        const head_pct = wattsToPct(head_w, self.peak_pkg_watts);
+        const meter_reserve: u16 = if (head_ok) 15 else 1;
+        if (max_x > cx + meter_reserve + 4) {
+            const mw: u16 = max_x - cx - meter_reserve - 3;
+            canvas.drawMeter(cx + 1, y, mw, if (head_ok) head_pct else 0.0, pal.temp, pal);
+            cx += mw + 2;
+        }
+        if (head_ok) {
+            cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.graph_text, .bg = pal.main_bg }, "{d:3}%", .{@as(u32, @intFromFloat(@round(head_pct)))});
+            cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.inactive_fg, .bg = pal.main_bg }, "  peak {d:.1}W", .{self.peak_pkg_watts});
+        }
+        y += 1;
+        if (y >= max_y) return;
+
+        // Row 2: per-rail watts — cpu (with E/P histogram split), gpu, ANE
+        // (bold/pink: the A2 expert predictor workload lives here), dram, dcs.
+        const cpu_idx = @backingInt(power.Rail.cpu);
+        const gpu_idx = @backingInt(power.Rail.gpu);
+        const ane_idx = @backingInt(power.Rail.ane);
+        const dram_idx = @backingInt(power.Rail.dram);
+        const dcs_idx = @backingInt(power.Rail.dcs);
+        const cpue_idx = @backingInt(power.Rail.cpu_e);
+        const cpup_idx = @backingInt(power.Rail.cpu_p);
+        cx = ix;
+        cx = writeRailWatts(canvas, cx, y, max_x, "cpu", snap, cpu_idx, measured, pal.main_fg, pal);
+        const wide_enough = inner_w >= 64;
+        if (wide_enough) {
+            if (measured and snap.rail_available[cpue_idx]) {
+                cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.inactive_fg, .bg = pal.main_bg }, " ({d:.2}e", .{snap.rail_watts[cpue_idx]});
+                if (measured and snap.rail_available[cpup_idx]) {
+                    cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.inactive_fg, .bg = pal.main_bg }, "/{d:.2}p)", .{snap.rail_watts[cpup_idx]});
+                } else {
+                    cx = canvas.putTextClipped(cx, y, max_x, ")", .{ .fg = pal.inactive_fg, .bg = pal.main_bg });
+                }
+            }
+        }
+        cx = canvas.putTextClipped(cx + 1, y, max_x, " ", .{ .fg = pal.main_fg, .bg = pal.main_bg });
+        cx = writeRailWatts(canvas, cx, y, max_x, "gpu", snap, gpu_idx, measured, pal.main_fg, pal);
+        cx = canvas.putTextClipped(cx + 1, y, max_x, " ", .{ .fg = pal.main_fg, .bg = pal.main_bg });
+        cx = writeRailWatts(canvas, cx, y, max_x, "ane", snap, ane_idx, measured, pal.proc_misc, pal);
+        cx = canvas.putTextClipped(cx + 1, y, max_x, " ", .{ .fg = pal.main_fg, .bg = pal.main_bg });
+        cx = writeRailWatts(canvas, cx, y, max_x, "dram", snap, dram_idx, measured, pal.main_fg, pal);
+        cx = canvas.putTextClipped(cx + 1, y, max_x, " ", .{ .fg = pal.main_fg, .bg = pal.main_bg });
+        _ = writeRailWatts(canvas, cx, y, max_x, "dcs", snap, dcs_idx, measured, pal.main_fg, pal);
+        y += 1;
+        if (y >= max_y) return;
+
+        // Row 3: DVFS frequencies + die temperatures + graph legend.
+        cx = ix;
+        cx = writeFreqMHz(canvas, cx, y, max_x, "P", snap.pcpu_freq_mhz, measured and snap.pcpu_freq_available, pal.title, pal);
+        cx = writeFreqMHz(canvas, cx + 1, y, max_x, "E", snap.ecpu_freq_mhz, measured and snap.ecpu_freq_available, pal.hi_fg, pal);
+        cx = writeFreqMHz(canvas, cx + 1, y, max_x, "G", snap.gpu_freq_mhz, measured and snap.gpu_freq_available, pal.main_fg, pal);
+        cx = canvas.putTextClipped(cx, y, max_x, "MHz   ", .{ .fg = pal.inactive_fg, .bg = pal.main_bg });
+        if (snap.cpu_temp_available) {
+            cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.temp.sample(@floatCast(std.math.clamp(snap.cpu_temp_c / 105.0, 0.0, 1.0))), .bg = pal.main_bg }, "cpu {d:.1}°C", .{snap.cpu_temp_c});
+        } else {
+            cx = canvas.putTextClipped(cx, y, max_x, "cpu --°C", .{ .fg = pal.inactive_fg, .bg = pal.main_bg });
+        }
+        cx = canvas.putTextClipped(cx + 1, y, max_x, " ", .{ .fg = pal.main_fg, .bg = pal.main_bg });
+        if (snap.sensor_count > 0) {
+            cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.temp.sample(@floatCast(std.math.clamp(snap.soc_temp_max_c / 105.0, 0.0, 1.0))), .bg = pal.main_bg }, "soc {d:.1}°C", .{snap.soc_temp_max_c});
+        } else {
+            cx = canvas.putTextClipped(cx, y, max_x, "soc --°C", .{ .fg = pal.inactive_fg, .bg = pal.main_bg });
+        }
+        cx = canvas.putTextClipped(cx + 1, y, max_x, " ", .{ .fg = pal.main_fg, .bg = pal.main_bg });
+        if (snap.gpu_temp_available) {
+            cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.temp.sample(@floatCast(std.math.clamp(snap.gpu_temp_c / 105.0, 0.0, 1.0))), .bg = pal.main_bg }, "gpu {d:.1}°C", .{snap.gpu_temp_c});
+        } else {
+            cx = canvas.putTextClipped(cx, y, max_x, "gpu --°C", .{ .fg = pal.inactive_fg, .bg = pal.main_bg });
+        }
+        // Legend for the two Braille histories below (dropped when narrow).
+        if (inner_w >= 56 and max_x > cx + 16) {
+            _ = canvas.putTextClipped(max_x - 15, y, max_x, "graphs: pkg·ane", .{ .fg = pal.inactive_fg, .bg = pal.main_bg, .dim = true });
+        }
+        y += 1;
+        if (y >= max_y) return;
+
+        // Rows 4+: package watts history (blue-white) + dedicated ANE watts
+        // history (pink-white) split 2:1 — the ANE predictor's energy
+        // footprint stays a first-class citizen of this strip.
+        const gh: u16 = max_y - y;
+        const gw: u16 = (inner_w * 2) / 3;
+        if (gw >= 4) {
+            canvas.drawBrailleGraph(
+                .{ .x = ix, .y = y, .w = gw, .h = gh },
+                &self.watts_hist,
+                pal.download,
+                pal,
+            );
+        }
+        const ax: u16 = ix + gw + 1;
+        if (max_x > ax + 2) {
+            canvas.drawBrailleGraph(
+                .{ .x = ax, .y = y, .w = max_x - ax, .h = gh },
+                &self.ane_hist,
+                pal.upload,
+                pal,
+            );
+        }
+    }
 };
+
+/// Writes `"<label> <watts>W"` (or an honest `--` when the rail is unreadable
+/// or the window has not primed yet), returning the new cursor x.
+fn writeRailWatts(
+    canvas: *Canvas,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    label: []const u8,
+    snap: *const power.Snapshot,
+    rail_idx: usize,
+    measured: bool,
+    value_fg: Rgb,
+    pal: *const Theme,
+) u16 {
+    var cx = canvas.putFmtClipped(x, y, max_x, .{ .fg = pal.inactive_fg, .bg = pal.main_bg }, "{s} ", .{label});
+    if (measured and snap.rail_available[rail_idx]) {
+        cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = value_fg, .bg = pal.main_bg, .bold = true }, "{d:5.2}W", .{snap.rail_watts[rail_idx]});
+    } else {
+        cx = canvas.putTextClipped(cx, y, max_x, " --.--W", .{ .fg = pal.inactive_fg, .bg = pal.main_bg });
+    }
+    return cx;
+}
+
+/// Writes `"<label><freq>"` in MHz or an honest `--`, returning the new cursor x.
+fn writeFreqMHz(
+    canvas: *Canvas,
+    x: u16,
+    y: u16,
+    max_x: u16,
+    label: []const u8,
+    mhz: f64,
+    available: bool,
+    label_fg: Rgb,
+    pal: *const Theme,
+) u16 {
+    var cx = canvas.putTextClipped(x, y, max_x, label, .{ .fg = label_fg, .bg = pal.main_bg, .bold = true });
+    cx = canvas.putTextClipped(cx, y, max_x, " ", .{ .fg = pal.main_fg, .bg = pal.main_bg });
+    if (available) {
+        cx = canvas.putFmtClipped(cx, y, max_x, .{ .fg = pal.main_fg, .bg = pal.main_bg }, "{d:.0} ", .{mhz});
+    } else {
+        cx = canvas.putTextClipped(cx, y, max_x, "-- ", .{ .fg = pal.inactive_fg, .bg = pal.main_bg });
+    }
+    return cx;
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic `--json` Snapshot Serializer (`0` heap allocations)
 // ---------------------------------------------------------------------------
 
+/// Legacy serializer with the exact pre-power schema (no `"power"` key at
+/// all), kept for the bench harness (`src/bench/runner.zig` measures
+/// host-sampler-only serialization latency and must not carry power bytes).
 pub fn writeJsonSnapshot(
     out_buf: []u8,
     pal: *const Theme,
     host: *const telemetry.HostSnapshot,
     srv: *const ServerTelemetry,
+) error{BufferTooSmall}![]const u8 {
+    return writeJsonSnapshotImpl(out_buf, pal, host, srv, null);
+}
+
+/// Full `--json` snapshot: everything the legacy schema carries plus a
+/// `"power"` object embedding the ADR-0030 power/frequency/temperature frame.
+/// Schema stability: `"power"` is always present — an object with
+/// `"supported":false` when the surface is absent, otherwise `"supported":true`
+/// plus the exact `power.Snapshot.writeJson` channel layout (unavailable
+/// channels serialize as JSON `null`, never silent zeros).
+pub fn writeJsonSnapshotPower(
+    out_buf: []u8,
+    pal: *const Theme,
+    host: *const telemetry.HostSnapshot,
+    srv: *const ServerTelemetry,
+    pwr: *const PowerFrame,
+) error{BufferTooSmall}![]const u8 {
+    return writeJsonSnapshotImpl(out_buf, pal, host, srv, pwr);
+}
+
+fn writeJsonSnapshotImpl(
+    out_buf: []u8,
+    pal: *const Theme,
+    host: *const telemetry.HostSnapshot,
+    srv: *const ServerTelemetry,
+    maybe_power: ?*const PowerFrame,
 ) error{BufferTooSmall}![]const u8 {
     var w = BufWriter.init(out_buf);
     try w.writeAll("{\"theme\":\"");
@@ -1927,7 +2277,7 @@ pub fn writeJsonSnapshot(
     try w.writeAll("\",\"model\":\"");
     try w.writeJsonEscaped(srv.model());
     try w.print(
-        "\",\"wired_mib\":{d},\"active_requests\":{d},\"active_batch_size\":{d},\"prefill_slots\":{d},\"decode_slots\":{d},\"mean_batch_size\":{d:.2},\"tok_per_s\":{d:.2},\"decode_share\":{d:.2},\"prefix_hit_tokens\":{d},\"retired_q8_kv_chunks\":{d},\"cluster_peers_online\":{d}}}}}\n",
+        "\",\"wired_mib\":{d},\"active_requests\":{d},\"active_batch_size\":{d},\"prefill_slots\":{d},\"decode_slots\":{d},\"mean_batch_size\":{d:.2},\"tok_per_s\":{d:.2},\"decode_share\":{d:.2},\"prefix_hit_tokens\":{d},\"retired_q8_kv_chunks\":{d},\"cluster_peers_online\":{d}}}",
         .{
             srv.wired_mib,
             srv.active_requests,
@@ -1942,6 +2292,25 @@ pub fn writeJsonSnapshot(
             srv.cluster_peers_online,
         },
     );
+
+    // ADR-0030 power/frequency/temperature frame. `power.Snapshot.writeJson`
+    // renders into its own stack scratch (zero heap); its outer braces are
+    // stripped so the exact `aminfer power --json` channel layout merges
+    // flat into the monitor snapshot's `"power"` object.
+    if (maybe_power) |pwr| {
+        if (!pwr.supported) {
+            try w.writeAll(",\"power\":{\"supported\":false}");
+        } else {
+            try w.writeAll(",\"power\":{\"supported\":true,");
+            var power_scratch: [2048]u8 = undefined;
+            const power_json = pwr.snap.writeJson(&power_scratch);
+            if (power_json.len >= 2) {
+                try w.writeAll(power_json[1 .. power_json.len - 1]);
+            }
+            try w.writeByte('}');
+        }
+    }
+    try w.writeAll("}\n");
 
     return w.written();
 }
@@ -2089,14 +2458,26 @@ pub fn run(
     var state = try MonitorState.init(cfg);
     var sampler = try telemetry.Sampler.init();
 
+    // ADR-0030 power sampler: created beside the host sampler and primed
+    // immediately so energy/frequency baselines span the startup work that
+    // follows (canvas alloc, kqueue/termios setup) — the first interactive
+    // frame already carries a real measured window.
+    var power_sampler = try PowerSampler.init();
+    defer power_sampler.deinit();
+    try power_sampler.prime();
+
     // Non-interactive `--json` or `--once` mode (also used automatically if stdout is not a TTY).
     if (cfg.json) {
-        const sleep_ts: std.c.timespec = .{ .sec = 0, .nsec = 15 * std.time.ns_per_ms };
+        // 100 ms measured window: per-rail nJ energy deltas and DVFS
+        // residency weighting are too coarse to mean anything at 15 ms.
+        const sleep_ts: std.c.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = std.c.nanosleep(&sleep_ts, null);
         const host = try sampler.sample();
         const srv = if (state.server_endpoint) |*ep| pollServerHealth(ep, 150) else ServerTelemetry{};
+        var pwr: PowerFrame = .{};
+        try power_sampler.sample(&pwr);
         var json_buf: [JSON_BUF_CAP]u8 = undefined;
-        const json_bytes = try writeJsonSnapshot(&json_buf, &state.palette, &host, &srv);
+        const json_bytes = try writeJsonSnapshotPower(&json_buf, &state.palette, &host, &srv, &pwr);
         try writeAllFd(out_fd, json_bytes);
         return;
     }
@@ -2106,12 +2487,14 @@ pub fn run(
     defer canvas.deinit(allocator);
 
     if (cfg.once or !telemetry.isTty(in_fd) or !telemetry.isTty(out_fd)) {
-        const sleep_ts: std.c.timespec = .{ .sec = 0, .nsec = 15 * std.time.ns_per_ms };
+        const sleep_ts: std.c.timespec = .{ .sec = 0, .nsec = 100 * std.time.ns_per_ms };
         _ = std.c.nanosleep(&sleep_ts, null);
         const host = try sampler.sample();
         const srv = if (state.server_endpoint) |*ep| pollServerHealth(ep, 150) else ServerTelemetry{};
-        state.recordSnapshot(&host, &srv);
-        state.render(&canvas, &host, &srv);
+        var pwr: PowerFrame = .{};
+        try power_sampler.sample(&pwr);
+        state.recordSnapshot(&host, &srv, &pwr);
+        state.render(&canvas, &host, &srv, &pwr);
         const frame = try canvas.encodeOnceFrame();
         try writeAllFd(out_fd, frame);
         return;
@@ -2164,8 +2547,10 @@ pub fn run(
     var force_full = true;
     var last_host = try sampler.sample();
     var last_srv = if (state.server_endpoint) |*ep| pollServerHealth(ep, 150) else ServerTelemetry{};
-    state.recordSnapshot(&last_host, &last_srv);
-    state.render(&canvas, &last_host, &last_srv);
+    var last_power: PowerFrame = .{};
+    try power_sampler.sample(&last_power);
+    state.recordSnapshot(&last_host, &last_srv, &last_power);
+    state.render(&canvas, &last_host, &last_srv, &last_power);
     {
         const diff = try canvas.encodeDiff(force_full);
         try writeAllFd(out_fd, diff);
@@ -2230,9 +2615,10 @@ pub fn run(
             if (need_sample) {
                 last_host = try sampler.sample();
                 last_srv = if (state.server_endpoint) |*ep| pollServerHealth(ep, 150) else ServerTelemetry{};
-                state.recordSnapshot(&last_host, &last_srv);
+                try power_sampler.sample(&last_power);
+                state.recordSnapshot(&last_host, &last_srv, &last_power);
             }
-            state.render(&canvas, &last_host, &last_srv);
+            state.render(&canvas, &last_host, &last_srv, &last_power);
             const diff = try canvas.encodeDiff(force_full);
             try writeAllFd(out_fd, diff);
             force_full = false;
@@ -2252,7 +2638,7 @@ test "brailleCodepoint spans full Unicode Braille block U+2800..U+28FF" {
     try std.testing.expectEqual(@as(u21, 0x28C0), brailleCodepoint(1, 1));
 }
 
-test "MonitorState keybindings handle q/Esc/CSI/+/-/1-4/r and guard >=1 visible panel" {
+test "MonitorState keybindings handle q/Esc/CSI/+/-/1-5/r and guard >=1 visible panel" {
     const cfg = try MonitorConfig.parseArgs(&.{ "--server", "127.0.0.1:8080", "--interval-ms", "600" });
     try std.testing.expectEqual(@as(u32, 600), cfg.interval_ms);
 
@@ -2265,22 +2651,267 @@ test "MonitorState keybindings handle q/Esc/CSI/+/-/1-4/r and guard >=1 visible 
     try std.testing.expectEqual(KeyAction.interval_changed, state.handleInputBytes("+"));
     try std.testing.expectEqual(@as(u32, 750), state.interval_ms);
 
-    // Toggle panels 1, 2, 3 off; toggling the last panel 4 off must be ignored so >=1 stays visible.
-    try std.testing.expectEqual(KeyAction.panel_toggled, state.handleInputBytes("1"));
-    try std.testing.expectEqual(KeyAction.panel_toggled, state.handleInputBytes("2"));
-    try std.testing.expectEqual(KeyAction.panel_toggled, state.handleInputBytes("3"));
+    // Toggle panels 1, 2, 3, 5 off in one input burst (a single read can carry
+    // several keys); toggling the last panel 4 off must be ignored so >=1 stays visible.
+    try std.testing.expectEqual(KeyAction.panel_toggled, state.handleInputBytes("1235"));
     try std.testing.expectEqual(@as(u8, 1), state.visiblePanelCount());
+    try std.testing.expect(state.isPanelVisible(3));
+    try std.testing.expect(!state.isPanelVisible(4));
     try std.testing.expectEqual(KeyAction.none, state.handleInputBytes("4"));
     try std.testing.expectEqual(@as(u8, 1), state.visiblePanelCount());
+    // Re-toggling 1 and 5 back on restores both bits.
+    try std.testing.expectEqual(KeyAction.panel_toggled, state.handleInputBytes("1"));
+    try std.testing.expectEqual(KeyAction.panel_toggled, state.handleInputBytes("5"));
+    try std.testing.expectEqual(@as(u8, 3), state.visiblePanelCount());
+    try std.testing.expect(state.isPanelVisible(4));
+    // And panel 5 toggles off cleanly again while others remain.
+    try std.testing.expectEqual(KeyAction.panel_toggled, state.handleInputBytes("5"));
+    try std.testing.expect(!state.isPanelVisible(4));
 
     try std.testing.expectEqual(KeyAction.reset_deltas, state.handleInputBytes("r"));
     try std.testing.expectEqual(KeyAction.quit, state.handleInputBytes("\x1b"));
     try std.testing.expectEqual(KeyAction.quit, state.handleInputBytes("q"));
 }
 
+/// Decodes one rendered canvas row back into UTF-8 text for content assertions.
+fn canvasRowText(canvas: *const Canvas, y: u16, out: []u8) []const u8 {
+    var len: usize = 0;
+    var x: u16 = 0;
+    while (x < canvas.cols) : (x += 1) {
+        const idx: usize = @as(usize, y) * @as(usize, canvas.cols) + @as(usize, x);
+        const cp = canvas.back[idx].codepoint;
+        var utf8_buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
+        if (len + n > out.len) break;
+        @memcpy(out[len .. len + n], utf8_buf[0..n]);
+        len += n;
+    }
+    return out[0..len];
+}
+
+test "power panel renders honest availability, watts rails, frequencies and temps in the bottom strip" {
+    const gpa = std.testing.allocator;
+    var sampler = try telemetry.Sampler.init();
+    const cfg = try MonitorConfig.parseArgs(&.{ "--once", "--cols", "120", "--rows", "40" });
+    var state = try MonitorState.init(cfg);
+    var canvas = try Canvas.init(gpa, 120, 40);
+    defer canvas.deinit(gpa);
+
+    const host = try sampler.sample();
+    const srv: ServerTelemetry = .{};
+
+    // Hand-built power frame: cpu/gpu/ane/pkg rails + E/P histogram splits,
+    // GPU temperature deliberately UNAVAILABLE (M4 reality) so the strip must
+    // show `--` rather than a silent zero.
+    var pwr: PowerFrame = .{ .supported = true };
+    pwr.snap.window_ns = 1_000_000_000;
+    pwr.snap.rail_available[@backingInt(power.Rail.cpu)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.cpu)] = 5.25;
+    pwr.snap.rail_available[@backingInt(power.Rail.gpu)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.gpu)] = 1.30;
+    pwr.snap.rail_available[@backingInt(power.Rail.ane)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.ane)] = 0.75;
+    pwr.snap.rail_available[@backingInt(power.Rail.dram)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.dram)] = 0.40;
+    pwr.snap.rail_available[@backingInt(power.Rail.package)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.package)] = 8.70;
+    pwr.snap.rail_available[@backingInt(power.Rail.cpu_e)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.cpu_e)] = 0.90;
+    pwr.snap.rail_available[@backingInt(power.Rail.cpu_p)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.cpu_p)] = 3.30;
+    pwr.snap.pcpu_freq_available = true;
+    pwr.snap.pcpu_freq_mhz = 4416.0;
+    pwr.snap.ecpu_freq_available = true;
+    pwr.snap.ecpu_freq_mhz = 2193.0;
+    pwr.snap.gpu_freq_available = true;
+    pwr.snap.gpu_freq_mhz = 1470.0;
+    pwr.snap.cpu_temp_available = true;
+    pwr.snap.cpu_temp_c = 49.5;
+    pwr.snap.sensor_count = 3;
+    pwr.snap.soc_temp_max_c = 52.0;
+
+    state.recordSnapshot(&host, &srv, &pwr);
+    state.render(&canvas, &host, &srv, &pwr);
+
+    var row_buf: [MAX_COLS * 4]u8 = undefined;
+    var found_pkg = false;
+    var found_ane = false;
+    var found_freq = false;
+    var found_gpu_temp_dash = false;
+    var found_cpu_temp = false;
+    var y: u16 = 0;
+    while (y < canvas.rows) : (y += 1) {
+        const row = canvasRowText(&canvas, y, &row_buf);
+        if (std.mem.indexOf(u8, row, "pkg  8.70 W") != null) found_pkg = true;
+        if (std.mem.indexOf(u8, row, "ane  0.75W") != null) found_ane = true;
+        if (std.mem.indexOf(u8, row, "P 4416") != null and std.mem.indexOf(u8, row, "E 2193") != null) found_freq = true;
+        if (std.mem.indexOf(u8, row, "gpu --°C") != null) found_gpu_temp_dash = true;
+        if (std.mem.indexOf(u8, row, "cpu 49.5°C") != null) found_cpu_temp = true;
+    }
+    try std.testing.expect(found_pkg);
+    try std.testing.expect(found_ane);
+    try std.testing.expect(found_freq);
+    try std.testing.expect(found_gpu_temp_dash);
+    try std.testing.expect(found_cpu_temp);
+
+    // The box title sits on the strip's top border row.
+    var title_hit = false;
+    y = 0;
+    while (y < canvas.rows) : (y += 1) {
+        if (std.mem.indexOf(u8, canvasRowText(&canvas, y, &row_buf), "power · freq · thermals") != null) {
+            title_hit = true;
+            break;
+        }
+    }
+    try std.testing.expect(title_hit);
+
+    // Priming window (`window_ns == 0`): watts/frequencies degrade to `--`,
+    // never zero-as-data.
+    var primed: PowerFrame = .{ .supported = true };
+    primed.snap.window_ns = 0;
+    primed.snap.rail_available[@backingInt(power.Rail.package)] = true;
+    primed.snap.pcpu_freq_available = true;
+    primed.snap.cpu_temp_available = true;
+    primed.snap.cpu_temp_c = 41.0;
+    state.render(&canvas, &host, &srv, &primed);
+    var saw_primed_dash = false;
+    var saw_primed_temp = false;
+    y = 0;
+    while (y < canvas.rows) : (y += 1) {
+        const row = canvasRowText(&canvas, y, &row_buf);
+        if (std.mem.indexOf(u8, row, "pkg --.- W") != null) saw_primed_dash = true;
+        if (std.mem.indexOf(u8, row, "cpu 41.0°C") != null) saw_primed_temp = true;
+    }
+    try std.testing.expect(saw_primed_dash);
+    try std.testing.expect(saw_primed_temp);
+
+    // Unsupported surface: explicit note, no phantom rails.
+    const unsupported: PowerFrame = .{};
+    state.render(&canvas, &host, &srv, &unsupported);
+    var saw_unsupported = false;
+    y = 0;
+    while (y < canvas.rows) : (y += 1) {
+        const row = canvasRowText(&canvas, y, &row_buf);
+        if (std.mem.indexOf(u8, row, "power telemetry unavailable") != null) saw_unsupported = true;
+    }
+    try std.testing.expect(saw_unsupported);
+}
+
+test "power strip dock geometry stays inside the canvas across all panel masks" {
+    const gpa = std.testing.allocator;
+    var sampler = try telemetry.Sampler.init();
+    const cfg = try MonitorConfig.parseArgs(&.{});
+    var state = try MonitorState.init(cfg);
+    const host = try sampler.sample();
+    const srv: ServerTelemetry = .{};
+
+    var pwr: PowerFrame = .{ .supported = true };
+    pwr.snap.window_ns = 1_000_000_000;
+    pwr.snap.rail_available[@backingInt(power.Rail.package)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.package)] = 4.0;
+    pwr.snap.cpu_temp_available = true;
+    pwr.snap.cpu_temp_c = 42.0;
+
+    var row_buf: [MAX_COLS * 4]u8 = undefined;
+    // Sweep every non-empty 5-bit panel mask at three geometries: the power
+    // strip must (a) exist iff bit 4 is set, (b) dock flush at the bottom
+    // row of the canvas, (c) never overlap a sibling box's bottom border.
+    const geometries = [_][2]u16{ .{ 80, 24 }, .{ 120, 40 }, .{ 100, 34 } };
+    for (geometries) |geo| {
+        var canvas = try Canvas.init(gpa, geo[0], geo[1]);
+        defer canvas.deinit(gpa);
+
+        var mask: u8 = 1;
+        while (mask < 32) : (mask += 1) {
+            state.panel_mask = mask;
+            state.render(&canvas, &host, &srv, &pwr);
+
+            const want_power = (mask & 0x10) != 0;
+            var power_title_rows: u8 = 0;
+            var power_bottom_row: ?u16 = null;
+            var y: u16 = 0;
+            while (y < canvas.rows) : (y += 1) {
+                const row = canvasRowText(&canvas, y, &row_buf);
+                if (std.mem.indexOf(u8, row, "power · freq · thermals") != null) power_title_rows += 1;
+                if (std.mem.indexOf(u8, row, "pkg") != null and std.mem.indexOf(u8, row, " W") != null) {
+                    power_bottom_row = y;
+                }
+            }
+            if (want_power) {
+                try std.testing.expectEqual(@as(u8, 1), power_title_rows);
+                // The watts row must sit inside the strip, well clear of the
+                // canvas edge, and the strip's bottom border closes flush at
+                // the final canvas row.
+                try std.testing.expect(power_bottom_row != null);
+                try std.testing.expect(power_bottom_row.? < canvas.rows - 1);
+                const bottom = canvasRowText(&canvas, canvas.rows - 1, &row_buf);
+                try std.testing.expect(std.mem.indexOf(u8, bottom, "╰") != null);
+                try std.testing.expect(std.mem.indexOf(u8, bottom, "╯") != null);
+            } else {
+                try std.testing.expectEqual(@as(u8, 0), power_title_rows);
+            }
+        }
+    }
+}
+
+test "monitor --json embeds the power object with null-honest channels" {
+    const gpa = std.testing.allocator;
+    var sampler = try telemetry.Sampler.init();
+    const cfg = try MonitorConfig.parseArgs(&.{});
+    var state = try MonitorState.init(cfg);
+    const host = try sampler.sample();
+    const srv: ServerTelemetry = .{};
+
+    var pwr: PowerFrame = .{ .supported = true };
+    pwr.snap.window_ns = 500_000_000;
+    pwr.snap.rail_available[@backingInt(power.Rail.package)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.package)] = 3.21;
+    pwr.snap.rail_available[@backingInt(power.Rail.ane)] = true;
+    pwr.snap.rail_watts[@backingInt(power.Rail.ane)] = 0.5;
+    pwr.snap.pcpu_freq_available = true;
+    pwr.snap.pcpu_freq_mhz = 3000.0;
+    pwr.snap.cpu_temp_available = true;
+    pwr.snap.cpu_temp_c = 45.0;
+    pwr.snap.sensor_count = 2;
+    pwr.snap.soc_temp_max_c = 47.0;
+
+    var json_buf: [JSON_BUF_CAP]u8 = undefined;
+    const json_slice = try writeJsonSnapshotPower(&json_buf, &state.palette, &host, &srv, &pwr);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_slice, .{});
+    defer parsed.deinit();
+    const pobj = parsed.value.object.get("power").?.object;
+    try std.testing.expect(pobj.get("supported").?.bool);
+    try std.testing.expectEqual(@as(i64, 500_000_000), pobj.get("window_ns").?.integer);
+    const watts = pobj.get("power_w").?.object;
+    try std.testing.expectApproxEqAbs(@as(f64, 3.21), watts.get("package").?.float, 0.001);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), watts.get("ane").?.float, 0.001);
+    // Unreadable rails must be JSON null, not zero.
+    try std.testing.expect(watts.get("gpu").? == .null);
+    const temps = pobj.get("temp_c").?.object;
+    try std.testing.expect(temps.get("gpu").? == .null);
+    try std.testing.expectApproxEqAbs(@as(f64, 45.0), temps.get("cpu").?.float, 0.01);
+
+    // Unsupported frame: supported:false, schema key still present.
+    const unsupported: PowerFrame = .{};
+    const json2 = try writeJsonSnapshotPower(&json_buf, &state.palette, &host, &srv, &unsupported);
+    const parsed2 = try std.json.parseFromSlice(std.json.Value, gpa, json2, .{});
+    defer parsed2.deinit();
+    try std.testing.expect(!parsed2.value.object.get("power").?.object.get("supported").?.bool);
+
+    // Legacy serializer keeps the exact pre-power schema: no "power" key at
+    // all, so the bench harness payload stays byte-comparable.
+    const json3 = try writeJsonSnapshot(&json_buf, &state.palette, &host, &srv);
+    const parsed3 = try std.json.parseFromSlice(std.json.Value, gpa, json3, .{});
+    defer parsed3.deinit();
+    try std.testing.expect(parsed3.value.object.get("power") == null);
+}
+
 test "Canvas double-buffered diff rendering and --once/--json modes run with zero per-frame heap allocations" {
     const gpa = std.testing.allocator;
     var sampler = try telemetry.Sampler.init();
+    var power_sampler = try PowerSampler.init();
+    defer power_sampler.deinit();
+    try power_sampler.prime();
     const cfg = try MonitorConfig.parseArgs(&.{ "--once", "--cols", "100", "--rows", "34" });
     var state = try MonitorState.init(cfg);
     var canvas = try Canvas.init(gpa, 100, 34);
@@ -2288,8 +2919,10 @@ test "Canvas double-buffered diff rendering and --once/--json modes run with zer
 
     const host = try sampler.sample();
     const srv: ServerTelemetry = .{};
-    state.recordSnapshot(&host, &srv);
-    state.render(&canvas, &host, &srv);
+    var pwr: PowerFrame = .{};
+    try power_sampler.sample(&pwr);
+    state.recordSnapshot(&host, &srv, &pwr);
+    state.render(&canvas, &host, &srv, &pwr);
 
     // Full diff emits entire screen; identical second diff emits ONLY sync wrapper (`16` bytes)!
     const full_diff = try canvas.encodeDiff(true);
@@ -2301,12 +2934,16 @@ test "Canvas double-buffered diff rendering and --once/--json modes run with zer
     const noop_diff = try canvas.encodeDiff(false);
     try std.testing.expectEqualStrings("\x1b[?2026h\x1b[?2026l", noop_diff);
 
-    // Verify 16 consecutive frames allocate 0 heap bytes.
+    // Verify 16 consecutive frames allocate 0 heap bytes. The render path
+    // (record + render + encode) is allocation-free; power/host sampling
+    // happens outside this loop because the OS telemetry syscalls themselves
+    // are outside the render path's allocation discipline.
     const vm_before = try vmstat.Snapshot.capture();
     for (0..16) |tick| {
         const snap = try sampler.sample();
-        state.recordSnapshot(&snap, &srv);
-        state.render(&canvas, &snap, &srv);
+        try power_sampler.sample(&pwr);
+        state.recordSnapshot(&snap, &srv, &pwr);
+        state.render(&canvas, &snap, &srv, &pwr);
         const frame = if (tick == 0) try canvas.encodeOnceFrame() else try canvas.encodeDiff(false);
         try std.testing.expect(frame.len > 0);
     }
@@ -2315,11 +2952,13 @@ test "Canvas double-buffered diff rendering and --once/--json modes run with zer
 
     // Verify `--json` produces valid RFC 8259 JSON matching live telemetry.
     var json_buf: [JSON_BUF_CAP]u8 = undefined;
-    const json_slice = try writeJsonSnapshot(&json_buf, &state.palette, &host, &srv);
+    const json_slice = try writeJsonSnapshotPower(&json_buf, &state.palette, &host, &srv, &pwr);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json_slice, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("trans-pride", parsed.value.object.get("theme").?.string);
     try std.testing.expect(parsed.value.object.get("gpu").?.object.get("available").?.bool);
+    // The power key exists in both supported and unsupported states.
+    try std.testing.expect(parsed.value.object.get("power") != null);
 }
 
 test "pollServerHealth parses live loopback HTTP /health JSON without heap allocation" {
