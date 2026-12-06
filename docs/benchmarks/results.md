@@ -7805,6 +7805,23 @@ the dossier (`raw/2026-12-06-item4-telemetry/WT-NOTES-clpc26.md`):
   power output unchanged, 26 table correctly inactive, package-consistency
   invariant holds.
 
+### Follow-up same day: TUI monitor integration (`a048f47`)
+
+The `power.PowerMonitor` drop-in API landed in the `aminfer monitor` TUI as
+panel 5 `power freq thermals` (full-width bottom dock, key `5`): per-rail
+watts with the ANE channel highlighted, P/E/G frequencies, gradient-colored
+temperatures, dual pkg/ANE Braille history graphs, and the never-silent-zero
+contract carried through to the pixel layer (`--` for priming windows and
+unavailable channels). Verification: 16/16 interactive PTY smoke checks, ANE
+live-fire response `0.00 -> 0.23 W` under Vision-framework load, `monitor
+--json` cross-checked against `aminfer power -1` within sampling noise,
+zero-allocation render path (heap growth < 256 KiB over 16 frames),
+ReleaseSafe suite fully green; the single Debug-suite failure was proven
+environmental by control experiment — pre-change binaries fail identically
+on this shared machine (converging evidence with the CLPC-26 merge-gate
+forensics; see the forensics note). Full dossier:
+`raw/2026-12-06-item4-telemetry/WT-NOTES-tui.md`.
+
 ## ADR-0030 item 2: ANE cross-layer expert predictor — live activation for `Qwen4-35B-A3B` + learned-artifact negative result
 
 Implemented and verified 2026-12-06 on the 24 GB M4 busy-desktop `128`-slot
