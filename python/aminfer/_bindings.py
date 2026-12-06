@@ -126,6 +126,7 @@ class EngineOptionsC(ctypes.Structure):
         ("verify_crcs", ctypes.c_uint32),
         ("startup_canary", ctypes.c_uint32),
         ("reserved", ctypes.c_uint32),
+        ("cold_media_path", ctypes.c_char_p),
     ]
 
 

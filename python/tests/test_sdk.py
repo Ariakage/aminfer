@@ -40,14 +40,22 @@ TOOLS_SRC = REPO_ROOT / "tools" / "src"
 if str(TOOLS_SRC) not in sys.path:
     sys.path.insert(0, str(TOOLS_SRC))
 
-from aminfer_tools.amf import NO_EXPERT, NO_LAYER, DType as AmfDType, TensorKind  # noqa: E402
+from aminfer_tools.amf import (  # noqa: E402
+    NO_EXPERT,
+    NO_LAYER,
+    DType as AmfDType,
+    TensorKind,
+    split_cold_media,
+)
 from aminfer_tools.synth import (  # noqa: E402
     Qwen3SynthConfig,
+    Qwen4SynthConfig,
     _plan_qwen3_tensors,
     _TensorPlan,
     _write_planned_amf,
     bytes_to_unicode,
     generate_qwen3_bundle,
+    generate_qwen4_bundle,
 )
 
 import aminfer  # noqa: E402
@@ -80,10 +88,14 @@ from aminfer._bindings import (  # noqa: E402
     AMI_SDK_EFFORT_NONE,
     AMI_SDK_EFFORT_LOW,
     AMI_SDK_EFFORT_XHIGH,
+    AMI_SDK_ERR_ABI_MISMATCH,
     AMI_SDK_ERR_BUSY,
+    AMI_SDK_ERR_FORMAT,
+    AMI_SDK_ERR_IO,
     AMI_SDK_ERR_UNSUPPORTED,
     AminferError,
     BusyError,
+    EngineOptionsC,
     GenParamsC,
     find_libaminfer,
     load_lib,
@@ -1360,6 +1372,126 @@ print("APPENDIX_A1_SAFE_OK")
                     )
                     lora_vis_logits = bytes(vis_eng.logits_view(DType.F32))
                     self.assertNotEqual(lora_vis_logits, base_vis_logits)
+
+    def test_14_w33_cold_media_path_sdk_parity_and_fail_closed(self) -> None:
+        """Verifies W33 cold_media_path C/Python SDK parity: bit-exact remap and fail-closed errors."""
+        # 1. C struct size parity with EngineOptionsC.
+        lib = load_lib()
+        opts_c = EngineOptionsC()
+        lib.ami_sdk_engine_options_init(ctypes.byref(opts_c))
+        self.assertEqual(opts_c.struct_size, ctypes.sizeof(EngineOptionsC))
+        self.assertIsNone(opts_c.cold_media_path)
+
+        # 2. Empty cold_media_path rejected as InvalidArgumentError.
+        with self.assertRaises(InvalidArgumentError):
+            Engine(self.amf_path, max_seq_len=64, startup_canary=False, cold_media_path="")
+
+        # 3. Non-graph Qwen3 model rejects cold_media_path fail-closed with AMI_SDK_ERR_UNSUPPORTED.
+        with self.assertRaises(AminferError) as cm_unsup:
+            Engine(
+                self.amf_path,
+                max_seq_len=64,
+                startup_canary=False,
+                cold_media_path=self.tmp_dir / "unused.cold.amf",
+            )
+        self.assertEqual(cm_unsup.exception.status, AMI_SDK_ERR_UNSUPPORTED)
+
+        # 4. Real Graph MoE bundle with cold experts + split_cold_media sidecar:
+        #    bit-exact greedy parity vs base file, plus fail-closed missing & mismatched coldmap checks.
+        q4_dir = self.tmp_dir / "q4_cold_media"
+        q4_cfg = Qwen4SynthConfig(
+            model_id="sdk-tiny-qwen4-cold",
+            quant_bits=4,
+            group_size=64,
+            vocab_size=320,
+            hidden_size=128,
+            num_hidden_layers=2,
+            full_attention_interval=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=64,
+            linear_num_key_heads=2,
+            linear_num_value_heads=4,
+            linear_key_head_dim=32,
+            linear_value_head_dim=32,
+            linear_conv_kernel_dim=4,
+            moe_intermediate_size=128,
+            shared_expert_intermediate_size=128,
+            num_experts=4,
+            num_experts_per_tok=2,
+            include_mtp=False,
+        )
+        q4_bundle = generate_qwen4_bundle(q4_dir, q4_cfg, seed=77, cold_experts_per_layer=2)
+        sidecar_path, coldmap_path = split_cold_media(
+            q4_bundle.amf_path, q4_dir / "fast" / "model.cold.amf"
+        )
+        gen_cfg = GenerationConfig(max_tokens=4, temperature=0.0, ignore_eos=True)
+
+        with Engine(
+            q4_bundle.amf_path,
+            config_json_path=q4_bundle.config_path,
+            tokenizer_json_path=q4_bundle.tokenizer_path,
+            max_seq_len=64,
+            startup_canary=False,
+        ) as base_eng:
+            base_out = base_eng.generate([1, 2, 3, 4], gen_cfg)
+            base_logits = bytes(base_eng.logits_view(DType.F32))
+
+        with Engine(
+            q4_bundle.amf_path,
+            config_json_path=q4_bundle.config_path,
+            tokenizer_json_path=q4_bundle.tokenizer_path,
+            max_seq_len=64,
+            startup_canary=False,
+            cold_media_path=sidecar_path,
+        ) as sidecar_eng:
+            sidecar_out = sidecar_eng.generate([1, 2, 3, 4], gen_cfg)
+            sidecar_logits = bytes(sidecar_eng.logits_view(DType.F32))
+
+        self.assertEqual(sidecar_out.token_ids, base_out.token_ids)
+        self.assertEqual(sidecar_logits, base_logits)
+
+        # Missing sidecar -> AMI_SDK_ERR_IO.
+        with self.assertRaises(AminferError) as cm_io:
+            Engine(
+                q4_bundle.amf_path,
+                config_json_path=q4_bundle.config_path,
+                tokenizer_json_path=q4_bundle.tokenizer_path,
+                max_seq_len=64,
+                startup_canary=False,
+                cold_media_path=q4_dir / "does-not-exist.cold.amf",
+            )
+        self.assertEqual(cm_io.exception.status, AMI_SDK_ERR_IO)
+
+        # Corrupted identity in coldmap.json -> fail-closed AMI_SDK_ERR_FORMAT.
+        orig_cm = coldmap_path.read_text(encoding="utf-8")
+        try:
+            bad_cm = json.loads(orig_cm)
+            bad_cm["model_id"] = "wrong-model-id"
+            coldmap_path.write_text(json.dumps(bad_cm), encoding="utf-8")
+            with self.assertRaises(AminferError) as cm_fmt:
+                Engine(
+                    q4_bundle.amf_path,
+                    config_json_path=q4_bundle.config_path,
+                    tokenizer_json_path=q4_bundle.tokenizer_path,
+                    max_seq_len=64,
+                    startup_canary=False,
+                    cold_media_path=sidecar_path,
+                )
+            self.assertEqual(cm_fmt.exception.status, AMI_SDK_ERR_FORMAT)
+        finally:
+            coldmap_path.write_text(orig_cm, encoding="utf-8")
+
+        # Stale struct_size (e.g. old 88-byte EngineOptions) rejected with ABI_MISMATCH.
+        stale = EngineOptionsC()
+        lib.ami_sdk_engine_options_init(ctypes.byref(stale))
+        stale.struct_size = 88
+        stale.amf_path = str(self.amf_path).encode("utf-8")
+        out_h = ctypes.c_void_p()
+        self.assertEqual(
+            lib.ami_sdk_engine_create(ctypes.byref(stale), ctypes.byref(out_h)),
+            AMI_SDK_ERR_ABI_MISMATCH,
+        )
 
 
 if __name__ == "__main__":

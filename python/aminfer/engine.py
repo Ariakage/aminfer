@@ -1162,6 +1162,7 @@ class Engine:
         spec_enable_pruning: bool = False,
         spec_confidence_threshold: float = 0.0,
         cold_expert_min_weight: float = 0.0,
+        cold_media_path: str | os.PathLike[str] | None = None,
         lib_path: str | os.PathLike[str] | None = None,
     ) -> None:
         self._state_lock = threading.Lock()
@@ -1185,10 +1186,16 @@ class Engine:
         tok_bytes = (
             os.fsencode(os.fspath(tokenizer_json_path)) if tokenizer_json_path is not None else None
         )
+        cold_media_bytes: bytes | None = None
+        if cold_media_path is not None:
+            cold_media_bytes = os.fsencode(os.fspath(cold_media_path))
+            if not cold_media_bytes:
+                raise _invalid_arg("cold_media_path must be a non-empty path")
 
         opts.amf_path = amf_bytes
         opts.config_json_path = cfg_bytes
         opts.tokenizer_json_path = tok_bytes
+        opts.cold_media_path = cold_media_bytes
         opts.wired_budget_bytes = int(wired_budget_bytes)
         opts.headroom_bytes = int(headroom_bytes)
         opts.live_safety_margin_bytes = int(live_safety_margin_bytes)

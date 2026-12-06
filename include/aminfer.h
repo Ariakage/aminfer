@@ -190,6 +190,7 @@ typedef struct ami_sdk_engine_options {
     uint32_t verify_crcs;             /* 1 => verify .amf CRC32 checksums */
     uint32_t startup_canary;          /* 1 => run G16 Metal numerical canary on load */
     uint32_t reserved;
+    const char *cold_media_path;      /* NULL => base amf_path; non-NULL => W33 .cold.amf sidecar */
 } ami_sdk_engine_options;
 
 /* Runtime model & wired-memory telemetry for an active engine handle. */

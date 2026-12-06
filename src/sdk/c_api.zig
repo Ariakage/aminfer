@@ -225,6 +225,7 @@ pub const EngineOptions = extern struct {
     verify_crcs: u32,
     startup_canary: u32,
     reserved: u32,
+    cold_media_path: ?[*:0]const u8,
 };
 
 pub const EngineStats = extern struct {
@@ -552,7 +553,9 @@ pub const LoraInfo = extern struct {
 comptime {
     std.debug.assert(ABI_VERSION == sdk_c.AMI_SDK_ABI_VERSION);
     std.debug.assert(@sizeOf(HostVmInfo) == @sizeOf(sdk_c.ami_sdk_host_vm_info));
+    std.debug.assert(@sizeOf(EngineOptions) == 96);
     std.debug.assert(@sizeOf(EngineOptions) == @sizeOf(sdk_c.ami_sdk_engine_options));
+    std.debug.assert(@offsetOf(EngineOptions, "cold_media_path") == @offsetOf(sdk_c.ami_sdk_engine_options, "cold_media_path"));
     std.debug.assert(@sizeOf(EngineStats) == @sizeOf(sdk_c.ami_sdk_engine_stats));
     std.debug.assert(@sizeOf(GenParams) == 136);
     std.debug.assert(@sizeOf(GenParams) == @sizeOf(sdk_c.ami_sdk_gen_params));
@@ -1909,6 +1912,7 @@ fn mapRuntimeError(err: anytype) Status {
         error.ShortRead,
         error.ReadFailed,
         error.MetadataNotFound,
+        error.ColdmapOpenFailed,
         => AMI_SDK_ERR_IO,
         error.FileTooSmall,
         error.MisalignedFileSize,
@@ -1942,6 +1946,9 @@ fn mapRuntimeError(err: anytype) Status {
         error.InvalidConfig,
         error.InvalidFileSize,
         error.FileTooLarge,
+        error.ColdmapTooLarge,
+        error.ColdmapInvalid,
+        error.ColdMediaMismatch,
         => AMI_SDK_ERR_FORMAT,
         error.PositionOutOfRange,
         error.SequenceFull,
@@ -2061,6 +2068,7 @@ pub export fn ami_sdk_engine_options_init(opts_ptr: ?*EngineOptions) callconv(.c
         .verify_crcs = 1,
         .startup_canary = 1,
         .reserved = 0,
+        .cold_media_path = null,
     };
 }
 
@@ -2443,6 +2451,12 @@ pub export fn ami_sdk_engine_create(
     const amf_path = std.mem.span(raw_amf);
     if (amf_path.len == 0) return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "amf_path is empty");
 
+    const cold_media_path: ?[:0]const u8 = if (opts.cold_media_path) |cm| blk: {
+        const s = std.mem.span(cm);
+        if (s.len == 0) return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "cold_media_path must be non-empty when provided");
+        break :blk s;
+    } else null;
+
     const max_seq_len: u32 = if (opts.max_seq_len == 0) 2048 else opts.max_seq_len;
 
     // W18 embedded-metadata auto-resolution (explicit path -> embedded __meta.* -> sidecar).
@@ -2641,9 +2655,13 @@ pub export fn ami_sdk_engine_create(
             .live_reclaimable_override = rem_live_reclaimable,
             .wide_prefill_chunk_tokens = wide_chunk_toks,
             .ple_paths = auto_ple_views[0..auto_ple_count],
+            .cold_media_path = cold_media_path,
         }) catch |err| return mapRuntimeError(err);
         backend = .{ .graph = gmodel };
     } else {
+        if (cold_media_path != null) {
+            return fail(AMI_SDK_ERR_UNSUPPORTED, "cold_media_path is only supported on graph models");
+        }
         const qmodel = qwen3.Qwen3Model.loadFromFile(gpa, amf_path, qcfg, .{
             .max_seq_len = max_seq_len,
             .max_tree_nodes = tree_nodes,
@@ -8685,4 +8703,137 @@ test "sdk.c_api: P2.3 estimateExternalDraftReserveBytes and sibling draft discov
     defer ta.free(found_opt.?);
     try std.testing.expectEqualStrings(sib_dflare, found_opt.?);
     try std.testing.expectEqual(@as(u64, draft_bytes.len) + ws_overhead, estimateExternalDraftReserveBytes(found_opt));
+}
+
+test "sdk.c_api: W33 cold_media_path EngineOptions ABI, error mapping, and fail-closed guards" {
+    const ta = std.testing.allocator;
+
+    // 1. EngineOptions default init & ABI size/offset checks.
+    var opts: EngineOptions = undefined;
+    ami_sdk_engine_options_init(&opts);
+    try std.testing.expectEqual(@as(u32, @sizeOf(EngineOptions)), opts.struct_size);
+    try std.testing.expectEqual(@as(u32, 96), opts.struct_size);
+    try std.testing.expect(opts.cold_media_path == null);
+
+    // 2. ColdmapError mapping in mapRuntimeError.
+    try std.testing.expectEqual(AMI_SDK_ERR_IO, mapRuntimeError(error.ColdmapOpenFailed));
+    try std.testing.expectEqual(AMI_SDK_ERR_FORMAT, mapRuntimeError(error.ColdmapTooLarge));
+    try std.testing.expectEqual(AMI_SDK_ERR_FORMAT, mapRuntimeError(error.ColdmapInvalid));
+    try std.testing.expectEqual(AMI_SDK_ERR_FORMAT, mapRuntimeError(error.ColdMediaMismatch));
+
+    // 3. Empty cold_media_path rejected with INVALID_ARGUMENT before file I/O.
+    opts.amf_path = "/nonexistent/model.amf";
+    opts.cold_media_path = "";
+    var eng: ?*SdkEngine = null;
+    try std.testing.expectEqual(AMI_SDK_ERR_INVALID_ARGUMENT, ami_sdk_engine_create(&opts, &eng));
+    try std.testing.expect(eng == null);
+
+    // 4. Non-graph Qwen3 model rejects cold_media_path fail-closed with UNSUPPORTED.
+    const tmp_root_z = std.c.getenv("TMPDIR") orelse "/tmp";
+    const tmp_root = std.mem.trimEnd(u8, std.mem.span(tmp_root_z), "/");
+    const pid: u32 = @bitCast(std.c.getpid());
+    {
+        var amf_path_buf: [512:0]u8 = undefined;
+        var cfg_path_buf: [512:0]u8 = undefined;
+        const ap = try std.fmt.bufPrint(&amf_path_buf, "{s}/ami_sdk_w33_qwen3_{d}.amf", .{ tmp_root, pid });
+        amf_path_buf[ap.len] = 0;
+        const cp = try std.fmt.bufPrint(&cfg_path_buf, "{s}/ami_sdk_w33_qwen3_{d}.json", .{ tmp_root, pid });
+        cfg_path_buf[cp.len] = 0;
+
+        const qcfg: qwen3.ModelConfig = .{
+            .arch = .qwen3_dense,
+            .quant_bits = .q4,
+            .vocab_size = 64,
+            .hidden_size = 64,
+            .num_hidden_layers = 1,
+            .num_attention_heads = 2,
+            .num_key_value_heads = 1,
+            .head_dim = 64,
+            .intermediate_size = 128,
+            .tie_word_embeddings = false,
+        };
+        const img = try qwen3.buildSyntheticAmfImageWithSpec(ta, qcfg, .{
+            .linear_dtype = .q4_affine,
+            .embed_dtype = .f16,
+            .norm_dtype = .f16,
+        }, 0xC01D_0001);
+        defer ta.free(img);
+        const cfg_json =
+            \\{"model_type":"qwen3","vocab_size":64,"hidden_size":64,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"max_position_embeddings":128,"tie_word_embeddings":false}
+        ;
+        {
+            const fd = std.c.open(&amf_path_buf, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            try std.testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            var w: usize = 0;
+            while (w < img.len) {
+                const rc = std.c.write(fd, img.ptr + w, img.len - w);
+                try std.testing.expect(rc > 0);
+                w += @intCast(rc);
+            }
+        }
+        defer _ = std.c.unlink(&amf_path_buf);
+        {
+            const fd = std.c.open(&cfg_path_buf, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            try std.testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            var w: usize = 0;
+            while (w < cfg_json.len) {
+                const rc = std.c.write(fd, cfg_json.ptr + w, cfg_json.len - w);
+                try std.testing.expect(rc > 0);
+                w += @intCast(rc);
+            }
+        }
+        defer _ = std.c.unlink(&cfg_path_buf);
+
+        ami_sdk_engine_options_init(&opts);
+        opts.amf_path = &amf_path_buf;
+        opts.config_json_path = &cfg_path_buf;
+        opts.max_seq_len = 64;
+        opts.startup_canary = 0;
+        opts.cold_media_path = "/tmp/sidecar.cold.amf";
+        try std.testing.expectEqual(AMI_SDK_ERR_UNSUPPORTED, ami_sdk_engine_create(&opts, &eng));
+        try std.testing.expect(eng == null);
+    }
+
+    // 5. Dense graph model (0 cold experts) rejects cold_media_path fail-closed with FORMAT (error.InvalidConfig).
+    {
+        var loop_bundle = try graph.buildSynthLoopDenseBundle(ta, .{
+            .vocab_size = 264,
+            .mode = .native_recurrent,
+            .max_loops = 2,
+        });
+        defer loop_bundle.deinit(ta);
+        const cfg_json =
+            \\{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"vocab_size":264,"hidden_size":64,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"rms_norm_eps":1e-6,"rope_theta":10000.0,"max_position_embeddings":256,"tie_word_embeddings":false,"loop_schedule":{"mode":"native_recurrent","start_layer":1,"end_layer":3,"max_loops":2,"inject_x_init":true}}
+        ;
+        const sf_bytes = try amf_mod.embedMetadataIntoAmfBytes(ta, loop_bundle.amf_bytes, &.{
+            .{ .name = amf_mod.META_CONFIG_JSON, .payload = cfg_json },
+        });
+        defer ta.free(sf_bytes);
+
+        var amf_path_buf: [512:0]u8 = undefined;
+        const ap = try std.fmt.bufPrint(&amf_path_buf, "{s}/ami_sdk_w33_graph_dense_{d}.amf", .{ tmp_root, pid });
+        amf_path_buf[ap.len] = 0;
+        {
+            const fd = std.c.open(&amf_path_buf, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+            try std.testing.expect(fd >= 0);
+            defer _ = std.c.close(fd);
+            var w: usize = 0;
+            while (w < sf_bytes.len) {
+                const rc = std.c.write(fd, sf_bytes.ptr + w, sf_bytes.len - w);
+                try std.testing.expect(rc > 0);
+                w += @intCast(rc);
+            }
+        }
+        defer _ = std.c.unlink(&amf_path_buf);
+
+        ami_sdk_engine_options_init(&opts);
+        opts.amf_path = &amf_path_buf;
+        opts.max_seq_len = 64;
+        opts.startup_canary = 0;
+        opts.cold_media_path = "/tmp/sidecar.cold.amf";
+        try std.testing.expectEqual(AMI_SDK_ERR_FORMAT, ami_sdk_engine_create(&opts, &eng));
+        try std.testing.expect(eng == null);
+    }
 }
