@@ -2950,32 +2950,63 @@ test "Server owns HealthPowerState per instance and tears it down cleanly on dei
     };
     var dummy_ctx: u8 = 0;
 
-    // Two sequential server lifecycles hitting GET /health verify clean teardown
-    // and fresh per-instance state initialization with no global handle leak.
-    for (0..2) |_| {
-        const srv = try Server.init(std.testing.allocator, .{
-            .port = 0,
-            .model_id = "health-power-lifecycle",
-            .max_conns = 4,
-            .max_active_requests = 2,
-            .apply_qos = false,
-        });
-        try std.testing.expectEqual(.unknown, srv.health_power.state);
-        try std.testing.expect(srv.health_power.monitor == null);
+    // Two concurrent server instances hitting GET /health verify independent
+    // per-instance HealthPowerState (no shared global state), followed by
+    // direct Server.deinit teardown of a live monitor and idempotent deinit.
+    const srv_a = try Server.init(std.testing.allocator, .{
+        .port = 0,
+        .model_id = "health-power-a",
+        .max_conns = 4,
+        .max_active_requests = 2,
+        .apply_qos = false,
+    });
+    var srv_a_alive = true;
+    errdefer if (srv_a_alive) srv_a.deinit(std.testing.allocator);
+    const srv_b = try Server.init(std.testing.allocator, .{
+        .port = 0,
+        .model_id = "health-power-b",
+        .max_conns = 4,
+        .max_active_requests = 2,
+        .apply_qos = false,
+    });
+    var srv_b_alive = true;
+    errdefer if (srv_b_alive) srv_b.deinit(std.testing.allocator);
 
-        try srv.start(.{ .ctx = &dummy_ctx, .generateFn = Mock.generate });
-        var resp_buf: [8192]u8 = undefined;
-        const resp = try testHttpExchange(srv.boundPort(), "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
-        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
-        const body = extractHttpBody(resp) orelse return error.TestUnexpectedResult;
-        try expectValidJson(body);
+    try std.testing.expectEqual(.unknown, srv_a.health_power.state);
+    try std.testing.expectEqual(.unknown, srv_b.health_power.state);
+    try std.testing.expect(srv_a.health_power.monitor == null);
+    try std.testing.expect(srv_b.health_power.monitor == null);
 
-        srv.stop();
-        try std.testing.expect(srv.health_power.state != .unknown);
-        srv.health_power.deinit();
-        try std.testing.expectEqual(.unknown, srv.health_power.state);
-        try std.testing.expect(srv.health_power.monitor == null);
-        try std.testing.expectEqual(@as(usize, 0), srv.health_power.json_len);
-        srv.deinit(std.testing.allocator);
-    }
+    try srv_a.start(.{ .ctx = &dummy_ctx, .generateFn = Mock.generate });
+    try srv_b.start(.{ .ctx = &dummy_ctx, .generateFn = Mock.generate });
+
+    var resp_buf_a: [8192]u8 = undefined;
+    const resp_a = try testHttpExchange(srv_a.boundPort(), "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf_a);
+    try std.testing.expect(std.mem.startsWith(u8, resp_a, "HTTP/1.1 200 OK\r\n"));
+    try expectValidJson(extractHttpBody(resp_a) orelse return error.TestUnexpectedResult);
+
+    var resp_buf_b: [8192]u8 = undefined;
+    const resp_b = try testHttpExchange(srv_b.boundPort(), "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf_b);
+    try std.testing.expect(std.mem.startsWith(u8, resp_b, "HTTP/1.1 200 OK\r\n"));
+    try expectValidJson(extractHttpBody(resp_b) orelse return error.TestUnexpectedResult);
+
+    // Tear down srv_a directly via Server.deinit (which must stop & release health_power),
+    // then verify srv_b continues serving /health cleanly on its own independent monitor.
+    srv_a_alive = false;
+    srv_a.deinit(std.testing.allocator);
+
+    var resp_buf_b2: [8192]u8 = undefined;
+    const resp_b2 = try testHttpExchange(srv_b.boundPort(), "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf_b2);
+    try std.testing.expect(std.mem.startsWith(u8, resp_b2, "HTTP/1.1 200 OK\r\n"));
+    try expectValidJson(extractHttpBody(resp_b2) orelse return error.TestUnexpectedResult);
+
+    srv_b.stop();
+    try std.testing.expect(srv_b.health_power.state != .unknown);
+    srv_b.health_power.deinit();
+    try std.testing.expectEqual(.unknown, srv_b.health_power.state);
+    try std.testing.expect(srv_b.health_power.monitor == null);
+    try std.testing.expectEqual(@as(usize, 0), srv_b.health_power.json_len);
+    // Second deinit inside Server.deinit must be idempotent.
+    srv_b_alive = false;
+    srv_b.deinit(std.testing.allocator);
 }
