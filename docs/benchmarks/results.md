@@ -8101,3 +8101,120 @@ mechanism counters are exact deterministic functions of configuration.
   not a regime effect; replicate spread on identical work is wider than any
   inter-config difference (finding 4). Mechanism counters carry all
   conclusions.
+
+## Post-audit `ReleaseFast` speed matrix & per-unit hardware telemetry: `Qwen4-35B-A3B` on `24 GB` M4 (2026-12-06)
+
+Measured on fresh `ReleaseFast` at `094ff3b` (`24 GB` Apple M4, macOS 27.2,
+active desktop with IDE / `WindowServer` / `searchpartyd` running;
+`vm.swapusage = 2,988 / 4,096 MiB`, `11.32 GiB` free + inactive, idle baseline
+`package = 2.76 W`, `cpu = 0.48 W`, `gpu = 1.10 W`, `ane = 0.000 W`,
+`dram = 0.57 W`, `dcs = 0.16 W`, `temp_c.cpu = 53.8 °C`, `soc_max = 57.0 °C`).
+
+### Storage layout & `F_NOCACHE` random-read probe
+
+- **Internal NVMe SSD**: `<cold-media>/qwen4-35b-a3b/model.cold.amf` (`10.55 GiB`
+  calibrated cold-expert sidecar) + `model.coldmap.json` (`3.1 MiB`).
+- **External USB SSD**: `<models>/qwen4-35b-a3b/model.amf` (`18.40 GiB`; `7.84 GiB`
+  backbone + `96/256` hot experts wired into unified RAM at startup),
+  `mtp.amf` (`462.7 MiB` `q4`, wired at startup), and `128` `fp8_e4m3_row` PLE
+  shards (`19.7 GiB`, read dynamically during decode: `2,033` reads across `47`
+  tokens = `43.3` reads/tok).
+
+| Storage medium | `16 KiB` random (`F_NOCACHE`, `200` ops, PLE proxy) | `1.66 MiB` random (`F_NOCACHE`, `50` ops, cold-expert proxy) |
+| --- | ---: | ---: |
+| External USB (`<models>/.../ple-shard-000-of-128.amf`) | `0.256 ms/op` (`61.0 MiB/s`) | `2.254 ms/op` (`734.8 MiB/s`) |
+| Internal NVMe (`<cold-media>/.../model.cold.amf`) | **`0.103 ms/op`** (`152.2 MiB/s`, **`2.49x` faster**) | **`0.694 ms/op`** (`2,387.0 MiB/s`, **`3.25x` faster**) |
+
+### Throughput & latency-decomposition matrix
+
+Prompt: `"Write an idiomatic Rust binary search function over a sorted i32 slice with unit tests."`
+(`16` tokens), `-n 48 -t 0` (`47` timed decode steps). Every passing lossless
+run produced **`48/48` (`100%`) bit-exact `token_ids`** with
+`swapouts_delta = 0`. Two `2048`-slot active-desktop runs (`04_nvme_2048_aio`,
+`05_nvme_2048_pread`) tripped fail-closed `error: SwapOccurred` because the
+active desktop already held `~3.0 GiB` of host swap; `1536` slots (`10.72 GiB`
+wired) and quiet-desktop `2048` slots (`11.57–11.84 GiB` wired) hold zero swap.
+
+| Case | Config | Decode `tok/s` | `ms/tok` = `miss` + `pf` + `other` | Prefill | Slots / Wired | Cold hit rate | `sync_misses` | `ple_reads` | Notes |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `01_usb_128` | USB only, `128` slots, `A2` ON | `4.02` | `249.0 = 151.2 + 17.9 + 79.8` | `1,735.6 ms` | `128` / `8,604 MiB` | `0.394` | `1,446` | `2,033` | USB cold I/O = `68%` of decode |
+| `02_nvme_128` | NVMe `--cold-media`, `128` slots, `A2` ON | `5.81` | `172.0 = 51.2 + 1.3 + 119.5` | `1,040.1 ms` | `128` / `8,604 MiB` | `0.394` | `1,446` | `2,033` | `3.0x` lower cold miss wait |
+| `03_nvme_auto` | NVMe `--cold-media`, `auto` slots, `A2` ON | `5.24` | `190.9 = 52.1 + 1.1 + 137.6` | `968.6 ms` | `128` / `8,604 MiB` | `0.394` | `1,446` | `2,033` | Conservative `128` under active desktop |
+| `04_nvme_2048_aio` / `05_pread` | NVMe `--cold-media`, `2048` slots, `A2` ON | `SwapOccurred` | — | — | `2048` (`~11.6 GiB`) | — | — | — | Fail-closed desktop swap guard |
+| `06_nvme_2048_noane` | NVMe `--cold-media`, `2048` slots, `-A` (`A2` OFF) | **`7.71`** | `129.7 = 26.0 + 0.0 + 103.7` | `1,019.5 ms` | `2048` / `11,844 MiB` | `0.607` | `939` | `2,033` | Fastest active-desktop run in sweep |
+| `07_nvme_mtp_auto` | NVMe + `spec-decode -M mtp`, `auto` slots | `5.45` | `183.4 = 41.2 + 0.3 + 141.9` | `1,087.4 ms` | `1262` / `11,009 MiB` | `0.662` | `1,233` | `2,712` | `SME2` draft (`226.6 us` vs GPU `394.1 us`), `mean_accept_len = 1.022` |
+| `08_nvme_2048_skip003` | NVMe, `2048` slots, `A2` ON, `min-weight=0.03` | `4.41` | `226.8 = 13.3 + 0.1 + 213.4` | `897.9 ms` | `2048` / `11,844 MiB` | **`0.747`** | **`603`** | `2,033` | `0` skipped (lossless `48/48`); `0` evictions / `0` unused prefetches; hit by desktop CPU spike (`4.87 W`) |
+| `09_nvme_1536_ane_on` | NVMe, `1536` slots, `A2` ON | `5.62` | `177.8 = 15.4 + 0.1 + 162.3` | `892.1 ms` | `1536` / `10,980 MiB` | `0.735` | `632` | `2,033` | `A2` cuts misses `939 -> 632` (`-32.7%`) |
+| `10_nvme_1536_ane_off` | NVMe, `1536` slots, `-A` (`A2` OFF) | `2.06` | `485.1 = 24.6 + 0.0 + 460.6` | `929.7 ms` | `1536` / `10,980 MiB` | `0.607` | `939` | `2,033` | Severe background CPU/WindowServer contention (`P=53.5%`, `4.97 W`) |
+| `11_nvme_1536_skip012` | NVMe, `1536` slots, `A2` ON, `min-weight=0.12` (**lossy**) | `6.51` | `153.6 = 2.7 + 0.5 + 150.4` | **`587.0 ms`** | `1536` / `10,980 MiB` | **`0.921`** | **`121`** | `2,033` | Opt-in lossy ceiling: `952` tail cold experts skipped, I/O stall `2.7 ms/tok` |
+
+> **Peak throughput summary**: **`5.2 – 7.71 tok/s`** lossless on an active GUI
+> desktop vs **`11.60 – 14.04 tok/s`** lossless on a quiet desktop with `2048`
+> (or `1998` auto) slots on this identical `24 GB` M4 (see the quiet-desktop
+> big-cache regime matrix immediately above).
+
+### Pure-decode per-unit hardware telemetry (`aminfer power -i 400/500`)
+
+Samples were sliced strictly to the final decode window (`decode_ms_per_tok * 47`,
+excluding startup model load and teardown):
+
+| Case | `pkg` W (pk) | `cpu` W (`E`/`P`) | `gpu` W (pk) | `ane` W (pk) | `dram` / `dcs` W | Active `%` (`E`/`P`/`G`) | Freq MHz (`E`/`P`/`G`) | Temp °C (`cpu` / `soc_max`) |
+| --- | ---: | --- | ---: | ---: | --- | --- | --- | --- |
+| `01_usb_128` | `5.57` (`8.1`) | `1.64` (`0.53`/`1.74`) | `1.45` (`1.7`) | `0.157` (`0.233`) | `1.19` / `0.49` | `24.7` / `12.3` / `76.1` | `2131` / `3950` / `541` | `54.4` / `61.3` |
+| `02_nvme_128` | `6.38` (`9.5`) | `1.86` (`0.41`/`1.97`) | `1.76` (`2.6`) | `0.181` (`0.335`) | `1.37` / `0.48` | `22.9` / `27.7` / `95.3` | `2123` / `3211` / `544` | `54.1` / `61.2` |
+| `03_nvme_auto` | `5.22` (`6.3`) | `1.09` (`0.47`/`0.83`) | `1.68` (`2.3`) | `0.137` (`0.255`) | `1.25` / `0.42` | `22.5` / `14.1` / `95.4` | `2077` / `2840` / `528` | `54.0` / `59.6` |
+| `06_nvme_2048_noane` | `5.86` (`8.3`) | `1.21` (`0.66`/`0.94`) | `2.02` (`2.5`) | **`0.000`** (`0.000`) | `1.47` / `0.51` | `33.8` / `14.7` / `96.9` | `2303` / `2284` / `629` | `55.9` / `61.2` |
+| `07_nvme_mtp_auto` | `5.29` (`6.7`) | `0.87` (`0.32`/`0.82`) | `1.97` (`2.5`) | `0.070` (`0.149`) | `1.28` / `0.46` | `14.7` / `14.5` / `90.7` | `1979` / `2631` / `682` | `54.4` / `59.8` |
+| `08_nvme_2048_skip003` | `9.34` (`14.3`) | `4.87` (`0.26`/`5.38`) | `1.32` (`2.1`) | `0.156` (`0.278`) | `1.42` / `0.74` | `20.4` / `39.1` / `97.5` | `1720` / `4322` / `502` | `55.4` / `66.0` |
+| `09_nvme_1536_ane_on` | `6.07` (`7.9`) | `1.07` (`0.74`/`0.50`) | `2.13` (`2.9`) | `0.077` (`0.167`) | `1.58` / `0.55` | `34.1` / `14.3` / `97.7` | `2368` / `2081` / `609` | `54.5` / `60.7` |
+| `10_nvme_1536_ane_off` | `9.15` (`13.4`) | `4.75` (`0.50`/`4.97`) | `1.57` (`2.1`) | **`0.000`** (`0.000`) | `1.38` / `0.56` | `26.9` / `53.5` / `99.8` | `2161` / `3407` / `557` | `56.1` / `64.7` |
+| `11_nvme_1536_skip012` | `6.52` (`11.7`) | `1.46` (`0.53`/`1.30`) | `2.09` (`4.3`) | `0.114` (`0.294`) | `1.58` / `0.56` | `29.2` / `22.6` / `98.5` | `2190` / `2443` / `601` | `56.2` / `64.0` |
+
+### Per-unit bottleneck diagnosis & optimization roadmap
+
+1. **GPU (Metal 4 — primary remaining bottleneck)**: GPU active ratio sits at
+   `90.7%–99.8%` during decode, yet DVFS stays pinned at **`502–682 MHz`
+   (`1.32–2.13 W` avg)** — roughly `35%–45%` of M4's `~1.47 GHz` peak clock.
+   Every token traverses `40` per-layer CPU-GPU rendezvous points (router
+   readback, cold-cache dispatch, and PLE injection), creating short `~1 ms`
+   command buffers that prevent DVFS ramp-up and expose decode latency to
+   desktop `WindowServer` preemption (`other = 80–162 ms/tok`, spiking to
+   `460 ms/tok` under background CPU bursts).
+2. **ANE / Apple NPU (verified active, low duty cycle)**: High-cadence
+   `400–500 ms` pure-decode tail slicing resolves the earlier coarse-window
+   `0.0 W` observation — `A2` raw-linear router prediction draws a repeatable
+   **`0.070–0.181 W` avg (`0.15–0.34 W` peak)** vs exact **`0.000 W`** with
+   `-A`, reducing `1536`/`2048`-slot `sync_misses` by `33%–36%` (`939 -> 603–632`)
+   and cutting `sync_miss_wait` in half (`26.0 -> 13.3 ms/tok`) at negligible
+   thermal/energy cost.
+3. **SME2 (ARMv9.2 on P-cores)**: Plain `decode` on `Qwen4-35B-A3B` issues `0`
+   SME2 dispatches (`--sme2-controllers` applies to `M82Runtime` models only).
+   Under `spec-decode -M mtp`, the startup placement gate selects **`SME2` over
+   GPU (`226.6 us` vs `394.1 us`, `1.74x` faster)** for the `2.50 MiB`
+   L2-resident MTP `eh_proj`; however, `mean_accept_len = 1.022` adds more cold
+   misses (`1,233` vs `632`) and PLE reads (`2,712` vs `2,033`) than it saves,
+   making plain `decode` faster on `Qwen4-35B-A3B`.
+4. **CPU P-cores, E-cores, DRAM/DCS, and Storage**: P-cores (`0.50–1.97 W`,
+   `12%–28%` active without background contention) encode Metal frames and run
+   `43.3` synchronous PLE `pread`s/tok (`~11.1 ms/tok` on external USB vs
+   `~4.5 ms/tok` on internal NVMe); E-cores (`0.32–0.74 W`, `15%–34%` active)
+   execute async `ecore_pread` cold prefetch. Total package power (`5.2–6.5 W`,
+   `soc_max 59.6–64.0 °C`) and DRAM/DCS (`1.2–1.6 W` / `0.4–0.6 W`) remain far
+   below M4's thermal and `120 GB/s` bandwidth ceilings.
+5. **Fastest operating points & next engineering levers**:
+   - *Immediate lossless (`11.6–14+ tok/s`)*: quiet desktop (`>= 11.5 GiB`
+     reclaimable) + `decode` (no `-M mtp`) + `--cold-media` NVMe + `--cold-slots
+     2048` (or `auto`) + `A2` ON; on `24 GB` machines with quiet desktop,
+     retagging to `160/256` hot (`~12.0 GiB` total wired under `ADR-0029`
+     max-4-bit) shrinks the cold sidecar from `10.55 GiB` to `6.33 GiB` and
+     halves cold miss rate; relocating the `19.7 GiB` PLE shards to internal
+     NVMe saves an additional `~6.6 ms/tok` (reclaiming the `10.55 GiB`
+     `.positional.bak` backup frees space); opt-in lossy `--cold-expert-min-weight
+     0.12` cuts `sync_miss_wait` to `2.7 ms/tok` (`0.03` skips `0` experts on
+     Qwen4 top-8).
+   - *Code-level levers to push past `14 tok/s` toward `20+ tok/s`*: (a) keep
+     hot/cached-expert layers inside coalesced Metal 4 command buffers without
+     per-layer host sync so GPU DVFS ramps to `1.2–1.4 GHz`; (b) implement
+     `q4_affine` `G18` fused QKV / `SharedExpert` kernels (currently disabled
+     under `ADR-0029` `q4` weights); and (c) overlap next-layer PLE N-gram
+     `pread`s asynchronously on E-cores with current-layer GPU execution.
