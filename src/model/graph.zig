@@ -31,6 +31,7 @@ pub const GraphConfig = config.GraphConfig;
 // Model types, options, stats, errors & executor (`graph/model_types.zig`)
 pub const GraphLoadOptions = model_types.GraphLoadOptions;
 pub const M7Stats = model_types.M7Stats;
+pub const DecodePhaseTimings = model_types.DecodePhaseTimings;
 pub const LoopIsolationStats = model_types.LoopIsolationStats;
 pub const GraphLoadError = model_types.GraphLoadError;
 pub const GraphStepError = model_types.GraphStepError;
@@ -77,6 +78,7 @@ test {
         _ = hybrid_families;
         _ = batch_runtime;
         _ = synth_fixtures;
+        _ = @import("graph/predictor.zig");
         _ = @import("graph/tests_core.zig");
         _ = @import("graph/tests_families.zig");
     }

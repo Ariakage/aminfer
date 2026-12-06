@@ -104,6 +104,11 @@ pub fn loadFromFile(
 }
 
 pub fn deinit(self: *GraphModel, allocator: std.mem.Allocator) void {
+    if (self.pending_async_frame_sig != 0) {
+        self.compute.waitIdleBestEffort();
+        self.pending_async_frame_sig = 0;
+    }
+    self.frame_has_qwen4_ple_read = false;
     dflare_dfly.unregisterContextHistoryProvider(self);
     if (self.m82) |rt| {
         rt.deinit(allocator, self.compute);
@@ -264,6 +269,7 @@ pub fn loadInternal(
 
     const effective_max_loops: u32 = options.max_loops_override orelse config.axes.loop_schedule.max_loops;
     if (effective_max_loops == 0) return error.InvalidConfig;
+    const ane_admit_ranks = try graph_predictor.validateAneAdmitRanks(options.ane_admit_ranks);
 
     const device = try metal.Device.open();
     errdefer device.close();
@@ -2792,6 +2798,7 @@ pub fn loadInternal(
             .pending_frame_pins = false,
             .r0_selected = r0_selected,
             .cold_masks_by_layer = cold_masks,
+            .ane_admit_ranks = ane_admit_ranks,
         };
         const decay_interval: u64 = @max(
             @as(u64, 1024),
@@ -5170,6 +5177,7 @@ pub fn loadInternal(
         .layers = layers,
         .ple_rt = ple_rt,
         .cold_rt = cold_rt,
+        .ane_admit_ranks = ane_admit_ranks,
         .cold_expert_min_weight = @max(@as(f32, 0.0), options.cold_expert_min_weight),
         .adapter_rt = adapter_rt,
         .token_history = token_history,

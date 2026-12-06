@@ -91,6 +91,9 @@ pub const GraphLoadOptions = struct {
     /// async NVMe cold-expert prefetch inside `execMoeFfn`'s cold path.
     /// `--no-ane-predictor` disables for A/B measurement.
     enable_ane_predictor: bool = true,
+    /// Number of top-ranked delta-1 predicted cold experts admitted per layer by
+    /// the `A2` ANE cross-layer predictor (`M9.13`, valid range `1..3`, default `2`).
+    ane_admit_ranks: u32 = 2,
     /// Learned cross-layer expert predictor (ADR-0030 item 2 continuation):
     /// optional path to a trained `.xlp` artifact (per-layer-pair bottleneck
     /// MLPs). When present and valid, prefetch admission is driven by
@@ -212,6 +215,36 @@ pub const M7Stats = struct {
     cluster_remote_assignments: u64 = 0,
     cluster_bytes_transferred: u64 = 0,
     cluster_remote_rpc_ns: u64 = 0,
+};
+
+/// Zero-allocation per-phase decode timing counters stored directly on
+/// `GraphModel` (`M9.13`). Reset explicitly via `GraphModel.resetDecodePhaseTimings`.
+pub const DecodePhaseTimings = struct {
+    flush_frame_ns: u64 = 0,
+    flush_frame_count: u64 = 0,
+    prepare_ple_ns: u64 = 0,
+    prepare_ple_count: u64 = 0,
+    acquire_cold_ns: u64 = 0,
+    acquire_cold_count: u64 = 0,
+    drain_ane_ns: u64 = 0,
+    drain_ane_count: u64 = 0,
+    early_ple_frame_commits: u64 = 0,
+
+    pub fn flushFrameUs(self: DecodePhaseTimings) f64 {
+        return @as(f64, @floatFromInt(self.flush_frame_ns)) / 1000.0;
+    }
+
+    pub fn preparePleUs(self: DecodePhaseTimings) f64 {
+        return @as(f64, @floatFromInt(self.prepare_ple_ns)) / 1000.0;
+    }
+
+    pub fn acquireColdUs(self: DecodePhaseTimings) f64 {
+        return @as(f64, @floatFromInt(self.acquire_cold_ns)) / 1000.0;
+    }
+
+    pub fn drainAneUs(self: DecodePhaseTimings) f64 {
+        return @as(f64, @floatFromInt(self.drain_ane_ns)) / 1000.0;
+    }
 };
 
 pub const LoopIsolationStats = struct {
@@ -929,6 +962,8 @@ pub const ColdRuntime = struct {
     /// predictions that outlive their decode step (early EOS) are discarded
     /// rather than issuing cross-step-stale prefetches.
     ane_inflight_layer: u32 = 0,
+    /// Configured ANE delta-1 prefetch admission rank depth (`1..3`, default `2`).
+    ane_admit_ranks: u32 = 2,
 };
 
 pub const LoopAdapterRuntime = struct {
@@ -1126,6 +1161,19 @@ pub const GraphModel = struct {
     post_begin_bench_hook: ?*const fn (?*anyopaque) void = null,
     pre_commit_bench_hook: ?*const fn (?*anyopaque) void = null,
     pre_commit_bench_ctx: ?*anyopaque = null,
+    /// `M9.13`: runtime-configured ANE delta-1 prefetch admission rank depth (`1..3`, default `2`).
+    ane_admit_ranks: u32 = 2,
+    /// `M9.13`: zero-alloc microsecond per-phase decode timing counters.
+    decode_phase_timings: DecodePhaseTimings = .{},
+    /// `M9.13`: signal of an asynchronously committed frame whose GPU completion
+    /// has not yet been awaited (and whose `pending_frame_pins` remain held).
+    pending_async_frame_sig: u64 = 0,
+    /// `M9.13`: true while the currently open frame encodes `execQwen4PleLayer`
+    /// reading `qwen4_ple_scratch.emb_bind` (prevents unsafe async `emb_host` overwrite).
+    frame_has_qwen4_ple_read: bool = false,
+    /// `M9.13`: enables early non-blocking frame commit before `prepareQwen4PleLayer`
+    /// storage waits (default `true`; toggleable for A/B parity tests).
+    enable_early_ple_frame_commit: bool = true,
     canary_result: ?dequant.CanaryResult = null,
     live_admission: budget_mod.LiveAdmissionPlan = std.mem.zeroes(budget_mod.LiveAdmissionPlan),
     aliased_scratch_saved_bytes: usize = 0,
@@ -1771,6 +1819,10 @@ pub const GraphModel = struct {
     pub const resetLoopIsolationStats = exec_core_mod.resetLoopIsolationStats;
     pub const loopIsolationStats = exec_core_mod.loopIsolationStats;
     pub const pleStats = exec_core_mod.pleStats;
+    pub const resetPleStats = exec_core_mod.resetPleStats;
+    pub const decodePhaseTimings = exec_core_mod.decodePhaseTimings;
+    pub const resetDecodePhaseTimings = exec_core_mod.resetDecodePhaseTimings;
+    pub const aneAdmitRanks = exec_core_mod.aneAdmitRanks;
     pub const hasColdExperts = exec_core_mod.hasColdExperts;
     pub const setColdExpertMinWeight = exec_core_mod.setColdExpertMinWeight;
     pub const coldExpertMinWeight = exec_core_mod.coldExpertMinWeight;
@@ -1858,6 +1910,7 @@ pub const GraphModel = struct {
     pub const encodeCommitFeatureTaps = exec_core_mod.encodeCommitFeatureTaps;
     pub const releasePendingColdPins = exec_core_mod.releasePendingColdPins;
     pub const ensureFrame = exec_core_mod.ensureFrame;
+    pub const commitEarlyFrameBeforePle = exec_core_mod.commitEarlyFrameBeforePle;
     pub const flushFrame = exec_core_mod.flushFrame;
 
     // --- Family-specific hybrid attention/mHC/CED/Cluster paths (hybrid_families.zig) ---

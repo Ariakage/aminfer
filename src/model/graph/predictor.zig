@@ -234,9 +234,53 @@ pub fn compileInMemory(
 ///
 /// These constants are deliberately plain module-level values — the learned
 /// predictor iteration (item 2 continuation) revisits this policy.
+/// Valid inclusive bounds for `GraphLoadOptions.ane_admit_ranks` (`M9.13`).
+pub const MIN_ANE_ADMIT_RANKS: u32 = 1;
+pub const DEFAULT_ANE_ADMIT_RANKS: u32 = 2;
+pub const MAX_ANE_ADMIT_RANKS: u32 = 3;
+
 const ADMIT_MAX_DELTA: u32 = 1;
-const ADMIT_RANKS_PER_LAYER: u32 = 2;
-const ADMIT_TOP_M: u32 = 2;
+
+/// Validates `GraphLoadOptions.ane_admit_ranks` (valid range `1..3`, default `2`).
+pub fn validateAneAdmitRanks(ranks: u32) error{InvalidConfig}!u32 {
+    if (ranks < MIN_ANE_ADMIT_RANKS or ranks > MAX_ANE_ADMIT_RANKS) {
+        return error.InvalidConfig;
+    }
+    return ranks;
+}
+
+/// Filters score-sorted ANE prefetch candidates by delta (`<= ADMIT_MAX_DELTA`)
+/// and per-layer rank cap (`admit_ranks`, clamped to `1..3`, default `2`),
+/// issuing non-blocking `ExpertCache.prefetch` calls and absorbing backpressure.
+/// Returns the number of candidates admitted.
+pub fn admitAneCandidates(
+    expert_cache: *cache_mod.ExpertCache,
+    cands: []const predictor_mod.PrefetchCandidate,
+    cur_layer: usize,
+    admit_ranks: u32,
+) cache_mod.CacheError!u32 {
+    const clamped_ranks: u32 = std.math.clamp(admit_ranks, MIN_ANE_ADMIT_RANKS, MAX_ANE_ADMIT_RANKS);
+    const admit_top_m: u32 = ADMIT_MAX_DELTA * clamped_ranks;
+    var admitted: u32 = 0;
+    var per_layer_taken: [predictor_mod.MAX_LOOKAHEAD + 1]u32 = @splat(0);
+    // The engine emits candidates score-sorted globally across layers; the
+    // per-layer rank cap below reorders that into per-target-layer depth.
+    for (cands) |cand| {
+        if (admitted >= admit_top_m) break;
+        if (cand.layer <= cur_layer) continue;
+        const delta: u32 = cand.layer - @as(u32, @intCast(cur_layer));
+        if (delta > ADMIT_MAX_DELTA) continue;
+        if (delta > per_layer_taken.len) continue;
+        if (per_layer_taken[delta - 1] >= clamped_ranks) continue;
+        _ = expert_cache.prefetch(cand.layer, cand.expert) catch |err| switch (err) {
+            error.QueueFull, error.NoEvictableSlot => break,
+            else => return err,
+        };
+        per_layer_taken[delta - 1] += 1;
+        admitted += 1;
+    }
+    return admitted;
+}
 
 /// Drains the in-flight prediction and issues non-blocking prefetches for the
 /// admitted candidates. Same-layer drain protocol: the prediction in flight
@@ -269,24 +313,12 @@ pub fn drainAnePrefetch(
     // Staleness guard: the drain must pair with the same-layer submit.
     if (crt.ane_inflight_layer != @as(u32, @intCast(cur_layer))) return;
 
-    var admitted: u32 = 0;
-    var per_layer_taken: [predictor_mod.MAX_LOOKAHEAD + 1]u32 = @splat(0);
-    // The engine emits candidates score-sorted globally across layers; the
-    // per-layer rank cap below reorders that into per-target-layer depth.
-    for (crt.pred_cands[0..ares.result.prefetch_count]) |cand| {
-        if (admitted >= ADMIT_TOP_M) break;
-        if (cand.layer <= cur_layer) continue;
-        const delta: u32 = cand.layer - @as(u32, @intCast(cur_layer));
-        if (delta > ADMIT_MAX_DELTA) continue;
-        if (delta > per_layer_taken.len) continue;
-        if (per_layer_taken[delta - 1] >= ADMIT_RANKS_PER_LAYER) continue;
-        _ = crt.expert_cache.prefetch(cand.layer, cand.expert) catch |err| switch (err) {
-            error.QueueFull, error.NoEvictableSlot => break,
-            else => return err,
-        };
-        per_layer_taken[delta - 1] += 1;
-        admitted += 1;
-    }
+    _ = try admitAneCandidates(
+        &crt.expert_cache,
+        crt.pred_cands[0..ares.result.prefetch_count],
+        cur_layer,
+        crt.ane_admit_ranks,
+    );
 }
 
 /// Submits this layer's router input (`x_norm` row 0, host-valid after the
@@ -396,5 +428,113 @@ pub fn runXlpAdmission(
             else => return err,
         };
         admitted += 1;
+    }
+}
+
+test "M9.13 ane_admit_ranks validation (1..3) and admitAneCandidates rank sweep" {
+    const gpa = std.testing.allocator;
+    const page = @import("../../mem/page.zig");
+    const budget_mod = @import("../../mem/budget.zig");
+    const aio = @import("../../storage/aio.zig");
+    const expert = @import("../../expert/source.zig");
+
+    // 1. Range validation: only 1, 2, 3 are valid; 0 and >= 4 return error.InvalidConfig.
+    try std.testing.expectError(error.InvalidConfig, validateAneAdmitRanks(0));
+    try std.testing.expectEqual(@as(u32, 1), try validateAneAdmitRanks(1));
+    try std.testing.expectEqual(@as(u32, 2), try validateAneAdmitRanks(2));
+    try std.testing.expectEqual(@as(u32, 3), try validateAneAdmitRanks(3));
+    try std.testing.expectError(error.InvalidConfig, validateAneAdmitRanks(4));
+    try std.testing.expectError(error.InvalidConfig, validateAneAdmitRanks(std.math.maxInt(u32)));
+
+    // 2. Verify admitAneCandidates admits exactly 1, 2, or 3 delta-1 cold candidates per layer
+    //    and skips delta == 0 (layer <= cur_layer) and delta > 1.
+    const ps = page.APPLE_PAGE_SIZE;
+    const num_layers: u16 = 3;
+    const num_experts: u16 = 6;
+    const triple_bytes: usize = 3 * ps;
+    const total_file_bytes: usize = @as(usize, num_layers) * @as(usize, num_experts) * triple_bytes;
+
+    const pid = std.c.getpid();
+    const path_z = try std.fmt.allocPrintSentinel(gpa, "/tmp/aminfer_m913_pred_admit_{d}.bin", .{pid}, 0);
+    defer gpa.free(path_z);
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd >= 0);
+    defer {
+        _ = std.c.close(fd);
+        _ = std.c.unlink(path_z.ptr);
+    }
+    const zero_page = try gpa.alloc(u8, ps);
+    defer gpa.free(zero_page);
+    @memset(zero_page, 0x3C);
+    var written: usize = 0;
+    while (written < total_file_bytes) {
+        const w = std.c.write(fd, zero_page.ptr, @min(ps, total_file_bytes - written));
+        try std.testing.expect(w > 0);
+        written += @intCast(w);
+    }
+
+    const cands = [_]predictor_mod.PrefetchCandidate{
+        .{ .layer = 0, .expert = 0, .score = 0.99 }, // cur_layer -> skipped
+        .{ .layer = 2, .expert = 0, .score = 0.95 }, // delta-2 -> skipped
+        .{ .layer = 1, .expert = 0, .score = 0.90 }, // delta-1 rank 1
+        .{ .layer = 1, .expert = 1, .score = 0.85 }, // delta-1 rank 2
+        .{ .layer = 1, .expert = 2, .score = 0.80 }, // delta-1 rank 3
+        .{ .layer = 1, .expert = 3, .score = 0.75 }, // delta-1 rank 4 (never admitted at max 3)
+    };
+
+    const spec: cache_mod.PoolSpec = .{
+        .num_slots = 8,
+        .gate_blob_bytes = ps,
+        .up_blob_bytes = ps,
+        .down_blob_bytes = ps,
+    };
+    const pool_bytes = try spec.totalBytes();
+    const bud: budget_mod.Budget = .{
+        .limit_bytes = pool_bytes * 2,
+        .binding_limit = .physical_headroom,
+        .raw_limit_bytes = pool_bytes * 2,
+    };
+
+    for ([_]u32{ 1, 2, 3 }) |ranks| {
+        var pool = try cache_mod.ExpertSlotPool.initOwned(bud, null, spec);
+        defer pool.deinit();
+        var reader = try aio.AsyncExpertReader.init(gpa, .{
+            .backend = .ecore_pread,
+            .max_inflight = 16,
+            .worker_count = 1,
+        });
+        defer reader.deinit(gpa);
+        var cache = try cache_mod.ExpertCache.init(gpa, &pool, &reader, .{
+            .num_layers = num_layers,
+            .num_experts = num_experts,
+            .working_set_ratio_pct = 0,
+        });
+        defer cache.deinit(gpa);
+
+        for (0..num_layers) |l| {
+            for (0..num_experts) |e| {
+                const base_off: u64 = (@as(u64, l) * num_experts + e) * triple_bytes;
+                try cache.registerCold(@intCast(l), @intCast(e), .{
+                    .fd = fd,
+                    .gate = try expert.NvmeExpert.init(0, base_off, ps),
+                    .up = try expert.NvmeExpert.init(0, base_off + ps, ps),
+                    .down = try expert.NvmeExpert.init(0, base_off + 2 * ps, ps),
+                });
+            }
+        }
+
+        const admitted = try admitAneCandidates(&cache, &cands, 0, ranks);
+        try cache.drainInflight();
+        try std.testing.expectEqual(ranks, admitted);
+        try std.testing.expectEqual(@as(u64, ranks), cache.telemetry().prefetch_submitted);
+        try std.testing.expectEqual(@as(u64, ranks), cache.telemetry().unused_prefetched_resident);
+
+        // Verify exact admitted experts on layer 1 and zero admissions on layer 0 / layer 2.
+        try std.testing.expect(!cache.isResidentOrInflight(0, 0));
+        try std.testing.expect(!cache.isResidentOrInflight(2, 0));
+        for (0..4) |e| {
+            const expected_in = e < ranks;
+            try std.testing.expectEqual(expected_in, cache.isResidentOrInflight(1, @intCast(e)));
+        }
     }
 }

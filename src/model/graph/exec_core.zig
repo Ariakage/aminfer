@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const metal = @import("../../bridge/metal.zig");
+const vmstat = @import("../../platform/vmstat.zig");
 const quant = @import("../../quant/spec.zig");
 const dequant = @import("../../gpu/dequant.zig");
 const quant_formats = @import("../../gpu/quant_formats.zig");
@@ -24,6 +25,7 @@ const model_types_mod = @import("model_types.zig");
 
 const AdapterProjKind = config_mod.AdapterProjKind;
 const M7Stats = model_types_mod.M7Stats;
+const DecodePhaseTimings = model_types_mod.DecodePhaseTimings;
 const LoopIsolationStats = model_types_mod.LoopIsolationStats;
 const GraphStepError = model_types_mod.GraphStepError;
 const GdnLayerWeights = model_types_mod.GdnLayerWeights;
@@ -37,6 +39,10 @@ const readFloatWeightAt = loader_mod.readFloatWeightAt;
 const SharedMtpSparseIndices = GraphModel.SharedMtpSparseIndices;
 const VisualEmbedOverride = GraphModel.VisualEmbedOverride;
 const ForwardPhase = GraphModel.ForwardPhase;
+
+fn monotonicNowNs() ?u64 {
+    return vmstat.nowNs() catch null;
+}
 pub fn sharedMtpSparseIndices(self: *const GraphModel) SharedMtpSparseIndices {
     const zero_bind: metal.BufferBinding = .{ .buffer = self.scratch_buf, .offset = 0 };
     if (!self.last_dsa_valid) {
@@ -526,6 +532,25 @@ pub fn loopIsolationStats(self: *const GraphModel) LoopIsolationStats {
 pub fn pleStats(self: *const GraphModel) ?ple_mod.Stats {
     const prt = self.ple_rt orelse return null;
     return prt.store.stats();
+}
+
+pub fn resetPleStats(self: *GraphModel) void {
+    if (self.ple_rt) |prt| {
+        prt.store.resetStats();
+    }
+}
+
+pub fn decodePhaseTimings(self: *const GraphModel) DecodePhaseTimings {
+    return self.decode_phase_timings;
+}
+
+pub fn resetDecodePhaseTimings(self: *GraphModel) void {
+    self.decode_phase_timings = .{};
+}
+
+pub fn aneAdmitRanks(self: *const GraphModel) u32 {
+    if (self.cold_rt) |crt| return crt.ane_admit_ranks;
+    return self.ane_admit_ranks;
 }
 
 pub fn hasColdExperts(self: *const GraphModel) bool {
@@ -1915,6 +1940,11 @@ pub fn runForwardInternalEx(
     var frame_opt: ?metal.Compute.Frame = null;
     errdefer {
         if (frame_opt) |*f| f.abort();
+        if (self.pending_async_frame_sig != 0) {
+            self.compute.waitIdleBestEffort();
+            self.pending_async_frame_sig = 0;
+        }
+        self.frame_has_qwen4_ple_read = false;
         self.releasePendingColdPins();
     }
 
@@ -2416,9 +2446,19 @@ pub fn execLayerEx(
     if (self.has_qwen4_hc) {
         if (layer.qwen4_ple) |ple_w| {
             if (self.ple_rt) |prt| {
-                if (try self.prepareQwen4PleLayer(prt, l, ple_w, token_ids, ancestor_masks, base_pos, m, loop_step, false)) {
+                try self.commitEarlyFrameBeforePle(frame_opt);
+                const ple_t0 = monotonicNowNs();
+                const ple_ready = try self.prepareQwen4PleLayer(prt, l, ple_w, token_ids, ancestor_masks, base_pos, m, loop_step, false);
+                if (ple_t0) |s| {
+                    if (monotonicNowNs()) |e| {
+                        self.decode_phase_timings.prepare_ple_ns += (e -| s);
+                    }
+                }
+                self.decode_phase_timings.prepare_ple_count += 1;
+                if (ple_ready) {
                     const f = try self.ensureFrame(frame_opt);
                     try self.execQwen4PleLayer(f, ple_w, m, false, !commit_kv_and_gdn, commit_kv_and_gdn, true);
+                    self.frame_has_qwen4_ple_read = true;
                 }
             }
         }
@@ -3706,7 +3746,7 @@ pub fn execMoeFfn(
         const top_k: usize = layer_top_k;
         const max_top_k: usize = self.config.maxLayerTopK();
         const max_m: usize = self.max_tree_nodes;
-        const before_misses = crt.expert_cache.telemetry().sync_misses;
+        const before_misses = if (loop_step >= 1) crt.expert_cache.stats.sync_misses else 0;
         if (loop_step >= 1) {
             for (0..m) |tok| {
                 const row = layer_ws.router_logits[tok * n_exp ..][0..n_exp];
@@ -3885,17 +3925,25 @@ pub fn execMoeFfn(
 
         const num_unique: usize = layer_ws.schedule_header.num_unique_experts;
         if (num_unique > 0) {
+            std.debug.assert(self.pending_async_frame_sig == 0);
+            const acq_t0 = monotonicNowNs();
             try crt.expert_cache.acquireLayerBatchPinned(
                 @intCast(l),
                 layer_ws.unique_experts[0..num_unique],
                 layer_ws.expert_token_offsets[0 .. num_unique + 1],
                 layer.expert_table_host,
             );
+            if (acq_t0) |s| {
+                if (monotonicNowNs()) |e| {
+                    self.decode_phase_timings.acquire_cold_ns += (e -| s);
+                }
+            }
+            self.decode_phase_timings.acquire_cold_count += 1;
             crt.pending_frame_pins = true;
         }
 
         if (loop_step >= 1) {
-            const after_misses = crt.expert_cache.telemetry().sync_misses;
+            const after_misses = crt.expert_cache.stats.sync_misses;
             self.loop_stats.moe_r_ge1_cold_stalls += (after_misses - before_misses);
         }
 
@@ -3941,8 +3989,15 @@ pub fn execMoeFfn(
         // Skipped entirely when the `.xlp` artifact drives admission — its
         // prefetch issues happen synchronously at the router-input capture
         // point above and no ANE request is ever in flight.
-        if (loop_step == 0 and m == 1 and crt.xlp == null) {
+        if (loop_step == 0 and m == 1 and crt.xlp == null and crt.ane_inflight) {
+            const ane_t0 = monotonicNowNs();
             try graph_predictor.drainAnePrefetch(crt, l, m);
+            if (ane_t0) |s| {
+                if (monotonicNowNs()) |e| {
+                    self.decode_phase_timings.drain_ane_ns += (e -| s);
+                }
+            }
+            self.decode_phase_timings.drain_ane_count += 1;
         }
     } else {
         // Fast all-wired MoE path: single command buffer, 0 CPU-GPU syncs!
@@ -5158,14 +5213,74 @@ pub fn releasePendingColdPins(self: *GraphModel) void {
     }
 }
 
-pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Error!void {
+/// Commits any open Metal 4 frame asynchronously before `prepareQwen4PleLayer`
+/// enters blocking PLE storage I/O (`M9.13`), overlapping the previous layer's
+/// GPU work (e.g., Layer `l-1` MoE FFN + HC post) with storage tail latency.
+///
+/// Safety invariants:
+/// - Never releases `pending_frame_pins` here; cold-expert cache pins remain
+///   held until a subsequent `flushFrame` awaits GPU completion of `sig` (or
+///   a later monotonically ordered frame signal on the same FIFO queue).
+/// - If the currently open frame already encoded `execQwen4PleLayer` (so GPU
+///   still reads `qwen4_ple_scratch.emb_bind`), falls back to synchronous
+///   `flushFrame` so CPU cannot overwrite `emb_host` while GPU reads it.
+/// - Bounds in-flight async frames to at most 1 by draining any still-pending
+///   earlier async frame before issuing a new non-blocking commit.
+pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Error!void {
+    if (frame_opt.* == null) return;
+    if (self.frame_has_qwen4_ple_read) {
+        try self.flushFrame(frame_opt);
+        return;
+    }
+    if (!self.enable_early_ple_frame_commit) return;
+    if (self.pending_async_frame_sig != 0) {
+        const prev_sig = self.pending_async_frame_sig;
+        try self.waitWithTimeoutDrain(prev_sig);
+        self.pending_async_frame_sig = 0;
+        self.releasePendingColdPins();
+    }
     if (frame_opt.*) |*f| {
         if (self.pre_commit_bench_hook) |hook| {
             hook(self.pre_commit_bench_ctx);
         }
         const sig = try f.commit();
         frame_opt.* = null;
+        self.pending_async_frame_sig = sig;
+        self.decode_phase_timings.early_ple_frame_commits += 1;
+    }
+}
+
+pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Error!void {
+    if (frame_opt.*) |*f| {
+        const t0 = monotonicNowNs();
+        if (self.pre_commit_bench_hook) |hook| {
+            hook(self.pre_commit_bench_ctx);
+        }
+        const sig = try f.commit();
+        frame_opt.* = null;
+        self.pending_async_frame_sig = sig;
         try self.waitWithTimeoutDrain(sig);
+        self.pending_async_frame_sig = 0;
+        self.frame_has_qwen4_ple_read = false;
         self.releasePendingColdPins();
+        if (t0) |s| {
+            if (monotonicNowNs()) |e| {
+                self.decode_phase_timings.flush_frame_ns += (e -| s);
+            }
+        }
+        self.decode_phase_timings.flush_frame_count += 1;
+    } else if (self.pending_async_frame_sig != 0) {
+        const t0 = monotonicNowNs();
+        const sig = self.pending_async_frame_sig;
+        try self.waitWithTimeoutDrain(sig);
+        self.pending_async_frame_sig = 0;
+        self.frame_has_qwen4_ple_read = false;
+        self.releasePendingColdPins();
+        if (t0) |s| {
+            if (monotonicNowNs()) |e| {
+                self.decode_phase_timings.flush_frame_ns += (e -| s);
+            }
+        }
+        self.decode_phase_timings.flush_frame_count += 1;
     }
 }

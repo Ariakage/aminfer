@@ -2359,3 +2359,411 @@ test "L1 GraphBatchRuntime.setSlotLora propagates LoraError instead of falling b
     try std.testing.expectEqual(@as(u32, 0), reg.slots[loaded_slot].pin_count);
     try reg.unloadAdapter(allocator, "adp-ok");
 }
+
+fn buildSynthQwen4HcPleColdBundle(
+    allocator: std.mem.Allocator,
+    tmp_dir: []const u8,
+    tag: []const u8,
+    cold_experts_per_layer: u32,
+    ple_layer_mask: u8,
+) !struct {
+    cfg: GraphConfig,
+    amf_path: [:0]u8,
+    ple_path: [:0]u8,
+    fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        self.cfg.deinit(alloc);
+        removeTestFile(self.amf_path);
+        alloc.free(self.amf_path);
+        removeTestFile(self.ple_path);
+        alloc.free(self.ple_path);
+    }
+} {
+    const amf = @import("../../format/amf.zig");
+    const n_layers: u32 = 3;
+    const h: u32 = 64;
+    const vocab: u32 = 64;
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 1;
+    const head_dim: u32 = 32;
+    const q_dim: u32 = n_heads * head_dim;
+    const kv_dim: u32 = n_kv * head_dim;
+    const num_experts: u32 = 8;
+    const top_k: u32 = 2;
+    const moe_inter: u32 = 64;
+    const hc_lr: u32 = 16;
+    const ple_num_heads: u32 = 2;
+    const ple_shard_dim: u32 = 32;
+    const ple_in_dim: u32 = ple_num_heads * ple_shard_dim;
+    const ple_rows: u64 = 64;
+
+    const layer_attns = try allocator.alloc(config_mod.AttentionKind, n_layers);
+    @memset(layer_attns, .gqa_full);
+
+    const cfg: GraphConfig = .{
+        .axes = .{
+            .backbone_kind = .decoder_only,
+            .layer_attention_kinds = layer_attns,
+            .ffn_kind = .moe_swiglu,
+            .has_shared_expert = false,
+            .residual_kind = .gated_4branch,
+            .residual_branches = 4,
+            .memory_lookup_kind = .ple_ngram,
+            .loop_schedule = .{
+                .mode = .single_pass,
+                .start_layer = 0,
+                .end_layer = n_layers,
+                .max_loops = 1,
+            },
+        },
+        .vocab_size = vocab,
+        .hidden_size = h,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .moe_intermediate_size = moe_inter,
+        .num_experts = num_experts,
+        .num_experts_per_tok = top_k,
+        .norm_topk_prob = true,
+        .hc_lowrank = hc_lr,
+        .is_qwen4_exp = true,
+        .ple_num_rows = ple_rows,
+        .ple_embed_dim = ple_shard_dim,
+        .ple_ngram_order = 3,
+        .ple_num_shards = 1,
+        .ple_number_of_conv_states = 1,
+    };
+
+    var blobs: std.ArrayListUnmanaged(synth_fixtures_mod.TestTensorBlob) = .empty;
+    var owned_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (blobs.items) |b| allocator.free(b.bytes);
+        blobs.deinit(allocator);
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+    }
+
+    const addBlob = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(synth_fixtures_mod.TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            dt: amf.DType,
+            layer: u16,
+            expert_id: u16,
+            shape: [4]u32,
+            ndim: u8,
+            data: []u8,
+        ) !void {
+            const dup = try alloc.dupe(u8, nm);
+            try names.append(alloc, dup);
+            try list.append(alloc, .{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layer = layer,
+                .expert = expert_id,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = data,
+            });
+        }
+    }.call;
+
+    const packU64AsU32Pairs = struct {
+        fn call(alloc: std.mem.Allocator, vals: []const u64) ![]u8 {
+            const out = try alloc.alloc(u8, vals.len * 8);
+            for (vals, 0..) |v, i| {
+                std.mem.writeInt(u32, out[i * 8 + 0 ..][0..4], @truncate(v), .little);
+                std.mem.writeInt(u32, out[i * 8 + 4 ..][0..4], @truncate(v >> 32), .little);
+            }
+            return out;
+        }
+    }.call;
+
+    try addBlob(allocator, &blobs, &owned_names, "embed_tokens", .embedding, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, 301, vocab * h, 0.18));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.in_mix_dn", .dense, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ hc_lr, 4 * h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, 302, hc_lr * 4 * h, 0.06));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.in_mix_up", .dense, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ 4 * h, hc_lr, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, 303, 4 * h * hc_lr, 0.06));
+    try addBlob(allocator, &blobs, &owned_names, "lm_head", .dense, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, 304, vocab * h, 0.12));
+
+    var nbuf: [160]u8 = undefined;
+    for (0..n_layers) |l| {
+        const sb: u64 = 5000 + l * 100;
+        for ([_][]const u8{ "attn_hc", "mlp_hc" }, 0..) |sub, si| {
+            const s0 = sb + si * 10;
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.hc_norm.weight", .{ l, sub }), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_dn", .{ l, sub }), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ hc_lr, 4 * h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, s0 + 1, hc_lr * 4 * h, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_up", .{ l, sub }), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, hc_lr, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, s0 + 2, 4 * h * hc_lr, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.blk_inj", .{ l, sub }), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ 4, 4 * h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, s0 + 3, 4 * 4 * h, 0.08));
+        }
+
+        if ((ple_layer_mask & (@as(u8, 1) << @intCast(l))) != 0) {
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.key_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, ple_in_dim, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 20, 4 * h * ple_in_dim, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.value_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ h, ple_in_dim, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 21, h * ple_in_dim, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_key.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_query.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.norm_conv.weight", .{l}), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try synth_fixtures_mod.fillConstantBf16(allocator, 4 * h, 1.0));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.conv1d.weight", .{l}), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 3, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicBf16(allocator, sb + 22, 4 * h * 3, 0.1));
+            const lmult = [_]u64{ 1315423911, 2654435761, 2246822519 };
+            const noff = [_]u64{ 0, 32 };
+            const nvoc = [_]u64{ 32, 32 };
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.layer_mult", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 3, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &lmult));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.ngram_offsets", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 2, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &noff));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.ple.ngram_vocabs", .{l}), .dense, .u32, @intCast(l), amf.NO_EXPERT, .{ 2, 2, 0, 0 }, 2, try packU64AsU32Pairs(allocator, &nvoc));
+        }
+
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ q_dim, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 30, q_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ kv_dim, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 31, kv_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.v_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ kv_dim, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 32, kv_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.o_proj", .{l}), .dense, .f16, @intCast(l), amf.NO_EXPERT, .{ h, q_dim, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, sb + 33, h * q_dim, 0.08));
+
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate.weight", .{l}), .router, .bf16, @intCast(l), amf.NO_EXPERT, .{ num_experts, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicBf16(allocator, sb + 40, num_experts * h, 0.18));
+        for (0..num_experts) |e| {
+            const is_cold = (cold_experts_per_layer > 0 and e >= num_experts - cold_experts_per_layer);
+            const ekind: amf.TensorKind = if (is_cold) .cold_expert else .hot_expert;
+            const es = sb * 100 + e * 7;
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.gate_proj", .{ l, e }), ekind, .f16, @intCast(l), @intCast(e), .{ moe_inter, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, es + 1, moe_inter * h, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.up_proj", .{ l, e }), ekind, .f16, @intCast(l), @intCast(e), .{ moe_inter, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, es + 2, moe_inter * h, 0.06));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.down_proj", .{ l, e }), ekind, .f16, @intCast(l), @intCast(e), .{ h, moe_inter, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, es + 3, h * moe_inter, 0.06));
+        }
+    }
+
+    const amf_bytes = try synth_fixtures_mod.buildTestAmf(allocator, "test-m913-qwen4-ple", blobs.items);
+    defer allocator.free(amf_bytes);
+    const amf_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}_model.amf", .{ tmp_dir, tag }, 0);
+    errdefer allocator.free(amf_path);
+    try writeBytesFile(amf_path, amf_bytes);
+
+    var pblobs: std.ArrayListUnmanaged(synth_fixtures_mod.TestTensorBlob) = .empty;
+    var pnames: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (pblobs.items) |b| allocator.free(b.bytes);
+        pblobs.deinit(allocator);
+        for (pnames.items) |n| allocator.free(n);
+        pnames.deinit(allocator);
+    }
+    for (0..n_layers) |l| {
+        if ((ple_layer_mask & (@as(u8, 1) << @intCast(l))) == 0) continue;
+        const pnm = try std.fmt.bufPrint(&nbuf, "ple.layers.{d}.weight", .{l});
+        try addBlob(allocator, &pblobs, &pnames, pnm, .sparse_table, .bf16, @intCast(l), amf.NO_EXPERT, .{ @intCast(ple_rows), ple_shard_dim, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicBf16(allocator, 88000 + l * 31, @intCast(ple_rows * ple_shard_dim), 0.12));
+    }
+    const pbytes = try synth_fixtures_mod.buildTestAmf(allocator, "test-m913-ple-shard", pblobs.items);
+    defer allocator.free(pbytes);
+    const ple_path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}_ple.amf", .{ tmp_dir, tag }, 0);
+    errdefer allocator.free(ple_path);
+    try writeBytesFile(ple_path, pbytes);
+
+    return .{ .cfg = cfg, .amf_path = amf_path, .ple_path = ple_path };
+}
+
+test "M9.13 resetPleStats, DecodePhaseTimings, ane_admit_ranks, and early async Layer-1 PLE frame commit bit-exactness" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "m913_core");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    // Part A: 3-layer Qwen4 HC + cold MoE (6 cold/layer) + Layer-2 Qwen4 PLE.
+    // Reproduces the exact Layer-1 open-frame (with pending_frame_pins=true) -> Layer-2 prepareQwen4PleLayer path.
+    var bundle = try buildSynthQwen4HcPleColdBundle(allocator, tmp_dir, "cold_l2", 6, 0b100);
+    defer bundle.deinit(allocator);
+    const ple_paths = [_][:0]const u8{bundle.ple_path};
+
+    // 1. Validate ane_admit_ranks range rejection at load time (0 and 4 fail closed).
+    try std.testing.expectError(error.InvalidConfig, GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 12,
+        .ane_admit_ranks = 0,
+        .startup_canary = false,
+    }));
+    try std.testing.expectError(error.InvalidConfig, GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 12,
+        .ane_admit_ranks = 4,
+        .startup_canary = false,
+    }));
+
+    // 2. Load baseline (early async commit disabled), default (early async commit enabled, ranks=2),
+    //    and tight-pool + ranks=3 variant.
+    var m_sync = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 12,
+        .ane_admit_ranks = 2,
+        .enable_ane_predictor = false,
+        .startup_canary = false,
+    });
+    defer m_sync.deinit(allocator);
+    m_sync.enable_early_ple_frame_commit = false;
+
+    var m_async = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 12,
+        .ane_admit_ranks = 2,
+        .enable_ane_predictor = true,
+        .startup_canary = false,
+    });
+    defer m_async.deinit(allocator);
+
+    var m_tight = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 4,
+        .ane_admit_ranks = 3,
+        .enable_ane_predictor = true,
+        .startup_canary = false,
+    });
+    defer m_tight.deinit(allocator);
+
+    try std.testing.expect(m_async.has_qwen4_hc);
+    try std.testing.expect(m_async.has_qwen4_ple);
+    try std.testing.expectEqual(@as(u32, 2), m_async.aneAdmitRanks());
+    try std.testing.expectEqual(@as(u32, 3), m_tight.aneAdmitRanks());
+
+    // Warmup prefill (2 tokens), then reset PLE stats, cold telemetry, and decode phase timings.
+    try m_sync.prefillToken(3, 0);
+    try m_async.prefillToken(3, 0);
+    try m_tight.prefillToken(3, 0);
+    try m_sync.prefillToken(9, 1);
+    try m_async.prefillToken(9, 1);
+    try m_tight.prefillToken(9, 1);
+
+    // Verify resetPleStats zeroes PLE stats after prefill activity.
+    const ps_before = m_async.pleStats() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(ps_before.rows_decoded > 0);
+    m_async.resetPleStats();
+    const ps_after_reset = m_async.pleStats() orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 0), ps_after_reset.rows_decoded);
+    try std.testing.expectEqual(@as(u64, 0), ps_after_reset.nvme_reads);
+    try std.testing.expectEqual(@as(u64, 0), ps_after_reset.cache_hits);
+    try std.testing.expectEqual(@as(u64, 0), ps_after_reset.cache_misses);
+
+    m_sync.resetDecodePhaseTimings();
+    m_async.resetDecodePhaseTimings();
+    m_tight.resetDecodePhaseTimings();
+    m_async.resetColdTelemetry();
+    m_tight.resetColdTelemetry();
+    try std.testing.expectEqual(@as(u64, 0), m_async.decodePhaseTimings().flush_frame_count);
+    try std.testing.expectEqual(@as(u64, 0), m_async.decodePhaseTimings().early_ple_frame_commits);
+
+    // 3. Run 4 decode steps and assert bit-exact logits & zero pin hazards at every step!
+    var cur: u32 = 15;
+    for (0..4) |s| {
+        const pos: u32 = @intCast(2 + s);
+        const tok_sync = try m_sync.stepDecode(cur, pos);
+        const tok_async = try m_async.stepDecode(cur, pos);
+        const tok_tight = try m_tight.stepDecode(cur, pos);
+        try std.testing.expectEqual(tok_sync, tok_async);
+        try std.testing.expectEqual(tok_sync, tok_tight);
+
+        const l_sync = m_sync.readLastLogitsF16();
+        const l_async = m_async.readLastLogitsF16();
+        const l_tight = m_tight.readLastLogitsF16();
+        for (l_sync, l_async, l_tight) |a, b, c| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(c)));
+        }
+
+        // Zero pin hazards and zero dangling async frame state after every step.
+        try std.testing.expect(!m_async.cold_rt.?.pending_frame_pins);
+        try std.testing.expectEqual(@as(usize, 0), m_async.cold_rt.?.expert_cache.pinnedCount());
+        try std.testing.expectEqual(@as(u64, 0), m_async.pending_async_frame_sig);
+        try std.testing.expect(!m_async.frame_has_qwen4_ple_read);
+        try std.testing.expect(!m_tight.cold_rt.?.pending_frame_pins);
+        try std.testing.expectEqual(@as(usize, 0), m_tight.cold_rt.?.expert_cache.pinnedCount());
+        try std.testing.expectEqual(@as(u64, 0), m_tight.pending_async_frame_sig);
+        try std.testing.expect(!m_tight.frame_has_qwen4_ple_read);
+
+        cur = tok_sync;
+    }
+
+    // 4. Verify DecodePhaseTimings and ColdExpertStats telemetry counters.
+    const t_sync = m_sync.decodePhaseTimings();
+    const t_async = m_async.decodePhaseTimings();
+    const t_tight = m_tight.decodePhaseTimings();
+    try std.testing.expectEqual(@as(u64, 0), t_sync.early_ple_frame_commits);
+    try std.testing.expectEqual(@as(u64, 4), t_async.early_ple_frame_commits);
+    try std.testing.expectEqual(@as(u64, 4), t_tight.early_ple_frame_commits);
+    try std.testing.expectEqual(@as(u64, 4), t_async.prepare_ple_count);
+    try std.testing.expect(t_async.prepare_ple_ns > 0 and t_async.preparePleUs() > 0.0);
+    try std.testing.expect(t_async.flush_frame_count >= 12);
+    try std.testing.expect(t_async.flush_frame_ns > 0 and t_async.flushFrameUs() > 0.0);
+    try std.testing.expectEqual(@as(u64, 12), t_async.acquire_cold_count);
+    try std.testing.expect(t_async.acquire_cold_ns > 0 and t_async.acquireColdUs() > 0.0);
+    if (m_async.cold_rt.?.ane_predictor != null) {
+        try std.testing.expectEqual(@as(u64, 8), t_async.drain_ane_count); // 2 layers (L0, L1) * 4 steps
+        try std.testing.expect(t_async.drain_ane_ns > 0 and t_async.drainAneUs() > 0.0);
+    }
+
+    const cs_tight = m_tight.coldExpertStats() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(cs_tight.cache_telemetry.acquire_wall_ns > 0);
+    try std.testing.expect(cs_tight.cache_telemetry.acquireWallUs() > 0.0);
+    try std.testing.expectEqual(
+        m_tight.cold_rt.?.expert_cache.countCurrentlyUnusedPrefetched(),
+        cs_tight.cache_telemetry.unused_prefetched_resident,
+    );
+
+    m_async.resetDecodePhaseTimings();
+    const t_cleared = m_async.decodePhaseTimings();
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.flush_frame_ns);
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.flush_frame_count);
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.prepare_ple_ns);
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.prepare_ple_count);
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.acquire_cold_ns);
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.acquire_cold_count);
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.drain_ane_ns);
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.drain_ane_count);
+    try std.testing.expectEqual(@as(u64, 0), t_cleared.early_ple_frame_commits);
+
+    // Part B: Consecutive all-wired Qwen4 PLE layers (L1 & L2 with 0 cold experts -> no intermediate cold flush).
+    // Verifies frame_has_qwen4_ple_read guard flushes before L2 overwrites emb_host and stays bit-exact.
+    var bundle_consec = try buildSynthQwen4HcPleColdBundle(allocator, tmp_dir, "wired_l12", 0, 0b110);
+    defer bundle_consec.deinit(allocator);
+    const ple_consec = [_][:0]const u8{bundle_consec.ple_path};
+
+    var m_c_sync = try GraphModel.loadFromFile(allocator, bundle_consec.amf_path, bundle_consec.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_consec,
+        .startup_canary = false,
+    });
+    defer m_c_sync.deinit(allocator);
+    m_c_sync.enable_early_ple_frame_commit = false;
+
+    var m_c_async = try GraphModel.loadFromFile(allocator, bundle_consec.amf_path, bundle_consec.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_consec,
+        .startup_canary = false,
+    });
+    defer m_c_async.deinit(allocator);
+
+    var tok_c: u32 = 5;
+    for (0..3) |s| {
+        const pos: u32 = @intCast(s);
+        const ts = try m_c_sync.stepDecode(tok_c, pos);
+        const ta = try m_c_async.stepDecode(tok_c, pos);
+        try std.testing.expectEqual(ts, ta);
+        for (m_c_sync.readLastLogitsF16(), m_c_async.readLastLogitsF16()) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        tok_c = ts;
+    }
+    // L1 commits Embed+L0 asynchronously (1 per step = 3); L2 sees frame_has_qwen4_ple_read=true and sync-flushes safely.
+    try std.testing.expectEqual(@as(u64, 3), m_c_async.decodePhaseTimings().early_ple_frame_commits);
+    try std.testing.expectEqual(@as(u64, 6), m_c_async.decodePhaseTimings().prepare_ple_count);
+    try std.testing.expectEqual(@as(u64, 0), m_c_async.pending_async_frame_sig);
+    try std.testing.expect(!m_c_async.frame_has_qwen4_ple_read);
+}
