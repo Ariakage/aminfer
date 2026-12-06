@@ -7,6 +7,17 @@ lives in [status.md](status.md); decisions live in
 
 ## Current focus
 
+**2026-12-06 user decisions recorded**: G18 bf16 backups (`~21 GiB`) retained
+long-term as quality-reference artifacts. macOS-26 CLPC power-counter table
+**deferred with rationale documented** — virtualization (QEMU-HVF or
+Virtualization.framework guests) cannot validate physical-chip PMU counters
+since hypervisors do not pass the host silicon's AppleCLPC/PMP channels
+through, so only bare-metal macOS 26 could ever validate the mapping; the
+macOS-27-only table with fail-closed availability semantics is the correct
+shipping state. In flight (parallel worker sessions): TUI power/frequency/
+temperature panel integration, `bench-a2-graph` capture-vs-live alignment fix.
+
+
 **2026-12-06: calibrated-heat retag + re-split executed and re-measured — the
 largest single throughput lever landed** ([results.md](benchmarks/results.md#m912-followup-calibrated-heat-retag--re-split-live-re-measurement-adr-0030-pending-item-1-execution-phase)):
 identical-probe `3.76 -> 10.75 tok/s` (`2.86x` over positional+NVMe, `5.78x`

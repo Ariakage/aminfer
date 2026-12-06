@@ -7447,10 +7447,13 @@ this sample size.
 cannot separate fused-group quantization from unfused-projection quantization
 and kernel-path noise; (b) `10` tasks × `≤384` tokens is a low-power sample —
 subtle degradations below this sensitivity remain possible; (c) shared-failure
-tasks carry no discriminative information. **Backup retention decision**: the
+tasks carry no discriminative information. **Backup retention decision (user-decided 2026-12-06:
+long-term retention)**: the
 `~21 GiB` of backups (`model.amf.m911-hybrid.bak` + `mtp.amf.bf16.bak`) are
-retained for now — deletion reconsidered after the calibrated-heat re-measure
-soaks. Reversal path if regression evidence appears later: repack hot-tier
+retained permanently as the quality-reference artifacts — the calibrated-heat
+re-measure and the full A2 predictor validation day both soaked the max-4bit
+artifact without any regression evidence, and the user elected to keep the
+bf16 rollback path rather than reclaim the disk. Reversal path: repack hot-tier
 fused groups to bf16 from the backup + re-split (~2-4 h, mechanical).
 
 
