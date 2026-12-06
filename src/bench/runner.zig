@@ -1665,6 +1665,8 @@ pub const DecodeBenchResult = struct {
                 \\decode_bench.cold_hits           hot={d} cache={d} prefetch={d} sync_miss={d}
                 \\decode_bench.cold_promotions     session={d} promoted_hits={d} probation_evict={d} skipped_min_w={d}
                 \\decode_bench.cold_hit_rates      prefetch={d:.3} cold_total={d:.3} bytes_read={d} evictions={d}
+                \\decode_bench.cold_unused_prefetched_resident {d}
+                \\decode_bench.cold_acquire_wall_us {d:.1}
                 \\
             , .{
                 cs.total_cold_experts,
@@ -1683,6 +1685,8 @@ pub const DecodeBenchResult = struct {
                 ct.coldHitRate(),
                 ct.bytes_read,
                 ct.evictions,
+                ct.unused_prefetched_resident,
+                ct.acquireWallUs(),
             });
         }
         if (self.retired_kv_chunks > 0 or self.kv_retire_events > 0) {
@@ -6756,6 +6760,7 @@ pub const GraphDecodeBenchOptions = struct {
     cold_expert_min_weight: f32 = 0.0,
     enable_ane_predictor: bool = true,
     xlp_path: ?[:0]const u8 = null,
+    ane_admit_ranks: u32 = 2,
     cluster_coordinator: ?*expert_parallel.ExpertParallelCoordinator = null,
 };
 
@@ -6781,6 +6786,7 @@ pub const GraphDecodeBenchResult = struct {
     bytes_per_tok: u64,
     loop_isolation: graph.LoopIsolationStats,
     ple_stats: ?ple.Stats,
+    decode_phase_timings: graph.DecodePhaseTimings = .{},
     cold_stats: ?qwen3.ColdExpertStats,
     retired_kv_chunks: u32 = 0,
     kv_retire_events: u64 = 0,
@@ -6881,6 +6887,13 @@ pub const GraphDecodeBenchResult = struct {
                 @as(f64, @floatFromInt(self.retired_kv_wired_bytes)) / (1024.0 * 1024.0),
             });
         }
+        if (self.ple_stats) |ps| {
+            try out.print(
+                \\graph_bench.ple_nvme_reads       {d}
+                \\graph_bench.ple_cache_hits       {d}
+                \\
+            , .{ ps.nvme_reads, ps.cache_hits });
+        }
         if (self.cold_stats) |cs| {
             const ct = cs.cache_telemetry;
             try out.print(
@@ -6888,6 +6901,8 @@ pub const GraphDecodeBenchResult = struct {
                 \\graph_bench.cold_hits            hot={d} cache={d} prefetch={d} sync_miss={d}
                 \\graph_bench.cold_promotions      session={d} promoted_hits={d} probation_evict={d} skipped_min_w={d}
                 \\graph_bench.cold_hit_rates       prefetch={d:.3} cold_total={d:.3} bytes_read={d} evictions={d}
+                \\graph_bench.cold_unused_prefetched_resident {d}
+                \\graph_bench.cold_acquire_wall_us {d:.1}
                 \\
             , .{
                 cs.total_cold_experts,
@@ -6906,8 +6921,33 @@ pub const GraphDecodeBenchResult = struct {
                 ct.coldHitRate(),
                 ct.bytes_read,
                 ct.evictions,
+                ct.unused_prefetched_resident,
+                ct.acquireWallUs(),
             });
         }
+        const pt = self.decode_phase_timings;
+        try out.print(
+            \\graph_bench.phase.flush_frame_us          {d:.1}
+            \\graph_bench.phase.flush_frame_count       {d}
+            \\graph_bench.phase.prepare_ple_us          {d:.1}
+            \\graph_bench.phase.prepare_ple_count       {d}
+            \\graph_bench.phase.acquire_cold_us         {d:.1}
+            \\graph_bench.phase.acquire_cold_count      {d}
+            \\graph_bench.phase.drain_ane_us            {d:.1}
+            \\graph_bench.phase.drain_ane_count         {d}
+            \\graph_bench.phase.early_ple_frame_commits {d}
+            \\
+        , .{
+            pt.flushFrameUs(),
+            pt.flush_frame_count,
+            pt.preparePleUs(),
+            pt.prepare_ple_count,
+            pt.acquireColdUs(),
+            pt.acquire_cold_count,
+            pt.drainAneUs(),
+            pt.drain_ane_count,
+            pt.early_ple_frame_commits,
+        });
     }
 };
 
@@ -6940,6 +6980,7 @@ pub fn runGraphDecodeBenchFromFile(
         .cold_expert_min_weight = opts.cold_expert_min_weight,
         .enable_ane_predictor = opts.enable_ane_predictor,
         .xlp_path = opts.xlp_path,
+        .ane_admit_ranks = opts.ane_admit_ranks,
         .cluster_coordinator = opts.cluster_coordinator,
     });
     defer model.deinit(allocator);
@@ -6963,6 +7004,8 @@ pub fn runGraphDecodeBenchFromFile(
 
     model.resetLoopIsolationStats();
     model.resetColdTelemetry();
+    model.resetPleStats();
+    model.resetDecodePhaseTimings();
 
     const heap_before = try vmstat.Snapshot.capture();
     const dec_t0 = try vmstat.nowNs();
@@ -6997,6 +7040,7 @@ pub fn runGraphDecodeBenchFromFile(
         .bytes_per_tok = model.bytesPerDecodeToken(seq_len),
         .loop_isolation = model.loopIsolationStats(),
         .ple_stats = model.pleStats(),
+        .decode_phase_timings = model.decodePhaseTimings(),
         .cold_stats = model.coldExpertStats(),
         .retired_kv_chunks = model.retiredKvChunks(),
         .kv_retire_events = model.kvRetireEvents(),
@@ -17616,6 +17660,97 @@ test "runM78WithConfig verifies G18-G22 and C23-C24 M7.8 benchmark tracks with z
     const rendered = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m78.g18.canary") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m78.g22.vit_tower") != null);
+}
+
+test "M9.13 GraphDecodeBenchResult.write and DecodeBenchResult.write emit cold and phase telemetry" {
+    const gpa = std.testing.allocator;
+    const cold_stats: qwen3.ColdExpertStats = .{
+        .total_cold_experts = 64,
+        .slot_count = 32,
+        .io_backend = .ecore_pread,
+        .ane_predictor_active = true,
+        .ane_predictor_uses_ne = true,
+        .ane_predictor_compile_ms = 5.0,
+        .cache_telemetry = .{
+            .unused_prefetched_experts = 4,
+            .unused_prefetched_resident = 2,
+            .acquire_wall_ns = 3100,
+        },
+    };
+
+    var g_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer g_aw.deinit();
+    const g_res: GraphDecodeBenchResult = .{
+        .attention_summary = "gqa",
+        .ffn_label = "moe",
+        .residual_label = "norm",
+        .loop_label = "fixed",
+        .measured_layers = 1,
+        .effective_loops = 1,
+        .seq_len = 8,
+        .decode_steps = 4,
+        .shard_count = 1,
+        .wired_bytes = 1024 * 1024,
+        .load_ms = 1.0,
+        .prefill_ms = 2.0,
+        .decode_ns = 4_000_000,
+        .bytes_per_tok = 1024,
+        .loop_isolation = .{},
+        .ple_stats = .{ .nvme_reads = 9, .cache_hits = 15 },
+        .decode_phase_timings = .{
+            .flush_frame_ns = 11_000,
+            .flush_frame_count = 2,
+            .prepare_ple_ns = 22_000,
+            .prepare_ple_count = 3,
+            .acquire_cold_ns = 33_000,
+            .acquire_cold_count = 4,
+            .drain_ane_ns = 4_400,
+            .drain_ane_count = 5,
+            .early_ple_frame_commits = 1,
+        },
+        .cold_stats = cold_stats,
+        .heap_delta = std.mem.zeroes(vmstat.HeapDelta),
+        .swapouts_delta = 0,
+        .pageouts_delta = 0,
+    };
+    try g_res.write(&g_aw.writer);
+    const g_txt = g_aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.ple_nvme_reads       9\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.ple_cache_hits       15\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.cold_unused_prefetched_resident 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.cold_acquire_wall_us 3.1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.flush_frame_us          11.0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.early_ple_frame_commits 1\n") != null);
+
+    var d_aw: std.Io.Writer.Allocating = .init(gpa);
+    defer d_aw.deinit();
+    var label_buf: [64]u8 = @splat(0);
+    @memcpy(label_buf[0..4], "test");
+    const d_res: DecodeBenchResult = .{
+        .label_buf = label_buf,
+        .label_len = 4,
+        .arch = .qwen3_moe,
+        .quant_bits = .q4,
+        .measured_layers = 1,
+        .scale_layers = 1,
+        .seq_len = 8,
+        .decode_steps = 4,
+        .shard_count = 1,
+        .wired_bytes = 1024 * 1024,
+        .load_ms = 1.0,
+        .full_step_ns = 4_000_000,
+        .layers_only_ns = 3_000_000,
+        .measured_bytes_per_tok = 1024,
+        .extrapolated_bytes_per_tok = 1024,
+        .cold_stats = cold_stats,
+        .heap_delta = std.mem.zeroes(vmstat.HeapDelta),
+        .swapouts_delta = 0,
+        .pageouts_delta = 0,
+    };
+    try d_res.write(&d_aw.writer);
+    const d_txt = d_aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.cold_unused_prefetched_resident 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.cold_acquire_wall_us 3.1\n") != null);
 }
 
 test {
