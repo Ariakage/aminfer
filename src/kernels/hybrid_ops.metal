@@ -29,6 +29,9 @@ constant bool GR_ACT_BF16 [[function_constant(4)]];
 constant uint G26_K_DIM [[function_constant(5)]];
 constant uint G26_V_DIM [[function_constant(6)]];
 constant bool G26_LOGITS_F16 [[function_constant(7)]];
+constant uint Q4HC_Q_BITS [[function_constant(8)]];
+constant uint Q4HC_GROUP_SIZE [[function_constant(9)]];
+constant bool Q4HC_DENSE_W_BF16 [[function_constant(10)]];
 
 static inline float hybrid_fast_silu(float x) {
     return x / (1.0f + exp(-x));
@@ -10156,5 +10159,1159 @@ kernel void ami_m94_ds_engram_gate_add(device uchar *streams [[buffer(0)]],
         const float hv = hybrid_load_f16_or_bf16(streams, st_base + d, GR_STREAM_BF16);
         const float vv = float(wkv_out[val_base + d]);
         hybrid_store_f16_or_bf16(streams, st_base + d, fma(gate, vv, hv), GR_STREAM_BF16);
+    }
+}
+
+// ===========================================================================
+// Section J: M9.15 (`G31`) — Fused 4-Stream Qwen4 Hyper-Connection Kernels
+//
+// Fuses the 81 Qwen4 HC blocks (`40L * {attn_hc, mlp_hc} + hc_mixer`) from
+// 569 dispatches / 486 barriers down to 164 dispatches / 164 barriers for
+// `M = 1` decode and `M = 2..15` (`verifyTree` / small prefill), plus
+// in-place `HcPost + HcNorm` fusion for `M >= 16` wide prefill:
+//   1. `ami_qwen4_hc_init_streams`  (`M >= 1`)
+//   2. `ami_qwen4_hc_stage1_gemv`   (`M = 1`, specialized on fc 8/9/10)
+//   3. `ami_qwen4_hc_stage1_batch`  (`M >= 2`, specialized on fc 8/9/10)
+//   4. `ami_qwen4_hc_stage2_gemv`   (`M = 1`, specialized on fc 8/9/10)
+//   5. `ami_qwen4_hc_stage2_batch`  (`M >= 2`, specialized on fc 8/9/10)
+//   6. `ami_qwen4_hc_post_norm`     (`M >= 16` wide prefill)
+//
+// All existing unfused `ami_qwen4_hc_*` kernels remain intact for fallback
+// (`enable_g18_fusion == false`, `usesQuantFormats`, heterogeneous dtypes, or
+// activation quantization) and A/B parity testing.
+// ===========================================================================
+
+struct Qwen4HcInitStreamsParams {
+    uint m;
+    uint hidden_size;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct Qwen4HcStage1Params {
+    uint m;
+    uint hidden_size;
+    uint lowrank_dim;
+    uint num_groups;     // (4 * hidden_size) / 64 for quant; 0 for dense
+    uint row_bytes;      // packed bytes per row of w_dn / w_inj for quant; 0 for dense
+    uint tgs_dn;         // ceil(lowrank_dim / 8)
+    uint norm_w_dtype;   // 0 = f16, 1 = bf16, 2 = f32
+    uint unit_offset;    // 1 = (1.0 + w), 0 = w
+    uint has_post;       // 1 = fuse deferred HcPost (stream_in + prev_inj * sub_out -> stream_out)
+    uint has_inj;        // 1 = fuse blk_inj -> inj_f32_out
+    float rms_eps;
+    float inv_hc_count;  // 0.25f
+};
+
+struct Qwen4HcStage2Params {
+    uint m;
+    uint hidden_size;
+    uint lowrank_dim;
+    uint num_groups;     // lowrank_dim / 64 for quant; 0 for dense
+    uint row_bytes;      // packed bytes per row of w_up for quant; 0 for dense
+    float inv_hc_count;  // 0.25f
+    uint _pad0;
+    uint _pad1;
+};
+
+struct Qwen4HcPostNormParams {
+    uint m;
+    uint hidden_size;
+    uint w_dtype;        // 0 = f16, 1 = bf16, 2 = f32
+    uint unit_offset;    // 1 = (1.0 + w), 0 = w
+    float rms_eps;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+static_assert(sizeof(Qwen4HcInitStreamsParams) == 16, "Qwen4HcInitStreamsParams must be 16 bytes");
+static_assert(sizeof(Qwen4HcStage1Params) == 48, "Qwen4HcStage1Params must be 48 bytes");
+static_assert(sizeof(Qwen4HcStage2Params) == 32, "Qwen4HcStage2Params must be 32 bytes");
+static_assert(sizeof(Qwen4HcPostNormParams) == 32, "Qwen4HcPostNormParams must be 32 bytes");
+
+static inline float q4hc_qdot8_q4(uint32_t w, float4 px0, float4 px1) {
+    const uint lo = w & 0xFFFFu;
+    const uint hi = w >> 16;
+    return fma(float(lo & 0x000Fu), px0.x,
+           fma(float(lo & 0x00F0u), px0.y,
+           fma(float(lo & 0x0F00u), px0.z,
+           fma(float(lo & 0xF000u), px0.w,
+           fma(float(hi & 0x000Fu), px1.x,
+           fma(float(hi & 0x00F0u), px1.y,
+           fma(float(hi & 0x0F00u), px1.z,
+               float(hi & 0xF000u) * px1.w)))))));
+}
+
+static inline float q4hc_qdot8_q3(uchar b0, uchar b1, uchar b2,
+                                  float4 px0, float4 px1,
+                                  float x2_hi, float x5_hi) {
+    float acc = 0.0f;
+    acc = fma(float(b0 & 0x07u), px0.x, acc);
+    acc = fma(float(b0 & 0x38u), px0.y, acc);
+    acc = fma(float(b0 & 0xC0u), px0.z, acc);
+    acc = fma(float(b1 & 0x01u), x2_hi, acc);
+    acc = fma(float(b1 & 0x0Eu), px0.w, acc);
+    acc = fma(float(b1 & 0x70u), px1.x, acc);
+    acc = fma(float(b1 & 0x80u), px1.y, acc);
+    acc = fma(float(b2 & 0x03u), x5_hi, acc);
+    acc = fma(float(b2 & 0x1Cu), px1.z, acc);
+    acc = fma(float(b2 & 0xE0u), px1.w, acc);
+    return acc;
+}
+
+static inline float q4hc_qdot8_q2(uint16_t w, float4 px0, float4 px1) {
+    const uint lo = uint(w & 0xFFu);
+    const uint hi = uint(w >> 8);
+    return fma(float(lo & 0x03u), px0.x,
+           fma(float(lo & 0x0Cu), px0.y,
+           fma(float(lo & 0x30u), px0.z,
+           fma(float(lo & 0xC0u), px0.w,
+           fma(float(hi & 0x03u), px1.x,
+           fma(float(hi & 0x0Cu), px1.y,
+           fma(float(hi & 0x30u), px1.z,
+               float(hi & 0xC0u) * px1.w)))))));
+}
+
+static inline float4 q4hc_dense_load_w4(const device uchar *w, ulong elem) {
+    if (Q4HC_DENSE_W_BF16) {
+        return float4(*(const device bfloat4 *)(w + elem * 2ul));
+    }
+    return float4(*(const device half4 *)(w + elem * 2ul));
+}
+
+static inline float q4hc_dense_fma4(float4 x, float4 w, float acc) {
+    acc = fma(x.x, w.x, acc);
+    acc = fma(x.y, w.y, acc);
+    acc = fma(x.z, w.z, acc);
+    acc = fma(x.w, w.w, acc);
+    return acc;
+}
+
+static inline void q4hc_stream_bd(uint k_off, uint h, thread uint &b, thread uint &d) {
+    uint sb = 0u;
+    uint sd = k_off;
+    const uint two_h = h + h;
+    if (sd >= two_h) {
+        sb += 2u;
+        sd -= two_h;
+    }
+    if (sd >= h) {
+        sb += 1u;
+        sd -= h;
+    }
+    b = sb;
+    d = sd;
+}
+
+static inline float4 q4hc_load_norm_wt4(const device uchar *hc_norm_w,
+                                        uint k_off,
+                                        uint norm_w_dtype,
+                                        float w_add) {
+    const ulong idx = ulong(k_off);
+    return w_add + float4(g27_load_scalar_f32(hc_norm_w, idx + 0ul, norm_w_dtype),
+                          g27_load_scalar_f32(hc_norm_w, idx + 1ul, norm_w_dtype),
+                          g27_load_scalar_f32(hc_norm_w, idx + 2ul, norm_w_dtype),
+                          g27_load_scalar_f32(hc_norm_w, idx + 3ul, norm_w_dtype));
+}
+
+static inline float4 q4hc_compute_hn4(const device half *stream_in_tok,
+                                      const device half *sub_out_tok,
+                                      device half *stream_out_tok,
+                                      device half *h_normed_out_tok,
+                                      uint k_off,
+                                      uint d,
+                                      float inv_rms_b,
+                                      float prev_inj_b,
+                                      float4 wt4,
+                                      bool has_post,
+                                      bool do_write) {
+    half4 h_new = *(const device half4 *)(stream_in_tok + k_off);
+    if (has_post) {
+        const float4 y4 = float4(*(const device half4 *)(sub_out_tok + d));
+        h_new = half4(fma(prev_inj_b, y4, float4(h_new)));
+        if (do_write) {
+            *(device half4 *)(stream_out_tok + k_off) = h_new;
+        }
+    }
+    const half4 hn4 = half4((float4(h_new) * inv_rms_b) * wt4);
+    if (do_write) {
+        *(device half4 *)(h_normed_out_tok + k_off) = hn4;
+    }
+    return float4(hn4);
+}
+
+static inline void q4hc_stage1_tok_q4(const device half *stream_in_tok,
+                                      const device half *sub_out_tok,
+                                      device half *stream_out_tok,
+                                      device half *h_normed_out_tok,
+                                      uint k_off,
+                                      uint d,
+                                      float inv_rms_b,
+                                      float prev_inj_b,
+                                      float4 wt0,
+                                      float4 wt1,
+                                      bool has_post,
+                                      bool do_write,
+                                      uint32_t w0, float s0, float b0,
+                                      uint32_t w1, float s1, float b1,
+                                      thread float &a0,
+                                      thread float &a1) {
+    const float4 fx0 = q4hc_compute_hn4(stream_in_tok, sub_out_tok, stream_out_tok, h_normed_out_tok,
+                                        k_off, d, inv_rms_b, prev_inj_b, wt0, has_post, do_write);
+    const float4 fx1 = q4hc_compute_hn4(stream_in_tok, sub_out_tok, stream_out_tok, h_normed_out_tok,
+                                        k_off + 4u, d + 4u, inv_rms_b, prev_inj_b, wt1, has_post, do_write);
+    const float x_sum = (fx0.x + fx0.y) + (fx0.z + fx0.w) +
+                        (fx1.x + fx1.y) + (fx1.z + fx1.w);
+    const float4 px0 = float4(fx0.x,
+                              fx0.y * (1.0f / 16.0f),
+                              fx0.z * (1.0f / 256.0f),
+                              fx0.w * (1.0f / 4096.0f));
+    const float4 px1 = float4(fx1.x,
+                              fx1.y * (1.0f / 16.0f),
+                              fx1.z * (1.0f / 256.0f),
+                              fx1.w * (1.0f / 4096.0f));
+    a0 = fma(q4hc_qdot8_q4(w0, px0, px1), s0, fma(x_sum, b0, a0));
+    a1 = fma(q4hc_qdot8_q4(w1, px0, px1), s1, fma(x_sum, b1, a1));
+}
+
+static inline void q4hc_stage1_tok_q3(const device half *stream_in_tok,
+                                      const device half *sub_out_tok,
+                                      device half *stream_out_tok,
+                                      device half *h_normed_out_tok,
+                                      uint k_off,
+                                      uint d,
+                                      float inv_rms_b,
+                                      float prev_inj_b,
+                                      float4 wt0,
+                                      float4 wt1,
+                                      bool has_post,
+                                      bool do_write,
+                                      uchar r0_0, uchar r0_1, uchar r0_2, float s0, float b0,
+                                      uchar r1_0, uchar r1_1, uchar r1_2, float s1, float b1,
+                                      thread float &a0,
+                                      thread float &a1) {
+    const float4 fx0 = q4hc_compute_hn4(stream_in_tok, sub_out_tok, stream_out_tok, h_normed_out_tok,
+                                        k_off, d, inv_rms_b, prev_inj_b, wt0, has_post, do_write);
+    const float4 fx1 = q4hc_compute_hn4(stream_in_tok, sub_out_tok, stream_out_tok, h_normed_out_tok,
+                                        k_off + 4u, d + 4u, inv_rms_b, prev_inj_b, wt1, has_post, do_write);
+    const float x_sum = (fx0.x + fx0.y) + (fx0.z + fx0.w) +
+                        (fx1.x + fx1.y) + (fx1.z + fx1.w);
+    const float4 px0 = float4(fx0.x,
+                              fx0.y * (1.0f / 8.0f),
+                              fx0.z * (1.0f / 64.0f),
+                              fx0.w * (1.0f / 2.0f));
+    const float4 px1 = float4(fx1.x * (1.0f / 16.0f),
+                              fx1.y * (1.0f / 128.0f),
+                              fx1.z * (1.0f / 4.0f),
+                              fx1.w * (1.0f / 32.0f));
+    const float x2_hi = fx0.z * 4.0f;
+    const float x5_hi = fx1.y * 2.0f;
+    a0 = fma(q4hc_qdot8_q3(r0_0, r0_1, r0_2, px0, px1, x2_hi, x5_hi), s0, fma(x_sum, b0, a0));
+    a1 = fma(q4hc_qdot8_q3(r1_0, r1_1, r1_2, px0, px1, x2_hi, x5_hi), s1, fma(x_sum, b1, a1));
+}
+
+static inline void q4hc_stage1_tok_q2(const device half *stream_in_tok,
+                                      const device half *sub_out_tok,
+                                      device half *stream_out_tok,
+                                      device half *h_normed_out_tok,
+                                      uint k_off,
+                                      uint d,
+                                      float inv_rms_b,
+                                      float prev_inj_b,
+                                      float4 wt0,
+                                      float4 wt1,
+                                      bool has_post,
+                                      bool do_write,
+                                      uint16_t w0, float s0, float b0,
+                                      uint16_t w1, float s1, float b1,
+                                      thread float &a0,
+                                      thread float &a1) {
+    const float4 fx0 = q4hc_compute_hn4(stream_in_tok, sub_out_tok, stream_out_tok, h_normed_out_tok,
+                                        k_off, d, inv_rms_b, prev_inj_b, wt0, has_post, do_write);
+    const float4 fx1 = q4hc_compute_hn4(stream_in_tok, sub_out_tok, stream_out_tok, h_normed_out_tok,
+                                        k_off + 4u, d + 4u, inv_rms_b, prev_inj_b, wt1, has_post, do_write);
+    const float x_sum = (fx0.x + fx0.y) + (fx0.z + fx0.w) +
+                        (fx1.x + fx1.y) + (fx1.z + fx1.w);
+    const float4 px0 = float4(fx0.x,
+                              fx0.y * (1.0f / 4.0f),
+                              fx0.z * (1.0f / 16.0f),
+                              fx0.w * (1.0f / 64.0f));
+    const float4 px1 = float4(fx1.x,
+                              fx1.y * (1.0f / 4.0f),
+                              fx1.z * (1.0f / 16.0f),
+                              fx1.w * (1.0f / 64.0f));
+    a0 = fma(q4hc_qdot8_q2(w0, px0, px1), s0, fma(x_sum, b0, a0));
+    a1 = fma(q4hc_qdot8_q2(w1, px0, px1), s1, fma(x_sum, b1, a1));
+}
+
+static inline void q4hc_stage1_tok_dense1(const device half *stream_in_tok,
+                                          const device half *sub_out_tok,
+                                          device half *stream_out_tok,
+                                          device half *h_normed_out_tok,
+                                          uint k_off,
+                                          uint d,
+                                          float inv_rms_b,
+                                          float prev_inj_b,
+                                          float4 wt4,
+                                          bool has_post,
+                                          bool do_write,
+                                          float4 w0,
+                                          float4 w1,
+                                          thread float &a0,
+                                          thread float &a1) {
+    const float4 xa = q4hc_compute_hn4(stream_in_tok, sub_out_tok, stream_out_tok, h_normed_out_tok,
+                                       k_off, d, inv_rms_b, prev_inj_b, wt4, has_post, do_write);
+    a0 = q4hc_dense_fma4(xa, w0, a0);
+    a1 = q4hc_dense_fma4(xa, w1, a1);
+}
+
+static inline void q4hc_stage1_store_pair(device half *lowrank_u,
+                                          device float *inj_f32_out,
+                                          uint tok,
+                                          uint lowrank_dim,
+                                          uint row0,
+                                          uint row1,
+                                          bool has_row1,
+                                          bool is_inj_tg,
+                                          float inv_hc_count,
+                                          float t0,
+                                          float t1) {
+    if (is_inj_tg) {
+        const ulong base = ulong(tok) * 4ul;
+        inj_f32_out[base + row0] = 2.0f * hybrid_sigmoid(float(half(t0)) * inv_hc_count);
+        if (has_row1) {
+            inj_f32_out[base + row1] = 2.0f * hybrid_sigmoid(float(half(t1)) * inv_hc_count);
+        }
+    } else {
+        const ulong base = ulong(tok) * lowrank_dim;
+        lowrank_u[base + row0] = half(hybrid_fast_silu(float(half(t0)) * inv_hc_count));
+        if (has_row1) {
+            lowrank_u[base + row1] = half(hybrid_fast_silu(float(half(t1)) * inv_hc_count));
+        }
+    }
+}
+
+static inline void q4hc_stage2_tok_q4(const device half *x_tok,
+                                      uint k_off,
+                                      uint32_t w0, float s0, float b0,
+                                      uint32_t w1, float s1, float b1,
+                                      uint32_t w2, float s2, float b2,
+                                      uint32_t w3, float s3, float b3,
+                                      thread float &a0, thread float &a1,
+                                      thread float &a2, thread float &a3) {
+    const float4 fx0 = float4(*(const device half4 *)(x_tok + k_off));
+    const float4 fx1 = float4(*(const device half4 *)(x_tok + k_off + 4u));
+    const float x_sum = (fx0.x + fx0.y) + (fx0.z + fx0.w) +
+                        (fx1.x + fx1.y) + (fx1.z + fx1.w);
+    const float4 px0 = float4(fx0.x,
+                              fx0.y * (1.0f / 16.0f),
+                              fx0.z * (1.0f / 256.0f),
+                              fx0.w * (1.0f / 4096.0f));
+    const float4 px1 = float4(fx1.x,
+                              fx1.y * (1.0f / 16.0f),
+                              fx1.z * (1.0f / 256.0f),
+                              fx1.w * (1.0f / 4096.0f));
+    a0 = fma(q4hc_qdot8_q4(w0, px0, px1), s0, fma(x_sum, b0, a0));
+    a1 = fma(q4hc_qdot8_q4(w1, px0, px1), s1, fma(x_sum, b1, a1));
+    a2 = fma(q4hc_qdot8_q4(w2, px0, px1), s2, fma(x_sum, b2, a2));
+    a3 = fma(q4hc_qdot8_q4(w3, px0, px1), s3, fma(x_sum, b3, a3));
+}
+
+static inline void q4hc_stage2_tok_q3(const device half *x_tok,
+                                      uint k_off,
+                                      uchar r0_0, uchar r0_1, uchar r0_2, float s0, float b0,
+                                      uchar r1_0, uchar r1_1, uchar r1_2, float s1, float b1,
+                                      uchar r2_0, uchar r2_1, uchar r2_2, float s2, float b2,
+                                      uchar r3_0, uchar r3_1, uchar r3_2, float s3, float b3,
+                                      thread float &a0, thread float &a1,
+                                      thread float &a2, thread float &a3) {
+    const float4 fx0 = float4(*(const device half4 *)(x_tok + k_off));
+    const float4 fx1 = float4(*(const device half4 *)(x_tok + k_off + 4u));
+    const float x_sum = (fx0.x + fx0.y) + (fx0.z + fx0.w) +
+                        (fx1.x + fx1.y) + (fx1.z + fx1.w);
+    const float4 px0 = float4(fx0.x,
+                              fx0.y * (1.0f / 8.0f),
+                              fx0.z * (1.0f / 64.0f),
+                              fx0.w * (1.0f / 2.0f));
+    const float4 px1 = float4(fx1.x * (1.0f / 16.0f),
+                              fx1.y * (1.0f / 128.0f),
+                              fx1.z * (1.0f / 4.0f),
+                              fx1.w * (1.0f / 32.0f));
+    const float x2_hi = fx0.z * 4.0f;
+    const float x5_hi = fx1.y * 2.0f;
+    a0 = fma(q4hc_qdot8_q3(r0_0, r0_1, r0_2, px0, px1, x2_hi, x5_hi), s0, fma(x_sum, b0, a0));
+    a1 = fma(q4hc_qdot8_q3(r1_0, r1_1, r1_2, px0, px1, x2_hi, x5_hi), s1, fma(x_sum, b1, a1));
+    a2 = fma(q4hc_qdot8_q3(r2_0, r2_1, r2_2, px0, px1, x2_hi, x5_hi), s2, fma(x_sum, b2, a2));
+    a3 = fma(q4hc_qdot8_q3(r3_0, r3_1, r3_2, px0, px1, x2_hi, x5_hi), s3, fma(x_sum, b3, a3));
+}
+
+static inline void q4hc_stage2_tok_q2(const device half *x_tok,
+                                      uint k_off,
+                                      uint16_t w0, float s0, float b0,
+                                      uint16_t w1, float s1, float b1,
+                                      uint16_t w2, float s2, float b2,
+                                      uint16_t w3, float s3, float b3,
+                                      thread float &a0, thread float &a1,
+                                      thread float &a2, thread float &a3) {
+    const float4 fx0 = float4(*(const device half4 *)(x_tok + k_off));
+    const float4 fx1 = float4(*(const device half4 *)(x_tok + k_off + 4u));
+    const float x_sum = (fx0.x + fx0.y) + (fx0.z + fx0.w) +
+                        (fx1.x + fx1.y) + (fx1.z + fx1.w);
+    const float4 px0 = float4(fx0.x,
+                              fx0.y * (1.0f / 4.0f),
+                              fx0.z * (1.0f / 16.0f),
+                              fx0.w * (1.0f / 64.0f));
+    const float4 px1 = float4(fx1.x,
+                              fx1.y * (1.0f / 4.0f),
+                              fx1.z * (1.0f / 16.0f),
+                              fx1.w * (1.0f / 64.0f));
+    a0 = fma(q4hc_qdot8_q2(w0, px0, px1), s0, fma(x_sum, b0, a0));
+    a1 = fma(q4hc_qdot8_q2(w1, px0, px1), s1, fma(x_sum, b1, a1));
+    a2 = fma(q4hc_qdot8_q2(w2, px0, px1), s2, fma(x_sum, b2, a2));
+    a3 = fma(q4hc_qdot8_q2(w3, px0, px1), s3, fma(x_sum, b3, a3));
+}
+
+static inline void q4hc_stage2_tok_dense1(const device half4 *x_tok4,
+                                          uint i,
+                                          float4 w0, float4 w1, float4 w2, float4 w3,
+                                          thread float &a0, thread float &a1,
+                                          thread float &a2, thread float &a3) {
+    const float4 xa = float4(x_tok4[i]);
+    a0 = q4hc_dense_fma4(xa, w0, a0);
+    a1 = q4hc_dense_fma4(xa, w1, a1);
+    a2 = q4hc_dense_fma4(xa, w2, a2);
+    a3 = q4hc_dense_fma4(xa, w3, a3);
+}
+
+static inline void q4hc_stage2_store_tok(const device half *h_normed,
+                                         device half *mixed_out,
+                                         uint tok,
+                                         uint hidden_size,
+                                         uint d,
+                                         float inv_hc_count,
+                                         float t0, float t1, float t2, float t3) {
+    const ulong h = ulong(hidden_size);
+    const ulong hn_base = ulong(tok) * 4ul * h + d;
+    float acc = 0.0f;
+    acc = fma(hybrid_sigmoid(float(half(t0))), float(h_normed[hn_base + 0ul * h]), acc);
+    acc = fma(hybrid_sigmoid(float(half(t1))), float(h_normed[hn_base + 1ul * h]), acc);
+    acc = fma(hybrid_sigmoid(float(half(t2))), float(h_normed[hn_base + 2ul * h]), acc);
+    acc = fma(hybrid_sigmoid(float(half(t3))), float(h_normed[hn_base + 3ul * h]), acc);
+    mixed_out[ulong(tok) * h + d] = half(acc * inv_hc_count);
+}
+
+// 1. Single-dispatch 4-stream initializer: replicates `x_in[tok, d]` to
+//    `stream_out[tok, b * H + d]` for `b = 0..3`.
+//    Grid: (ceil(H / 256), m, 1), 256 threads, 0 B TG mem.
+kernel void ami_qwen4_hc_init_streams(const device half *x_in [[buffer(0)]],
+                                      device half *stream_out [[buffer(1)]],
+                                      constant Qwen4HcInitStreamsParams &p [[buffer(2)]],
+                                      uint2 tg_pos [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+    const uint d = tg_pos.x * 256u + tid;
+    const uint tok = tg_pos.y;
+    if (tok >= p.m || d >= p.hidden_size) return;
+    const ulong h = ulong(p.hidden_size);
+    const half v = x_in[ulong(tok) * h + d];
+    const ulong out_base = ulong(tok) * 4ul * h + d;
+    stream_out[out_base + 0ul * h] = v;
+    stream_out[out_base + 1ul * h] = v;
+    stream_out[out_base + 2ul * h] = v;
+    stream_out[out_base + 3ul * h] = v;
+}
+
+// 2. Fused Stage 1 (`M = 1` decode):
+//    `HcPost? + HcNorm + in_mix_dn + blk_inj? + scale_silu(0.25) + 2*sigmoid(inj*0.25)`.
+//    Grid: (tgs_dn + has_inj, 1, 1), 128 threads (4 SGs, 2 rows/SG), 16 B TG mem.
+//    Specialized on Q4HC_Q_BITS (8), Q4HC_GROUP_SIZE (9), Q4HC_DENSE_W_BF16 (10).
+kernel void ami_qwen4_hc_stage1_gemv(const device half *stream_in [[buffer(0)]],
+                                     const device uchar *hc_norm_w [[buffer(1)]],
+                                     const device uchar *w_dn [[buffer(2)]],
+                                     const device half2 *sb_dn [[buffer(3)]],
+                                     const device uchar *w_inj [[buffer(4)]],
+                                     const device half2 *sb_inj [[buffer(5)]],
+                                     const device half *sub_out [[buffer(6)]],
+                                     const device float *prev_inj [[buffer(7)]],
+                                     device half *stream_out [[buffer(8)]],
+                                     device half *h_normed_out [[buffer(9)]],
+                                     device half *lowrank_u [[buffer(10)]],
+                                     device float *inj_f32_out [[buffer(11)]],
+                                     constant Qwen4HcStage1Params &p [[buffer(12)]],
+                                     uint tg_id [[threadgroup_position_in_grid]],
+                                     uint sg_id [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    if (p.hidden_size == 0u || p.lowrank_dim == 0u) return;
+
+    // Step A (ALL 128 threads BEFORE any row-bounds early return!):
+    // Compute per-stream `inv_rms[0..3]` for stream `b = sg_id`.
+    threadgroup float tg_inv_rms[4];
+    const uint h = p.hidden_size;
+    const bool has_post = (p.has_post != 0u);
+    const float pi_sg = has_post ? prev_inj[sg_id] : 0.0f;
+    const ulong st_sg_base = ulong(sg_id) * h;
+
+    float sq = 0.0f;
+    if ((h & 3u) == 0u) {
+        const uint vec_h = h >> 2;
+        const device half4 *s4 = (const device half4 *)(stream_in + st_sg_base);
+        const device half4 *sub4 = (const device half4 *)sub_out;
+        for (uint vi = lane; vi < vec_h; vi += 32u) {
+            float4 v = float4(s4[vi]);
+            if (has_post) {
+                const half4 hn4 = half4(fma(pi_sg, float4(sub4[vi]), v));
+                v = float4(hn4);
+            }
+            sq = fma(v.x, v.x, sq);
+            sq = fma(v.y, v.y, sq);
+            sq = fma(v.z, v.z, sq);
+            sq = fma(v.w, v.w, sq);
+        }
+    } else {
+        for (uint d = lane; d < h; d += 32u) {
+            float v = float(stream_in[st_sg_base + d]);
+            if (has_post) {
+                v = float(half(fma(pi_sg, float(sub_out[d]), v)));
+            }
+            sq = fma(v, v, sq);
+        }
+    }
+    const float total_sq = simd_sum(sq);
+    if (lane == 0u) {
+        tg_inv_rms[sg_id] = rsqrt(total_sq / float(h) + p.rms_eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // CRITICAL GPU HANG GUARD: only return out-of-range SGs AFTER Step A barrier!
+    const bool is_inj_tg = (tg_id >= p.tgs_dn);
+    if (is_inj_tg && p.has_inj == 0u) return;
+    const uint n_lim = is_inj_tg ? 4u : p.lowrank_dim;
+    const uint row0 = is_inj_tg ? (sg_id * 2u) : (tg_id * 8u + sg_id * 2u);
+    if (row0 >= n_lim) return;
+
+    const uint row1 = min(row0 + 1u, n_lim - 1u);
+    const bool has_row1 = (row0 + 1u) < n_lim;
+    const bool do_write = (tg_id == 0u && sg_id == 0u);
+    const float w_add = (p.unit_offset != 0u) ? 1.0f : 0.0f;
+
+    const device uchar *w_mat = is_inj_tg ? w_inj : w_dn;
+    const device half2 *sb_mat = is_inj_tg ? sb_inj : sb_dn;
+
+    float a0 = 0.0f;
+    float a1 = 0.0f;
+
+    if (Q4HC_Q_BITS != 0u) {
+        const uint sub_group = lane >> 3;
+        const uint lane_in_grp = lane & 7u;
+        const device uchar *w_row0 = w_mat + ulong(row0) * p.row_bytes;
+        const device uchar *w_row1 = w_mat + ulong(row1) * p.row_bytes;
+        const device half2 *sb_row0 = sb_mat + ulong(row0) * p.num_groups;
+        const device half2 *sb_row1 = sb_mat + ulong(row1) * p.num_groups;
+
+        for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
+            const uint g = g_base + sub_group;
+            if (g >= p.num_groups) continue;
+
+            const uint k_off = g * Q4HC_GROUP_SIZE + lane_in_grp * 8u;
+            uint b = 0u, d = 0u;
+            q4hc_stream_bd(k_off, h, b, d);
+            const float inv_r = tg_inv_rms[b];
+            const float pi_b = has_post ? prev_inj[b] : 0.0f;
+            const float4 wt0 = q4hc_load_norm_wt4(hc_norm_w, k_off, p.norm_w_dtype, w_add);
+            const float4 wt1 = q4hc_load_norm_wt4(hc_norm_w, k_off + 4u, p.norm_w_dtype, w_add);
+            const half2 sb0 = sb_row0[g];
+            const half2 sb1 = sb_row1[g];
+            const float s0 = float(sb0.x), b0 = float(sb0.y);
+            const float s1 = float(sb1.x), b1 = float(sb1.y);
+
+            if (Q4HC_Q_BITS == 4u) {
+                const uint w_off = g * 32u + lane_in_grp * 4u;
+                const uint32_t w0 = *(const device uint32_t *)(w_row0 + w_off);
+                const uint32_t w1 = *(const device uint32_t *)(w_row1 + w_off);
+                q4hc_stage1_tok_q4(stream_in, sub_out, stream_out, h_normed_out,
+                                   k_off, d, inv_r, pi_b, wt0, wt1, has_post, do_write,
+                                   w0, s0, b0, w1, s1, b1, a0, a1);
+            } else if (Q4HC_Q_BITS == 3u) {
+                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const device uchar *wp0 = w_row0 + w_off;
+                const device uchar *wp1 = w_row1 + w_off;
+                q4hc_stage1_tok_q3(stream_in, sub_out, stream_out, h_normed_out,
+                                   k_off, d, inv_r, pi_b, wt0, wt1, has_post, do_write,
+                                   wp0[0], wp0[1], wp0[2], s0, b0,
+                                   wp1[0], wp1[1], wp1[2], s1, b1, a0, a1);
+            } else if (Q4HC_Q_BITS == 2u) {
+                const uint w_off = g * 16u + lane_in_grp * 2u;
+                const uint16_t w0 = *(const device uint16_t *)(w_row0 + w_off);
+                const uint16_t w1 = *(const device uint16_t *)(w_row1 + w_off);
+                q4hc_stage1_tok_q2(stream_in, sub_out, stream_out, h_normed_out,
+                                   k_off, d, inv_r, pi_b, wt0, wt1, has_post, do_write,
+                                   w0, s0, b0, w1, s1, b1, a0, a1);
+            }
+        }
+    } else {
+        const ulong k_dim = 4ul * h;
+        const uint vec_k = h; // (4 * h) / 4 == h
+        const ulong row_base0 = ulong(row0) * k_dim;
+        const ulong row_base1 = ulong(row1) * k_dim;
+
+        uint i = lane;
+        for (; i + 32u < vec_k; i += 64u) {
+            const uint k_a = i * 4u;
+            const uint k_b = (i + 32u) * 4u;
+            uint ba = 0u, da = 0u, bb = 0u, db = 0u;
+            q4hc_stream_bd(k_a, h, ba, da);
+            q4hc_stream_bd(k_b, h, bb, db);
+            const float4 wta = q4hc_load_norm_wt4(hc_norm_w, k_a, p.norm_w_dtype, w_add);
+            const float4 wtb = q4hc_load_norm_wt4(hc_norm_w, k_b, p.norm_w_dtype, w_add);
+            const float4 xa = q4hc_compute_hn4(stream_in, sub_out, stream_out, h_normed_out,
+                                               k_a, da, tg_inv_rms[ba],
+                                               has_post ? prev_inj[ba] : 0.0f,
+                                               wta, has_post, do_write);
+            const float4 xb = q4hc_compute_hn4(stream_in, sub_out, stream_out, h_normed_out,
+                                               k_b, db, tg_inv_rms[bb],
+                                               has_post ? prev_inj[bb] : 0.0f,
+                                               wtb, has_post, do_write);
+            const float4 w0a = q4hc_dense_load_w4(w_mat, row_base0 + k_a);
+            const float4 w0b = q4hc_dense_load_w4(w_mat, row_base0 + k_b);
+            const float4 w1a = q4hc_dense_load_w4(w_mat, row_base1 + k_a);
+            const float4 w1b = q4hc_dense_load_w4(w_mat, row_base1 + k_b);
+            a0 = q4hc_dense_fma4(xb, w0b, q4hc_dense_fma4(xa, w0a, a0));
+            a1 = q4hc_dense_fma4(xb, w1b, q4hc_dense_fma4(xa, w1a, a1));
+        }
+        for (; i < vec_k; i += 32u) {
+            const uint k_a = i * 4u;
+            uint ba = 0u, da = 0u;
+            q4hc_stream_bd(k_a, h, ba, da);
+            const float4 wta = q4hc_load_norm_wt4(hc_norm_w, k_a, p.norm_w_dtype, w_add);
+            const float4 w0a = q4hc_dense_load_w4(w_mat, row_base0 + k_a);
+            const float4 w1a = q4hc_dense_load_w4(w_mat, row_base1 + k_a);
+            q4hc_stage1_tok_dense1(stream_in, sub_out, stream_out, h_normed_out,
+                                   k_a, da, tg_inv_rms[ba],
+                                   has_post ? prev_inj[ba] : 0.0f,
+                                   wta, has_post, do_write, w0a, w1a, a0, a1);
+        }
+    }
+
+    const float t0 = simd_sum(a0);
+    const float t1 = simd_sum(a1);
+    if (lane == 0u) {
+        q4hc_stage1_store_pair(lowrank_u, inj_f32_out, 0u, p.lowrank_dim,
+                               row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0, t1);
+    }
+}
+
+// 3. Fused Stage 1 Batched (`M = 2..15`, weight-stationary `tile_m <= 8`):
+//    Grid: (tgs_dn + has_inj, ceil(m / 8), 1), 128 threads, 128 B TG mem (`tg_inv_rms[8][4]`).
+//    Specialized on Q4HC_Q_BITS (8), Q4HC_GROUP_SIZE (9), Q4HC_DENSE_W_BF16 (10).
+kernel void ami_qwen4_hc_stage1_batch(const device half *stream_in [[buffer(0)]],
+                                      const device uchar *hc_norm_w [[buffer(1)]],
+                                      const device uchar *w_dn [[buffer(2)]],
+                                      const device half2 *sb_dn [[buffer(3)]],
+                                      const device uchar *w_inj [[buffer(4)]],
+                                      const device half2 *sb_inj [[buffer(5)]],
+                                      const device half *sub_out [[buffer(6)]],
+                                      const device float *prev_inj [[buffer(7)]],
+                                      device half *stream_out [[buffer(8)]],
+                                      device half *h_normed_out [[buffer(9)]],
+                                      device half *lowrank_u [[buffer(10)]],
+                                      device float *inj_f32_out [[buffer(11)]],
+                                      constant Qwen4HcStage1Params &p [[buffer(12)]],
+                                      uint2 tg_pos [[threadgroup_position_in_grid]],
+                                      uint sg_id [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint m_base = tg_pos.y * 8u;
+    if (m_base >= p.m || p.hidden_size == 0u || p.lowrank_dim == 0u) return;
+
+    const uint tile_m = min(8u, p.m - m_base);
+    const uint h = p.hidden_size;
+    const ulong k_dim = 4ul * h;
+    const bool has_post = (p.has_post != 0u);
+
+    // Step A (ALL 128 threads BEFORE any row-bounds early return!):
+    threadgroup float tg_inv_rms[8][4];
+    const ulong st_sg_off = ulong(sg_id) * h;
+
+    for (uint tm = 0u; tm < tile_m; ++tm) {
+        const uint tok = m_base + tm;
+        const float pi_sg = has_post ? prev_inj[ulong(tok) * 4ul + sg_id] : 0.0f;
+        const device half *s_ptr = stream_in + ulong(tok) * k_dim + st_sg_off;
+        const device half *sub_ptr = sub_out + ulong(tok) * h;
+        float sq = 0.0f;
+        if ((h & 3u) == 0u) {
+            const uint vec_h = h >> 2;
+            const device half4 *s4 = (const device half4 *)s_ptr;
+            const device half4 *sub4 = (const device half4 *)sub_ptr;
+            for (uint vi = lane; vi < vec_h; vi += 32u) {
+                float4 v = float4(s4[vi]);
+                if (has_post) {
+                    const half4 hn4 = half4(fma(pi_sg, float4(sub4[vi]), v));
+                    v = float4(hn4);
+                }
+                sq = fma(v.x, v.x, sq);
+                sq = fma(v.y, v.y, sq);
+                sq = fma(v.z, v.z, sq);
+                sq = fma(v.w, v.w, sq);
+            }
+        } else {
+            for (uint d = lane; d < h; d += 32u) {
+                float v = float(s_ptr[d]);
+                if (has_post) {
+                    v = float(half(fma(pi_sg, float(sub_ptr[d]), v)));
+                }
+                sq = fma(v, v, sq);
+            }
+        }
+        const float total_sq = simd_sum(sq);
+        if (lane == 0u) {
+            tg_inv_rms[tm][sg_id] = rsqrt(total_sq / float(h) + p.rms_eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // CRITICAL GPU HANG GUARD: only return out-of-range SGs AFTER Step A barrier!
+    const bool is_inj_tg = (tg_pos.x >= p.tgs_dn);
+    if (is_inj_tg && p.has_inj == 0u) return;
+    const uint n_lim = is_inj_tg ? 4u : p.lowrank_dim;
+    const uint row0 = is_inj_tg ? (sg_id * 2u) : (tg_pos.x * 8u + sg_id * 2u);
+    if (row0 >= n_lim) return;
+
+    const uint row1 = min(row0 + 1u, n_lim - 1u);
+    const bool has_row1 = (row0 + 1u) < n_lim;
+    const bool do_write = (tg_pos.x == 0u && sg_id == 0u);
+    const float w_add = (p.unit_offset != 0u) ? 1.0f : 0.0f;
+
+    const device uchar *w_mat = is_inj_tg ? w_inj : w_dn;
+    const device half2 *sb_mat = is_inj_tg ? sb_inj : sb_dn;
+
+    const device half *sin_base = stream_in + ulong(m_base) * k_dim;
+    const device half *sub_base = sub_out + ulong(m_base) * h;
+    device half *sout_base = stream_out + ulong(m_base) * k_dim;
+    device half *hn_base = h_normed_out + ulong(m_base) * k_dim;
+    const device float *pi_base = prev_inj + ulong(m_base) * 4ul;
+
+    float a0_0 = 0.0f, a0_1 = 0.0f, a0_2 = 0.0f, a0_3 = 0.0f;
+    float a0_4 = 0.0f, a0_5 = 0.0f, a0_6 = 0.0f, a0_7 = 0.0f;
+    float a1_0 = 0.0f, a1_1 = 0.0f, a1_2 = 0.0f, a1_3 = 0.0f;
+    float a1_4 = 0.0f, a1_5 = 0.0f, a1_6 = 0.0f, a1_7 = 0.0f;
+
+    if (Q4HC_Q_BITS != 0u) {
+        const uint sub_group = lane >> 3;
+        const uint lane_in_grp = lane & 7u;
+        const device uchar *w_row0 = w_mat + ulong(row0) * p.row_bytes;
+        const device uchar *w_row1 = w_mat + ulong(row1) * p.row_bytes;
+        const device half2 *sb_row0 = sb_mat + ulong(row0) * p.num_groups;
+        const device half2 *sb_row1 = sb_mat + ulong(row1) * p.num_groups;
+
+        for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
+            const uint g = g_base + sub_group;
+            if (g >= p.num_groups) continue;
+
+            const uint k_off = g * Q4HC_GROUP_SIZE + lane_in_grp * 8u;
+            uint b = 0u, d = 0u;
+            q4hc_stream_bd(k_off, h, b, d);
+            const float4 wt0 = q4hc_load_norm_wt4(hc_norm_w, k_off, p.norm_w_dtype, w_add);
+            const float4 wt1 = q4hc_load_norm_wt4(hc_norm_w, k_off + 4u, p.norm_w_dtype, w_add);
+            const half2 sb0 = sb_row0[g];
+            const half2 sb1 = sb_row1[g];
+            const float s0 = float(sb0.x), b0 = float(sb0.y);
+            const float s1 = float(sb1.x), b1 = float(sb1.y);
+
+            if (Q4HC_Q_BITS == 4u) {
+                const uint w_off = g * 32u + lane_in_grp * 4u;
+                const uint32_t w0 = *(const device uint32_t *)(w_row0 + w_off);
+                const uint32_t w1 = *(const device uint32_t *)(w_row1 + w_off);
+                q4hc_stage1_tok_q4(sin_base + 0ul * k_dim, sub_base + 0ul * h, sout_base + 0ul * k_dim, hn_base + 0ul * k_dim, k_off, d, tg_inv_rms[0][b], has_post ? pi_base[0ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_0, a1_0);
+                if (tile_m > 1u) q4hc_stage1_tok_q4(sin_base + 1ul * k_dim, sub_base + 1ul * h, sout_base + 1ul * k_dim, hn_base + 1ul * k_dim, k_off, d, tg_inv_rms[1][b], has_post ? pi_base[1ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_1, a1_1);
+                if (tile_m > 2u) q4hc_stage1_tok_q4(sin_base + 2ul * k_dim, sub_base + 2ul * h, sout_base + 2ul * k_dim, hn_base + 2ul * k_dim, k_off, d, tg_inv_rms[2][b], has_post ? pi_base[2ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_2, a1_2);
+                if (tile_m > 3u) q4hc_stage1_tok_q4(sin_base + 3ul * k_dim, sub_base + 3ul * h, sout_base + 3ul * k_dim, hn_base + 3ul * k_dim, k_off, d, tg_inv_rms[3][b], has_post ? pi_base[3ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_3, a1_3);
+                if (tile_m > 4u) {
+                    q4hc_stage1_tok_q4(sin_base + 4ul * k_dim, sub_base + 4ul * h, sout_base + 4ul * k_dim, hn_base + 4ul * k_dim, k_off, d, tg_inv_rms[4][b], has_post ? pi_base[4ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_4, a1_4);
+                    if (tile_m > 5u) q4hc_stage1_tok_q4(sin_base + 5ul * k_dim, sub_base + 5ul * h, sout_base + 5ul * k_dim, hn_base + 5ul * k_dim, k_off, d, tg_inv_rms[5][b], has_post ? pi_base[5ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_5, a1_5);
+                    if (tile_m > 6u) q4hc_stage1_tok_q4(sin_base + 6ul * k_dim, sub_base + 6ul * h, sout_base + 6ul * k_dim, hn_base + 6ul * k_dim, k_off, d, tg_inv_rms[6][b], has_post ? pi_base[6ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_6, a1_6);
+                    if (tile_m > 7u) q4hc_stage1_tok_q4(sin_base + 7ul * k_dim, sub_base + 7ul * h, sout_base + 7ul * k_dim, hn_base + 7ul * k_dim, k_off, d, tg_inv_rms[7][b], has_post ? pi_base[7ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_7, a1_7);
+                }
+            } else if (Q4HC_Q_BITS == 3u) {
+                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const device uchar *wp0 = w_row0 + w_off;
+                const device uchar *wp1 = w_row1 + w_off;
+                const uchar r0_0 = wp0[0], r0_1 = wp0[1], r0_2 = wp0[2];
+                const uchar r1_0 = wp1[0], r1_1 = wp1[1], r1_2 = wp1[2];
+                q4hc_stage1_tok_q3(sin_base + 0ul * k_dim, sub_base + 0ul * h, sout_base + 0ul * k_dim, hn_base + 0ul * k_dim, k_off, d, tg_inv_rms[0][b], has_post ? pi_base[0ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_0, a1_0);
+                if (tile_m > 1u) q4hc_stage1_tok_q3(sin_base + 1ul * k_dim, sub_base + 1ul * h, sout_base + 1ul * k_dim, hn_base + 1ul * k_dim, k_off, d, tg_inv_rms[1][b], has_post ? pi_base[1ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_1, a1_1);
+                if (tile_m > 2u) q4hc_stage1_tok_q3(sin_base + 2ul * k_dim, sub_base + 2ul * h, sout_base + 2ul * k_dim, hn_base + 2ul * k_dim, k_off, d, tg_inv_rms[2][b], has_post ? pi_base[2ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_2, a1_2);
+                if (tile_m > 3u) q4hc_stage1_tok_q3(sin_base + 3ul * k_dim, sub_base + 3ul * h, sout_base + 3ul * k_dim, hn_base + 3ul * k_dim, k_off, d, tg_inv_rms[3][b], has_post ? pi_base[3ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_3, a1_3);
+                if (tile_m > 4u) {
+                    q4hc_stage1_tok_q3(sin_base + 4ul * k_dim, sub_base + 4ul * h, sout_base + 4ul * k_dim, hn_base + 4ul * k_dim, k_off, d, tg_inv_rms[4][b], has_post ? pi_base[4ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_4, a1_4);
+                    if (tile_m > 5u) q4hc_stage1_tok_q3(sin_base + 5ul * k_dim, sub_base + 5ul * h, sout_base + 5ul * k_dim, hn_base + 5ul * k_dim, k_off, d, tg_inv_rms[5][b], has_post ? pi_base[5ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_5, a1_5);
+                    if (tile_m > 6u) q4hc_stage1_tok_q3(sin_base + 6ul * k_dim, sub_base + 6ul * h, sout_base + 6ul * k_dim, hn_base + 6ul * k_dim, k_off, d, tg_inv_rms[6][b], has_post ? pi_base[6ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_6, a1_6);
+                    if (tile_m > 7u) q4hc_stage1_tok_q3(sin_base + 7ul * k_dim, sub_base + 7ul * h, sout_base + 7ul * k_dim, hn_base + 7ul * k_dim, k_off, d, tg_inv_rms[7][b], has_post ? pi_base[7ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_7, a1_7);
+                }
+            } else if (Q4HC_Q_BITS == 2u) {
+                const uint w_off = g * 16u + lane_in_grp * 2u;
+                const uint16_t w0 = *(const device uint16_t *)(w_row0 + w_off);
+                const uint16_t w1 = *(const device uint16_t *)(w_row1 + w_off);
+                q4hc_stage1_tok_q2(sin_base + 0ul * k_dim, sub_base + 0ul * h, sout_base + 0ul * k_dim, hn_base + 0ul * k_dim, k_off, d, tg_inv_rms[0][b], has_post ? pi_base[0ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_0, a1_0);
+                if (tile_m > 1u) q4hc_stage1_tok_q2(sin_base + 1ul * k_dim, sub_base + 1ul * h, sout_base + 1ul * k_dim, hn_base + 1ul * k_dim, k_off, d, tg_inv_rms[1][b], has_post ? pi_base[1ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_1, a1_1);
+                if (tile_m > 2u) q4hc_stage1_tok_q2(sin_base + 2ul * k_dim, sub_base + 2ul * h, sout_base + 2ul * k_dim, hn_base + 2ul * k_dim, k_off, d, tg_inv_rms[2][b], has_post ? pi_base[2ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_2, a1_2);
+                if (tile_m > 3u) q4hc_stage1_tok_q2(sin_base + 3ul * k_dim, sub_base + 3ul * h, sout_base + 3ul * k_dim, hn_base + 3ul * k_dim, k_off, d, tg_inv_rms[3][b], has_post ? pi_base[3ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_3, a1_3);
+                if (tile_m > 4u) {
+                    q4hc_stage1_tok_q2(sin_base + 4ul * k_dim, sub_base + 4ul * h, sout_base + 4ul * k_dim, hn_base + 4ul * k_dim, k_off, d, tg_inv_rms[4][b], has_post ? pi_base[4ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_4, a1_4);
+                    if (tile_m > 5u) q4hc_stage1_tok_q2(sin_base + 5ul * k_dim, sub_base + 5ul * h, sout_base + 5ul * k_dim, hn_base + 5ul * k_dim, k_off, d, tg_inv_rms[5][b], has_post ? pi_base[5ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_5, a1_5);
+                    if (tile_m > 6u) q4hc_stage1_tok_q2(sin_base + 6ul * k_dim, sub_base + 6ul * h, sout_base + 6ul * k_dim, hn_base + 6ul * k_dim, k_off, d, tg_inv_rms[6][b], has_post ? pi_base[6ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_6, a1_6);
+                    if (tile_m > 7u) q4hc_stage1_tok_q2(sin_base + 7ul * k_dim, sub_base + 7ul * h, sout_base + 7ul * k_dim, hn_base + 7ul * k_dim, k_off, d, tg_inv_rms[7][b], has_post ? pi_base[7ul * 4ul + b] : 0.0f, wt0, wt1, has_post, do_write, w0, s0, b0, w1, s1, b1, a0_7, a1_7);
+                }
+            }
+        }
+    } else {
+        const uint vec_k = h; // (4 * h) / 4 == h
+        const ulong row_base0 = ulong(row0) * k_dim;
+        const ulong row_base1 = ulong(row1) * k_dim;
+
+        for (uint i = lane; i < vec_k; i += 32u) {
+            const uint k_a = i * 4u;
+            uint b = 0u, d = 0u;
+            q4hc_stream_bd(k_a, h, b, d);
+            const float4 wt = q4hc_load_norm_wt4(hc_norm_w, k_a, p.norm_w_dtype, w_add);
+            const float4 w0 = q4hc_dense_load_w4(w_mat, row_base0 + k_a);
+            const float4 w1 = q4hc_dense_load_w4(w_mat, row_base1 + k_a);
+            q4hc_stage1_tok_dense1(sin_base + 0ul * k_dim, sub_base + 0ul * h, sout_base + 0ul * k_dim, hn_base + 0ul * k_dim, k_a, d, tg_inv_rms[0][b], has_post ? pi_base[0ul * 4ul + b] : 0.0f, wt, has_post, do_write, w0, w1, a0_0, a1_0);
+            if (tile_m > 1u) q4hc_stage1_tok_dense1(sin_base + 1ul * k_dim, sub_base + 1ul * h, sout_base + 1ul * k_dim, hn_base + 1ul * k_dim, k_a, d, tg_inv_rms[1][b], has_post ? pi_base[1ul * 4ul + b] : 0.0f, wt, has_post, do_write, w0, w1, a0_1, a1_1);
+            if (tile_m > 2u) q4hc_stage1_tok_dense1(sin_base + 2ul * k_dim, sub_base + 2ul * h, sout_base + 2ul * k_dim, hn_base + 2ul * k_dim, k_a, d, tg_inv_rms[2][b], has_post ? pi_base[2ul * 4ul + b] : 0.0f, wt, has_post, do_write, w0, w1, a0_2, a1_2);
+            if (tile_m > 3u) q4hc_stage1_tok_dense1(sin_base + 3ul * k_dim, sub_base + 3ul * h, sout_base + 3ul * k_dim, hn_base + 3ul * k_dim, k_a, d, tg_inv_rms[3][b], has_post ? pi_base[3ul * 4ul + b] : 0.0f, wt, has_post, do_write, w0, w1, a0_3, a1_3);
+            if (tile_m > 4u) {
+                q4hc_stage1_tok_dense1(sin_base + 4ul * k_dim, sub_base + 4ul * h, sout_base + 4ul * k_dim, hn_base + 4ul * k_dim, k_a, d, tg_inv_rms[4][b], has_post ? pi_base[4ul * 4ul + b] : 0.0f, wt, has_post, do_write, w0, w1, a0_4, a1_4);
+                if (tile_m > 5u) q4hc_stage1_tok_dense1(sin_base + 5ul * k_dim, sub_base + 5ul * h, sout_base + 5ul * k_dim, hn_base + 5ul * k_dim, k_a, d, tg_inv_rms[5][b], has_post ? pi_base[5ul * 4ul + b] : 0.0f, wt, has_post, do_write, w0, w1, a0_5, a1_5);
+                if (tile_m > 6u) q4hc_stage1_tok_dense1(sin_base + 6ul * k_dim, sub_base + 6ul * h, sout_base + 6ul * k_dim, hn_base + 6ul * k_dim, k_a, d, tg_inv_rms[6][b], has_post ? pi_base[6ul * 4ul + b] : 0.0f, wt, has_post, do_write, w0, w1, a0_6, a1_6);
+                if (tile_m > 7u) q4hc_stage1_tok_dense1(sin_base + 7ul * k_dim, sub_base + 7ul * h, sout_base + 7ul * k_dim, hn_base + 7ul * k_dim, k_a, d, tg_inv_rms[7][b], has_post ? pi_base[7ul * 4ul + b] : 0.0f, wt, has_post, do_write, w0, w1, a0_7, a1_7);
+            }
+        }
+    }
+
+    const float t0_0 = simd_sum(a0_0), t1_0 = simd_sum(a1_0);
+    if (lane == 0u) q4hc_stage1_store_pair(lowrank_u, inj_f32_out, m_base + 0u, p.lowrank_dim, row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0_0, t1_0);
+    if (tile_m > 1u) {
+        const float t0_1 = simd_sum(a0_1), t1_1 = simd_sum(a1_1);
+        if (lane == 0u) q4hc_stage1_store_pair(lowrank_u, inj_f32_out, m_base + 1u, p.lowrank_dim, row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0_1, t1_1);
+    }
+    if (tile_m > 2u) {
+        const float t0_2 = simd_sum(a0_2), t1_2 = simd_sum(a1_2);
+        if (lane == 0u) q4hc_stage1_store_pair(lowrank_u, inj_f32_out, m_base + 2u, p.lowrank_dim, row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0_2, t1_2);
+    }
+    if (tile_m > 3u) {
+        const float t0_3 = simd_sum(a0_3), t1_3 = simd_sum(a1_3);
+        if (lane == 0u) q4hc_stage1_store_pair(lowrank_u, inj_f32_out, m_base + 3u, p.lowrank_dim, row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0_3, t1_3);
+    }
+    if (tile_m > 4u) {
+        const float t0_4 = simd_sum(a0_4), t1_4 = simd_sum(a1_4);
+        if (lane == 0u) q4hc_stage1_store_pair(lowrank_u, inj_f32_out, m_base + 4u, p.lowrank_dim, row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0_4, t1_4);
+        if (tile_m > 5u) {
+            const float t0_5 = simd_sum(a0_5), t1_5 = simd_sum(a1_5);
+            if (lane == 0u) q4hc_stage1_store_pair(lowrank_u, inj_f32_out, m_base + 5u, p.lowrank_dim, row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0_5, t1_5);
+        }
+        if (tile_m > 6u) {
+            const float t0_6 = simd_sum(a0_6), t1_6 = simd_sum(a1_6);
+            if (lane == 0u) q4hc_stage1_store_pair(lowrank_u, inj_f32_out, m_base + 6u, p.lowrank_dim, row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0_6, t1_6);
+        }
+        if (tile_m > 7u) {
+            const float t0_7 = simd_sum(a0_7), t1_7 = simd_sum(a1_7);
+            if (lane == 0u) q4hc_stage1_store_pair(lowrank_u, inj_f32_out, m_base + 7u, p.lowrank_dim, row0, row1, has_row1, is_inj_tg, p.inv_hc_count, t0_7, t1_7);
+        }
+    }
+}
+
+// 4. Fused Stage 2 (`M = 1` decode):
+//    `in_mix_up [4*H, R] + sigmoid + h_normed mul + 4-stream reduce * 0.25 -> mixed_out [H]`.
+//    Grid: (ceil(H / 4), 1, 1), 128 threads (1 channel `d` / 4 streams per SG), 0 B TG mem.
+//    Specialized on Q4HC_Q_BITS (8), Q4HC_GROUP_SIZE (9), Q4HC_DENSE_W_BF16 (10).
+kernel void ami_qwen4_hc_stage2_gemv(const device half *lowrank_u [[buffer(0)]],
+                                     const device uchar *w_up [[buffer(1)]],
+                                     const device half2 *sb_up [[buffer(2)]],
+                                     const device half *h_normed [[buffer(3)]],
+                                     device half *mixed_out [[buffer(4)]],
+                                     constant Qwen4HcStage2Params &p [[buffer(5)]],
+                                     uint tg_id [[threadgroup_position_in_grid]],
+                                     uint sg_id [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint d = tg_id * 4u + sg_id;
+    if (d >= p.hidden_size || p.lowrank_dim == 0u) return;
+
+    const ulong h = ulong(p.hidden_size);
+    const ulong r0 = ulong(d);
+    const ulong r1 = h + ulong(d);
+    const ulong r2 = 2ul * h + ulong(d);
+    const ulong r3 = 3ul * h + ulong(d);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    if (Q4HC_Q_BITS != 0u) {
+        const uint sub_group = lane >> 3;
+        const uint lane_in_grp = lane & 7u;
+        const device uchar *w_row0 = w_up + r0 * p.row_bytes;
+        const device uchar *w_row1 = w_up + r1 * p.row_bytes;
+        const device uchar *w_row2 = w_up + r2 * p.row_bytes;
+        const device uchar *w_row3 = w_up + r3 * p.row_bytes;
+        const device half2 *sb_row0 = sb_up + r0 * p.num_groups;
+        const device half2 *sb_row1 = sb_up + r1 * p.num_groups;
+        const device half2 *sb_row2 = sb_up + r2 * p.num_groups;
+        const device half2 *sb_row3 = sb_up + r3 * p.num_groups;
+
+        for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
+            const uint g = g_base + sub_group;
+            if (g >= p.num_groups) continue;
+
+            const uint k_off = g * Q4HC_GROUP_SIZE + lane_in_grp * 8u;
+            const half2 sb0 = sb_row0[g];
+            const half2 sb1 = sb_row1[g];
+            const half2 sb2 = sb_row2[g];
+            const half2 sb3 = sb_row3[g];
+
+            if (Q4HC_Q_BITS == 4u) {
+                const uint w_off = g * 32u + lane_in_grp * 4u;
+                q4hc_stage2_tok_q4(lowrank_u, k_off,
+                                   *(const device uint32_t *)(w_row0 + w_off), float(sb0.x), float(sb0.y),
+                                   *(const device uint32_t *)(w_row1 + w_off), float(sb1.x), float(sb1.y),
+                                   *(const device uint32_t *)(w_row2 + w_off), float(sb2.x), float(sb2.y),
+                                   *(const device uint32_t *)(w_row3 + w_off), float(sb3.x), float(sb3.y),
+                                   a0, a1, a2, a3);
+            } else if (Q4HC_Q_BITS == 3u) {
+                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const device uchar *wp0 = w_row0 + w_off;
+                const device uchar *wp1 = w_row1 + w_off;
+                const device uchar *wp2 = w_row2 + w_off;
+                const device uchar *wp3 = w_row3 + w_off;
+                q4hc_stage2_tok_q3(lowrank_u, k_off,
+                                   wp0[0], wp0[1], wp0[2], float(sb0.x), float(sb0.y),
+                                   wp1[0], wp1[1], wp1[2], float(sb1.x), float(sb1.y),
+                                   wp2[0], wp2[1], wp2[2], float(sb2.x), float(sb2.y),
+                                   wp3[0], wp3[1], wp3[2], float(sb3.x), float(sb3.y),
+                                   a0, a1, a2, a3);
+            } else if (Q4HC_Q_BITS == 2u) {
+                const uint w_off = g * 16u + lane_in_grp * 2u;
+                q4hc_stage2_tok_q2(lowrank_u, k_off,
+                                   *(const device uint16_t *)(w_row0 + w_off), float(sb0.x), float(sb0.y),
+                                   *(const device uint16_t *)(w_row1 + w_off), float(sb1.x), float(sb1.y),
+                                   *(const device uint16_t *)(w_row2 + w_off), float(sb2.x), float(sb2.y),
+                                   *(const device uint16_t *)(w_row3 + w_off), float(sb3.x), float(sb3.y),
+                                   a0, a1, a2, a3);
+            }
+        }
+    } else {
+        const ulong r_dim = ulong(p.lowrank_dim);
+        const uint vec_k = p.lowrank_dim >> 2;
+        const device half4 *x4 = (const device half4 *)lowrank_u;
+        const ulong rb0 = r0 * r_dim;
+        const ulong rb1 = r1 * r_dim;
+        const ulong rb2 = r2 * r_dim;
+        const ulong rb3 = r3 * r_dim;
+
+        uint i = lane;
+        for (; i + 32u < vec_k; i += 64u) {
+            const float4 xa = float4(x4[i]);
+            const float4 xb = float4(x4[i + 32u]);
+            const ulong ka = ulong(i) * 4ul;
+            const ulong kb = ulong(i + 32u) * 4ul;
+            a0 = q4hc_dense_fma4(xb, q4hc_dense_load_w4(w_up, rb0 + kb), q4hc_dense_fma4(xa, q4hc_dense_load_w4(w_up, rb0 + ka), a0));
+            a1 = q4hc_dense_fma4(xb, q4hc_dense_load_w4(w_up, rb1 + kb), q4hc_dense_fma4(xa, q4hc_dense_load_w4(w_up, rb1 + ka), a1));
+            a2 = q4hc_dense_fma4(xb, q4hc_dense_load_w4(w_up, rb2 + kb), q4hc_dense_fma4(xa, q4hc_dense_load_w4(w_up, rb2 + ka), a2));
+            a3 = q4hc_dense_fma4(xb, q4hc_dense_load_w4(w_up, rb3 + kb), q4hc_dense_fma4(xa, q4hc_dense_load_w4(w_up, rb3 + ka), a3));
+        }
+        for (; i < vec_k; i += 32u) {
+            const ulong ka = ulong(i) * 4ul;
+            q4hc_stage2_tok_dense1(x4, i,
+                                   q4hc_dense_load_w4(w_up, rb0 + ka),
+                                   q4hc_dense_load_w4(w_up, rb1 + ka),
+                                   q4hc_dense_load_w4(w_up, rb2 + ka),
+                                   q4hc_dense_load_w4(w_up, rb3 + ka),
+                                   a0, a1, a2, a3);
+        }
+    }
+
+    const float t0 = simd_sum(a0);
+    const float t1 = simd_sum(a1);
+    const float t2 = simd_sum(a2);
+    const float t3 = simd_sum(a3);
+    if (lane == 0u) {
+        q4hc_stage2_store_tok(h_normed, mixed_out, 0u, p.hidden_size, d, p.inv_hc_count, t0, t1, t2, t3);
+    }
+}
+
+// 5. Fused Stage 2 Batched (`M = 2..15`, weight-stationary `tile_m <= 4`):
+//    Grid: (ceil(H / 4), ceil(m / 4), 1), 128 threads (1 channel `d` / 4 streams per SG),
+//    16 float accumulators, 0 B TG mem.
+//    Specialized on Q4HC_Q_BITS (8), Q4HC_GROUP_SIZE (9), Q4HC_DENSE_W_BF16 (10).
+kernel void ami_qwen4_hc_stage2_batch(const device half *lowrank_u [[buffer(0)]],
+                                      const device uchar *w_up [[buffer(1)]],
+                                      const device half2 *sb_up [[buffer(2)]],
+                                      const device half *h_normed [[buffer(3)]],
+                                      device half *mixed_out [[buffer(4)]],
+                                      constant Qwen4HcStage2Params &p [[buffer(5)]],
+                                      uint2 tg_pos [[threadgroup_position_in_grid]],
+                                      uint sg_id [[simdgroup_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]]) {
+    const uint d = tg_pos.x * 4u + sg_id;
+    const uint m_base = tg_pos.y * 4u;
+    if (d >= p.hidden_size || m_base >= p.m || p.lowrank_dim == 0u) return;
+
+    const uint tile_m = min(4u, p.m - m_base);
+    const ulong h = ulong(p.hidden_size);
+    const ulong r_dim = ulong(p.lowrank_dim);
+    const ulong r0 = ulong(d);
+    const ulong r1 = h + ulong(d);
+    const ulong r2 = 2ul * h + ulong(d);
+    const ulong r3 = 3ul * h + ulong(d);
+
+    const device half *x_base = lowrank_u + ulong(m_base) * r_dim;
+
+    float a0_0 = 0.0f, a1_0 = 0.0f, a2_0 = 0.0f, a3_0 = 0.0f;
+    float a0_1 = 0.0f, a1_1 = 0.0f, a2_1 = 0.0f, a3_1 = 0.0f;
+    float a0_2 = 0.0f, a1_2 = 0.0f, a2_2 = 0.0f, a3_2 = 0.0f;
+    float a0_3 = 0.0f, a1_3 = 0.0f, a2_3 = 0.0f, a3_3 = 0.0f;
+
+    if (Q4HC_Q_BITS != 0u) {
+        const uint sub_group = lane >> 3;
+        const uint lane_in_grp = lane & 7u;
+        const device uchar *w_row0 = w_up + r0 * p.row_bytes;
+        const device uchar *w_row1 = w_up + r1 * p.row_bytes;
+        const device uchar *w_row2 = w_up + r2 * p.row_bytes;
+        const device uchar *w_row3 = w_up + r3 * p.row_bytes;
+        const device half2 *sb_row0 = sb_up + r0 * p.num_groups;
+        const device half2 *sb_row1 = sb_up + r1 * p.num_groups;
+        const device half2 *sb_row2 = sb_up + r2 * p.num_groups;
+        const device half2 *sb_row3 = sb_up + r3 * p.num_groups;
+
+        for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
+            const uint g = g_base + sub_group;
+            if (g >= p.num_groups) continue;
+
+            const uint k_off = g * Q4HC_GROUP_SIZE + lane_in_grp * 8u;
+            const half2 sb0 = sb_row0[g];
+            const half2 sb1 = sb_row1[g];
+            const half2 sb2 = sb_row2[g];
+            const half2 sb3 = sb_row3[g];
+            const float s0 = float(sb0.x), b0 = float(sb0.y);
+            const float s1 = float(sb1.x), b1 = float(sb1.y);
+            const float s2 = float(sb2.x), b2 = float(sb2.y);
+            const float s3 = float(sb3.x), b3 = float(sb3.y);
+
+            if (Q4HC_Q_BITS == 4u) {
+                const uint w_off = g * 32u + lane_in_grp * 4u;
+                const uint32_t w0 = *(const device uint32_t *)(w_row0 + w_off);
+                const uint32_t w1 = *(const device uint32_t *)(w_row1 + w_off);
+                const uint32_t w2 = *(const device uint32_t *)(w_row2 + w_off);
+                const uint32_t w3 = *(const device uint32_t *)(w_row3 + w_off);
+                q4hc_stage2_tok_q4(x_base + 0ul * r_dim, k_off, w0, s0, b0, w1, s1, b1, w2, s2, b2, w3, s3, b3, a0_0, a1_0, a2_0, a3_0);
+                if (tile_m > 1u) q4hc_stage2_tok_q4(x_base + 1ul * r_dim, k_off, w0, s0, b0, w1, s1, b1, w2, s2, b2, w3, s3, b3, a0_1, a1_1, a2_1, a3_1);
+                if (tile_m > 2u) q4hc_stage2_tok_q4(x_base + 2ul * r_dim, k_off, w0, s0, b0, w1, s1, b1, w2, s2, b2, w3, s3, b3, a0_2, a1_2, a2_2, a3_2);
+                if (tile_m > 3u) q4hc_stage2_tok_q4(x_base + 3ul * r_dim, k_off, w0, s0, b0, w1, s1, b1, w2, s2, b2, w3, s3, b3, a0_3, a1_3, a2_3, a3_3);
+            } else if (Q4HC_Q_BITS == 3u) {
+                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const device uchar *wp0 = w_row0 + w_off;
+                const device uchar *wp1 = w_row1 + w_off;
+                const device uchar *wp2 = w_row2 + w_off;
+                const device uchar *wp3 = w_row3 + w_off;
+                const uchar c0_0 = wp0[0], c0_1 = wp0[1], c0_2 = wp0[2];
+                const uchar c1_0 = wp1[0], c1_1 = wp1[1], c1_2 = wp1[2];
+                const uchar c2_0 = wp2[0], c2_1 = wp2[1], c2_2 = wp2[2];
+                const uchar c3_0 = wp3[0], c3_1 = wp3[1], c3_2 = wp3[2];
+                q4hc_stage2_tok_q3(x_base + 0ul * r_dim, k_off, c0_0, c0_1, c0_2, s0, b0, c1_0, c1_1, c1_2, s1, b1, c2_0, c2_1, c2_2, s2, b2, c3_0, c3_1, c3_2, s3, b3, a0_0, a1_0, a2_0, a3_0);
+                if (tile_m > 1u) q4hc_stage2_tok_q3(x_base + 1ul * r_dim, k_off, c0_0, c0_1, c0_2, s0, b0, c1_0, c1_1, c1_2, s1, b1, c2_0, c2_1, c2_2, s2, b2, c3_0, c3_1, c3_2, s3, b3, a0_1, a1_1, a2_1, a3_1);
+                if (tile_m > 2u) q4hc_stage2_tok_q3(x_base + 2ul * r_dim, k_off, c0_0, c0_1, c0_2, s0, b0, c1_0, c1_1, c1_2, s1, b1, c2_0, c2_1, c2_2, s2, b2, c3_0, c3_1, c3_2, s3, b3, a0_2, a1_2, a2_2, a3_2);
+                if (tile_m > 3u) q4hc_stage2_tok_q3(x_base + 3ul * r_dim, k_off, c0_0, c0_1, c0_2, s0, b0, c1_0, c1_1, c1_2, s1, b1, c2_0, c2_1, c2_2, s2, b2, c3_0, c3_1, c3_2, s3, b3, a0_3, a1_3, a2_3, a3_3);
+            } else if (Q4HC_Q_BITS == 2u) {
+                const uint w_off = g * 16u + lane_in_grp * 2u;
+                const uint16_t w0 = *(const device uint16_t *)(w_row0 + w_off);
+                const uint16_t w1 = *(const device uint16_t *)(w_row1 + w_off);
+                const uint16_t w2 = *(const device uint16_t *)(w_row2 + w_off);
+                const uint16_t w3 = *(const device uint16_t *)(w_row3 + w_off);
+                q4hc_stage2_tok_q2(x_base + 0ul * r_dim, k_off, w0, s0, b0, w1, s1, b1, w2, s2, b2, w3, s3, b3, a0_0, a1_0, a2_0, a3_0);
+                if (tile_m > 1u) q4hc_stage2_tok_q2(x_base + 1ul * r_dim, k_off, w0, s0, b0, w1, s1, b1, w2, s2, b2, w3, s3, b3, a0_1, a1_1, a2_1, a3_1);
+                if (tile_m > 2u) q4hc_stage2_tok_q2(x_base + 2ul * r_dim, k_off, w0, s0, b0, w1, s1, b1, w2, s2, b2, w3, s3, b3, a0_2, a1_2, a2_2, a3_2);
+                if (tile_m > 3u) q4hc_stage2_tok_q2(x_base + 3ul * r_dim, k_off, w0, s0, b0, w1, s1, b1, w2, s2, b2, w3, s3, b3, a0_3, a1_3, a2_3, a3_3);
+            }
+        }
+    } else {
+        const uint vec_k = p.lowrank_dim >> 2;
+        const device half4 *x_base4 = (const device half4 *)x_base;
+        const ulong vec_stride = ulong(vec_k);
+        const ulong rb0 = r0 * r_dim;
+        const ulong rb1 = r1 * r_dim;
+        const ulong rb2 = r2 * r_dim;
+        const ulong rb3 = r3 * r_dim;
+
+        for (uint i = lane; i < vec_k; i += 32u) {
+            const ulong ka = ulong(i) * 4ul;
+            const float4 w0 = q4hc_dense_load_w4(w_up, rb0 + ka);
+            const float4 w1 = q4hc_dense_load_w4(w_up, rb1 + ka);
+            const float4 w2 = q4hc_dense_load_w4(w_up, rb2 + ka);
+            const float4 w3 = q4hc_dense_load_w4(w_up, rb3 + ka);
+            q4hc_stage2_tok_dense1(x_base4 + 0ul * vec_stride, i, w0, w1, w2, w3, a0_0, a1_0, a2_0, a3_0);
+            if (tile_m > 1u) q4hc_stage2_tok_dense1(x_base4 + 1ul * vec_stride, i, w0, w1, w2, w3, a0_1, a1_1, a2_1, a3_1);
+            if (tile_m > 2u) q4hc_stage2_tok_dense1(x_base4 + 2ul * vec_stride, i, w0, w1, w2, w3, a0_2, a1_2, a2_2, a3_2);
+            if (tile_m > 3u) q4hc_stage2_tok_dense1(x_base4 + 3ul * vec_stride, i, w0, w1, w2, w3, a0_3, a1_3, a2_3, a3_3);
+        }
+    }
+
+    const float t0_0 = simd_sum(a0_0), t1_0 = simd_sum(a1_0), t2_0 = simd_sum(a2_0), t3_0 = simd_sum(a3_0);
+    if (lane == 0u) q4hc_stage2_store_tok(h_normed, mixed_out, m_base + 0u, p.hidden_size, d, p.inv_hc_count, t0_0, t1_0, t2_0, t3_0);
+    if (tile_m > 1u) {
+        const float t0_1 = simd_sum(a0_1), t1_1 = simd_sum(a1_1), t2_1 = simd_sum(a2_1), t3_1 = simd_sum(a3_1);
+        if (lane == 0u) q4hc_stage2_store_tok(h_normed, mixed_out, m_base + 1u, p.hidden_size, d, p.inv_hc_count, t0_1, t1_1, t2_1, t3_1);
+    }
+    if (tile_m > 2u) {
+        const float t0_2 = simd_sum(a0_2), t1_2 = simd_sum(a1_2), t2_2 = simd_sum(a2_2), t3_2 = simd_sum(a3_2);
+        if (lane == 0u) q4hc_stage2_store_tok(h_normed, mixed_out, m_base + 2u, p.hidden_size, d, p.inv_hc_count, t0_2, t1_2, t2_2, t3_2);
+    }
+    if (tile_m > 3u) {
+        const float t0_3 = simd_sum(a0_3), t1_3 = simd_sum(a1_3), t2_3 = simd_sum(a2_3), t3_3 = simd_sum(a3_3);
+        if (lane == 0u) q4hc_stage2_store_tok(h_normed, mixed_out, m_base + 3u, p.hidden_size, d, p.inv_hc_count, t0_3, t1_3, t2_3, t3_3);
+    }
+}
+
+// 6. Wide-prefill (`M >= 16`) fused in-place `HcPost + HcNorm`:
+//    Updates `h_streams[tok, b*H + d] += inj[tok, b] * sub_out[tok, d]` in-place
+//    and computes grouped RMSNorm into `h_normed_out` with line-for-line identical
+//    reduction order to `ami_qwen4_hc_norm`.
+//    Grid: (4, m, 1), 256 threads, 32 B TG mem.
+kernel void ami_qwen4_hc_post_norm(device half *h_streams [[buffer(0)]],
+                                   const device half *sub_out [[buffer(1)]],
+                                   const device float *inj [[buffer(2)]],
+                                   const device uchar *hc_norm_w [[buffer(3)]],
+                                   device half *h_normed_out [[buffer(4)]],
+                                   constant Qwen4HcPostNormParams &p [[buffer(5)]],
+                                   uint2 tg_pos [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]],
+                                   uint sg_id [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    const uint b = tg_pos.x;
+    const uint tok = tg_pos.y;
+    if (b >= 4u || tok >= p.m || p.hidden_size == 0u) return;
+
+    const ulong h = ulong(p.hidden_size);
+    const ulong total_dim = 4ul * h;
+    const ulong grp_off = ulong(b) * h;
+    const ulong base = ulong(tok) * total_dim + grp_off;
+    const ulong sub_base = ulong(tok) * h;
+    const float inj_b = inj[ulong(tok) * 4ul + b];
+
+    threadgroup float tg_red[8];
+    float sq = 0.0f;
+    for (uint d = tid; d < p.hidden_size; d += 256u) {
+        const half h_new = half(fma(inj_b, float(sub_out[sub_base + d]), float(h_streams[base + d])));
+        h_streams[base + d] = h_new;
+        const float v = float(h_new);
+        sq = fma(v, v, sq);
+    }
+    const float sg_sq = simd_sum(sq);
+    if (lane == 0u) tg_red[sg_id] = sg_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float total_sq = ((tg_red[0] + tg_red[1]) + (tg_red[2] + tg_red[3])) +
+                           ((tg_red[4] + tg_red[5]) + (tg_red[6] + tg_red[7]));
+    const float inv_rms = rsqrt(total_sq / float(p.hidden_size) + p.rms_eps);
+    const float w_add = (p.unit_offset != 0u) ? 1.0f : 0.0f;
+
+    for (uint d = tid; d < p.hidden_size; d += 256u) {
+        const float v = float(h_streams[base + d]);
+        const float wt = w_add + g27_load_scalar_f32(hc_norm_w, grp_off + d, p.w_dtype);
+        h_normed_out[base + d] = half((v * inv_rms) * wt);
     }
 }
