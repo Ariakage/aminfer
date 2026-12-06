@@ -112,7 +112,15 @@ static analysis of the CLPC driver binaries inside Apple IPSW restore images
 by reproducing the already-hardware-verified macOS-27 table. Tables derived
 this way ship labeled `firmware-derived, hardware-unvalidated`, protected by
 the never-silent-zero semantics: a wrong table yields "unavailable", never
-fabricated data.
+fabricated data. *(Same-day execution note: the derivation was carried out in
+`34a726b` — the method-validation gate passed with the macOS-27.2 IPSW scan
+reproducing the shipping table byte-for-byte (`102/102` keys), and the
+macOS-26 table (indices `cpu=16 gpu=24 ane=23 ram=25 dcs=26 chip=9`, keys
+byte-identical across series) shipped with runtime OS-major selection. New
+facts established beyond macmon's published diff: DRAM/DCS indices also shift
+with the block, and T6050d/T8152 do not exist anywhere in the 26 series, so
+AVE/ISP media reporting is structurally absent on 26. Evidence:
+`docs/benchmarks/raw/2026-12-06-item4-telemetry/WT-NOTES-clpc26.md`.)*
 
 ### 7. G18 bf16 backups retained long-term (user decision 2026-12-06)
 
@@ -135,7 +143,10 @@ executing the test binaries directly in terminal mode
 found (`runM78WithConfig` `g18_canary_passed`, a `350 µs` GPU timing gate)
 is a pre-existing timing-sensitive check that passes 3/3 uncached — same
 family as the documented `m92`/`m825` system-wide-counter flakiness under
-desktop memory pressure.
+desktop memory pressure. Two further forensics-tooling pitfalls captured the
+same day are recorded in the results.md forensics note (pipeline exit-code
+trap; terminal-mode seeds must be valid hex) and apply to all future
+verification equally.
 
 ## Consequences
 

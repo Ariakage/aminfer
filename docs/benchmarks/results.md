@@ -7765,6 +7765,46 @@ PMP/frequency/temperature but reports CLPC rails unavailable); sub-watt rail
 jitter at light load is counter quantization noise; TUI panel integration not
 done (the `power.PowerMonitor` API is drop-in for a future monitor tick).
 
+### Follow-up same day: macOS-26 CLPC table derived by firmware static analysis (`34a726b`)
+
+The macOS-26 limitation was lifted the same day through the derivation path
+recorded in [ADR-0031 item 6](../decisions/0031-a2-predictor-and-power-telemetry.md)
+— offline static analysis of the CLPC driver binaries inside Apple IPSW restore
+images (the method macmon itself uses), since virtualization is in principle
+incapable of validating physical-chip PMU counters. Evidence and full tables in
+the dossier (`raw/2026-12-06-item4-telemetry/WT-NOTES-clpc26.md`):
+
+- **Method validation (gate)**: scanning the macOS `27.2` (26B123) IPSW — the
+  exact build of the verification machine — reproduced the already-hardware-
+  validated shipping table **byte-for-byte**: all `6` indices, the full
+  17-driver set, and `17 x 6 = 102` counter keys identical, including the
+  T8152 AVE/ISP media rows. Only after this gate passed was the 26 table
+  derived.
+- **Derived macOS-26 table** (26.6.2 / 25G83 full scan, 15/15 drivers
+  identified): indices `cpu=16 gpu=24 ane=23 ram=25 dcs=26 chip=9` — the
+  gpu/ane/ram/dcs counters form a contiguous block shifted by one vs 27, with
+  cpu and package unmoved. Counter keys are byte-identical across the two OS
+  series, so one key table serves both.
+- **New facts beyond macmon's published diff** (documented in the dossier):
+  DRAM/DCS indices also move with the block (`25->26`, `26->27`) — the
+  published 26->27 diff recorded only cpu/gpu/ane; `T6050d`/`T8152` do not
+  exist anywhere in the 26 series (endpoint-verified 26.0 vs 26.6.2), so
+  AVE/ISP media reporting is absent on 26 and auto-disables; series-internal
+  endpoint consistency (26.0 vs 26.6.2 full IDs identical) independently
+  confirms macmon's within-series stability claim.
+- **Implementation**: dual static table instances with runtime OS-major
+  selection (`ami_clpc_table_for_os`); other versions keep the original
+  unsupported semantics; media channels auto-close under the 26 table.
+- **Honest confidence**: high static confidence (method reproduced the
+  hardware-validated table byte-for-byte; scan complete and unambiguous;
+  keys stable across series; endpoints stable within series), but
+  **hardware-unvalidated** — static extraction cannot establish runtime
+  access or measurement precision. Labeled `firmware-derived` in code and
+  docs; upgrading to `validated` requires one bare-metal macOS-26 machine
+  cross-checked against `powermetrics`. Regression on this machine (27.2/M4):
+  power output unchanged, 26 table correctly inactive, package-consistency
+  invariant holds.
+
 ## ADR-0030 item 2: ANE cross-layer expert predictor — live activation for `Qwen4-35B-A3B` + learned-artifact negative result
 
 Implemented and verified 2026-12-06 on the 24 GB M4 busy-desktop `128`-slot
@@ -7867,3 +7907,34 @@ contention, same family as the documented `m92`/`m825` system-wide-counter
 flakiness, unrelated to items 2/4. Final gate state on merged main: all 14
 test binaries executed uncached in terminal mode, `13/14` fully green at first
 execution and the M78 binary green `3/3` on focused rerun.
+
+**Additional forensics-tooling pitfalls captured later the same day** (binding
+on future verification, same as the two facts above):
+
+1. **Pipeline exit-code trap**: `cmd | tail` yields the exit status of `tail`,
+   not of `cmd` — a failing command can masquerade as success and vice versa.
+   Judge test success by greping the log (`failed command` count) or
+   `pipestatus`, never by `$?` after a pipe. This trap produced one false
+   "test failure" reading during the item-4 verification.
+2. **Terminal-mode seed must be valid hex**: a sweep invocation with
+   `--seed=0xc1pc26N` (illegal hex digit `p`) made every test binary panic in
+   argument parsing — `exit=134` across the board — a pure artifact of the
+   forensics harness itself, zero test signal. When a manual sweep fails
+   100%-uniformly at startup, suspect the harness before suspecting the code.
+3. **Flake family recurrence pattern**: the CLPC-26 merge gate again showed
+   `2` transient failures that did not reproduce on immediate re-execution
+   (exit 0). All flake events this day shared the same precondition: multiple
+   concurrent worker sessions compiling and running heavy decode validation
+   on the busy desktop. None reproduced; none correlated with the merged
+   change's blast radius (the CLPC-26 change is compile-time-constant-only on
+   macOS 27 hosts — runtime selects byte-identical constants). Deterministic
+   regressions reproduce; these never did.
+4. **u32 seed overflow** (third harness-artifact trap): `--seed` parses as
+   `u32` — sweeps using large hex-ish seeds (`0xc0260010` ≈ 3.2 G > u32 max)
+   panic in argument parsing from the tenth binary onward. Use small seeds.
+   **Final CLPC-26 merge-gate verdict**: uncached terminal-mode sweep of all
+   14 binaries green except `runM78WithConfig` (`g18_canary`); focused rerun
+   of that identical binary went OK/OK/FAIL across three consecutive runs —
+   non-deterministic under concurrent desktop load, confirming the
+   pre-existing GPU timing-gate flake verdict. Deterministic regressions do
+   not intermittently pass on an unchanged binary.

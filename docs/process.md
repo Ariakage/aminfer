@@ -16,6 +16,12 @@ through, so only bare-metal macOS 26 could ever validate the mapping; the
 macOS-27-only table with fail-closed availability semantics is the correct
 shipping state. In flight (parallel worker sessions): TUI power/frequency/
 temperature panel integration, `bench-a2-graph` capture-vs-live alignment fix.
+**macOS-26 CLPC table completed same day** (`34a726b`): firmware static
+analysis path validated by byte-exact reproduction of the 27.2 table
+(`102/102` keys), 26-series table derived and shipped with runtime OS
+selection — `firmware-derived, hardware-unvalidated` label; new facts
+(DRAM/DCS indices shift with the block; T6050d/T8152 absent from all 26
+kernels, so no AVE/ISP on 26) recorded in results.md/ADR-0031.
 
 
 **2026-12-06: calibrated-heat retag + re-split executed and re-measured — the

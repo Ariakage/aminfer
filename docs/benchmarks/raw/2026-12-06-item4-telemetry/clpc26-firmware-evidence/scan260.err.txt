@@ -1,0 +1,25 @@
+Apple IPSW: https://updates.cdn-apple.com/2025FallFCS/fullrestores/093-37622/CE01FAB2-7F26-48EE-AEE4-5E57A7F6D8BB/UniversalMac_26.0_25A354_Restore.ipsw
+26.0 (25A354) [1/10] kernelcache.release.mac13g
+26.0 (25A354) [2/10] kernelcache.release.mac13j
+26.0 (25A354) [3/10] kernelcache.release.mac14g
+26.0 (25A354) [4/10] kernelcache.release.mac14j
+26.0 (25A354) [5/10] kernelcache.release.mac15g
+26.0 (25A354) [6/10] kernelcache.release.mac15j
+26.0 (25A354) [7/10] kernelcache.release.mac15s
+26.0 (25A354) [8/10] kernelcache.release.mac16g
+26.0 (25A354) [9/10] kernelcache.release.mac16j
+26.0 (25A354) [10/10] kernelcache.release.vma2
+driver	CPU	GPU	ANE	RAM	DCS	CHIP	AVE	ISP	status
+com.apple.driver.AppleT6000CLPCv3	0x0000001047479059	0x000000184519bf1e	0x000000179aaa17f8	0x00000019d6ca0cfb	0x0000001a05cac729	0x000000093c7af4b5	?	?	identified
+com.apple.driver.AppleT6002CLPC	0x00000010b501816b	0x000000189e2c3e8b	0x0000001714d5a574	0x0000001976704b08	0x0000001a2d7b7fb2	0x00000009e16c1380	?	?	identified
+com.apple.driver.AppleT6020CLPC	0x00000010e301cd75	0x000000188f34cc7a	0x000000177415fb0f	0x0000001926244bb6	0x0000001a5f31a20f	0x000000099877104c	?	?	identified
+com.apple.driver.AppleT6022CLPC	0x0000001076f5fd21	0x0000001890624499	0x000000173c097307	0x00000019e8f2ddf9	0x0000001afa865a91	0x00000009ef56ddf3	?	?	identified
+com.apple.driver.AppleT6030CLPC	0x00000010be03a01a	0x00000018472d6c9c	0x00000017b8990c38	0x0000001923809c0f	0x0000001ab5944c6a	0x00000009d9ac8450	?	?	identified
+com.apple.driver.AppleT6031CLPC	0x00000010d81e0084	0x000000181085f98b	0x00000017313a3be1	0x0000001965ff699d	0x0000001a10cb1f6a	0x00000009fc3fce99	?	?	identified
+com.apple.driver.AppleT6032CLPC	0x00000010f4a21308	0x0000001885e80513	0x0000001763dc8e25	0x0000001963dcaae5	0x0000001a8cc13c13	0x00000009faa8ecc3	?	?	identified
+com.apple.driver.AppleT6041CLPC	0x00000010263cf1f0	0x0000001822e4cf59	0x000000177849fb5c	0x00000019fe932624	0x0000001a8fc8575c	0x00000009f70848a3	?	?	identified
+com.apple.driver.AppleT8103CLPCv3	0x000000102cdd31f2	0x0000001821becf42	0x000000170667fb81	0x00000019c0c20839	0x0000001a31d3e1e7	0x00000009d6858d06	?	?	identified
+com.apple.driver.AppleT8112CLPC	0x00000010b5435137	0x00000018638d9d52	0x00000017ea089c36	0x000000198b6e0faa	0x0000001a9a6e145a	0x00000009824bcad4	?	?	identified
+com.apple.driver.AppleT8122CLPC	0x0000001054b51c99	0x00000018ce2dd9dc	0x00000017960afe2f	0x000000190b9641d3	0x0000001a0d802b66	0x000000099709cb31	?	?	identified
+com.apple.driver.AppleT8132CLPC	0x000000104a854d94	0x000000183b3e3b79	0x000000171ff4a9ec	0x000000199a44d225	0x0000001ae34048d2	0x000000096ab990d0	?	?	identified
+/private/var/folders/4s/wn2n_hxd637gv9km1wmny6nm0000gn/T/opencode/clpc26/out/clpc-static/catalog-26.0-25A354.json
