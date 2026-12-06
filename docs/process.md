@@ -14,7 +14,14 @@ Virtualization.framework guests) cannot validate physical-chip PMU counters
 since hypervisors do not pass the host silicon's AppleCLPC/PMP channels
 through, so only bare-metal macOS 26 could ever validate the mapping; the
 macOS-27-only table with fail-closed availability semantics is the correct
-shipping state. In flight: `bench-a2-graph` capture-vs-live alignment fix.
+shipping state. **Capture-vs-live alignment completed same day** (`3cefbab` + `23fc3d`):
+harness now bit-exact with live trace-mode trajectories (`920/920` layers,
+`7360/7360` top-8 overlap) after root-causing PLE-never-loaded, chunked-vs-
+stepwise prefill, warmup offset, and a severe latent `--prompt-file` JSON
+parsing bug that had prompt-corrupted every item-2 corpus capture. Aligned
+recall re-measured (`r8 0.570`, cold share `10.9%` vs broken `24.7%`) —
+capture-land predictor economics registered for re-measurement; all live-
+counter production conclusions unaffected.
 **TUI power panel completed same day** (`a048f47` + `9443f7d`): bottom-dock
 `power freq thermals` panel with per-rail watts (ANE highlighted), P/E/G
 frequencies, gradient temperatures, Braille history, honest `--` rendering;

@@ -158,8 +158,18 @@ verification equally.
 - Benchmarks can carry power/thermal/frequency context (`aminfer power`,
   `/health`); the ANE predictor's real power draw is observable (`0.771 W`
   under CoreML load).
-- Open follow-ups (not blocking): TUI panel integration and
-  `bench-a2-graph` capture-vs-live alignment (in flight at ADR writing),
-  macOS-26 table derivation (item 6 path), oracle-vs-raw recall headroom
-  (no known method captures it without memorization — documented open
-  research problem).
+- Open follow-ups status (same-day resolution): TUI panel integration
+  completed (`a048f47`); `bench-a2-graph` capture-vs-live alignment
+  completed (`3cefbab` + `23fc3d`) — the capture-land economics numbers
+  this ADR's measurements reference (rank-2 hit% ordering, oracle headroom,
+  throughput ceiling) were measured on a structurally wrong distribution
+  and are registered for re-measurement; every decision in this ADR stands
+  because all were taken from live deterministic counters or live
+  experiments, never from capture-land economics. Newly binding
+  methodological fact: the capture harness had never loaded the PLE shards
+  — offline forward-function equivalence with production must be verified,
+  not assumed, for any future offline harness.
+  macOS-26 table derivation likewise completed same day (item 6 path).
+  Remaining open items: aligned-capture recall re-measurement, and
+  oracle-vs-raw recall headroom (no known method captures it without
+  memorization — documented open research problem).

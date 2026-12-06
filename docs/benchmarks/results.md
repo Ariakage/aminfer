@@ -7895,19 +7895,79 @@ The `.xlp` runtime remains as opt-in infrastructure (`--xlp`, default off)
 with the negative result documented; runtime numerics parity verified
 (`xlp_d1_r8 = 0.9704` artifact-vs-harness on corpus captures).
 
-### Honest limitations
+### Honest limitations (superseded — see the corrective addendum below)
 
-- Offline capture-vs-live expert-activation sequences diverge for the same
-  prompt (harness warmup-step offset identified as a contributor; scoped and
-  documented, unresolved) — offline recall numbers are internally consistent
-  within capture-land; ALL final verdicts above are taken from live
-  deterministic counters, so the open question does not affect conclusions.
+- ~~Offline capture-vs-live expert-activation sequences diverge~~ **RESOLVED
+  same day** — see addendum.
 - Per-layer predictability is extremely heterogeneous (`r8 0.13 – 0.83`
   depending on the layer pair); oracle replay shows `-554/-710` potential
   misses vs baseline — the recall headroom is large but no known method
-  captures it without memorization.
+  captures it without memorization. *(oracle figures were measured on the
+  broken-trajectory capture distribution and must be re-measured — addendum.)*
 - tok/s variance on the busy desktop is wide even for byte-identical work;
   interleaved-median methodology would be needed for tight throughput claims.
+
+### Corrective addendum same day: capture harness alignment (`3cefbab` + `23fc3d`)
+
+The open question above was root-caused and fixed hours later. The capture
+harness had been computing a **structurally different forward function**, and
+one discovery invalidates part of the capture-land economics:
+
+**Root causes (ordered by dominance)**:
+
+1. **PLE never loaded** — the harness's options struct lacked the PLE (N-gram
+   embedding) shard paths entirely. Qwen4-35B-A3B injects its 20.48 B-param
+   PLE into the hyper-connection stream shaping the router input `x_norm`;
+   without it the harness diverged from the first token. Fixed by plumbing
+   the same `resolvePlePathsAlloc` path the decode CLI uses.
+2. **chunked ≠ stepwise prefill** — trace-mode live decode prefills token-by-
+   token; the harness used `prefillChunk`, which is not bit-identical.
+   Harness now mirrors the trace driver's exact call sequence.
+3. **warmup bookkeeping offset** — capture step 0 was actually live step 4.
+4. **`--prompt-file` JSON parsing broken** (severe latent bug): the corpus
+   format is `"prompt": "` with a space after the colon; substring scanning
+   never matched, so the harness **encoded the entire raw JSONL line as the
+   prompt** — every corpus capture behind the item-2 training investigation
+   was prompt-corrupted. Fixed with real JSON parsing (`23fc3d`).
+
+**Alignment acceptance (exact-order, both test prompts incl. cross-KV-reset)**:
+top-8 set overlap `7360/7360 = 1.0000`; exact-order per-layer match
+`920/920`; input-token independent alignment keys `23/23`. Pre-fix control:
+overlap `0.14–0.22`, exact `0/40` (noise floor).
+
+**Re-validated recall on the TRUE trajectory (rust probe, delta-1)**:
+
+| capture | `r8` | `cr8` | admission precision |
+| --- | ---: | ---: | ---: |
+| old (PLE-missing trajectory) | `0.549` | `0.462` | `0.527` |
+| **new (aligned true trajectory)** | **`0.570`** | **`0.361`** | **`0.320`** |
+
+**Critical distribution correction**: cold-expert activation share on true
+production trajectories is **`10.9%`**, not the `24.7%` the broken captures
+showed. Consequences now binding:
+
+- **Unaffected conclusions** (all taken from live deterministic counters or
+  live experiments): the production activation decision itself
+  (`hits 0->203`, `misses 557->401`, bit-exact), the learned-predictor
+  negative result (transfer experiments + live `.xlp` cache pollution), the
+  negative-control baseline.
+- **Must be re-measured on aligned captures** (were measured on the wrong
+  distribution): the rank-2-vs-rank-1/3 admission hit% ordering (`44.6/40.8/
+  45.9`), the oracle replay headroom (`-554/-710` potential misses), the
+  `~13.7 tok/s` theoretical ceiling, and every capture-land number in the
+  item-2 dossier's economics tables. Corpus re-capture with the fixed harness
+  is the registered follow-up.
+- Raw-linear `r8` barely moved (`0.549 -> 0.570`) — the predictor's core
+  mechanism finding is stable — but cold-r8 and admission precision dropped
+  sharply because far fewer activations are cold at all.
+
+**Residual open item** (documented by the worker): trace mode itself diverges
+from production chunked-prefill decode numerically (token-7 fork); capture
+now mirrors trace mode exactly, which is the correct reference frame for
+recall statistics — exact production-trajectory capture would require
+chunked-prefill wide capture, out of scope. Live counters remain the final
+arbiter either way. Full evidence: `raw/2026-12-06-item2-a2-predictor/
+WT-NOTES-capture.md`.
 
 ### Test-gate forensics note (applies to all 2026-12-06 verification)
 
@@ -7974,4 +8034,6 @@ on future verification, same as the two facts above):
 | P12 | macmon (GPL v3) cannot be copied into MIT/Apache-2.0 project | license boundary: counter IDs are uncopyrightable facts; independent derivation from Apple binaries is the clean path — GPL tooling output does not contaminate derived facts | analysis recorded in conversation; rationale embedded in ADR-0031 item 6 | closed |
 | P13 | WireLimitExceeded on big-cache experiment launch under worker memory pressure | correct behavior of the budget system, not a bug — deferred launch via memory-pressure automation instead of forcing | monitor decisions logged | experiment pending memory window |
 | P14 | bigcache matrix at risk of measurement contamination if launched during flake-verification sweeps | sequencing decision: hold matrix until sweeps complete — GPU/memory contention would invalidate BOTH measurements | coordinator decision log | sequencing rule applied |
+| P15 | **`zig build test` prints `failed command` blocks for PASSING tests' expected stderr** (zig 0.17.1: serve-bind policy assertion output, G21 latency prints) even at overall `exit 0` — counting `failed command` occurrences is itself a harness trap | correct judgment rule: exit code + `error: '<name>' failed` lines ONLY, never the noise blocks; verified with a minimal single-test reproduction (rc=0 while `failed command` prints). **Retroactive correction**: the day's repeated `2 failed` gate readings on merged main (item-2, CLPC-26, TUI merges) were this noise-block artifact — the corresponding gates were green all along at exit 0 with zero real failure lines. Genuine intermittent assertion failures (P5: `g18_canary`, `m92/m825` `swapouts_delta`) remain real — they show `FAIL (TestUnexpectedResult)` in per-test terminal output, a different signature | capture-align worker forensics + minimal reproduction; coordinator verification on capture-merge gate (exit 0, zero error lines, both noise blocks matching known passing-test stderr) | methodology binding; grep-count method deprecated |
+
 
