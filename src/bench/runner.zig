@@ -6754,6 +6754,7 @@ pub const GraphDecodeBenchOptions = struct {
     strict_nax: bool = false,
     bus_bandwidth_gbs_override: ?f64 = null,
     cold_expert_min_weight: f32 = 0.0,
+    enable_ane_predictor: bool = true,
     xlp_path: ?[:0]const u8 = null,
     cluster_coordinator: ?*expert_parallel.ExpertParallelCoordinator = null,
 };
@@ -6937,6 +6938,7 @@ pub fn runGraphDecodeBenchFromFile(
         .strict_nax = opts.strict_nax,
         .bus_bandwidth_gbs_override = opts.bus_bandwidth_gbs_override,
         .cold_expert_min_weight = opts.cold_expert_min_weight,
+        .enable_ane_predictor = opts.enable_ane_predictor,
         .xlp_path = opts.xlp_path,
         .cluster_coordinator = opts.cluster_coordinator,
     });

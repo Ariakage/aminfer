@@ -170,6 +170,8 @@ pub const Server = struct {
     // Optional managed threads (when started via `start` / `startNetworkThread`).
     net_thread: ?std.Thread,
     worker_thread: ?std.Thread,
+    // Per-server lazy `/health` power sampler (torn down in `deinit` after `stop`).
+    health_power: codecs_sse.HealthPowerState,
 
     /// Preallocates all connection slots, 16 KiB-aligned request/TX/prompt slabs,
     /// grammar programs, stateful response slots, lock-free rings, TCP listen socket
@@ -787,6 +789,7 @@ pub const Server = struct {
             .next_request_id = 1,
             .net_thread = null,
             .worker_thread = null,
+            .health_power = .{},
         };
         @memcpy(self.model_id_buf[0..config.model_id.len], config.model_id);
         return self;
@@ -794,6 +797,7 @@ pub const Server = struct {
 
     pub fn deinit(self: *Server, allocator: std.mem.Allocator) void {
         self.stop();
+        self.health_power.deinit();
 
         for (self.slots) |*slot| {
             if (slot.fd >= 0) {

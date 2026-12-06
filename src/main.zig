@@ -7,7 +7,7 @@ const aminfer = @import("aminfer");
 const usage =
     \\usage: aminfer [-1ABCEeHhjlMNPRqSV] <command> [options]
     \\       aminfer monitor [-1hj] [-i ms] [-s host:port] [-t path.theme] [--cols n] [--rows n]
-    \\       aminfer power [-1] [--json] [--table] [-i ms] [-n count]
+    \\       aminfer power [-1hj] [--json] [--table] [-i ms] [-n count]
     \\       aminfer chat [-CHhqNSV] -m path.amf [-c config.json] [-D dir] [-k tok.json]
     \\                    [-L name=path.amlora] [-n tokens] [-s prompt] [-t temp] [-W mib]
     \\       aminfer decode [-AEehlNRSV] -m path.amf -p prompt [-c config.json] [-k tok.json]
@@ -49,6 +49,8 @@ const usage =
     \\  inspect <path>    print header, metadata, dtype breakdown, wired estimate and tier fit of an .amf file (W18)
     \\  monitor           start the rootless btop-style TrueColor TUI hardware & inference monitor (C19)
     \\                    [-1hj] [-t|--theme <path.theme>] [-i|--interval-ms N] [-1|--once] [-j|--json] [-s|--server <host:port>]
+    \\  power             sample rootless macmon-class power/frequency/temperature telemetry (C31)
+    \\                    [-1hj] [-1|--once] [-j|--json] [--table] [-i|--interval-ms N] [-n|--count N]
     \\  chat              start the plain scrolling CLI chat REPL or stdin pipe mode (C20, W24)
     \\                    [-CHhqNSV] -m|--model <path.amf> [-c|--config <path>] [-k|--tokenizer <path>] [-s|--system <text>]
     \\                    [-L|--lora <name>=<path.amlora>] [-N|--no-think] [-H|--hide-think] [-C|--no-color] [-q|--no-stats]
@@ -256,7 +258,11 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
         try runMonitor(arena, args[2..]);
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "power")) {
-        try runPower(arena, args[2..], out);
+        if (hasHelpFlag(args[2..])) {
+            try out.writeAll(usage);
+        } else {
+            try runPower(arena, args[2..], out);
+        }
     } else if (args.len >= 2 and std.mem.eql(u8, args[1], "chat")) {
         try out.flush();
         try runChat(arena, args[2..]);
@@ -3753,6 +3759,8 @@ fn runBenchDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, 
             .prefill_backend_mode = cli.m69.prefill_backend_mode,
             .strict_nax = cli.m69.strict_nax,
             .bus_bandwidth_gbs_override = cli.m69.bus_bandwidth_gbs,
+            .enable_ane_predictor = cli.enable_ane_predictor,
+            .xlp_path = cli.xlp_path,
             .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
         });
         try res.write(out);
@@ -5083,6 +5091,8 @@ fn runSpecDecodeGraph(
         .bus_bandwidth_gbs_override = cli.m69.bus_bandwidth_gbs,
         .act_quant_policy = cli.m81.act_quant_policy,
         .use_sme2_controllers = cli.use_sme2_controllers,
+        .enable_ane_predictor = cli.enable_ane_predictor,
+        .xlp_path = cli.xlp_path,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
     });
     defer model.deinit(allocator);
@@ -9128,6 +9138,7 @@ fn runServeGraph(
         .strict_nax = cli.m69.strict_nax,
         .bus_bandwidth_gbs_override = cli.m69.bus_bandwidth_gbs,
         .act_quant_policy = cli.m81.act_quant_policy,
+        .enable_ane_predictor = cli.enable_ane_predictor,
         .xlp_path = cli.xlp_path,
         .continuous_batch_only = use_continuous,
     });
@@ -10267,38 +10278,67 @@ fn runMonitor(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !voi
     try aminfer.tui.runCli(allocator, plain);
 }
 
-/// `aminfer power [-1|--once] [-j|--json] [--table] [-i|--interval-ms N] [-n|--count N]`
+const PowerCliArgs = struct {
+    once: bool = false,
+    json_mode: bool = true,
+    interval_ms: u64 = 1000,
+    count: u64 = 0, // 0 = unlimited
+    show_help: bool = false,
+};
+
+fn parsePowerArgs(raw_args: []const [:0]const u8) !PowerCliArgs {
+    var parsed: PowerCliArgs = .{};
+    var idx: usize = 0;
+    while (idx < raw_args.len) : (idx += 1) {
+        const a = raw_args[idx];
+        if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
+            parsed.show_help = true;
+        } else if (std.mem.eql(u8, a, "-1") or std.mem.eql(u8, a, "--once")) {
+            parsed.once = true;
+        } else if (std.mem.eql(u8, a, "-j") or std.mem.eql(u8, a, "--json")) {
+            parsed.json_mode = true;
+        } else if (std.mem.eql(u8, a, "--table")) {
+            parsed.json_mode = false;
+        } else if (std.mem.eql(u8, a, "-i") or std.mem.eql(u8, a, "--interval-ms")) {
+            idx += 1;
+            if (idx >= raw_args.len) return error.InvalidArgument;
+            parsed.interval_ms = std.fmt.parseInt(u64, raw_args[idx], 10) catch return error.InvalidArgument;
+        } else if (std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--count")) {
+            idx += 1;
+            if (idx >= raw_args.len) return error.InvalidArgument;
+            parsed.count = std.fmt.parseInt(u64, raw_args[idx], 10) catch return error.InvalidArgument;
+        } else if (a.len >= 2 and a[0] == '-' and a[1] != '-') {
+            for (a[1..]) |ch| {
+                switch (ch) {
+                    '1' => parsed.once = true,
+                    'h' => parsed.show_help = true,
+                    'j' => parsed.json_mode = true,
+                    else => return error.InvalidArgument,
+                }
+            }
+        } else {
+            return error.InvalidArgument;
+        }
+    }
+    if (!parsed.show_help and parsed.interval_ms == 0) return error.InvalidArgument;
+    return parsed;
+}
+
+/// `aminfer power [-1|--once] [-h|--help] [-j|--json] [--table] [-i|--interval-ms N] [-n|--count N]`
 /// — ADR-0030 item 4 macmon-class rootless power/frequency/temperature CLI:
 /// one snapshot per line (JSON) or a human table row per interval. Unavailable
 /// channels print `null`/`-` explicitly; zero watts never means "unreadable".
 fn runPower(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
     _ = allocator;
-    var once = false;
-    var json_mode = true;
-    var interval_ms: u64 = 1000;
-    var count: u64 = 0; // 0 = unlimited
-    var idx: usize = 0;
-    while (idx < raw_args.len) : (idx += 1) {
-        const a = raw_args[idx];
-        if (std.mem.eql(u8, a, "-1") or std.mem.eql(u8, a, "--once")) {
-            once = true;
-        } else if (std.mem.eql(u8, a, "-j") or std.mem.eql(u8, a, "--json")) {
-            json_mode = true;
-        } else if (std.mem.eql(u8, a, "--table")) {
-            json_mode = false;
-        } else if (std.mem.eql(u8, a, "-i") or std.mem.eql(u8, a, "--interval-ms")) {
-            idx += 1;
-            if (idx >= raw_args.len) return error.InvalidArgument;
-            interval_ms = std.fmt.parseInt(u64, raw_args[idx], 10) catch return error.InvalidArgument;
-        } else if (std.mem.eql(u8, a, "-n") or std.mem.eql(u8, a, "--count")) {
-            idx += 1;
-            if (idx >= raw_args.len) return error.InvalidArgument;
-            count = std.fmt.parseInt(u64, raw_args[idx], 10) catch return error.InvalidArgument;
-        } else {
-            return error.InvalidArgument;
-        }
+    const cli = try parsePowerArgs(raw_args);
+    if (cli.show_help) {
+        try out.writeAll(usage);
+        return;
     }
-    if (interval_ms == 0) return error.InvalidArgument;
+    const once = cli.once;
+    const json_mode = cli.json_mode;
+    const interval_ms = cli.interval_ms;
+    var count = cli.count;
     if (once and count == 0) count = 2; // prime + one measured window
 
     var monitor = aminfer.power.PowerMonitor.init() catch |err| switch (err) {
@@ -14990,4 +15030,57 @@ test "P1.2 & P2.3 CLI parsers default --cold-slots=0, parse --io-backend on chat
         }
     }
     try std.testing.expectEqual(@as(u64, payload.len) + ws_overhead, estimateExternalDraftReserveBytes(draft_path));
+}
+
+test "power CLI parser and runPower handle -h/--help, clustered short flags, and validation" {
+    const p_def = try parsePowerArgs(&.{});
+    try std.testing.expect(!p_def.once);
+    try std.testing.expect(p_def.json_mode);
+    try std.testing.expectEqual(@as(u64, 1000), p_def.interval_ms);
+    try std.testing.expectEqual(@as(u64, 0), p_def.count);
+    try std.testing.expect(!p_def.show_help);
+
+    const p_tbl = try parsePowerArgs(&.{ "-1", "--table", "-i", "250", "-n", "3" });
+    try std.testing.expect(p_tbl.once);
+    try std.testing.expect(!p_tbl.json_mode);
+    try std.testing.expectEqual(@as(u64, 250), p_tbl.interval_ms);
+    try std.testing.expectEqual(@as(u64, 3), p_tbl.count);
+
+    const p_cluster = try parsePowerArgs(&.{"-1j"});
+    try std.testing.expect(p_cluster.once);
+    try std.testing.expect(p_cluster.json_mode);
+    try std.testing.expect(!p_cluster.show_help);
+
+    try std.testing.expect((try parsePowerArgs(&.{"--help"})).show_help);
+    try std.testing.expect((try parsePowerArgs(&.{"-h"})).show_help);
+    try std.testing.expect((try parsePowerArgs(&.{"-1h"})).show_help);
+    try std.testing.expect(hasHelpFlag(&.{"--help"}));
+    try std.testing.expect(hasHelpFlag(&.{"-h"}));
+    try std.testing.expect(hasHelpFlag(&.{"-1h"}));
+
+    try std.testing.expectError(error.InvalidArgument, parsePowerArgs(&.{ "-i", "0" }));
+    try std.testing.expectError(error.InvalidArgument, parsePowerArgs(&.{"-i"}));
+    try std.testing.expectError(error.InvalidArgument, parsePowerArgs(&.{"-n"}));
+    try std.testing.expectError(error.InvalidArgument, parsePowerArgs(&.{"--bogus"}));
+
+    // Direct runPower invocation with --help and -h writes usage cleanly without opening PowerMonitor.
+    for ([_][]const [:0]const u8{ &.{"--help"}, &.{"-h"}, &.{"-1h"} }) |argv| {
+        var aw: Io.Writer.Allocating = .init(std.testing.allocator);
+        defer aw.deinit();
+        try runPower(std.testing.allocator, argv, &aw.writer);
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "aminfer power") != null);
+    }
+
+    // Verify predictor flags parse consistently across spec-decode, serve, and bench-decode.
+    const spec_pred = try parseSpecDecodeArgs(&.{ "--amf", "m.amf", "--no-ane-predictor", "--xlp", "p.xlp" });
+    try std.testing.expect(!spec_pred.enable_ane_predictor);
+    try std.testing.expectEqualStrings("p.xlp", spec_pred.xlp_path.?);
+
+    const srv_pred = try parseServeArgs(&.{ "--amf", "m.amf", "-A", "--xlp", "p.xlp" });
+    try std.testing.expect(!srv_pred.enable_ane_predictor);
+    try std.testing.expectEqualStrings("p.xlp", srv_pred.xlp_path.?);
+
+    const bench_pred = try parseBenchDecodeArgs(&.{ "--amf", "m.amf", "-A", "--xlp", "p.xlp" });
+    try std.testing.expect(!bench_pred.enable_ane_predictor);
+    try std.testing.expectEqualStrings("p.xlp", bench_pred.xlp_path.?);
 }

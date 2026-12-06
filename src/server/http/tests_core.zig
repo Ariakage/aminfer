@@ -2941,3 +2941,41 @@ test "C18 (c)+(e) active thinking_budget_tokens enforcement and post-ThinkSplitt
     try std.testing.expect(std.mem.indexOf(u8, j3, "\"reasoning_content\":\"ab\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, j3, "\"content\":\"body\"") != null);
 }
+
+test "Server owns HealthPowerState per instance and tears it down cleanly on deinit" {
+    const Mock = struct {
+        fn generate(_: *anyopaque, _: *const InferenceJob, stream: *TokenStream) void {
+            stream.finish(.stop, 0);
+        }
+    };
+    var dummy_ctx: u8 = 0;
+
+    // Two sequential server lifecycles hitting GET /health verify clean teardown
+    // and fresh per-instance state initialization with no global handle leak.
+    for (0..2) |_| {
+        const srv = try Server.init(std.testing.allocator, .{
+            .port = 0,
+            .model_id = "health-power-lifecycle",
+            .max_conns = 4,
+            .max_active_requests = 2,
+            .apply_qos = false,
+        });
+        try std.testing.expectEqual(.unknown, srv.health_power.state);
+        try std.testing.expect(srv.health_power.monitor == null);
+
+        try srv.start(.{ .ctx = &dummy_ctx, .generateFn = Mock.generate });
+        var resp_buf: [8192]u8 = undefined;
+        const resp = try testHttpExchange(srv.boundPort(), "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+        const body = extractHttpBody(resp) orelse return error.TestUnexpectedResult;
+        try expectValidJson(body);
+
+        srv.stop();
+        try std.testing.expect(srv.health_power.state != .unknown);
+        srv.health_power.deinit();
+        try std.testing.expectEqual(.unknown, srv.health_power.state);
+        try std.testing.expect(srv.health_power.monitor == null);
+        try std.testing.expectEqual(@as(usize, 0), srv.health_power.json_len);
+        srv.deinit(std.testing.allocator);
+    }
+}

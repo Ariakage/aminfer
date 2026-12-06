@@ -385,65 +385,79 @@ pub fn sendErrorResponse(
     sendJsonResponse(self, slot, status_code, reason, allow_header, null, null, w.written());
 }
 
-// ADR-0030 item 4: lazily-created power/frequency/temperature sampler shared
-// by /health pollers. `handleHealth` runs exclusively on the NetRunner event
-// loop thread, so this module state is single-threaded by construction.
-//
-// Zero-steady-state-allocation contract: the first poll performs TWO samples
-// back-to-back (priming + one real delta window), so every lazy CoreFoundation
-// cache inside IOReport/IOHID initializes during that first poll. Subsequent
-// polls re-sample at most once per second and otherwise reuse the cached
-// serialized JSON verbatim, keeping /health allocation-free in steady state.
-var health_power_state: enum(u8) { unknown, live, dead } = .unknown;
-var health_power_monitor: ?power_mod.PowerMonitor = null;
-var health_power_last_sample_ms: i64 = 0;
-var health_power_json_len: usize = 0;
-var health_power_json_buf: [800]u8 = undefined;
+/// Per-`Server` lazily-created power/frequency/temperature sampler for
+/// `GET /health` pollers (ADR-0030 item 4). Owned by `Server` so `Server.deinit`
+/// releases the underlying `ami_power` CoreFoundation / IOReport / IOHID handles
+/// on shutdown (after `Server.stop` joins the NetRunner thread) and concurrent
+/// `Server` instances never share mutable global state.
+///
+/// Zero-steady-state-allocation contract: the first poll performs TWO samples
+/// back-to-back (priming + one real delta window), so every lazy CoreFoundation
+/// cache inside IOReport/IOHID initializes during that first poll. Subsequent
+/// polls re-sample at most once per second and otherwise reuse the cached
+/// serialized JSON verbatim, keeping `/health` allocation-free in steady state.
+pub const HealthPowerState = struct {
+    state: enum(u8) { unknown, live, dead } = .unknown,
+    monitor: ?power_mod.PowerMonitor = null,
+    last_sample_ms: i64 = 0,
+    json_len: usize = 0,
+    json_buf: [800]u8 = undefined,
+
+    pub fn deinit(self: *HealthPowerState) void {
+        if (self.monitor) |*mon| {
+            mon.deinit();
+            self.monitor = null;
+        }
+        self.state = .unknown;
+        self.last_sample_ms = 0;
+        self.json_len = 0;
+    }
+
+    /// Writes `,"power":{...}` (leading comma) when the sampler is live and a
+    /// measured window exists. Any init/sample failure omits the key entirely
+    /// rather than reporting silent zeros.
+    pub fn writeSuffix(self: *HealthPowerState, w: *FixedWriter) error{BufferTooSmall}!void {
+        switch (self.state) {
+            .dead => return,
+            .unknown => {
+                self.monitor = power_mod.PowerMonitor.init() catch null;
+                self.state = if (self.monitor != null) .live else .dead;
+                const mon = &(self.monitor orelse return);
+                // Burn the priming sample plus one real delta window NOW: all lazy
+                // per-process IOReport/IOHID caches initialize inside this first
+                // (unmeasured-warmup) poll, keeping steady-state allocation-free.
+                var burn: power_mod.Snapshot = .{};
+                mon.sample(&burn) catch return;
+                mon.sample(&burn) catch return;
+            },
+            .live => {},
+        }
+        var mon = &(self.monitor orelse return);
+        const now_ms = healthPowerNowMs();
+        if (self.json_len == 0 or now_ms - self.last_sample_ms >= 1000) {
+            var snap: power_mod.Snapshot = .{};
+            mon.sample(&snap) catch return;
+            self.last_sample_ms = now_ms;
+            if (snap.window_ns > 0) {
+                const body = snap.writeJson(self.json_buf[2..]);
+                if (body.len > 0) {
+                    self.json_buf[0] = ',';
+                    self.json_buf[1] = '"';
+                    // NOTE: writeJson emits `{...}`; we frame the key prefix below.
+                    self.json_len = body.len + 2;
+                }
+            }
+        }
+        if (self.json_len == 0) return;
+        // json_buf = `,"` + `{...}` — the key name is written here.
+        try w.writeAll(self.json_buf[0..2]);
+        try w.writeAll("power\":");
+        try w.writeAll(self.json_buf[2..self.json_len]);
+    }
+};
 
 fn healthPowerNowMs() i64 {
     return @intCast(monotonicNowNs() / 1_000_000);
-}
-
-/// Writes `,"power":{...}` (leading comma) when the sampler is live and a
-/// measured window exists. Any init/sample failure omits the key entirely
-/// rather than reporting silent zeros.
-fn writePowerHealthSuffix(w: *FixedWriter) error{BufferTooSmall}!void {
-    switch (health_power_state) {
-        .dead => return,
-        .unknown => {
-            health_power_monitor = power_mod.PowerMonitor.init() catch null;
-            health_power_state = if (health_power_monitor != null) .live else .dead;
-            const mon = &(health_power_monitor orelse return);
-            // Burn the priming sample plus one real delta window NOW: all lazy
-            // per-process IOReport/IOHID caches initialize inside this first
-            // (unmeasured-warmup) poll, keeping steady-state allocation-free.
-            var burn: power_mod.Snapshot = .{};
-            mon.sample(&burn) catch return;
-            mon.sample(&burn) catch return;
-        },
-        .live => {},
-    }
-    var mon = &(health_power_monitor orelse return);
-    const now_ms = healthPowerNowMs();
-    if (health_power_json_len == 0 or now_ms - health_power_last_sample_ms >= 1000) {
-        var snap: power_mod.Snapshot = .{};
-        mon.sample(&snap) catch return;
-        health_power_last_sample_ms = now_ms;
-        if (snap.window_ns > 0) {
-            const body = snap.writeJson(health_power_json_buf[2..]);
-            if (body.len > 0) {
-                health_power_json_buf[0] = ',';
-                health_power_json_buf[1] = '"';
-                // NOTE: writeJson emits `{...}`; we frame the key prefix below.
-                health_power_json_len = body.len + 2;
-            }
-        }
-    }
-    if (health_power_json_len == 0) return;
-    // health_power_json_buf = `,"` + `{...}` — the key name is written here.
-    try w.writeAll(health_power_json_buf[0..2]);
-    try w.writeAll("power\":");
-    try w.writeAll(health_power_json_buf[2..health_power_json_len]);
 }
 
 pub fn handleHealth(self: *Server, slot: *ConnectionSlot) void {
@@ -512,7 +526,7 @@ pub fn handleHealth(self: *Server, slot: *ConnectionSlot) void {
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
         return;
     };
-    writePowerHealthSuffix(&w) catch {
+    self.health_power.writeSuffix(&w) catch {
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
         return;
     };
