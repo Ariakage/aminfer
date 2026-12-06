@@ -46,6 +46,9 @@ items. ADRs record decisions, not capability status — that lives in
 | [0026](0026-m825-inkling2-single-frame-hot-path-and-full-wired-quant-parity.md) | Zero-flush single-frame `Inkling 2` Metal 4 hot path, GPU `DFlare` drafting, and full-wired `UD-IQ3_XXS` vs `GSQ-RCO v2` parity (`M8.25`) | Accepted | 2026-11-25 |
 | [0027](0027-m98-loopcd-short-chunk-expert-mma-and-long-context-split-kv.md) | `LoopCD` contrastive decoding, short-suffix expert-grouped SRAM-MMA prefill, and `32K+` global Split-KV for `Inkling 2` (`M9.8`) | Accepted | 2026-11-28 |
 | [0028](0028-m99-multilang-quant-calibration-and-m910-modularization.md) | Multi-language coding quantization calibration (`M9.9`) and behavior-preserving large-file modularization (`M9.10`) | Accepted | 2026-11-28 |
+| [0029](0029-m911-max-4bit-quantization-policy.md) | Max-4bit quantization policy for `Qwen4-35B-A3B` on 24 GB (`M9.11`) | Accepted | 2026-12-04 |
+| [0030](0030-m912-cold-expert-media-separation.md) | Cold-expert media separation (hot/cold split storage) for `M9.12` | Accepted | 2026-12-05 |
+| [0031](0031-a2-predictor-and-power-telemetry.md) | Raw-linear ANE expert prediction (no learned artifact) and macmon-class power telemetry design | Accepted | 2026-12-06 |
 
 ## Template
 
