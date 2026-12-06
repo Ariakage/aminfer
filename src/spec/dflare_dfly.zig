@@ -1040,6 +1040,7 @@ pub const DFlareWorkspace = struct {
     gpu_ctx_markov_f32: []f32,
     gpu_anchor_f16: []f16,
     gpu_slot_hiddens_f16: []f16,
+    gpu_slot_hiddens_f32: []f32,
     gpu_norm_f16: []f16,
     gpu_q_f16: []f16,
     gpu_k_f16: []f16,
@@ -1145,6 +1146,7 @@ pub const DFlareWorkspace = struct {
             try alignUp64(h * @sizeOf(f32)), // gpu_ctx_markov_f32
             try alignUp64(h * @sizeOf(f16)), // gpu_anchor_f16
             try alignUp64((w * h) * @sizeOf(f16)), // gpu_slot_hiddens_f16
+            try alignUp64((w * h) * @sizeOf(f32)), // gpu_slot_hiddens_f32
             try alignUp64((w * h) * @sizeOf(f16)), // gpu_norm_f16
             try alignUp64((w * q_dim) * @sizeOf(f16)), // gpu_q_f16
             try alignUp64((w * kv_dim) * @sizeOf(f16)), // gpu_k_f16
@@ -1260,6 +1262,7 @@ pub const DFlareWorkspace = struct {
         const gpu_ctx_markov_f32 = try allocArenaSlice(f32, &mem_arena, h);
         const gpu_anchor_f16 = try allocArenaSlice(f16, &mem_arena, h);
         const gpu_slot_hiddens_f16 = try allocArenaSlice(f16, &mem_arena, w * h);
+        const gpu_slot_hiddens_f32 = try allocArenaSlice(f32, &mem_arena, w * h);
         const gpu_norm_f16 = try allocArenaSlice(f16, &mem_arena, w * h);
         const gpu_q_f16 = try allocArenaSlice(f16, &mem_arena, w * q_dim);
         const gpu_k_f16 = try allocArenaSlice(f16, &mem_arena, w * kv_dim);
@@ -1351,6 +1354,7 @@ pub const DFlareWorkspace = struct {
             .gpu_ctx_markov_f32 = gpu_ctx_markov_f32,
             .gpu_anchor_f16 = gpu_anchor_f16,
             .gpu_slot_hiddens_f16 = gpu_slot_hiddens_f16,
+            .gpu_slot_hiddens_f32 = gpu_slot_hiddens_f32,
             .gpu_norm_f16 = gpu_norm_f16,
             .gpu_q_f16 = gpu_q_f16,
             .gpu_k_f16 = gpu_k_f16,
@@ -1429,6 +1433,7 @@ pub const DFlareWorkspace = struct {
         self.gpu_ctx_markov_f32 = &.{};
         self.gpu_anchor_f16 = &.{};
         self.gpu_slot_hiddens_f16 = &.{};
+        self.gpu_slot_hiddens_f32 = &.{};
         self.gpu_norm_f16 = &.{};
         self.gpu_q_f16 = &.{};
         self.gpu_k_f16 = &.{};
@@ -1506,7 +1511,7 @@ const SeedBlockParams = extern struct {
     is_real_gru: u32,
     mask_rows: u32,
     anchor_is_f16: u32,
-    _pad0: u32 = 0,
+    out_is_f32: u32 = 0,
     _pad1: u32 = 0,
     _pad2: u32 = 0,
 };
@@ -1701,6 +1706,10 @@ const DFlash2GroupedConvParams = extern struct {
     group_size: u32,
     side: u32,
     add_residual: u32,
+    res_out_is_f32: u32 = 0,
+    _pad0: u32 = 0,
+    _pad1: u32 = 0,
+    _pad2: u32 = 0,
 };
 
 const DFlash2TopKUnaryParams = extern struct {
@@ -1755,7 +1764,7 @@ comptime {
     if (@sizeOf(DFlareW2VocabParams) != 32) @compileError("DFlareW2VocabParams size");
     if (@sizeOf(DFlareLogitsEpilogueParams) != 32) @compileError("DFlareLogitsEpilogueParams size");
     if (@sizeOf(DFlareTopKParams) != 48) @compileError("DFlareTopKParams size");
-    if (@sizeOf(DFlash2GroupedConvParams) != 32) @compileError("DFlash2GroupedConvParams size");
+    if (@sizeOf(DFlash2GroupedConvParams) != 48) @compileError("DFlash2GroupedConvParams size");
     if (@sizeOf(DFlash2TopKUnaryParams) != 32) @compileError("DFlash2TopKUnaryParams size");
     if (@sizeOf(DFlash2SelectorScoreParams) != 32) @compileError("DFlash2SelectorScoreParams size");
     if (@sizeOf(DFlash2SelectorWalkParams) != 32) @compileError("DFlash2SelectorWalkParams size");
@@ -1772,6 +1781,7 @@ pub const DFlareGpuPipelines = struct {
     ctx_kv_norm_rope_store: metal.Pipeline,
     block_gqa_attn: metal.Pipeline,
     swiglu_mul: metal.Pipeline,
+    add_f16_to_f32: metal.Pipeline,
     gemv_batch_f32: metal.Pipeline,
     markov_gru_assemble: metal.Pipeline,
     markov_gru_update: metal.Pipeline,
@@ -1806,6 +1816,8 @@ pub const DFlareGpuPipelines = struct {
         errdefer block_gqa_attn.close();
         const swiglu_mul = try metal.Pipeline.init(device, library, "dflare_swiglu_mul");
         errdefer swiglu_mul.close();
+        const add_f16_to_f32 = try metal.Pipeline.init(device, library, "dflare_add_f16_to_f32");
+        errdefer add_f16_to_f32.close();
         const gemv_batch_f32 = try metal.Pipeline.init(device, library, "dflare_gemv_batch_f32");
         errdefer gemv_batch_f32.close();
         const markov_gru_assemble = try metal.Pipeline.init(device, library, "dflare_markov_gru_assemble");
@@ -1845,6 +1857,7 @@ pub const DFlareGpuPipelines = struct {
             .ctx_kv_norm_rope_store = ctx_kv_norm_rope_store,
             .block_gqa_attn = block_gqa_attn,
             .swiglu_mul = swiglu_mul,
+            .add_f16_to_f32 = add_f16_to_f32,
             .gemv_batch_f32 = gemv_batch_f32,
             .markov_gru_assemble = markov_gru_assemble,
             .markov_gru_update = markov_gru_update,
@@ -1877,6 +1890,7 @@ pub const DFlareGpuPipelines = struct {
         self.markov_gru_update.close();
         self.markov_gru_assemble.close();
         self.gemv_batch_f32.close();
+        self.add_f16_to_f32.close();
         self.swiglu_mul.close();
         self.block_gqa_attn.close();
         self.ctx_kv_norm_rope_store.close();
@@ -4090,6 +4104,51 @@ pub const DFlareProposer = struct {
         }, insert_barrier_before);
     }
 
+    /// Evaluates `dst_f32 += lin(x_f16)` in FP32 without truncating the residual stream to FP16.
+    fn encodeGpuLinearAccumF32(
+        gpu: *const DFlareGpuContext,
+        frame: *metal.Compute.Frame,
+        lin: GpuLinearBinding,
+        x_f16: metal.BufferBinding,
+        tmp_f16: metal.BufferBinding,
+        dst_f32: metal.BufferBinding,
+        m: u32,
+        insert_barrier_before: bool,
+    ) Error!void {
+        if (lin.amf_dtype == .f32) {
+            const p: DFlareGemvF32Params = .{
+                .m = m,
+                .n = lin.n,
+                .k = lin.k,
+                .has_residual = 1,
+                .x_is_f32 = 0,
+                .y_is_f32 = 1,
+                .res_is_f32 = 1,
+            };
+            const gx: u64 = (@as(u64, lin.n) + 3) / 4;
+            try frame.encodeThreadgroups(
+                gpu.pipes.gemv_batch_f32,
+                &.{ x_f16, lin.weight, dst_f32, dst_f32 },
+                std.mem.asBytes(&p),
+                .{ gx, m, 1 },
+                .{ 128, 1, 1 },
+                insert_barrier_before,
+            );
+            return;
+        }
+        try encodeGpuLinear(gpu, frame, lin, x_f16, tmp_f16, m, null, false, insert_barrier_before);
+        const add_cnt: u32 = m * lin.n;
+        const add_p: DFlareElemParams = .{ .count = add_cnt };
+        try frame.encodeThreads(
+            gpu.pipes.add_f16_to_f32,
+            &.{ dst_f32, tmp_f16 },
+            std.mem.asBytes(&add_p),
+            .{ add_cnt, 1, 1 },
+            .{ @min(add_cnt, 256), 1, 1 },
+            true,
+        );
+    }
+
     fn encodeGpuContextKvBatch(
         self: *const DFlareProposer,
         gpu: *const DFlareGpuContext,
@@ -4311,7 +4370,8 @@ pub const DFlareProposer = struct {
         const ctx_mf16_b = ws.sliceBinding(wb, ws.gpu_ctx_markov_f16);
         const ctx_mf32_b = ws.sliceBinding(wb, ws.gpu_ctx_markov_f32);
         const anchor_b = ws.sliceBinding(wb, ws.gpu_anchor_f16);
-        const slot_b = ws.sliceBinding(wb, ws.gpu_slot_hiddens_f16);
+        const slot_f16_b = ws.sliceBinding(wb, ws.gpu_slot_hiddens_f16);
+        const slot_f32_b = ws.sliceBinding(wb, ws.gpu_slot_hiddens_f32);
         const norm_b = ws.sliceBinding(wb, ws.gpu_norm_f16);
         const q_b = ws.sliceBinding(wb, ws.gpu_q_f16);
         const k_b = ws.sliceBinding(wb, ws.gpu_k_f16);
@@ -4503,7 +4563,7 @@ pub const DFlareProposer = struct {
             );
         }
 
-        // Seed `slot_hiddens[0..w-1]` (skipped when caller pre-populated refined slot embeddings).
+        // Seed `slot_hiddens[0..w-1]` in FP32 (skipped when caller pre-populated refined slot embeddings).
         if (!preseeded_slots) {
             const seed_p: SeedBlockParams = .{
                 .block_size = w,
@@ -4511,10 +4571,11 @@ pub const DFlareProposer = struct {
                 .is_real_gru = if (anchor_mask_mode) 1 else 0,
                 .mask_rows = gpu.mask_rows,
                 .anchor_is_f16 = 1,
+                .out_is_f32 = 1,
             };
             try frame.encodeThreads(
                 gpu.pipes.seed_block,
-                &.{ anchor_b, ctx_h_b, gpu.mask_embed, slot_b },
+                &.{ anchor_b, ctx_h_b, gpu.mask_embed, slot_f32_b },
                 std.mem.asBytes(&seed_p),
                 .{ h, w, 1 },
                 .{ @min(h, 256), 1, 1 },
@@ -4532,14 +4593,14 @@ pub const DFlareProposer = struct {
             const in_np: DFlareRmsNormParams = .{
                 .num_rows = w,
                 .dim = h,
-                .x_is_f32 = 0,
+                .x_is_f32 = 1,
                 .has_weight = if (gl.in_norm_w != null) 1 else 0,
                 .write_f32 = 0,
                 .eps = self.config.rms_eps,
             };
             try frame.encodeThreadgroups(
                 gpu.pipes.rmsnorm_rows,
-                &.{ slot_b, gl.in_norm_w orelse dummy_b, norm_b, dummy_b },
+                &.{ slot_f32_b, gl.in_norm_w orelse dummy_b, norm_b, dummy_b },
                 std.mem.asBytes(&in_np),
                 .{ w, 1, 1 },
                 .{ 256, 1, 1 },
@@ -4558,6 +4619,7 @@ pub const DFlareProposer = struct {
                     .group_size = ac.group_size,
                     .side = 0,
                     .add_residual = 0,
+                    .res_out_is_f32 = 0,
                 };
                 try frame.encodeThreads(
                     gpu.pipes.dflash2_grouped_conv,
@@ -4621,7 +4683,7 @@ pub const DFlareProposer = struct {
                 true,
             );
 
-            // `o_proj` + optional `DFlash2` `attn_conv.finish` + fused residual into `slot_hiddens`.
+            // `o_proj` + optional `DFlash2` `attn_conv.finish` + fused FP32 residual into `slot_f32_b`.
             if (gl.attn_conv) |ac| {
                 try encodeGpuLinear(gpu, frame, gl.o_proj, attn_out_b, conv_tmp_b, w, null, false, true);
                 const ac_out_p: DFlash2GroupedConvParams = .{
@@ -4633,31 +4695,32 @@ pub const DFlareProposer = struct {
                     .group_size = ac.group_size,
                     .side = 1,
                     .add_residual = 1,
+                    .res_out_is_f32 = 1,
                 };
                 try frame.encodeThreads(
                     gpu.pipes.dflash2_grouped_conv,
-                    &.{ conv_tmp_b, conv_delta_b, ac.base_kernel, slot_b, slot_b },
+                    &.{ conv_tmp_b, conv_delta_b, ac.base_kernel, slot_f32_b, slot_f32_b },
                     std.mem.asBytes(&ac_out_p),
                     .{ h, w, 1 },
                     .{ @min(h, 256), 1, 1 },
                     true,
                 );
             } else {
-                try encodeGpuLinear(gpu, frame, gl.o_proj, attn_out_b, slot_b, w, slot_b, false, true);
+                try encodeGpuLinearAccumF32(gpu, frame, gl.o_proj, attn_out_b, mlp_down_b, slot_f32_b, w, true);
             }
 
-            // Post-attention RMSNorm + optional `DFlash2` `mlp_conv` + SwiGLU MLP + fused residual.
+            // Post-attention RMSNorm + optional `DFlash2` `mlp_conv` + SwiGLU MLP + fused FP32 residual.
             const post_np: DFlareRmsNormParams = .{
                 .num_rows = w,
                 .dim = h,
-                .x_is_f32 = 0,
+                .x_is_f32 = 1,
                 .has_weight = if (gl.post_norm_w != null) 1 else 0,
                 .write_f32 = 0,
                 .eps = self.config.rms_eps,
             };
             try frame.encodeThreadgroups(
                 gpu.pipes.rmsnorm_rows,
-                &.{ slot_b, gl.post_norm_w orelse dummy_b, norm_b, dummy_b },
+                &.{ slot_f32_b, gl.post_norm_w orelse dummy_b, norm_b, dummy_b },
                 std.mem.asBytes(&post_np),
                 .{ w, 1, 1 },
                 .{ 256, 1, 1 },
@@ -4676,6 +4739,7 @@ pub const DFlareProposer = struct {
                     .group_size = mc.group_size,
                     .side = 0,
                     .add_residual = 0,
+                    .res_out_is_f32 = 0,
                 };
                 try frame.encodeThreads(
                     gpu.pipes.dflash2_grouped_conv,
@@ -4713,19 +4777,19 @@ pub const DFlareProposer = struct {
                     .group_size = mc.group_size,
                     .side = 1,
                     .add_residual = 1,
+                    .res_out_is_f32 = 1,
                 };
                 try frame.encodeThreads(
                     gpu.pipes.dflash2_grouped_conv,
-                    &.{ conv_tmp_b, conv_delta_b, mc.base_kernel, slot_b, slot_b },
+                    &.{ conv_tmp_b, conv_delta_b, mc.base_kernel, slot_f32_b, slot_f32_b },
                     std.mem.asBytes(&mc_out_p),
                     .{ h, w, 1 },
                     .{ @min(h, 256), 1, 1 },
                     true,
                 );
             } else {
-                try encodeGpuLinear(gpu, frame, gl.mlp_down, mlp_gate_b, slot_b, w, slot_b, false, true);
+                try encodeGpuLinearAccumF32(gpu, frame, gl.mlp_down, mlp_gate_b, mlp_down_b, slot_f32_b, w, true);
             }
-            _ = mlp_down_b;
             _ = q_dim;
         }
 
@@ -4733,15 +4797,37 @@ pub const DFlareProposer = struct {
             const fnp: DFlareRmsNormParams = .{
                 .num_rows = w,
                 .dim = h,
-                .x_is_f32 = 0,
+                .x_is_f32 = 1,
                 .has_weight = 1,
                 .write_f32 = 0,
                 .eps = self.config.rms_eps,
             };
             try frame.encodeThreadgroups(
                 gpu.pipes.rmsnorm_rows,
-                &.{ slot_b, fnw, slot_b, dummy_b },
+                &.{ slot_f32_b, fnw, slot_f16_b, dummy_b },
                 std.mem.asBytes(&fnp),
+                .{ w, 1, 1 },
+                .{ 256, 1, 1 },
+                true,
+            );
+        } else {
+            const cast_p: MixTapsParams = .{
+                .num_pos = w,
+                .num_taps = 1,
+                .hidden_size = h,
+                .taps_dtype = 0,
+                .ring_cap = 0,
+                .ring_start = 0,
+                .has_mix_w = 0,
+                .apply_norm = 0,
+                .has_norm_w = 0,
+                .write_f32 = 0,
+                .rms_eps = self.config.rms_eps,
+            };
+            try frame.encodeThreadgroups(
+                gpu.pipes.mix_taps_rmsnorm,
+                &.{ slot_f32_b, dummy_b, dummy_b, slot_f16_b, dummy_b },
+                std.mem.asBytes(&cast_p),
                 .{ w, 1, 1 },
                 .{ 256, 1, 1 },
                 true,
@@ -5396,7 +5482,11 @@ pub const DFlareProposer = struct {
         try gpu.compute_ptr.wait(sig, gpu.timeout_ms);
 
         if (sync_host_outputs or (need_base and !base_computed_gpu and (hasLmHeadHook(self.weights.lm_head) or self.weights.lm_head_raw != null))) {
-            for (0..w * h) |i| ws.slot_hiddens[i] = @floatCast(ws.gpu_slot_hiddens_f16[i]);
+            if (gpu.final_norm != null) {
+                for (0..w * h) |i| ws.slot_hiddens[i] = @floatCast(ws.gpu_slot_hiddens_f16[i]);
+            } else {
+                @memcpy(ws.slot_hiddens[0 .. w * h], ws.gpu_slot_hiddens_f32[0 .. w * h]);
+            }
             @memcpy(ws.ctx_markov[0..h], ws.gpu_ctx_markov_f32[0..h]);
             for (0..h) |d| ws.ctx_hidden[d] = @floatCast(ws.gpu_ctx_hidden_f16[d]);
         }
@@ -5840,16 +5930,16 @@ pub const DFlareProposer = struct {
             const is_refine = (iter > 0);
             if (is_refine) {
                 const eff_mask = try self.resolveEffectiveMaskEmbed();
-                for (0..h) |d| ws.gpu_slot_hiddens_f16[d] = ws.gpu_anchor_f16[d];
+                for (0..h) |d| ws.gpu_slot_hiddens_f32[d] = @floatCast(ws.gpu_anchor_f16[d]);
                 for (0..draft_slots) |si| {
-                    const dst = ws.gpu_slot_hiddens_f16[(slot_offset + si) * h ..][0..h];
+                    const dst = ws.gpu_slot_hiddens_f32[(slot_offset + si) * h ..][0..h];
                     if (slot_counts[si] > 0 and slot_cands[si][0].prob >= self.config.refine_confidence_threshold and slot_cands[si][0].token_id < v) {
                         const te = try resolveTokEmbed(self.weights.tok_embed, self.weights.tok_embed_raw, self.weights.tok_embed_hook, slot_cands[si][0].token_id, h, ws.tok_embed_tmp);
                         if (te.ptr != ws.tok_embed_tmp.ptr) @memcpy(ws.tok_embed_tmp[0..h], te[0..h]);
                         if (self.weights.tok_embed_hook == null) {
                             if (self.weights.token_embd_norm) |ten| applyRmsNormInPlace(ws.tok_embed_tmp[0..h], ten, self.config.rms_eps);
                         }
-                        for (0..h) |d| dst[d] = @floatCast(ws.tok_embed_tmp[d]);
+                        @memcpy(dst, ws.tok_embed_tmp[0..h]);
                     } else {
                         const m_slice = if (eff_mask.len == w * h)
                             eff_mask[(slot_offset + si) * h ..][0..h]
@@ -5857,7 +5947,7 @@ pub const DFlareProposer = struct {
                             eff_mask[si * h ..][0..h]
                         else
                             eff_mask[0..h];
-                        for (0..h) |d| dst[d] = @floatCast(m_slice[d]);
+                        @memcpy(dst, m_slice);
                     }
                 }
             }
@@ -6010,7 +6100,11 @@ pub const DFlareProposer = struct {
                 try gpu.compute_ptr.wait(sig, gpu.timeout_ms);
                 self.backbone_runs += 1;
 
-                for (0..w * h) |i| ws.slot_hiddens[i] = @floatCast(ws.gpu_slot_hiddens_f16[i]);
+                if (gpu.final_norm != null) {
+                    for (0..w * h) |i| ws.slot_hiddens[i] = @floatCast(ws.gpu_slot_hiddens_f16[i]);
+                } else {
+                    @memcpy(ws.slot_hiddens[0 .. w * h], ws.gpu_slot_hiddens_f32[0 .. w * h]);
+                }
                 try evalLmHead(
                     self.weights.lm_head,
                     self.weights.lm_head_raw,
@@ -13855,6 +13949,477 @@ test "M9.14 DFlash2 causal and left-SWA block GQA CPU==GPU parity and future-slo
                 try std.testing.expect(cpu_diff > 1e-3);
                 try std.testing.expect(gpu_diff > 1e-3);
             }
+        }
+    }
+}
+
+test "M9.14 DFlash2 and DFlash GPU f32 residual stream massive-activation (>100k) CPU==GPU parity" {
+    const allocator = std.testing.allocator;
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+
+    const h: usize = 64;
+    const inter: usize = 128;
+    const nh: u32 = 2;
+    const nkvh: u32 = 1;
+    const hd: u32 = 32;
+    const q_dim: usize = @as(usize, nh) * hd;
+    const kv_dim: usize = @as(usize, nkvh) * hd;
+    const v: usize = 48;
+    const taps: usize = 5;
+    const num_layers: u8 = 5;
+    const block_w: u8 = 8;
+    const conv_taps: u8 = 2;
+    const conv_gs: u32 = 16;
+    const conv_ng: usize = h / conv_gs;
+    const conv_proj_rows: usize = 2 * @as(usize, conv_taps) * conv_ng;
+    const sel_rank: u32 = 64;
+    const sel_k: u8 = 8;
+
+    const toBf16Slice = struct {
+        fn convert(alloc: std.mem.Allocator, src: []const f32) ![]u16 {
+            const out = try alloc.alloc(u16, src.len);
+            for (src, 0..) |fv, i| out[i] = quant.f32ToBf16(fv);
+            return out;
+        }
+    }.convert;
+
+    const fc = try allocator.alloc(f32, h * taps * h);
+    defer allocator.free(fc);
+    const hidden_norm = try allocator.alloc(f32, h);
+    defer allocator.free(hidden_norm);
+    const tok_embed = try allocator.alloc(f32, v * h);
+    defer allocator.free(tok_embed);
+    const lm_head = try allocator.alloc(f32, v * h);
+    defer allocator.free(lm_head);
+    const final_norm = try allocator.alloc(f32, h);
+    defer allocator.free(final_norm);
+
+    fillDetWeight(fc, 9501, 0.06);
+    @memset(hidden_norm, 1.0);
+    fillDetWeight(tok_embed, 9502, 0.35);
+    // Keep channel 0 positive on all tokens (including anchor & mask token) so every slot
+    // reliably ramps into the >100k massive-activation regime across layers L0..L4.
+    for (0..v) |ti| tok_embed[ti * h + 0] = 2.0 + 0.02 * @as(f32, @floatFromInt(ti % 7));
+    fillDetWeight(lm_head, 9503, 0.30);
+    // Match live Qwen4-35B-A3B-DFlash2 final_norm scale (`FINAL norm max_abs ~ 50..70`, FP16-safe).
+    for (0..h) |d| final_norm[d] = if (d == 0) 8.0 else 4.0;
+
+    const l_q = try allocator.alloc(f32, num_layers * q_dim * h);
+    defer allocator.free(l_q);
+    const l_k = try allocator.alloc(f32, num_layers * kv_dim * h);
+    defer allocator.free(l_k);
+    const l_v = try allocator.alloc(f32, num_layers * kv_dim * h);
+    defer allocator.free(l_v);
+    const l_o = try allocator.alloc(f32, num_layers * h * q_dim);
+    defer allocator.free(l_o);
+    const l_in_norm = try allocator.alloc(f32, num_layers * h);
+    defer allocator.free(l_in_norm);
+    const l_post_norm = try allocator.alloc(f32, num_layers * h);
+    defer allocator.free(l_post_norm);
+    const l_qn = try allocator.alloc(f32, num_layers * hd);
+    defer allocator.free(l_qn);
+    const l_kn = try allocator.alloc(f32, num_layers * hd);
+    defer allocator.free(l_kn);
+    const l_gate = try allocator.alloc(f32, num_layers * inter * h);
+    defer allocator.free(l_gate);
+    const l_up = try allocator.alloc(f32, num_layers * inter * h);
+    defer allocator.free(l_up);
+    const l_down = try allocator.alloc(f32, num_layers * h * inter);
+    defer allocator.free(l_down);
+    const l_ac_base = try allocator.alloc(f32, num_layers * 2 * conv_taps * h);
+    defer allocator.free(l_ac_base);
+    const l_ac_proj = try allocator.alloc(f32, num_layers * conv_proj_rows * h);
+    defer allocator.free(l_ac_proj);
+    const l_mc_base = try allocator.alloc(f32, num_layers * 2 * conv_taps * h);
+    defer allocator.free(l_mc_base);
+    const l_mc_proj = try allocator.alloc(f32, num_layers * conv_proj_rows * h);
+    defer allocator.free(l_mc_proj);
+
+    for (0..num_layers) |li| {
+        const q_s = l_q[li * q_dim * h ..][0 .. q_dim * h];
+        const k_s = l_k[li * kv_dim * h ..][0 .. kv_dim * h];
+        const v_s = l_v[li * kv_dim * h ..][0 .. kv_dim * h];
+        const o_s = l_o[li * h * q_dim ..][0 .. h * q_dim];
+        const g_s = l_gate[li * inter * h ..][0 .. inter * h];
+        const u_s = l_up[li * inter * h ..][0 .. inter * h];
+        const d_s = l_down[li * h * inter ..][0 .. h * inter];
+
+        fillDetWeight(q_s, 9600 + li * 20 + 1, 0.12);
+        fillDetWeight(k_s, 9600 + li * 20 + 2, 0.12);
+        fillDetWeight(v_s, 9600 + li * 20 + 3, 0.12);
+        fillDetWeight(o_s, 9600 + li * 20 + 4, 0.25);
+        fillDetWeight(g_s, 9600 + li * 20 + 5, 0.10);
+        fillDetWeight(u_s, 9600 + li * 20 + 6, 0.10);
+        fillDetWeight(d_s, 9600 + li * 20 + 7, 0.15);
+        @memset(l_in_norm[li * h ..][0..h], 1.0);
+        @memset(l_post_norm[li * h ..][0..h], 1.0);
+        @memset(l_qn[li * hd ..][0..hd], 1.0);
+        @memset(l_kn[li * hd ..][0..hd], 1.0);
+
+        // Keep `swiglu[0] ~ 128` (`<= 231` FP16-safe) and `mlp_down[0] ~ 3,072` (`<= 3,764` FP16-safe),
+        // while `mlp_conv` finish scales channel 0 by `10.0` -> `+30,720` per layer -> `~150,000` at L4
+        // (reproducing Qwen4-35B-A3B-DFlash2: L2 > 65,504, L3 ~ 122k, L4 ~ 140k).
+        // Also drive channels 1..63 via `o_proj` & `mlp_down` so post-final-norm features remain rich.
+        g_s[0 * h + 0] = 1.0;
+        u_s[0 * h + 0] = 2.0;
+        d_s[0 * inter + 0] = 24.0;
+        for (1..h) |c| {
+            const sign: f32 = if (((c + li) & 1) == 0) 1.0 else -1.0;
+            d_s[c * inter + 0] = sign * 2.5;
+            o_s[c * q_dim + (c % q_dim)] += 8.0 * sign;
+        }
+
+        const acb = l_ac_base[li * 2 * conv_taps * h ..][0 .. 2 * conv_taps * h];
+        const mcb = l_mc_base[li * 2 * conv_taps * h ..][0 .. 2 * conv_taps * h];
+        fillDetWeight(acb, 9600 + li * 20 + 8, 0.12);
+        fillDetWeight(mcb, 9600 + li * 20 + 9, 0.12);
+        for (0..2) |side| {
+            for (0..h) |c| {
+                acb[(side * conv_taps) * h + c] += 1.0;
+                mcb[(side * conv_taps) * h + c] += 1.0;
+            }
+        }
+        // Output-side (`side = 1`) tap-0 gain on channel 0 amplifies FP16-safe `mlp_down` (~3k) into
+        // a ~30k/layer FP32 residual spike (`~150k` after 5 layers, overflowing FP16 by L2).
+        mcb[(1 * conv_taps) * h + 0] = 10.0;
+        mcb[(1 * conv_taps + 1) * h + 0] = 0.0;
+        fillDetWeight(l_ac_proj[li * conv_proj_rows * h ..][0 .. conv_proj_rows * h], 9600 + li * 20 + 10, 0.04);
+        fillDetWeight(l_mc_proj[li * conv_proj_rows * h ..][0 .. conv_proj_rows * h], 9600 + li * 20 + 11, 0.04);
+    }
+
+    // Convert layer projections to BF16 so Metal exercises `dequant.encodeLinearUnified` (BF16) +
+    // `dflash2_grouped_conv` / `dflare_add_f16_to_f32` exactly like live BF16 `DFlash2` / `DFlash`.
+    const l_q_bf16 = try toBf16Slice(allocator, l_q);
+    defer allocator.free(l_q_bf16);
+    const l_k_bf16 = try toBf16Slice(allocator, l_k);
+    defer allocator.free(l_k_bf16);
+    const l_v_bf16 = try toBf16Slice(allocator, l_v);
+    defer allocator.free(l_v_bf16);
+    const l_o_bf16 = try toBf16Slice(allocator, l_o);
+    defer allocator.free(l_o_bf16);
+    const l_gate_bf16 = try toBf16Slice(allocator, l_gate);
+    defer allocator.free(l_gate_bf16);
+    const l_up_bf16 = try toBf16Slice(allocator, l_up);
+    defer allocator.free(l_up_bf16);
+    const l_down_bf16 = try toBf16Slice(allocator, l_down);
+    defer allocator.free(l_down_bf16);
+    const l_ac_proj_bf16 = try toBf16Slice(allocator, l_ac_proj);
+    defer allocator.free(l_ac_proj_bf16);
+    const l_mc_proj_bf16 = try toBf16Slice(allocator, l_mc_proj);
+    defer allocator.free(l_mc_proj_bf16);
+
+    var dflash2_layers: [num_layers]TransformerBlockWeights = undefined;
+    for (0..num_layers) |li| {
+        dflash2_layers[li] = .{
+            .in_norm_weight = l_in_norm[li * h ..][0..h],
+            .q_proj_bf16 = l_q_bf16[li * q_dim * h ..][0 .. q_dim * h],
+            .k_proj_bf16 = l_k_bf16[li * kv_dim * h ..][0 .. kv_dim * h],
+            .v_proj_bf16 = l_v_bf16[li * kv_dim * h ..][0 .. kv_dim * h],
+            .o_proj_bf16 = l_o_bf16[li * h * q_dim ..][0 .. h * q_dim],
+            .q_norm_weight = l_qn[li * hd ..][0..hd],
+            .k_norm_weight = l_kn[li * hd ..][0..hd],
+            .post_norm_weight = l_post_norm[li * h ..][0..h],
+            .mlp_gate_bf16 = l_gate_bf16[li * inter * h ..][0 .. inter * h],
+            .mlp_up_bf16 = l_up_bf16[li * inter * h ..][0 .. inter * h],
+            .mlp_down_bf16 = l_down_bf16[li * h * inter ..][0 .. h * inter],
+            .attn_conv = .{
+                .base_kernel = l_ac_base[li * 2 * conv_taps * h ..][0 .. 2 * conv_taps * h],
+                .kernel_proj_bf16 = l_ac_proj_bf16[li * conv_proj_rows * h ..][0 .. conv_proj_rows * h],
+                .taps = conv_taps,
+                .group_size = conv_gs,
+            },
+            .mlp_conv = .{
+                .base_kernel = l_mc_base[li * 2 * conv_taps * h ..][0 .. 2 * conv_taps * h],
+                .kernel_proj_bf16 = l_mc_proj_bf16[li * conv_proj_rows * h ..][0 .. conv_proj_rows * h],
+                .taps = conv_taps,
+                .group_size = conv_gs,
+            },
+        };
+    }
+
+    const cs_hp = try allocator.alloc(f32, sel_rank * h);
+    defer allocator.free(cs_hp);
+    const cs_pred_f32 = try allocator.alloc(f32, v * sel_rank);
+    defer allocator.free(cs_pred_f32);
+    const cs_succ_f32 = try allocator.alloc(f32, v * sel_rank);
+    defer allocator.free(cs_succ_f32);
+    fillDetWeight(cs_hp, 9701, 0.12);
+    fillDetWeight(cs_pred_f32, 9702, 0.20);
+    fillDetWeight(cs_succ_f32, 9703, 0.20);
+    const cs_hp_bf16 = try toBf16Slice(allocator, cs_hp);
+    defer allocator.free(cs_hp_bf16);
+    const cs_pred_bf16 = try toBf16Slice(allocator, cs_pred_f32);
+    defer allocator.free(cs_pred_bf16);
+    const cs_succ_bf16 = try toBf16Slice(allocator, cs_succ_f32);
+    defer allocator.free(cs_succ_bf16);
+
+    const hist_len_val: usize = 6;
+    const hist_f32 = try allocator.alloc(f32, hist_len_val * taps * h);
+    defer allocator.free(hist_f32);
+    fillDetWeight(hist_f32, 9750, 0.35);
+
+    const SpikeHook = struct {
+        tok: []const f32,
+        hist: []const f32,
+        fn readTok(c: ?*anyopaque, token_id: u32, dst: []f32) Error!void {
+            const self_p: *const @This() = @ptrCast(@alignCast(c.?));
+            if (token_id >= v or dst.len < h) return error.TokenOutOfRange;
+            @memcpy(dst[0..h], self_p.tok[@as(usize, token_id) * h ..][0..h]);
+        }
+        fn readHist(c: *const anyopaque, out_len: *u32, out_epoch: *u64, pos: u32, tap_idx: usize, dst: []f32) bool {
+            const self_p: *const @This() = @ptrCast(@alignCast(c));
+            out_len.* = @intCast(hist_len_val);
+            out_epoch.* = 1;
+            if (pos >= hist_len_val or tap_idx >= taps or dst.len < h) return false;
+            const off = (@as(usize, pos) * taps + tap_idx) * h;
+            @memcpy(dst[0..h], self_p.hist[off..][0..h]);
+            return true;
+        }
+    };
+    var spike_hook: SpikeHook = .{ .tok = tok_embed, .hist = hist_f32 };
+    registerContextHistoryProvider(&spike_hook, SpikeHook.readHist);
+    defer unregisterContextHistoryProvider(&spike_hook);
+
+    var tap_slices: [taps][]const f32 = undefined;
+    for (0..taps) |ti| tap_slices[ti] = hist_f32[((hist_len_val - 1) * taps + ti) * h ..][0..h];
+
+    // Part A: 5L BF16 DFlash2 (`DFlashGroupedConv` + causal GQA + `CandidateSelector`) with >140k residual spike.
+    {
+        const cfg: DFlareConfig = .{
+            .variant = .dflash2,
+            .dflash_version = 2,
+            .num_layers = num_layers,
+            .block_size = block_w,
+            .top_k_per_pos = 1,
+            .max_tree_nodes = 16,
+            .hidden_size = @intCast(h),
+            .intermediate_size = @intCast(inter),
+            .num_attention_heads = nh,
+            .num_key_value_heads = nkvh,
+            .head_dim = hd,
+            .rope_theta = 10_000.0,
+            .sliding_window = 6,
+            .attention_causal = true,
+            .vocab_size = @intCast(v),
+            .markov_rank = 0,
+            .num_target_taps = @intCast(taps),
+            .target_layer_ids = .{ 19, 23, 27, 31, 35, 0, 0, 0 },
+            .mask_token_id = @intCast(v - 1),
+            .conv_kernel_size = conv_taps,
+            .conv_group_size = conv_gs,
+            .selector_rank = sel_rank,
+            .selector_top_k = sel_k,
+            .rms_eps = 1e-6,
+        };
+        const weights: DFlareWeights = .{
+            .target_fusion_proj = fc,
+            .target_fusion_norm = hidden_norm,
+            .mask_embed = &.{},
+            .tok_embed_hook = .{ .callback = .{ .ctx = &spike_hook, .read_fn = SpikeHook.readTok } },
+            .layers = &dflash2_layers,
+            .final_norm = final_norm,
+            .candidate_selector = .{
+                .hidden_proj_bf16 = cs_hp_bf16,
+                .predecessor_codebook_bf16 = cs_pred_bf16,
+                .successor_codebook_bf16 = cs_succ_bf16,
+                .state_rank = sel_rank,
+                .top_k = sel_k,
+            },
+            .lm_head = .{ .dense_f32 = lm_head },
+        };
+
+        var ws_cpu = try DFlareWorkspace.init(cfg, null);
+        defer ws_cpu.deinit();
+        var ws_gpu = try DFlareWorkspace.init(cfg, null);
+        defer ws_gpu.deinit();
+
+        var cpu_p = try DFlareProposer.init(allocator, cfg, weights, &ws_cpu);
+        defer cpu_p.deinit();
+        var gpu_p = try DFlareProposer.init(allocator, cfg, weights, &ws_gpu);
+        try gpu_p.attachGpu(.{ .device = device, .library = library });
+        defer gpu_p.deinit();
+
+        var cpu_tree: CandidateTree = undefined;
+        var gpu_tree: CandidateTree = undefined;
+        const cpu_res = try cpu_p.propose(5, &tap_slices, null, &cpu_tree);
+        const gpu_res = try gpu_p.propose(5, &tap_slices, null, &gpu_tree);
+
+        // 1. Confirm pre-final-norm f32 residual stream genuinely crossed >100k (~140k) with 0 NaN/Inf.
+        var max_res_abs: f32 = 0.0;
+        for (ws_gpu.gpu_slot_hiddens_f32[0 .. @as(usize, block_w) * h]) |rv| {
+            try std.testing.expect(std.math.isFinite(rv));
+            max_res_abs = @max(max_res_abs, @abs(rv));
+        }
+        try std.testing.expect(max_res_abs > 100_000.0);
+
+        // 2. Confirm 0 NaN/Inf and tight CPU==GPU parity on post-final-norm hiddens & logits.
+        var max_hid_abs: f32 = 0.0;
+        var max_hid_diff: f32 = 0.0;
+        var dot_s: f64 = 0.0;
+        var na_s: f64 = 0.0;
+        var nb_s: f64 = 0.0;
+        for (0..@as(usize, block_w) * h) |idx| {
+            const c_v = ws_cpu.slot_hiddens[idx];
+            const g_v: f32 = @floatCast(ws_gpu.gpu_slot_hiddens_f16[idx]);
+            try std.testing.expect(std.math.isFinite(c_v));
+            try std.testing.expect(std.math.isFinite(g_v));
+            max_hid_abs = @max(max_hid_abs, @abs(c_v));
+            max_hid_diff = @max(max_hid_diff, @abs(c_v - g_v));
+            dot_s += @as(f64, c_v) * @as(f64, g_v);
+            na_s += @as(f64, c_v) * @as(f64, c_v);
+            nb_s += @as(f64, g_v) * @as(f64, g_v);
+        }
+        try std.testing.expect(max_hid_abs > 1.0 and max_hid_abs < 1000.0);
+        try std.testing.expect(max_hid_diff < 5e-2 * max_hid_abs);
+        try std.testing.expect((dot_s / (@sqrt(na_s) * @sqrt(nb_s))) >= 0.9999);
+
+        const draft_slots = @as(usize, block_w) - 1;
+        var max_logit_diff: f32 = 0.0;
+        for (0..draft_slots * v) |li_idx| {
+            const c_l = ws_cpu.base_logits_buf[li_idx];
+            const g_l: f32 = @floatCast(ws_gpu.gpu_base_logits_f16[li_idx]);
+            try std.testing.expect(std.math.isFinite(c_l));
+            try std.testing.expect(std.math.isFinite(g_l));
+            max_logit_diff = @max(max_logit_diff, @abs(c_l - g_l));
+        }
+        try std.testing.expect(max_logit_diff < 0.25);
+
+        for (ws_gpu.sel_unary_logits[0 .. draft_slots * sel_k]) |uv| {
+            try std.testing.expect(std.math.isFinite(uv));
+        }
+        for (ws_gpu.sel_scores[0 .. draft_slots * sel_k * sel_k]) |sv| {
+            try std.testing.expect(std.math.isFinite(sv));
+        }
+
+        // 3. Confirm identical draft tree node count, argmax/top-k candidate IDs, and selected tokens.
+        try std.testing.expectEqual(@as(u16, block_w), cpu_res.tree_nodes);
+        try std.testing.expectEqual(cpu_res.tree_nodes, gpu_res.tree_nodes);
+        for (0..draft_slots) |e| {
+            try std.testing.expectEqual(ws_cpu.sel_cand_ids[e * sel_k], ws_gpu.sel_cand_ids[e * sel_k]);
+        }
+        for (0..cpu_tree.count) |ni| {
+            try std.testing.expectEqual(cpu_tree.nodes[ni].token_id, gpu_tree.nodes[ni].token_id);
+        }
+    }
+
+    // Part B: 5L non-grouped-conv BF16 residual path (`encodeGpuLinearAccumF32` -> `dflare_add_f16_to_f32`)
+    // accumulating >100k across layers (each layer delta ~24k stays <65,504 in FP16, sum >120k in FP32).
+    {
+        const l_down_nc = try allocator.alloc(f32, num_layers * h * inter);
+        defer allocator.free(l_down_nc);
+        @memcpy(l_down_nc, l_down);
+        for (0..num_layers) |li| {
+            const d_s = l_down_nc[li * h * inter ..][0 .. h * inter];
+            // `swiglu[0] ~ 128` * `200.0` = `~25,600` per layer (FP16-safe!) -> `~128,000` across 5 layers!
+            d_s[0 * inter + 0] = 200.0;
+        }
+        const l_down_nc_bf16 = try toBf16Slice(allocator, l_down_nc);
+        defer allocator.free(l_down_nc_bf16);
+
+        var nc_layers: [num_layers]TransformerBlockWeights = undefined;
+        for (0..num_layers) |li| {
+            nc_layers[li] = .{
+                .in_norm_weight = l_in_norm[li * h ..][0..h],
+                .q_proj_bf16 = l_q_bf16[li * q_dim * h ..][0 .. q_dim * h],
+                .k_proj_bf16 = l_k_bf16[li * kv_dim * h ..][0 .. kv_dim * h],
+                .v_proj_bf16 = l_v_bf16[li * kv_dim * h ..][0 .. kv_dim * h],
+                .o_proj_bf16 = l_o_bf16[li * h * q_dim ..][0 .. h * q_dim],
+                .q_norm_weight = l_qn[li * hd ..][0..hd],
+                .k_norm_weight = l_kn[li * hd ..][0..hd],
+                .post_norm_weight = l_post_norm[li * h ..][0..h],
+                .mlp_gate_bf16 = l_gate_bf16[li * inter * h ..][0 .. inter * h],
+                .mlp_up_bf16 = l_up_bf16[li * inter * h ..][0 .. inter * h],
+                .mlp_down_bf16 = l_down_nc_bf16[li * h * inter ..][0 .. h * inter],
+            };
+        }
+
+        const cfg_nc: DFlareConfig = .{
+            .variant = .dflash_standalone,
+            .num_layers = num_layers,
+            .block_size = block_w,
+            .top_k_per_pos = 1,
+            .max_tree_nodes = 16,
+            .hidden_size = @intCast(h),
+            .intermediate_size = @intCast(inter),
+            .num_attention_heads = nh,
+            .num_key_value_heads = nkvh,
+            .head_dim = hd,
+            .rope_theta = 10_000.0,
+            .sliding_window = 6,
+            .vocab_size = @intCast(v),
+            .markov_rank = 0,
+            .num_target_taps = @intCast(taps),
+            .mask_token_id = @intCast(v - 1),
+            .rms_eps = 1e-6,
+        };
+        const weights_nc: DFlareWeights = .{
+            .target_fusion_proj = fc,
+            .target_fusion_norm = hidden_norm,
+            .mask_embed = &.{},
+            .tok_embed_hook = .{ .callback = .{ .ctx = &spike_hook, .read_fn = SpikeHook.readTok } },
+            .layers = &nc_layers,
+            .final_norm = final_norm,
+            .lm_head = .{ .dense_f32 = lm_head },
+        };
+
+        var ws_cpu = try DFlareWorkspace.init(cfg_nc, null);
+        defer ws_cpu.deinit();
+        var ws_gpu = try DFlareWorkspace.init(cfg_nc, null);
+        defer ws_gpu.deinit();
+
+        var cpu_p = try DFlareProposer.init(allocator, cfg_nc, weights_nc, &ws_cpu);
+        defer cpu_p.deinit();
+        var gpu_p = try DFlareProposer.init(allocator, cfg_nc, weights_nc, &ws_gpu);
+        try gpu_p.attachGpu(.{ .device = device, .library = library });
+        defer gpu_p.deinit();
+
+        var cpu_tree: CandidateTree = undefined;
+        var gpu_tree: CandidateTree = undefined;
+        const cpu_res = try cpu_p.propose(5, &tap_slices, null, &cpu_tree);
+        const gpu_res = try gpu_p.propose(5, &tap_slices, null, &gpu_tree);
+
+        var max_res_abs: f32 = 0.0;
+        for (ws_gpu.gpu_slot_hiddens_f32[0 .. @as(usize, block_w) * h]) |rv| {
+            try std.testing.expect(std.math.isFinite(rv));
+            max_res_abs = @max(max_res_abs, @abs(rv));
+        }
+        try std.testing.expect(max_res_abs > 100_000.0);
+
+        var max_hid_abs: f32 = 0.0;
+        var max_hid_diff: f32 = 0.0;
+        var dot_s: f64 = 0.0;
+        var na_s: f64 = 0.0;
+        var nb_s: f64 = 0.0;
+        for (0..@as(usize, block_w) * h) |idx| {
+            const c_v = ws_cpu.slot_hiddens[idx];
+            const g_v: f32 = @floatCast(ws_gpu.gpu_slot_hiddens_f16[idx]);
+            try std.testing.expect(std.math.isFinite(c_v));
+            try std.testing.expect(std.math.isFinite(g_v));
+            max_hid_abs = @max(max_hid_abs, @abs(c_v));
+            max_hid_diff = @max(max_hid_diff, @abs(c_v - g_v));
+            dot_s += @as(f64, c_v) * @as(f64, g_v);
+            na_s += @as(f64, c_v) * @as(f64, c_v);
+            nb_s += @as(f64, g_v) * @as(f64, g_v);
+        }
+        try std.testing.expect(max_hid_abs > 1.0 and max_hid_abs < 1000.0);
+        try std.testing.expect(max_hid_diff < 5e-2 * max_hid_abs);
+        try std.testing.expect((dot_s / (@sqrt(na_s) * @sqrt(nb_s))) >= 0.9999);
+
+        const draft_slots = @as(usize, block_w) - 1;
+        for (0..draft_slots * v) |li_idx| {
+            const c_l = ws_cpu.base_logits_buf[li_idx];
+            const g_l: f32 = @floatCast(ws_gpu.gpu_base_logits_f16[li_idx]);
+            try std.testing.expect(std.math.isFinite(c_l));
+            try std.testing.expect(std.math.isFinite(g_l));
+        }
+
+        try std.testing.expectEqual(@as(u16, block_w), cpu_res.tree_nodes);
+        try std.testing.expectEqual(cpu_res.tree_nodes, gpu_res.tree_nodes);
+        for (0..cpu_tree.count) |ni| {
+            try std.testing.expectEqual(cpu_tree.nodes[ni].token_id, gpu_tree.nodes[ni].token_id);
         }
     }
 }

@@ -32,7 +32,7 @@ struct DFlareSeedBlockParams {
     uint is_real_gru;
     uint mask_rows;
     uint anchor_is_f16;
-    uint _pad0;
+    uint out_is_f32;
     uint _pad1;
     uint _pad2;
 };
@@ -227,6 +227,10 @@ struct DFlash2GroupedConvParams {
     uint group_size;
     uint side; // 0 = input prepare, 1 = output finish
     uint add_residual;
+    uint res_out_is_f32;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
 
 struct DFlash2TopKUnaryParams {
@@ -395,7 +399,7 @@ static_assert(sizeof(MtpSwigluClampParams) == 16, "MtpSwigluClampParams size");
 static_assert(sizeof(MtpMoeRouteParams) == 48, "MtpMoeRouteParams size");
 static_assert(sizeof(MtpExpertMeta) == 64, "MtpExpertMeta size");
 static_assert(sizeof(MtpMoeExpertParams) == 32, "MtpMoeExpertParams size");
-static_assert(sizeof(DFlash2GroupedConvParams) == 32, "DFlash2GroupedConvParams size");
+static_assert(sizeof(DFlash2GroupedConvParams) == 48, "DFlash2GroupedConvParams size");
 static_assert(sizeof(DFlash2TopKUnaryParams) == 32, "DFlash2TopKUnaryParams size");
 static_assert(sizeof(DFlash2SelectorScoreParams) == 32, "DFlash2SelectorScoreParams size");
 static_assert(sizeof(DFlash2SelectorWalkParams) == 32, "DFlash2SelectorWalkParams size");
@@ -553,13 +557,13 @@ kernel void dflare_mix_taps_rmsnorm(const device uchar *taps_raw [[buffer(0)]],
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 3: Seed `slot_hiddens[0..block_size-1]` (`f16`).
+// Kernel 3: Seed `slot_hiddens[0..block_size-1]` (`f16` or `f32`).
 // Grid: (ceil(hidden_size / 256), block_size, 1), TG: (256, 1, 1)
 // ---------------------------------------------------------------------------
 kernel void dflare_seed_block(const device uchar *anchor_raw [[buffer(0)]],
                               const device half *ctx_hidden_f16 [[buffer(1)]],
                               const device float *mask_embed_f32 [[buffer(2)]],
-                              device half *out_slots_f16 [[buffer(3)]],
+                              device uchar *out_slots_raw [[buffer(3)]],
                               constant DFlareSeedBlockParams &p [[buffer(4)]],
                               uint2 gid [[thread_position_in_grid]]) {
     const uint d = gid.x;
@@ -591,7 +595,12 @@ kernel void dflare_seed_block(const device uchar *anchor_raw [[buffer(0)]],
             val = ch + mask_embed_f32[ulong(m_row) * p.hidden_size + d];
         }
     }
-    out_slots_f16[ulong(pos) * p.hidden_size + d] = half(val);
+    const ulong out_idx = ulong(pos) * p.hidden_size + d;
+    if (p.out_is_f32 != 0u) {
+        ((device float *)out_slots_raw)[out_idx] = val;
+    } else {
+        ((device half *)out_slots_raw)[out_idx] = half(val);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1018,6 +1027,20 @@ kernel void dflare_swiglu_mul(device half *gate_f16 [[buffer(0)]],
     const float g = float(gate_f16[gid]);
     const float u = float(up_f16[gid]);
     gate_f16[gid] = half(dflare_silu(g) * u);
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 8b: Elementwise FP32 Residual Accumulate (`dst_f32[i] += float(src_f16[i])`)
+// Grid: (ceil(count / 256), 1, 1), TG: (256, 1, 1)
+// ---------------------------------------------------------------------------
+kernel void dflare_add_f16_to_f32(device float *dst_f32 [[buffer(0)]],
+                                  const device half *src_f16 [[buffer(1)]],
+                                  constant DFlareElemParams &p [[buffer(2)]],
+                                  uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.count) {
+        return;
+    }
+    dst_f32[gid] += float(src_f16[gid]);
 }
 
 // ---------------------------------------------------------------------------
@@ -2651,8 +2674,8 @@ kernel void mtp_moe_down_reduce(const device half *act_f16 [[buffer(0)]],
 kernel void dflash2_grouped_conv(const device half *x_f16 [[buffer(0)]],
                                  const device half *delta_f16 [[buffer(1)]],
                                  const device float *base_f32 [[buffer(2)]],
-                                 const device half *residual_f16 [[buffer(3)]],
-                                 device half *out_f16 [[buffer(4)]],
+                                 const device uchar *residual_raw [[buffer(3)]],
+                                 device uchar *out_raw [[buffer(4)]],
                                  constant DFlash2GroupedConvParams &p [[buffer(5)]],
                                  uint2 gid [[thread_position_in_grid]]) {
     const uint c = gid.x;
@@ -2675,10 +2698,17 @@ kernel void dflash2_grouped_conv(const device half *x_f16 [[buffer(0)]],
             acc = fma(coeff, float(x_f16[ulong(t - tap) * p.hidden_size + c]), acc);
         }
     }
+    const ulong out_idx = ulong(t) * p.hidden_size + c;
     if (p.add_residual != 0u) {
-        acc += float(residual_f16[ulong(t) * p.hidden_size + c]);
+        acc += (p.res_out_is_f32 != 0u)
+            ? ((const device float *)residual_raw)[out_idx]
+            : float(((const device half *)residual_raw)[out_idx]);
     }
-    out_f16[ulong(t) * p.hidden_size + c] = half(acc);
+    if (p.res_out_is_f32 != 0u) {
+        ((device float *)out_raw)[out_idx] = acc;
+    } else {
+        ((device half *)out_raw)[out_idx] = half(acc);
+    }
 }
 
 static inline float dflash2_transform_unary(float v, float mult, float softcap) {
