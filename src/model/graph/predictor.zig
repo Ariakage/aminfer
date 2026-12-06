@@ -300,13 +300,13 @@ pub fn drainAnePrefetch(
         crt.ane_inflight = false;
         return;
     };
-    // Ask the engine for its full score-sorted candidate list; admission
-    // filtering below is ours. `top_m` only truncates the engine-side list,
-    // so request generously (bounded by the candidate buffer either way).
-    const engine_top_m: u32 = if (m == 1)
-        @min(@as(u32, 8), @max(@as(u32, 1), crt.pool.numSlots() / 4))
-    else
-        @min(m * 4, @max(@as(u32, 1), crt.pool.numSlots() / 2));
+    // Request the engine's full score-sorted candidate list across all lookahead
+    // layers (bounded by the preallocated `pred_cands` buffer — zero heap
+    // allocation). Truncating earlier by `pool.numSlots() / 4` or a small fixed
+    // cap lets higher-confidence `l+2`/`l+3` distractors crowd out `l+1` rank
+    // 1..3 candidates before `admitAneCandidates` filters to `delta == 1`.
+    _ = m;
+    const engine_top_m: u32 = @intCast(crt.pred_cands.len);
     const ares = try pred.waitAsync(engine_top_m, crt.cold_masks_by_layer, &crt.pred_bitsets, &crt.pred_cands);
     crt.ane_inflight = false;
 
@@ -535,6 +535,189 @@ test "M9.13 ane_admit_ranks validation (1..3) and admitAneCandidates rank sweep"
         for (0..4) |e| {
             const expected_in = e < ranks;
             try std.testing.expectEqual(expected_in, cache.isResidentOrInflight(1, @intCast(e)));
+        }
+    }
+}
+
+test "M9.13 drainAnePrefetch end-to-end lookahead=3 distractor resilience on tight 4-slot pool" {
+    const gpa = std.testing.allocator;
+    const page = @import("../../mem/page.zig");
+    const budget_mod = @import("../../mem/budget.zig");
+    const aio = @import("../../storage/aio.zig");
+    const expert = @import("../../expert/source.zig");
+
+    const device = try metal.Device.open();
+    defer device.close();
+
+    const num_layers: u32 = 4;
+    const num_experts: u32 = 8;
+    const hidden_size: u32 = 64;
+    const lookahead: u32 = 3;
+
+    // Craft router weights for x = [1, 0, ..., 0]:
+    // - L2 and L3 each have 4 peaked cold experts (~0.250 softmax each -> 8 global distractors),
+    // - L1 has flatter logits so its top-3 experts {5, 3, 1} (~0.191, ~0.156, ~0.128)
+    //   sit at global ranks 9, 10, 11 behind all 8 L2/L3 distractors.
+    var routers_owned: [num_layers][]f16 = undefined;
+    var ro_built: usize = 0;
+    defer for (0..ro_built) |i| gpa.free(routers_owned[i]);
+    var ro_slices: [num_layers][]const f16 = undefined;
+    for (0..num_layers) |l| {
+        const w = try gpa.alloc(f16, num_experts * hidden_size);
+        @memset(w, @as(f16, 0.0));
+        if (l == 1) {
+            w[5 * hidden_size] = @floatCast(@as(f32, 0.6));
+            w[3 * hidden_size] = @floatCast(@as(f32, 0.4));
+            w[1 * hidden_size] = @floatCast(@as(f32, 0.2));
+        } else if (l == 2 or l == 3) {
+            for (0..4) |e| w[e * hidden_size] = @floatCast(@as(f32, 4.0));
+            for (4..num_experts) |e| w[e * hidden_size] = @floatCast(@as(f32, -4.0));
+        }
+        routers_owned[l] = w;
+        ro_slices[l] = w;
+        ro_built += 1;
+    }
+
+    const pred = try compileInMemory(
+        gpa,
+        device,
+        num_layers,
+        num_experts,
+        hidden_size,
+        2,
+        lookahead,
+        1,
+        true,
+        &ro_slices,
+    );
+    defer pred.deinit(gpa);
+
+    const ps = page.APPLE_PAGE_SIZE;
+    const triple_bytes: usize = 3 * ps;
+    const total_file_bytes: usize = @as(usize, num_layers) * @as(usize, num_experts) * triple_bytes;
+
+    const pid = std.c.getpid();
+    const path_z = try std.fmt.allocPrintSentinel(gpa, "/tmp/aminfer_m913_drain_e2e_{d}.bin", .{pid}, 0);
+    defer gpa.free(path_z);
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd >= 0);
+    defer {
+        _ = std.c.close(fd);
+        _ = std.c.unlink(path_z.ptr);
+    }
+    const fill_page = try gpa.alloc(u8, ps);
+    defer gpa.free(fill_page);
+    @memset(fill_page, 0x2A);
+    var written: usize = 0;
+    while (written < total_file_bytes) {
+        const w = std.c.write(fd, fill_page.ptr, @min(ps, total_file_bytes - written));
+        try std.testing.expect(w > 0);
+        written += @intCast(w);
+    }
+
+    // Tight 4-slot pool (`4 / 4 = 1`) ensures the old `engine_top_m` formula would have
+    // hard-capped admissions to 1 (and L2/L3 distractors would have dropped all L1 experts).
+    const spec: cache_mod.PoolSpec = .{
+        .num_slots = 4,
+        .gate_blob_bytes = ps,
+        .up_blob_bytes = ps,
+        .down_blob_bytes = ps,
+    };
+    const pool_bytes = try spec.totalBytes();
+    const bud: budget_mod.Budget = .{
+        .limit_bytes = pool_bytes * 2,
+        .binding_limit = .physical_headroom,
+        .raw_limit_bytes = pool_bytes * 2,
+    };
+
+    var cold_masks: [num_layers]tree_mod.ExpertBitset = undefined;
+    for (0..num_layers) |l| {
+        cold_masks[l] = tree_mod.ExpertBitset.empty();
+        for (0..num_experts) |e| cold_masks[l].set(@intCast(e));
+    }
+
+    var x_in: [hidden_size]f16 = @splat(@as(f16, 0.0));
+    x_in[0] = @as(f16, 1.0);
+
+    const MockColdRt = struct {
+        pool: cache_mod.ExpertSlotPool,
+        reader: aio.AsyncExpertReader,
+        expert_cache: cache_mod.ExpertCache,
+        ane_predictor: ?*predictor_mod.AneExpertPredictor,
+        cold_masks_by_layer: []tree_mod.ExpertBitset,
+        pred_bitsets: [predictor_mod.MAX_LOOKAHEAD]tree_mod.ExpertBitset = undefined,
+        pred_cands: [predictor_mod.MAX_LOOKAHEAD * predictor_mod.MAX_EXPERTS]predictor_mod.PrefetchCandidate = undefined,
+        ane_req_seq: u64 = 0,
+        ane_inflight: bool = false,
+        ane_inflight_layer: u32 = 0,
+        ane_admit_ranks: u32 = 2,
+    };
+
+    const expected_order = [_]u16{ 5, 3, 1 };
+    for ([_]u32{ 1, 2, 3 }) |ranks| {
+        var crt: MockColdRt = .{
+            .pool = try cache_mod.ExpertSlotPool.initOwned(bud, null, spec),
+            .reader = try aio.AsyncExpertReader.init(gpa, .{
+                .backend = .ecore_pread,
+                .max_inflight = 16,
+                .worker_count = 1,
+            }),
+            .expert_cache = undefined,
+            .ane_predictor = pred,
+            .cold_masks_by_layer = &cold_masks,
+            .ane_admit_ranks = ranks,
+        };
+        defer {
+            settleAneInflight(&crt);
+            crt.expert_cache.deinit(gpa);
+            crt.reader.deinit(gpa);
+            crt.pool.deinit();
+        }
+        crt.expert_cache = try cache_mod.ExpertCache.init(gpa, &crt.pool, &crt.reader, .{
+            .num_layers = @intCast(num_layers),
+            .num_experts = @intCast(num_experts),
+            .working_set_ratio_pct = 0,
+        });
+        for (0..num_layers) |l| {
+            for (0..num_experts) |e| {
+                const base_off: u64 = (@as(u64, l) * num_experts + e) * triple_bytes;
+                try crt.expert_cache.registerCold(@intCast(l), @intCast(e), .{
+                    .fd = fd,
+                    .gate = try expert.NvmeExpert.init(0, base_off, ps),
+                    .up = try expert.NvmeExpert.init(0, base_off + ps, ps),
+                    .down = try expert.NvmeExpert.init(0, base_off + 2 * ps, ps),
+                });
+            }
+        }
+
+        try submitAnePrediction(&crt, &x_in, 0, num_layers, 1);
+        try std.testing.expect(crt.ane_inflight);
+        try drainAnePrefetch(&crt, 0, 1);
+        try std.testing.expect(!crt.ane_inflight);
+        try crt.expert_cache.drainInflight();
+
+        try std.testing.expectEqual(@as(u64, ranks), crt.expert_cache.telemetry().prefetch_submitted);
+        try std.testing.expectEqual(@as(u64, ranks), crt.expert_cache.telemetry().unused_prefetched_resident);
+        for (expected_order, 0..) |eid, idx| {
+            try std.testing.expectEqual(idx < ranks, crt.expert_cache.isResidentOrInflight(1, eid));
+        }
+        // No L2/L3 distractor experts may be admitted despite outscoring L1 globally.
+        for (0..num_experts) |e| {
+            try std.testing.expect(!crt.expert_cache.isResidentOrInflight(2, @intCast(e)));
+            try std.testing.expect(!crt.expert_cache.isResidentOrInflight(3, @intCast(e)));
+        }
+
+        // Backpressure check: pin all 4 slots so NoEvictableSlot is absorbed cleanly without error.
+        if (ranks == 3) {
+            _ = try crt.expert_cache.acquirePinned(0, 0);
+            _ = try crt.expert_cache.acquirePinned(0, 1);
+            _ = try crt.expert_cache.acquirePinned(0, 2);
+            _ = try crt.expert_cache.acquirePinned(0, 3);
+            defer crt.expert_cache.releasePins();
+            const submitted_before = crt.expert_cache.telemetry().prefetch_submitted;
+            try submitAnePrediction(&crt, &x_in, 0, num_layers, 1);
+            try drainAnePrefetch(&crt, 0, 1);
+            try std.testing.expectEqual(submitted_before, crt.expert_cache.telemetry().prefetch_submitted);
         }
     }
 }

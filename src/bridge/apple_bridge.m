@@ -87,6 +87,7 @@ typedef struct ami_frame_slot {
     uint64_t uniform_gpu;     // cached mtl_uniform_buffer.gpuAddress
     uint64_t last_signal;
     bool in_flight;
+    bool needs_reset;
 } ami_frame_slot;
 
 struct ami_compute {
@@ -1044,8 +1045,11 @@ ami_status ami_compute_begin_frame(ami_compute *compute, uint64_t timeout_ms,
             if (![event waitUntilSignaledValue:slot->last_signal timeoutMS:timeout_ms]) {
                 return AMI_ERR_TIMEOUT;
             }
-            [allocator reset];
             slot->in_flight = false;
+        }
+        if (slot->needs_reset) {
+            [allocator reset];
+            slot->needs_reset = false;
         }
 
         const uint64_t signaled = (event != nil) ? event.signaledValue : UINT64_MAX;
@@ -1058,6 +1062,7 @@ ami_status ami_compute_begin_frame(ami_compute *compute, uint64_t timeout_ms,
         if (encoder == nil) {
             [cb endCommandBuffer];
             [allocator reset];
+            slot->needs_reset = false;
             compute->needs_queue_barrier = false;
             return AMI_ERR_COMPUTE;
         }
@@ -1088,6 +1093,7 @@ void ami_compute_abort_frame(ami_compute *compute) {
             (__bridge id<MTL4CommandAllocator>)slot->mtl_allocator;
         [cb endCommandBuffer];
         [allocator reset];
+        slot->needs_reset = false;
     }
     compute->active_slot = -1;
     compute->uniform_cursor = 0;
@@ -1284,6 +1290,7 @@ ami_status ami_compute_commit_frame(ami_compute *compute, uint64_t *out_signal) 
         uint64_t sig = compute->next_signal++;
         slot->last_signal = sig;
         slot->in_flight = true;
+        slot->needs_reset = true;
         compute->last_committed_signal = sig;
         compute->needs_queue_barrier = false;
         [queue signalEvent:event value:sig];

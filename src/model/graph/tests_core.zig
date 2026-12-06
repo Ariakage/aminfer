@@ -2365,6 +2365,7 @@ fn buildSynthQwen4HcPleColdBundle(
     tmp_dir: []const u8,
     tag: []const u8,
     cold_experts_per_layer: u32,
+    cold_layer_mask: u8,
     ple_layer_mask: u8,
 ) !struct {
     cfg: GraphConfig,
@@ -2522,7 +2523,8 @@ fn buildSynthQwen4HcPleColdBundle(
 
         try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate.weight", .{l}), .router, .bf16, @intCast(l), amf.NO_EXPERT, .{ num_experts, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicBf16(allocator, sb + 40, num_experts * h, 0.18));
         for (0..num_experts) |e| {
-            const is_cold = (cold_experts_per_layer > 0 and e >= num_experts - cold_experts_per_layer);
+            const layer_has_cold = (cold_layer_mask & (@as(u8, 1) << @intCast(l))) != 0;
+            const is_cold = (layer_has_cold and cold_experts_per_layer > 0 and e >= num_experts - cold_experts_per_layer);
             const ekind: amf.TensorKind = if (is_cold) .cold_expert else .hot_expert;
             const es = sb * 100 + e * 7;
             try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.gate_proj", .{ l, e }), ekind, .f16, @intCast(l), @intCast(e), .{ moe_inter, h, 0, 0 }, 2, try synth_fixtures_mod.fillDeterministicF16(allocator, es + 1, moe_inter * h, 0.06));
@@ -2569,7 +2571,7 @@ test "M9.13 resetPleStats, DecodePhaseTimings, ane_admit_ranks, and early async 
 
     // Part A: 3-layer Qwen4 HC + cold MoE (6 cold/layer) + Layer-2 Qwen4 PLE.
     // Reproduces the exact Layer-1 open-frame (with pending_frame_pins=true) -> Layer-2 prepareQwen4PleLayer path.
-    var bundle = try buildSynthQwen4HcPleColdBundle(allocator, tmp_dir, "cold_l2", 6, 0b100);
+    var bundle = try buildSynthQwen4HcPleColdBundle(allocator, tmp_dir, "cold_l2", 6, 0b111, 0b100);
     defer bundle.deinit(allocator);
     const ple_paths = [_][:0]const u8{bundle.ple_path};
 
@@ -2727,9 +2729,40 @@ test "M9.13 resetPleStats, DecodePhaseTimings, ane_admit_ranks, and early async 
     try std.testing.expectEqual(@as(u64, 0), t_cleared.drain_ane_count);
     try std.testing.expectEqual(@as(u64, 0), t_cleared.early_ple_frame_commits);
 
-    // Part B: Consecutive all-wired Qwen4 PLE layers (L1 & L2 with 0 cold experts -> no intermediate cold flush).
+    // Part B: `verifyTree` (`m > 1`) + `commitTreeKv` bit-exact parity with early async PLE frame commit.
+    {
+        const vocab = bundle.cfg.vocab_size;
+        const base_pos: u32 = 6;
+        const tree_toks = [_]u32{ cur, (cur + 3) % vocab, (cur + 7) % vocab, (cur + 11) % vocab };
+        const tree_pos = [_]u32{ base_pos, base_pos + 1, base_pos + 2, base_pos + 1 };
+        const tree_masks = [_]u64{ 0b0001, 0b0011, 0b0111, 0b1001 }; // branch A: 0->1->2, branch B: 0->3
+
+        const vr_sync = try m_sync.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+        const vr_async = try m_async.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+        try std.testing.expectEqualSlices(u32, vr_sync.argmax_tokens, vr_async.argmax_tokens);
+        for (vr_sync.logits_f16, vr_async.logits_f16) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        try std.testing.expectEqual(@as(u64, 1), m_async.decodePhaseTimings().early_ple_frame_commits);
+        try std.testing.expect(!m_async.cold_rt.?.pending_frame_pins);
+        try std.testing.expectEqual(@as(usize, 0), m_async.cold_rt.?.expert_cache.pinnedCount());
+        try std.testing.expectEqual(@as(u64, 0), m_async.pending_async_frame_sig);
+        try std.testing.expect(!m_async.frame_has_qwen4_ple_read);
+
+        const accepted = [_]u16{ 0, 1, 2 };
+        try m_sync.commitTreeKv(base_pos, &accepted);
+        try m_async.commitTreeKv(base_pos, &accepted);
+        const post_sync = try m_sync.stepDecode(vr_sync.argmax_tokens[2], base_pos + 3);
+        const post_async = try m_async.stepDecode(vr_async.argmax_tokens[2], base_pos + 3);
+        try std.testing.expectEqual(post_sync, post_async);
+        for (m_sync.readLastLogitsF16(), m_async.readLastLogitsF16()) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+    }
+
+    // Part C: Consecutive all-wired Qwen4 PLE layers (L1 & L2 with 0 cold experts -> no intermediate cold flush).
     // Verifies frame_has_qwen4_ple_read guard flushes before L2 overwrites emb_host and stays bit-exact.
-    var bundle_consec = try buildSynthQwen4HcPleColdBundle(allocator, tmp_dir, "wired_l12", 0, 0b110);
+    var bundle_consec = try buildSynthQwen4HcPleColdBundle(allocator, tmp_dir, "wired_l12", 0, 0b000, 0b110);
     defer bundle_consec.deinit(allocator);
     const ple_consec = [_][:0]const u8{bundle_consec.ple_path};
 
@@ -2766,4 +2799,50 @@ test "M9.13 resetPleStats, DecodePhaseTimings, ane_admit_ranks, and early async 
     try std.testing.expectEqual(@as(u64, 6), m_c_async.decodePhaseTimings().prepare_ple_count);
     try std.testing.expectEqual(@as(u64, 0), m_c_async.pending_async_frame_sig);
     try std.testing.expect(!m_c_async.frame_has_qwen4_ple_read);
+
+    // Part D: Combined L0-cold + L1-wired-PLE + L2-wired-PLE (`cold_layer_mask = 0b001, ple_layer_mask = 0b110`).
+    // Exercises simultaneous `pending_async_frame_sig != 0` (L0 cold pins held) + `frame_has_qwen4_ple_read == true` (L1 PLE open)
+    // when L2 enters `commitEarlyFrameBeforePle`, proving L2 sync-flushes L1 (> L0), releases L0 pins, and stays bit-exact.
+    var bundle_mix = try buildSynthQwen4HcPleColdBundle(allocator, tmp_dir, "mix_l0c_l12p", 6, 0b001, 0b110);
+    defer bundle_mix.deinit(allocator);
+    const ple_mix = [_][:0]const u8{bundle_mix.ple_path};
+
+    var m_mix_sync = try GraphModel.loadFromFile(allocator, bundle_mix.amf_path, bundle_mix.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_mix,
+        .cold_slot_count = 6,
+        .enable_ane_predictor = false,
+        .startup_canary = false,
+    });
+    defer m_mix_sync.deinit(allocator);
+    m_mix_sync.enable_early_ple_frame_commit = false;
+
+    var m_mix_async = try GraphModel.loadFromFile(allocator, bundle_mix.amf_path, bundle_mix.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_mix,
+        .cold_slot_count = 6,
+        .enable_ane_predictor = false,
+        .startup_canary = false,
+    });
+    defer m_mix_async.deinit(allocator);
+
+    var tok_m: u32 = 11;
+    for (0..3) |s| {
+        const pos: u32 = @intCast(s);
+        const ts = try m_mix_sync.stepDecode(tok_m, pos);
+        const ta = try m_mix_async.stepDecode(tok_m, pos);
+        try std.testing.expectEqual(ts, ta);
+        for (m_mix_sync.readLastLogitsF16(), m_mix_async.readLastLogitsF16()) |a, b| {
+            try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
+        }
+        try std.testing.expect(!m_mix_async.cold_rt.?.pending_frame_pins);
+        try std.testing.expectEqual(@as(usize, 0), m_mix_async.cold_rt.?.expert_cache.pinnedCount());
+        try std.testing.expectEqual(@as(u64, 0), m_mix_async.pending_async_frame_sig);
+        try std.testing.expect(!m_mix_async.frame_has_qwen4_ple_read);
+        tok_m = ts;
+    }
+    try std.testing.expectEqual(@as(u64, 3), m_mix_async.decodePhaseTimings().early_ple_frame_commits);
+    try std.testing.expectEqual(@as(u64, 6), m_mix_async.decodePhaseTimings().prepare_ple_count);
 }

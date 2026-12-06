@@ -5234,10 +5234,17 @@ pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.F
     }
     if (!self.enable_early_ple_frame_commit) return;
     if (self.pending_async_frame_sig != 0) {
+        const t0 = monotonicNowNs();
         const prev_sig = self.pending_async_frame_sig;
         try self.waitWithTimeoutDrain(prev_sig);
         self.pending_async_frame_sig = 0;
         self.releasePendingColdPins();
+        if (t0) |s| {
+            if (monotonicNowNs()) |e| {
+                self.decode_phase_timings.flush_frame_ns += (e -| s);
+            }
+        }
+        self.decode_phase_timings.flush_frame_count += 1;
     }
     if (frame_opt.*) |*f| {
         if (self.pre_commit_bench_hook) |hook| {

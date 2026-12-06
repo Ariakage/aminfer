@@ -1523,6 +1523,13 @@ pub const ExpertCache = struct {
         var inflight_hits: [MAX_STACK_MISSES]InflightHit = undefined;
         var inflight_count: usize = 0;
         var batch_wait_t0: ?u64 = null;
+        var batch_wait_t1: u64 = 0;
+        var batch_item_wait_ns: u64 = 0;
+        defer if (batch_wait_t0) |t0| {
+            if (batch_wait_t1 >= t0 and batch_item_wait_ns > 0) {
+                self.stats.acquire_wall_ns += @min(batch_wait_t1 -| t0, batch_item_wait_ns);
+            }
+        };
 
         var misses: [MAX_STACK_MISSES]BatchMiss = undefined;
         var miss_count: usize = 0;
@@ -1590,14 +1597,17 @@ pub const ExpertCache = struct {
                                 recordPin.push(&call_pins, &call_pins_len, s);
                                 if (inflight_count == inflight_hits.len) {
                                     // Flush overflow inflight hits safely while keeping all pinned.
-                                    if (batch_wait_t0 == null) batch_wait_t0 = monotonicNowNs();
                                     for (inflight_hits[0..inflight_count]) |*ih| {
                                         self.waitSlotDone(ih.slot_idx) catch |err| {
                                             recordPin.removeOne(&call_pins, &call_pins_len, ih.slot_idx);
                                             self.unpinSlot(ih.slot_idx);
                                             return err;
                                         };
-                                        self.stats.prefetch_wait_ns += (monotonicNowNs() -| ih.t0);
+                                        const fin_ns = monotonicNowNs();
+                                        const w_ns = fin_ns -| ih.t0;
+                                        self.stats.prefetch_wait_ns += w_ns;
+                                        batch_item_wait_ns += w_ns;
+                                        if (fin_ns > batch_wait_t1) batch_wait_t1 = fin_ns;
                                         const ih_slot = &self.slots[ih.slot_idx];
                                         if (ih_slot.state == .failed) {
                                             const err = mapSlotFailure(ih_slot);
@@ -1619,12 +1629,14 @@ pub const ExpertCache = struct {
                                     }
                                     inflight_count = 0;
                                 }
+                                const ih_t0 = monotonicNowNs();
+                                if (batch_wait_t0 == null or ih_t0 < batch_wait_t0.?) batch_wait_t0 = ih_t0;
                                 inflight_hits[inflight_count] = .{
                                     .eid = eid,
                                     .rec_idx = idx,
                                     .slot_idx = s,
                                     .mult = mult,
-                                    .t0 = monotonicNowNs(),
+                                    .t0 = ih_t0,
                                 };
                                 inflight_count += 1;
                                 continue;
@@ -1693,9 +1705,7 @@ pub const ExpertCache = struct {
         }
 
         if (inflight_count > 0 or miss_count > 0) {
-            const wait_start_ns = monotonicNowNs();
-            if (batch_wait_t0 == null) batch_wait_t0 = wait_start_ns;
-            const deadline_ns = wait_start_ns +| (self.io_timeout_ms *| std.time.ns_per_ms);
+            const deadline_ns = monotonicNowNs() +| (self.io_timeout_ms *| std.time.ns_per_ms);
             var next_to_submit: usize = 0;
             var inflight_finalized: usize = 0;
             var misses_finalized: usize = 0;
@@ -1714,7 +1724,9 @@ pub const ExpertCache = struct {
                     const victim_idx = self.selectBatchVictim(m.total_bytes) orelse break;
 
                     self.evictIfReady(victim_idx);
-                    m.submit_ns = monotonicNowNs();
+                    const sub_ns = monotonicNowNs();
+                    m.submit_ns = sub_ns;
+                    if (batch_wait_t0 == null or sub_ns < batch_wait_t0.?) batch_wait_t0 = sub_ns;
                     const cold = self.records[m.rec_idx].placement.?.local_nvme_ssd;
                     try self.startSlotLoad(
                         victim_idx,
@@ -1744,7 +1756,11 @@ pub const ExpertCache = struct {
                         self.clearFailedPinnedSlot(ih.slot_idx, ih.rec_idx);
                         return err;
                     }
-                    self.stats.prefetch_wait_ns += (monotonicNowNs() -| ih.t0);
+                    const fin_ns = monotonicNowNs();
+                    const w_ns = fin_ns -| ih.t0;
+                    self.stats.prefetch_wait_ns += w_ns;
+                    batch_item_wait_ns += w_ns;
+                    if (fin_ns > batch_wait_t1) batch_wait_t1 = fin_ns;
                     self.touchSlot(ih.slot_idx);
                     self.bumpSessionFreqBy(ih.rec_idx, ih.mult);
                     if (slot.prefetched_unused) {
@@ -1771,7 +1787,11 @@ pub const ExpertCache = struct {
                         self.clearFailedPinnedSlot(m.slot_idx, m.rec_idx);
                         return err;
                     }
-                    self.stats.sync_miss_wait_ns += (monotonicNowNs() -| m.submit_ns);
+                    const fin_ns = monotonicNowNs();
+                    const w_ns = fin_ns -| m.submit_ns;
+                    self.stats.sync_miss_wait_ns += w_ns;
+                    batch_item_wait_ns += w_ns;
+                    if (fin_ns > batch_wait_t1) batch_wait_t1 = fin_ns;
                     self.touchSlot(m.slot_idx);
                     self.bumpSessionFreqBy(m.rec_idx, m.mult);
                     self.stats.sync_misses += 1;
@@ -1800,9 +1820,6 @@ pub const ExpertCache = struct {
                 const got = try self.waitCompletions(rem_ms);
                 if (got == 0 and self.reader.inflightCount() > 0) return error.Timeout;
             }
-        }
-        if (batch_wait_t0) |t0| {
-            self.stats.acquire_wall_ns += (monotonicNowNs() -| t0);
         }
 
         // If caller passed duplicate IDs in `unique_experts`, ensure `out_weights[eid]`
@@ -3757,4 +3774,66 @@ test "M9.13 acquire_wall_ns multi-miss wall-clock bound, zero-wait layers, and u
     try std.testing.expectEqual(@as(u64, 1), t_single.sync_misses);
     try std.testing.expect(t_single.acquire_wall_ns > 0);
     try std.testing.expectEqual(t_single.sync_miss_wait_ns, t_single.acquire_wall_ns);
+
+    // 6. 1-miss batch + inflight-prefetch batch + eviction transitioning
+    //    unused_prefetched_resident -> unused_prefetched_experts (zero double-count).
+    var pack_small = try SyntheticColdPack.create("m913_1miss_inflight", 1, 6, blob_bytes);
+    defer pack_small.deinit();
+    const spec_small: PoolSpec = .{
+        .num_slots = 3,
+        .gate_blob_bytes = blob_bytes,
+        .up_blob_bytes = blob_bytes,
+        .down_blob_bytes = blob_bytes,
+    };
+    var pool_s = try ExpertSlotPool.initOwned(testBudget(try spec_small.totalBytes()), null, spec_small);
+    defer pool_s.deinit();
+    var reader_s = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = 16,
+        .worker_count = 2,
+    });
+    defer reader_s.deinit(gpa);
+    var cache_s = try ExpertCache.init(gpa, &pool_s, &reader_s, .{
+        .num_layers = 1,
+        .num_experts = 6,
+        .working_set_ratio_pct = 0,
+    });
+    defer cache_s.deinit(gpa);
+    for (0..6) |e| try cache_s.registerCold(0, @intCast(e), try pack_small.tripleFor(0, @intCast(e)));
+
+    var out_s: [6]moe.ExpertWeights = @splat(std.mem.zeroes(moe.ExpertWeights));
+    // 6a. Exact 1-miss acquireLayerBatchPinned: acquire_wall_ns == sync_miss_wait_ns (exact, zero skew).
+    try cache_s.acquireLayerBatchPinned(0, &[_]u32{0}, null, &out_s);
+    cache_s.releasePins();
+    const ts1 = cache_s.telemetry();
+    try std.testing.expectEqual(@as(u64, 1), ts1.sync_misses);
+    try std.testing.expect(ts1.acquire_wall_ns > 0);
+    try std.testing.expectEqual(ts1.sync_miss_wait_ns, ts1.acquire_wall_ns);
+    try std.testing.expect(ts1.acquire_wall_ns <= ts1.sync_miss_wait_ns + ts1.prefetch_wait_ns);
+
+    // 6b. In-flight prefetch + concurrent miss batch: bound holds deterministically.
+    cache_s.resetTelemetry();
+    _ = try cache_s.prefetch(0, 1);
+    try cache_s.acquireLayerBatchPinned(0, &[_]u32{ 1, 2 }, null, &out_s);
+    cache_s.releasePins();
+    const ts2 = cache_s.telemetry();
+    try std.testing.expectEqual(@as(u64, 1), ts2.prefetch_hits);
+    try std.testing.expectEqual(@as(u64, 1), ts2.sync_misses);
+    try std.testing.expect(ts2.acquire_wall_ns > 0);
+    try std.testing.expect(ts2.acquire_wall_ns <= ts2.sync_miss_wait_ns + ts2.prefetch_wait_ns);
+
+    // 6c. Prefetch into all 3 slots, then force 1 eviction -> unused_prefetched_resident drops 3 -> 2
+    //     while unused_prefetched_experts increments 0 -> 1.
+    cache_s.resetTelemetry();
+    _ = try cache_s.prefetch(0, 3);
+    _ = try cache_s.prefetch(0, 4);
+    _ = try cache_s.prefetch(0, 5);
+    try cache_s.drainInflight();
+    try std.testing.expectEqual(@as(u64, 3), cache_s.telemetry().unused_prefetched_resident);
+    try std.testing.expectEqual(@as(u64, 0), cache_s.telemetry().unused_prefetched_experts);
+    try cache_s.acquireLayerBatchPinned(0, &[_]u32{0}, null, &out_s);
+    cache_s.releasePins();
+    const ts3 = cache_s.telemetry();
+    try std.testing.expectEqual(@as(u64, 2), ts3.unused_prefetched_resident);
+    try std.testing.expectEqual(@as(u64, 1), ts3.unused_prefetched_experts);
 }
