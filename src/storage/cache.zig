@@ -731,6 +731,107 @@ pub fn computeWorkingSetCap(num_slots: u32, ratio_pct: u8, min_probation_slots: 
     return @max(@as(u32, 1), @min(max_ws, desired));
 }
 
+/// Stack-allocated handle for two-stage async MoE cold-expert acquisition
+/// (`M9.15` `G31`, `C5`). Zero dynamic heap allocation.
+///
+/// Returned by `ExpertCache.beginAcquireLayerBatch` after Pass 1 pins all
+/// resident (`.hot` / `.ready`) experts and Pass 2 submits LBA-sorted cold
+/// misses up to available I/O & slot capacity, populating `out_weights[eid]`
+/// for every resident, in-flight, and submitted expert before returning.
+///
+/// When `allSubmitted()` is `true`, `ExpertCache.finishAcquireLayerBatch` never
+/// mutates `out_weights`, allowing Stage 1 GPU kernels to read `expert_table`
+/// and resident cold slots concurrently while Stage 2 NVMe I/O completes.
+pub const PendingLayerBatch = struct {
+    pub const MAX_STACK_ITEMS: usize = 512;
+
+    const InflightHit = struct {
+        t0: u64,
+        rec_idx: u32,
+        slot_idx: u32,
+        mult: u32,
+        eid: u16,
+        done: bool = false,
+    };
+
+    const BatchMiss = struct {
+        file_offset: u64,
+        submit_ns: u64 = 0,
+        total_bytes: usize,
+        rec_idx: u32,
+        slot_idx: u32 = INVALID_SLOT,
+        mult: u32,
+        eid: u16,
+        needed_io_blobs: u8,
+        done: bool = false,
+    };
+
+    layer: u16 = 0,
+    /// Per-expert residency bitmap (`true` iff expert was `.local_wired_ram` hot
+    /// or `.ready` in cache during Pass 1 and is immediately readable by Stage 1).
+    resident_mask: [moe.MAX_EXPERTS]bool = @splat(false),
+    /// Number of distinct resident experts (`.hot` + Pass-1 `.ready` cold hits).
+    resident_count: u32 = 0,
+    /// Number of distinct pending experts (Pass-1 `.inflight` hits + cold misses).
+    pending_count: u32 = 0,
+
+    // Internal bookkeeping consumed by `finishAcquireLayerBatch` / `rollbackBatchPins`.
+    inflight_hits: [MAX_STACK_ITEMS]InflightHit = undefined,
+    inflight_count: usize = 0,
+    inflight_finalized: usize = 0,
+
+    misses: [MAX_STACK_ITEMS]BatchMiss = undefined,
+    miss_count: usize = 0,
+    next_to_submit: usize = 0,
+    misses_finalized: usize = 0,
+
+    call_pins: [moe.MAX_EXPERTS]u32 = undefined,
+    call_pins_len: usize = 0,
+
+    wait_t0: ?u64 = null,
+    wait_t1: u64 = 0,
+    item_wait_ns: u64 = 0,
+
+    /// Returns `true` iff any `.inflight` hits or cold misses require
+    /// `finishAcquireLayerBatch` before Stage 2 GPU dispatch.
+    pub inline fn hasPending(self: *const PendingLayerBatch) bool {
+        return self.inflight_count > 0 or self.miss_count > 0;
+    }
+
+    /// Returns `true` iff every cold miss in this batch was already assigned a
+    /// pinned slot and submitted to the async reader during `beginAcquireLayerBatch`.
+    /// When `true`, `out_weights` is already populated for all experts and
+    /// `finishAcquireLayerBatch` will never mutate `out_weights`.
+    pub inline fn allSubmitted(self: *const PendingLayerBatch) bool {
+        return self.next_to_submit == self.miss_count;
+    }
+
+    /// Returns `true` iff `eid` is resident (`.hot` or Pass-1 pinned `.ready`)
+    /// and safe for Stage 1 GPU execution immediately after `beginAcquireLayerBatch`.
+    pub inline fn isResident(self: *const PendingLayerBatch, eid: u32) bool {
+        return eid < self.resident_mask.len and self.resident_mask[eid];
+    }
+
+    fn pushCallPin(self: *PendingLayerBatch, slot_idx: u32) void {
+        if (self.call_pins_len < self.call_pins.len) {
+            self.call_pins[self.call_pins_len] = slot_idx;
+            self.call_pins_len += 1;
+        }
+    }
+
+    fn removeCallPin(self: *PendingLayerBatch, slot_idx: u32) void {
+        var i: usize = self.call_pins_len;
+        while (i > 0) {
+            i -= 1;
+            if (self.call_pins[i] == slot_idx) {
+                self.call_pins_len -= 1;
+                self.call_pins[i] = self.call_pins[self.call_pins_len];
+                return;
+            }
+        }
+    }
+};
+
 /// Wired cold-expert cache and async prefetch coordinator.
 ///
 /// Startup allocates the flat `[num_layers * num_experts]` residency table and
@@ -1466,15 +1567,31 @@ pub const ExpertCache = struct {
     /// `min(remaining, unpinned_eligible, reader.availableSlots())`, and waits/pins
     /// completions until every `eid` in `unique_experts` is pinned and `out_weights[eid]`
     /// is populated.
-    pub fn acquireLayerBatchPinned(
+    /// Begins a zero-allocation LBA-sorted layer batch acquire (`M9.15` `G31`, `C5`).
+    ///
+    /// Pass 1 calls `pollCompletions()`, records `.local_wired_ram` hot hits and
+    /// already-`.ready` cold hits as `resident` (pinning `.ready` slots immediately
+    /// so Pass 2 cannot evict a same-layer hit), pins `.inflight` cold hits as
+    /// `pending`, and collects cold misses.
+    ///
+    /// On the fast path (`!batch.hasPending()`), returns immediately with zero
+    /// Pass-2 work. Otherwise Pass 2 insertion-sorts misses by ascending
+    /// `file_offset`, runs the upfront per-class suffix pigeonhole check, submits
+    /// misses up to available slot and I/O capacity via `startSlotLoad(..., true)`,
+    /// and immediately writes deterministic `out_weights[eid]` offsets for BOTH
+    /// `resident` AND all `.inflight`/submitted `pending` experts before returning.
+    ///
+    /// If `beginAcquireLayerBatch` itself fails, its internal `errdefer` rolls
+    /// back every pin acquired during the call (before Stage 1 GPU work exists).
+    pub fn beginAcquireLayerBatch(
         self: *ExpertCache,
         layer: u16,
         unique_experts: []const u32,
         csr_offsets: ?[]const u32,
         out_weights: []moe.ExpertWeights,
-    ) CacheError!void {
+    ) CacheError!PendingLayerBatch {
         if (layer >= self.num_layers) return error.ExpertOutOfRange;
-        if (unique_experts.len == 0) return;
+        if (unique_experts.len == 0) return .{ .layer = layer };
         if (csr_offsets) |offs| {
             if (offs.len < unique_experts.len + 1) return error.InvalidArgument;
         }
@@ -1488,72 +1605,14 @@ pub const ExpertCache = struct {
 
         _ = try self.pollCompletions();
 
-        const MAX_STACK_MISSES: usize = 512;
-        const InflightHit = struct {
-            eid: u16,
-            rec_idx: usize,
-            slot_idx: u32,
-            mult: u32,
-            t0: u64,
-            done: bool = false,
-        };
-        const BatchMiss = struct {
-            eid: u16,
-            rec_idx: usize,
-            file_offset: u64,
-            total_bytes: usize,
-            mult: u32,
-            needed_io_blobs: u8,
-            slot_idx: u32 = INVALID_SLOT,
-            submit_ns: u64 = 0,
-            done: bool = false,
-        };
-
-        var call_pins: [moe.MAX_EXPERTS]u32 = undefined;
-        var call_pins_len: usize = 0;
+        var batch: PendingLayerBatch = .{ .layer = layer };
         var rollback_active = true;
         errdefer if (rollback_active) {
-            var ri: usize = call_pins_len;
-            while (ri > 0) {
-                ri -= 1;
-                self.unpinSlot(call_pins[ri]);
-            }
+            self.rollbackBatchPins(&batch);
         };
 
-        var inflight_hits: [MAX_STACK_MISSES]InflightHit = undefined;
-        var inflight_count: usize = 0;
-        var batch_wait_t0: ?u64 = null;
-        var batch_wait_t1: u64 = 0;
-        var batch_item_wait_ns: u64 = 0;
-        defer if (batch_wait_t0) |t0| {
-            if (batch_wait_t1 >= t0 and batch_item_wait_ns > 0) {
-                self.stats.acquire_wall_ns += @min(batch_wait_t1 -| t0, batch_item_wait_ns);
-            }
-        };
-
-        var misses: [MAX_STACK_MISSES]BatchMiss = undefined;
-        var miss_count: usize = 0;
         var seen_miss: [moe.MAX_EXPERTS]bool = @splat(false);
-
-        const recordPin = struct {
-            fn push(pins: *[moe.MAX_EXPERTS]u32, len: *usize, slot_idx: u32) void {
-                if (len.* < pins.len) {
-                    pins.*[len.*] = slot_idx;
-                    len.* += 1;
-                }
-            }
-            fn removeOne(pins: *[moe.MAX_EXPERTS]u32, len: *usize, slot_idx: u32) void {
-                var i: usize = len.*;
-                while (i > 0) {
-                    i -= 1;
-                    if (pins.*[i] == slot_idx) {
-                        len.* -= 1;
-                        pins.*[i] = pins.*[len.*];
-                        return;
-                    }
-                }
-            }
-        };
+        var seen_inflight: [moe.MAX_EXPERTS]bool = @splat(false);
 
         // Pass 1: resolve hot experts and pin already-ready / inflight cold hits first.
         for (unique_experts, 0..) |eid_u32, u| {
@@ -1565,6 +1624,10 @@ pub const ExpertCache = struct {
                 .local_wired_ram => |hot| {
                     self.stats.hot_hits += 1;
                     out_weights[eid_u32] = hot.weights;
+                    if (eid < batch.resident_mask.len and !batch.resident_mask[eid]) {
+                        batch.resident_mask[eid] = true;
+                        batch.resident_count += 1;
+                    }
                 },
                 .thunderbolt_peer => return error.TransportUnavailable,
                 .local_nvme_ssd => |cold| {
@@ -1574,7 +1637,7 @@ pub const ExpertCache = struct {
                         switch (slot.state) {
                             .ready => {
                                 self.pinSlot(s);
-                                recordPin.push(&call_pins, &call_pins_len, s);
+                                batch.pushCallPin(s);
                                 const was_promoted = (slot.tier == .lfu_working_set);
                                 self.touchSlot(s);
                                 self.bumpSessionFreqBy(idx, mult);
@@ -1590,28 +1653,40 @@ pub const ExpertCache = struct {
                                     self.maybePromoteSlot(s, idx);
                                 }
                                 out_weights[eid_u32] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = eid }, s, cold).weights;
+                                if (eid < batch.resident_mask.len and !batch.resident_mask[eid]) {
+                                    batch.resident_mask[eid] = true;
+                                    batch.resident_count += 1;
+                                }
                                 continue;
                             },
                             .inflight => {
+                                if (eid < seen_inflight.len) {
+                                    if (seen_inflight[eid]) continue;
+                                    seen_inflight[eid] = true;
+                                }
                                 self.pinSlot(s);
-                                recordPin.push(&call_pins, &call_pins_len, s);
-                                if (inflight_count == inflight_hits.len) {
+                                batch.pushCallPin(s);
+                                // `resolveSlotSubOffsets` is deterministic before DMA finishes;
+                                // populate `out_weights[eid]` now so `finishAcquireLayerBatch`
+                                // never mutates `out_weights` while Stage 1 GPU executes.
+                                out_weights[eid_u32] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = eid }, s, cold).weights;
+                                if (batch.inflight_count == batch.inflight_hits.len) {
                                     // Flush overflow inflight hits safely while keeping all pinned.
-                                    for (inflight_hits[0..inflight_count]) |*ih| {
+                                    for (batch.inflight_hits[0..batch.inflight_count]) |*ih| {
                                         self.waitSlotDone(ih.slot_idx) catch |err| {
-                                            recordPin.removeOne(&call_pins, &call_pins_len, ih.slot_idx);
+                                            batch.removeCallPin(ih.slot_idx);
                                             self.unpinSlot(ih.slot_idx);
                                             return err;
                                         };
                                         const fin_ns = monotonicNowNs();
                                         const w_ns = fin_ns -| ih.t0;
                                         self.stats.prefetch_wait_ns += w_ns;
-                                        batch_item_wait_ns += w_ns;
-                                        if (fin_ns > batch_wait_t1) batch_wait_t1 = fin_ns;
+                                        batch.item_wait_ns += w_ns;
+                                        if (fin_ns > batch.wait_t1) batch.wait_t1 = fin_ns;
                                         const ih_slot = &self.slots[ih.slot_idx];
                                         if (ih_slot.state == .failed) {
                                             const err = mapSlotFailure(ih_slot);
-                                            recordPin.removeOne(&call_pins, &call_pins_len, ih.slot_idx);
+                                            batch.removeCallPin(ih.slot_idx);
                                             self.clearFailedPinnedSlot(ih.slot_idx, ih.rec_idx);
                                             return err;
                                         }
@@ -1624,21 +1699,25 @@ pub const ExpertCache = struct {
                                             self.stats.cache_hits += 1;
                                         }
                                         self.maybePromoteSlot(ih.slot_idx, ih.rec_idx);
-                                        const ih_cold = self.records[ih.rec_idx].placement.?.local_nvme_ssd;
-                                        out_weights[ih.eid] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = ih.eid }, ih.slot_idx, ih_cold).weights;
+                                        if (ih.eid < batch.resident_mask.len and !batch.resident_mask[ih.eid]) {
+                                            batch.resident_mask[ih.eid] = true;
+                                            batch.resident_count += 1;
+                                        }
+                                        batch.pending_count -|= 1;
                                     }
-                                    inflight_count = 0;
+                                    batch.inflight_count = 0;
                                 }
                                 const ih_t0 = monotonicNowNs();
-                                if (batch_wait_t0 == null or ih_t0 < batch_wait_t0.?) batch_wait_t0 = ih_t0;
-                                inflight_hits[inflight_count] = .{
-                                    .eid = eid,
-                                    .rec_idx = idx,
+                                if (batch.wait_t0 == null or ih_t0 < batch.wait_t0.?) batch.wait_t0 = ih_t0;
+                                batch.inflight_hits[batch.inflight_count] = .{
+                                    .t0 = ih_t0,
+                                    .rec_idx = @intCast(idx),
                                     .slot_idx = s,
                                     .mult = mult,
-                                    .t0 = ih_t0,
+                                    .eid = eid,
                                 };
-                                inflight_count += 1;
+                                batch.inflight_count += 1;
+                                batch.pending_count += 1;
                                 continue;
                             },
                             .failed => {
@@ -1654,7 +1733,7 @@ pub const ExpertCache = struct {
                         if (seen_miss[eid]) continue;
                         seen_miss[eid] = true;
                     }
-                    if (miss_count == misses.len) return error.InvalidConfig;
+                    if (batch.miss_count == batch.misses.len) return error.InvalidConfig;
                     const total_bytes: usize = @intCast(cold.totalBlobBytes());
                     const cl_opt = cold.contiguousLayout();
                     const file_off: u64 = if (cl_opt) |cl|
@@ -1662,169 +1741,249 @@ pub const ExpertCache = struct {
                     else
                         @min(cold.gate.offset, @min(cold.up.offset, cold.down.offset));
                     const io_blobs: u8 = if (cl_opt != null) 1 else BLOBS_PER_EXPERT;
-                    misses[miss_count] = .{
-                        .eid = eid,
-                        .rec_idx = idx,
+                    batch.misses[batch.miss_count] = .{
                         .file_offset = file_off,
                         .total_bytes = total_bytes,
+                        .rec_idx = @intCast(idx),
                         .mult = mult,
+                        .eid = eid,
                         .needed_io_blobs = io_blobs,
                     };
-                    miss_count += 1;
+                    batch.miss_count += 1;
+                    batch.pending_count += 1;
                 },
             }
         }
 
-        // Pass 2: insertion-sort misses by ascending `file_offset` (monotonic LBA sweep).
-        if (miss_count > 1) {
-            for (1..miss_count) |i| {
-                const key_item = misses[i];
+        // Fast path: all experts are already resident (.hot or .ready) — zero Pass-2 work.
+        if (!batch.hasPending()) {
+            self.flushBatchAcquireWallNs(&batch);
+            rollback_active = false;
+            return batch;
+        }
+
+        // Pass 2: insertion-sort misses by ascending `file_offset` (monotonic LBA sweep),
+        // run per-class suffix pigeonhole check, and submit up to available capacity.
+        if (batch.miss_count > 1) {
+            for (1..batch.miss_count) |i| {
+                const key_item = batch.misses[i];
                 var j: usize = i;
-                while (j > 0 and (misses[j - 1].file_offset > key_item.file_offset or
-                    (misses[j - 1].file_offset == key_item.file_offset and misses[j - 1].eid > key_item.eid)))
+                while (j > 0 and (batch.misses[j - 1].file_offset > key_item.file_offset or
+                    (batch.misses[j - 1].file_offset == key_item.file_offset and batch.misses[j - 1].eid > key_item.eid)))
                 {
-                    misses[j] = misses[j - 1];
+                    batch.misses[j] = batch.misses[j - 1];
                     j -= 1;
                 }
-                misses[j] = key_item;
+                batch.misses[j] = key_item;
             }
         }
 
-        // Fast pigeonhole check across ascending size classes before issuing any I/O.
-        for (0..self.pool.class_count) |ci| {
-            const c_u8: u8 = @intCast(ci);
-            const c_bytes = self.pool.class_specs[ci].slot_bytes;
-            var need_ge: u32 = 0;
-            for (misses[0..miss_count]) |m| {
-                const mc = self.pool.classForBytes(m.total_bytes) orelse return error.BlobExceedsSlotCapacity;
-                if (mc >= c_u8) need_ge += 1;
+        if (batch.miss_count > 0) {
+            // Fast pigeonhole check across ascending size classes before issuing any I/O.
+            for (0..self.pool.class_count) |ci| {
+                const c_u8: u8 = @intCast(ci);
+                const c_bytes = self.pool.class_specs[ci].slot_bytes;
+                var need_ge: u32 = 0;
+                for (batch.misses[0..batch.miss_count]) |m| {
+                    const mc = self.pool.classForBytes(m.total_bytes) orelse return error.BlobExceedsSlotCapacity;
+                    if (mc >= c_u8) need_ge += 1;
+                }
+                if (need_ge > self.countUnpinnedEligibleSlots(c_bytes)) {
+                    return error.NoEvictableSlot;
+                }
             }
-            if (need_ge > self.countUnpinnedEligibleSlots(c_bytes)) {
-                return error.NoEvictableSlot;
-            }
+
+            // Submit misses immediately and populate deterministic `out_weights[m.eid]`.
+            try self.pumpPendingBatchMisses(&batch, out_weights);
         }
 
-        if (inflight_count > 0 or miss_count > 0) {
-            const deadline_ns = monotonicNowNs() +| (self.io_timeout_ms *| std.time.ns_per_ms);
-            var next_to_submit: usize = 0;
-            var inflight_finalized: usize = 0;
-            var misses_finalized: usize = 0;
-
-            while (inflight_finalized < inflight_count or misses_finalized < miss_count) {
-                // Pump async loads up to `min(remaining, unpinned_eligible, reader.availableSlots())`.
-                while (next_to_submit < miss_count) {
-                    const m = &misses[next_to_submit];
-                    const eligible = self.countUnpinnedEligibleSlots(m.total_bytes);
-                    if (eligible == 0) return error.NoEvictableSlot;
-                    const remaining = miss_count - next_to_submit;
-                    const avail_io = self.reader.availableSlots();
-                    const pump_budget = @min(remaining, @min(@as(usize, eligible), avail_io));
-                    if (pump_budget == 0 or avail_io < m.needed_io_blobs) break;
-
-                    const victim_idx = self.selectBatchVictim(m.total_bytes) orelse break;
-
-                    self.evictIfReady(victim_idx);
-                    const sub_ns = monotonicNowNs();
-                    m.submit_ns = sub_ns;
-                    if (batch_wait_t0 == null or sub_ns < batch_wait_t0.?) batch_wait_t0 = sub_ns;
-                    const cold = self.records[m.rec_idx].placement.?.local_nvme_ssd;
-                    try self.startSlotLoad(
-                        victim_idx,
-                        .{ .layer = layer, .expert = m.eid },
-                        m.rec_idx,
-                        cold,
-                        false,
-                        true,
-                    );
-                    m.slot_idx = victim_idx;
-                    recordPin.push(&call_pins, &call_pins_len, victim_idx);
-                    next_to_submit += 1;
-                }
-
-                if (self.reader.inflightCount() > 0) {
-                    _ = try self.pollCompletions();
-                }
-
-                // Finalize completed Pass 1 inflight hits.
-                for (inflight_hits[0..inflight_count]) |*ih| {
-                    if (ih.done) continue;
-                    const slot = &self.slots[ih.slot_idx];
-                    if (slot.state == .inflight) continue;
-                    if (slot.state == .failed) {
-                        const err = mapSlotFailure(slot);
-                        recordPin.removeOne(&call_pins, &call_pins_len, ih.slot_idx);
-                        self.clearFailedPinnedSlot(ih.slot_idx, ih.rec_idx);
-                        return err;
-                    }
-                    const fin_ns = monotonicNowNs();
-                    const w_ns = fin_ns -| ih.t0;
-                    self.stats.prefetch_wait_ns += w_ns;
-                    batch_item_wait_ns += w_ns;
-                    if (fin_ns > batch_wait_t1) batch_wait_t1 = fin_ns;
-                    self.touchSlot(ih.slot_idx);
-                    self.bumpSessionFreqBy(ih.rec_idx, ih.mult);
-                    if (slot.prefetched_unused) {
-                        slot.prefetched_unused = false;
-                        self.stats.prefetch_hits += 1;
-                    } else {
-                        self.stats.cache_hits += 1;
-                    }
-                    self.maybePromoteSlot(ih.slot_idx, ih.rec_idx);
-                    const cold = self.records[ih.rec_idx].placement.?.local_nvme_ssd;
-                    out_weights[ih.eid] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = ih.eid }, ih.slot_idx, cold).weights;
-                    ih.done = true;
-                    inflight_finalized += 1;
-                }
-
-                // Finalize completed Pass 2 misses.
-                for (misses[0..next_to_submit]) |*m| {
-                    if (m.done) continue;
-                    const slot = &self.slots[m.slot_idx];
-                    if (slot.state == .inflight) continue;
-                    if (slot.state == .failed) {
-                        const err = mapSlotFailure(slot);
-                        recordPin.removeOne(&call_pins, &call_pins_len, m.slot_idx);
-                        self.clearFailedPinnedSlot(m.slot_idx, m.rec_idx);
-                        return err;
-                    }
-                    const fin_ns = monotonicNowNs();
-                    const w_ns = fin_ns -| m.submit_ns;
-                    self.stats.sync_miss_wait_ns += w_ns;
-                    batch_item_wait_ns += w_ns;
-                    if (fin_ns > batch_wait_t1) batch_wait_t1 = fin_ns;
-                    self.touchSlot(m.slot_idx);
-                    self.bumpSessionFreqBy(m.rec_idx, m.mult);
-                    self.stats.sync_misses += 1;
-                    self.maybePromoteSlot(m.slot_idx, m.rec_idx);
-                    const cold = self.records[m.rec_idx].placement.?.local_nvme_ssd;
-                    out_weights[m.eid] = self.buildColdPinnedSlot(.{ .layer = layer, .expert = m.eid }, m.slot_idx, cold).weights;
-                    m.done = true;
-                    misses_finalized += 1;
-                }
-
-                if (inflight_finalized == inflight_count and misses_finalized == miss_count) break;
-
-                if (next_to_submit < miss_count) {
-                    const nm = misses[next_to_submit];
-                    if (self.reader.availableSlots() >= nm.needed_io_blobs and
-                        self.selectEvictionVictimForBytes(nm.total_bytes) != null)
-                    {
-                        continue;
-                    }
-                }
-
-                if (self.reader.inflightCount() == 0) return error.NoEvictableSlot;
-                const now = monotonicNowNs();
-                if (now >= deadline_ns) return error.Timeout;
-                const rem_ms = @max(@as(u64, 1), (deadline_ns - now) / std.time.ns_per_ms);
-                const got = try self.waitCompletions(rem_ms);
-                if (got == 0 and self.reader.inflightCount() > 0) return error.Timeout;
-            }
-        }
-
-        // If caller passed duplicate IDs in `unique_experts`, ensure `out_weights[eid]`
-        // is populated for every entry (all distinct IDs are already written above).
         rollback_active = false;
+        return batch;
+    }
+
+    /// Completes an in-flight `PendingLayerBatch` started by `beginAcquireLayerBatch`.
+    ///
+    /// Pumps any deferred misses (only when `!batch.allSubmitted()`, in which case
+    /// no Stage 1 GPU dispatch may be reading `out_weights`), awaits all remaining
+    /// async reads, updates `prefetch_wait_ns`, `sync_miss_wait_ns`, `acquire_wall_ns`
+    /// (preserving `acquire_wall_ns <= sync_miss_wait_ns + prefetch_wait_ns`), and
+    /// applies slot touch / LFU / promotion bookkeeping.
+    ///
+    /// **CRITICAL ERROR-ROLLBACK SAFETY**: On I/O error, Stage-1 `resident` slots
+    /// are intentionally left PINNED (Stage-1 GPU may still be reading them). Only
+    /// the failed Stage-2 slot is cleared via `clearFailedPinnedSlot` (swap-removed
+    /// from `pinned_slots` and `batch.call_pins` so no double-unpin occurs). Two-stage
+    /// callers must wait GPU idle before calling `releasePins()`.
+    pub fn finishAcquireLayerBatch(
+        self: *ExpertCache,
+        batch: *PendingLayerBatch,
+        out_weights: []moe.ExpertWeights,
+    ) CacheError!void {
+        if (!batch.hasPending() or
+            (batch.inflight_finalized == batch.inflight_count and batch.misses_finalized == batch.miss_count))
+        {
+            return;
+        }
+
+        defer self.flushBatchAcquireWallNs(batch);
+
+        const deadline_ns = monotonicNowNs() +| (self.io_timeout_ms *| std.time.ns_per_ms);
+
+        while (batch.inflight_finalized < batch.inflight_count or batch.misses_finalized < batch.miss_count) {
+            // Submit any deferred misses only when `!batch.allSubmitted()`.
+            // When `batch.allSubmitted()` is already true, this loop executes 0 times
+            // and `out_weights` is never read or written during Stage 1 GPU execution.
+            if (batch.next_to_submit < batch.miss_count) {
+                try self.pumpPendingBatchMisses(batch, out_weights);
+            }
+
+            if (self.reader.inflightCount() > 0) {
+                _ = try self.pollCompletions();
+            }
+
+            // Finalize completed Pass 1 inflight hits.
+            for (batch.inflight_hits[0..batch.inflight_count]) |*ih| {
+                if (ih.done) continue;
+                const slot = &self.slots[ih.slot_idx];
+                if (slot.state == .inflight) continue;
+                if (slot.state == .failed) {
+                    const err = mapSlotFailure(slot);
+                    batch.removeCallPin(ih.slot_idx);
+                    self.clearFailedPinnedSlot(ih.slot_idx, ih.rec_idx);
+                    return err;
+                }
+                const fin_ns = monotonicNowNs();
+                const w_ns = fin_ns -| ih.t0;
+                self.stats.prefetch_wait_ns += w_ns;
+                batch.item_wait_ns += w_ns;
+                if (fin_ns > batch.wait_t1) batch.wait_t1 = fin_ns;
+                self.touchSlot(ih.slot_idx);
+                self.bumpSessionFreqBy(ih.rec_idx, ih.mult);
+                if (slot.prefetched_unused) {
+                    slot.prefetched_unused = false;
+                    self.stats.prefetch_hits += 1;
+                } else {
+                    self.stats.cache_hits += 1;
+                }
+                self.maybePromoteSlot(ih.slot_idx, ih.rec_idx);
+                ih.done = true;
+                batch.inflight_finalized += 1;
+            }
+
+            // Finalize completed Pass 2 misses.
+            for (batch.misses[0..batch.next_to_submit]) |*m| {
+                if (m.done) continue;
+                const slot = &self.slots[m.slot_idx];
+                if (slot.state == .inflight) continue;
+                if (slot.state == .failed) {
+                    const err = mapSlotFailure(slot);
+                    batch.removeCallPin(m.slot_idx);
+                    self.clearFailedPinnedSlot(m.slot_idx, m.rec_idx);
+                    return err;
+                }
+                const fin_ns = monotonicNowNs();
+                const w_ns = fin_ns -| m.submit_ns;
+                self.stats.sync_miss_wait_ns += w_ns;
+                batch.item_wait_ns += w_ns;
+                if (fin_ns > batch.wait_t1) batch.wait_t1 = fin_ns;
+                self.touchSlot(m.slot_idx);
+                self.bumpSessionFreqBy(m.rec_idx, m.mult);
+                self.stats.sync_misses += 1;
+                self.maybePromoteSlot(m.slot_idx, m.rec_idx);
+                m.done = true;
+                batch.misses_finalized += 1;
+            }
+
+            if (batch.inflight_finalized == batch.inflight_count and batch.misses_finalized == batch.miss_count) break;
+
+            if (batch.next_to_submit < batch.miss_count) {
+                const nm = batch.misses[batch.next_to_submit];
+                if (self.reader.availableSlots() >= nm.needed_io_blobs and
+                    self.selectBatchVictim(nm.total_bytes) != null)
+                {
+                    continue;
+                }
+            }
+
+            if (self.reader.inflightCount() == 0) return error.NoEvictableSlot;
+            const now = monotonicNowNs();
+            if (now >= deadline_ns) return error.Timeout;
+            const rem_ms = @max(@as(u64, 1), (deadline_ns - now) / std.time.ns_per_ms);
+            const got = try self.waitCompletions(rem_ms);
+            if (got == 0 and self.reader.inflightCount() > 0) return error.Timeout;
+        }
+    }
+
+    fn pumpPendingBatchMisses(
+        self: *ExpertCache,
+        batch: *PendingLayerBatch,
+        out_weights: []moe.ExpertWeights,
+    ) CacheError!void {
+        while (batch.next_to_submit < batch.miss_count) {
+            const m = &batch.misses[batch.next_to_submit];
+            if (m.eid >= out_weights.len) return error.InvalidArgument;
+            const eligible = self.countUnpinnedEligibleSlots(m.total_bytes);
+            if (eligible == 0) return error.NoEvictableSlot;
+            const remaining = batch.miss_count - batch.next_to_submit;
+            const avail_io = self.reader.availableSlots();
+            const pump_budget = @min(remaining, @min(@as(usize, eligible), avail_io));
+            if (pump_budget == 0 or avail_io < m.needed_io_blobs) break;
+
+            const victim_idx = self.selectBatchVictim(m.total_bytes) orelse break;
+
+            self.evictIfReady(victim_idx);
+            const sub_ns = monotonicNowNs();
+            m.submit_ns = sub_ns;
+            if (batch.wait_t0 == null or sub_ns < batch.wait_t0.?) batch.wait_t0 = sub_ns;
+            const cold = self.records[m.rec_idx].placement.?.local_nvme_ssd;
+            try self.startSlotLoad(
+                victim_idx,
+                .{ .layer = batch.layer, .expert = m.eid },
+                m.rec_idx,
+                cold,
+                false,
+                true,
+            );
+            m.slot_idx = victim_idx;
+            out_weights[m.eid] = self.buildColdPinnedSlot(.{ .layer = batch.layer, .expert = m.eid }, victim_idx, cold).weights;
+            batch.pushCallPin(victim_idx);
+            batch.next_to_submit += 1;
+        }
+    }
+
+    fn flushBatchAcquireWallNs(self: *ExpertCache, batch: *PendingLayerBatch) void {
+        if (batch.wait_t0) |t0| {
+            if (batch.wait_t1 >= t0 and batch.item_wait_ns > 0) {
+                self.stats.acquire_wall_ns += @min(batch.wait_t1 -| t0, batch.item_wait_ns);
+            }
+            batch.wait_t0 = null;
+        }
+    }
+
+    fn rollbackBatchPins(self: *ExpertCache, batch: *PendingLayerBatch) void {
+        var ri: usize = batch.call_pins_len;
+        while (ri > 0) {
+            ri -= 1;
+            self.unpinSlot(batch.call_pins[ri]);
+        }
+        batch.call_pins_len = 0;
+    }
+
+    /// Zero-allocation LBA-sorted layer batch acquire with CSR multiplicity promotion
+    /// (`P1.3`, `P2.2`). Thin single-stage wrapper over `beginAcquireLayerBatch` +
+    /// `finishAcquireLayerBatch` with full pin rollback on error (since no Stage-1
+    /// GPU work is in flight).
+    pub fn acquireLayerBatchPinned(
+        self: *ExpertCache,
+        layer: u16,
+        unique_experts: []const u32,
+        csr_offsets: ?[]const u32,
+        out_weights: []moe.ExpertWeights,
+    ) CacheError!void {
+        var batch = try self.beginAcquireLayerBatch(layer, unique_experts, csr_offsets, out_weights);
+        if (!batch.hasPending()) return;
+        errdefer self.rollbackBatchPins(&batch);
+        try self.finishAcquireLayerBatch(&batch, out_weights);
     }
 
     /// Releases all active verification-pass pins (`pin_count = 0`). Zero heap allocation.
@@ -3836,4 +3995,264 @@ test "M9.13 acquire_wall_ns multi-miss wall-clock bound, zero-wait layers, and u
     const ts3 = cache_s.telemetry();
     try std.testing.expectEqual(@as(u64, 2), ts3.unused_prefetched_resident);
     try std.testing.expectEqual(@as(u64, 1), ts3.unused_prefetched_experts);
+}
+
+test "M9.15 beginAcquireLayerBatch / finishAcquireLayerBatch fast path, mixed overlap split, and deferred queue-full submit" {
+    const gpa = std.testing.allocator;
+    const blob_bytes = 2 * page.APPLE_PAGE_SIZE;
+    const num_experts: u16 = 10;
+
+    var pack = try SyntheticColdPack.create("m915_split_batch", 1, num_experts, blob_bytes);
+    defer pack.deinit();
+
+    const spec: PoolSpec = .{
+        .num_slots = 6,
+        .gate_blob_bytes = blob_bytes,
+        .up_blob_bytes = blob_bytes,
+        .down_blob_bytes = blob_bytes,
+    };
+    var pool = try ExpertSlotPool.initOwned(testBudget(try spec.totalBytes()), null, spec);
+    defer pool.deinit();
+
+    var reader = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = 16,
+        .worker_count = 2,
+    });
+    defer reader.deinit(gpa);
+
+    var cache = try ExpertCache.init(gpa, &pool, &reader, .{
+        .num_layers = 1,
+        .num_experts = num_experts,
+        .working_set_ratio_pct = 50,
+    });
+    defer cache.deinit(gpa);
+
+    const hot_reg = try page.WiredRegion.init(3 * page.APPLE_PAGE_SIZE);
+    defer hot_reg.deinit();
+    const hot_weights: moe.ExpertWeights = .{
+        .gate_qweight_offset = 16384,
+        .gate_sb_offset = 16384 + 64,
+        .up_qweight_offset = 32768,
+        .up_sb_offset = 32768 + 64,
+        .down_qweight_offset = 49152,
+        .down_sb_offset = 49152 + 64,
+    };
+    try cache.registerHot(0, 0, .{
+        .gate = try expert.WiredExpert.init(hot_reg.bytes[0..page.APPLE_PAGE_SIZE]),
+        .up = try expert.WiredExpert.init(hot_reg.bytes[page.APPLE_PAGE_SIZE .. 2 * page.APPLE_PAGE_SIZE]),
+        .down = try expert.WiredExpert.init(hot_reg.bytes[2 * page.APPLE_PAGE_SIZE .. 3 * page.APPLE_PAGE_SIZE]),
+        .weights = hot_weights,
+    });
+    for (1..num_experts) |e| {
+        try cache.registerCold(0, @intCast(e), try pack.tripleFor(0, @intCast(e)));
+    }
+
+    // Warm e1 and e2 into `.ready` cold slots.
+    var out_w: [num_experts]moe.ExpertWeights = @splat(std.mem.zeroes(moe.ExpertWeights));
+    try cache.acquireLayerBatchPinned(0, &[_]u32{ 1, 2 }, &[_]u32{ 0, 1, 2 }, &out_w);
+    cache.releasePins();
+    cache.resetTelemetry();
+
+    // 1. Fast path (!hasPending()): hot + ready hits only, 0 wait, 0 Pass-2 work.
+    @memset(&out_w, std.mem.zeroes(moe.ExpertWeights));
+    var fast_batch = try cache.beginAcquireLayerBatch(0, &[_]u32{ 0, 1, 2 }, &[_]u32{ 0, 1, 2, 3 }, &out_w);
+    try std.testing.expect(!fast_batch.hasPending());
+    try std.testing.expect(fast_batch.allSubmitted());
+    try std.testing.expectEqual(@as(u32, 3), fast_batch.resident_count);
+    try std.testing.expectEqual(@as(u32, 0), fast_batch.pending_count);
+    try std.testing.expect(fast_batch.isResident(0));
+    try std.testing.expect(fast_batch.isResident(1));
+    try std.testing.expect(fast_batch.isResident(2));
+    try std.testing.expect(!fast_batch.isResident(3));
+    try std.testing.expectEqual(@as(usize, 2), cache.pinnedCount());
+    try std.testing.expectEqual(hot_weights, out_w[0]);
+    try std.testing.expectEqual(pool.slotArenaOffset(cache.records[1].slot), out_w[1].gate_qweight_offset);
+    try std.testing.expectEqual(pool.slotArenaOffset(cache.records[2].slot), out_w[2].gate_qweight_offset);
+    // Calling finishAcquireLayerBatch on a no-pending batch is a clean no-op.
+    try cache.finishAcquireLayerBatch(&fast_batch, &out_w);
+    try std.testing.expectEqual(@as(u64, 0), cache.telemetry().acquire_wall_ns);
+    cache.releasePins();
+
+    // 2. Mixed hot (e0) + ready (e1) + prefetched/inflight (e3) + misses (e5, e4):
+    //    `beginAcquireLayerBatch` must populate `out_weights` for BOTH resident AND
+    //    submitted/inflight pending experts before returning, and `finishAcquireLayerBatch`
+    //    must leave `out_weights` untouched when `allSubmitted()` is true.
+    cache.resetTelemetry();
+    @memset(&out_w, std.mem.zeroes(moe.ExpertWeights));
+    _ = try cache.prefetch(0, 3);
+    var mixed = try cache.beginAcquireLayerBatch(0, &[_]u32{ 0, 1, 3, 5, 4 }, &[_]u32{ 0, 1, 2, 3, 6, 8 }, &out_w);
+    try std.testing.expect(mixed.hasPending());
+    try std.testing.expect(mixed.allSubmitted());
+    try std.testing.expect(mixed.isResident(0));
+    try std.testing.expect(mixed.isResident(1));
+    try std.testing.expect(!mixed.isResident(4));
+    try std.testing.expect(!mixed.isResident(5));
+    try std.testing.expect(mixed.resident_count >= 2);
+    try std.testing.expect(mixed.pending_count >= 2);
+    try std.testing.expectEqual(@as(u32, 5), mixed.resident_count + mixed.pending_count);
+    try std.testing.expectEqual(@as(usize, 4), cache.pinnedCount());
+
+    // Verify `out_weights` is already fully populated before `finishAcquireLayerBatch`.
+    try std.testing.expectEqual(hot_weights, out_w[0]);
+    for ([_]u32{ 1, 3, 4, 5 }) |eid| {
+        const s = cache.records[eid].slot;
+        try std.testing.expect(s != INVALID_SLOT);
+        try std.testing.expectEqual(pool.slotArenaOffset(s), out_w[eid].gate_qweight_offset);
+    }
+    const out_before_finish = out_w;
+
+    try cache.finishAcquireLayerBatch(&mixed, &out_w);
+    try std.testing.expectEqualSlices(moe.ExpertWeights, &out_before_finish, &out_w);
+    try std.testing.expectEqual(@as(usize, 4), cache.pinnedCount());
+
+    for ([_]u32{ 1, 3, 4, 5 }) |eid| {
+        try std.testing.expect(cache.isResident(0, @intCast(eid)));
+        const s = cache.records[eid].slot;
+        const slice = pool.slotSliceFor(s);
+        try std.testing.expectEqual(expertFillByte(0, @intCast(eid), 0, 0), slice[0]);
+        try std.testing.expectEqual(expertFillByte(0, @intCast(eid), 1, 0), slice[blob_bytes]);
+        try std.testing.expectEqual(expertFillByte(0, @intCast(eid), 2, 0), slice[2 * blob_bytes]);
+    }
+    const tm = cache.telemetry();
+    try std.testing.expectEqual(@as(u64, 2), tm.sync_misses);
+    try std.testing.expectEqual(@as(u64, 1), tm.prefetch_hits);
+    try std.testing.expect(tm.acquire_wall_ns > 0);
+    try std.testing.expect(tm.acquire_wall_ns <= tm.sync_miss_wait_ns + tm.prefetch_wait_ns);
+    cache.releasePins();
+
+    // 3. Queue-full deferred submission (!allSubmitted()): reader max_inflight=3 with
+    //    4 contiguous misses leaves 1 miss deferred to `finishAcquireLayerBatch`.
+    var reader_tight = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = BLOBS_PER_EXPERT,
+        .worker_count = 1,
+    });
+    defer reader_tight.deinit(gpa);
+    var pool_tight = try ExpertSlotPool.initOwned(testBudget(try spec.totalBytes()), null, spec);
+    defer pool_tight.deinit();
+    var cache_tight = try ExpertCache.init(gpa, &pool_tight, &reader_tight, .{
+        .num_layers = 1,
+        .num_experts = 6,
+        .working_set_ratio_pct = 0,
+    });
+    defer cache_tight.deinit(gpa);
+    for (0..6) |e| {
+        try cache_tight.registerCold(0, @intCast(e), try pack.tripleFor(0, @intCast(e)));
+    }
+    var out_t: [6]moe.ExpertWeights = @splat(std.mem.zeroes(moe.ExpertWeights));
+    var tight_batch = try cache_tight.beginAcquireLayerBatch(0, &[_]u32{ 0, 1, 2, 3 }, null, &out_t);
+    try std.testing.expect(tight_batch.hasPending());
+    try std.testing.expect(!tight_batch.allSubmitted());
+    try std.testing.expectEqual(@as(u32, 0), tight_batch.resident_count);
+    try std.testing.expectEqual(@as(u32, 4), tight_batch.pending_count);
+    try cache_tight.finishAcquireLayerBatch(&tight_batch, &out_t);
+    try std.testing.expect(tight_batch.allSubmitted());
+    try std.testing.expectEqual(@as(usize, 4), cache_tight.pinnedCount());
+    for (0..4) |e| {
+        const s = cache_tight.records[e].slot;
+        try std.testing.expect(s != INVALID_SLOT);
+        try std.testing.expectEqual(pool_tight.slotArenaOffset(s), out_t[e].gate_qweight_offset);
+    }
+    cache_tight.releasePins();
+}
+
+test "M9.15 finishAcquireLayerBatch error preserves Stage-1 resident pins until explicit release" {
+    const gpa = std.testing.allocator;
+    const blob_bytes = page.APPLE_PAGE_SIZE;
+
+    var pack = try SyntheticColdPack.create("m915_err_pins", 1, 4, blob_bytes);
+    defer pack.deinit();
+
+    const spec: PoolSpec = .{
+        .num_slots = 4,
+        .gate_blob_bytes = blob_bytes,
+        .up_blob_bytes = blob_bytes,
+        .down_blob_bytes = blob_bytes,
+    };
+    var pool = try ExpertSlotPool.initOwned(testBudget(try spec.totalBytes()), null, spec);
+    defer pool.deinit();
+
+    var reader = try aio.AsyncExpertReader.init(gpa, .{
+        .backend = .ecore_pread,
+        .max_inflight = 16,
+        .worker_count = 2,
+    });
+    defer reader.deinit(gpa);
+
+    var cache = try ExpertCache.init(gpa, &pool, &reader, .{
+        .num_layers = 1,
+        .num_experts = 4,
+        .working_set_ratio_pct = 0,
+    });
+    defer cache.deinit(gpa);
+
+    const hot_reg = try page.WiredRegion.init(3 * page.APPLE_PAGE_SIZE);
+    defer hot_reg.deinit();
+    const hot_weights: moe.ExpertWeights = .{
+        .gate_qweight_offset = 16384,
+        .gate_sb_offset = 16448,
+        .up_qweight_offset = 32768,
+        .up_sb_offset = 32832,
+        .down_qweight_offset = 49152,
+        .down_sb_offset = 49216,
+    };
+    try cache.registerHot(0, 0, .{
+        .gate = try expert.WiredExpert.init(hot_reg.bytes[0..page.APPLE_PAGE_SIZE]),
+        .up = try expert.WiredExpert.init(hot_reg.bytes[page.APPLE_PAGE_SIZE .. 2 * page.APPLE_PAGE_SIZE]),
+        .down = try expert.WiredExpert.init(hot_reg.bytes[2 * page.APPLE_PAGE_SIZE .. 3 * page.APPLE_PAGE_SIZE]),
+        .weights = hot_weights,
+    });
+    try cache.registerCold(0, 1, try pack.tripleFor(0, 1));
+
+    // Point e2's down blob past EOF so async read fails deterministically with `error.ShortRead`.
+    var bad_triple = try pack.tripleFor(0, 2);
+    bad_triple.down.offset = 128 * page.APPLE_PAGE_SIZE;
+    try cache.registerCold(0, 2, bad_triple);
+    try cache.registerCold(0, 3, try pack.tripleFor(0, 3));
+
+    // Pre-warm e1 so it is a `.ready` Stage-1 resident cold slot.
+    var out_w: [4]moe.ExpertWeights = @splat(std.mem.zeroes(moe.ExpertWeights));
+    try cache.acquireLayerBatchPinned(0, &[_]u32{1}, null, &out_w);
+    cache.releasePins();
+    const s_e1 = cache.records[1].slot;
+    try std.testing.expect(s_e1 != INVALID_SLOT);
+
+    // 1. Two-stage split: `finishAcquireLayerBatch` fails on e2 (`ShortRead`) and MUST
+    //    keep Stage-1 resident e1 pinned while clearing only the failed Stage-2 slot e2.
+    var batch = try cache.beginAcquireLayerBatch(0, &[_]u32{ 0, 1, 2 }, null, &out_w);
+    try std.testing.expectEqual(@as(u32, 2), batch.resident_count);
+    try std.testing.expectEqual(@as(u32, 1), batch.pending_count);
+    try std.testing.expect(batch.hasPending());
+    try std.testing.expect(batch.allSubmitted());
+    try std.testing.expectEqual(@as(usize, 2), cache.pinnedCount());
+    const s_e2 = cache.records[2].slot;
+    try std.testing.expect(s_e2 != INVALID_SLOT and s_e2 != s_e1);
+
+    try std.testing.expectError(error.ShortRead, cache.finishAcquireLayerBatch(&batch, &out_w));
+
+    // Failed Stage-2 miss slot e2 was unpinned and cleared; Stage-1 resident e1 remains pinned!
+    try std.testing.expectEqual(INVALID_SLOT, cache.records[2].slot);
+    try std.testing.expectEqual(SlotState.empty, cache.slots[s_e2].state);
+    try std.testing.expectEqual(@as(u32, 0), cache.slots[s_e2].pin_count);
+    try std.testing.expectEqual(s_e1, cache.records[1].slot);
+    try std.testing.expectEqual(SlotState.ready, cache.slots[s_e1].state);
+    try std.testing.expectEqual(@as(u32, 1), cache.slots[s_e1].pin_count);
+    try std.testing.expectEqual(@as(usize, 1), cache.pinnedCount());
+
+    // Caller's post-GPU-idle `releasePins()` cleanly unpins e1 with zero double-unpin.
+    cache.releasePins();
+    try std.testing.expectEqual(@as(usize, 0), cache.pinnedCount());
+    try std.testing.expectEqual(@as(u32, 0), cache.slots[s_e1].pin_count);
+
+    // 2. Single-stage `acquireLayerBatchPinned` wrapper rolls back ALL pins on `finish` error.
+    try std.testing.expectError(error.ShortRead, cache.acquireLayerBatchPinned(0, &[_]u32{ 0, 1, 2 }, null, &out_w));
+    try std.testing.expectEqual(@as(usize, 0), cache.pinnedCount());
+    try std.testing.expectEqual(@as(u32, 0), cache.slots[s_e1].pin_count);
+    try std.testing.expectEqual(INVALID_SLOT, cache.records[2].slot);
+
+    // Cache remains completely healthy for subsequent acquires.
+    try cache.acquireLayerBatchPinned(0, &[_]u32{ 1, 3 }, null, &out_w);
+    try std.testing.expectEqual(@as(usize, 2), cache.pinnedCount());
+    cache.releasePins();
 }

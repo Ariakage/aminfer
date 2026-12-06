@@ -528,6 +528,25 @@ fn validateWorkspaceSpec(spec: WorkspaceSpec) WorkspaceError!void {
     if (spec.top_k > MAX_TOP_K or spec.top_k > spec.num_experts) return error.UnsupportedTopK;
 }
 
+/// Maximum routed CSR assignments supported by stack-only two-stage CPU
+/// partitioning (`64 * MAX_TOP_K = 1024`, ~12 KiB stack scratch). Above this
+/// threshold `MoeWorkspace.partitionTwoStageCpu` returns `null` so callers fall
+/// back to single-stage execution without touching `down_out` (which may hold
+/// zeroed skipped cold-tail rows from `filterColdTailWorkspace`).
+pub const TWO_STAGE_MAX_ASSIGNMENTS: usize = 64 * MAX_TOP_K;
+
+/// Read-only value-copied `MoeWorkspace` views produced by
+/// `MoeWorkspace.partitionTwoStageCpu` for zero-race Stage-1 (resident) and
+/// Stage-2 (pending) async MoE execution (`M9.15` `G31`).
+pub const TwoStagePartition = struct {
+    stage1_ws: MoeWorkspace,
+    stage2_ws: MoeWorkspace,
+    stage1_unique: u32,
+    stage2_unique: u32,
+    stage1_assignments: u32,
+    stage2_assignments: u32,
+};
+
 /// Preallocated wired workspace for deduplicated MoE routing and SwiGLU FFN.
 /// Carved once at startup from a `WiredArena`; zero heap allocation at runtime.
 pub const MoeWorkspace = struct {
@@ -535,6 +554,10 @@ pub const MoeWorkspace = struct {
 
     router_logits_off: u64,
     schedule_header_off: u64,
+    /// Original primary schedule header offset from `MoeWorkspace.init` (never
+    /// overwritten when callers redirect `schedule_header_off` to per-layer
+    /// telemetry slots `layer_sched_hdr_raw[l]`).
+    base_schedule_header_off: u64,
     unique_experts_off: u64,
     expert_token_offsets_off: u64,
     token_indices_off: u64,
@@ -550,6 +573,14 @@ pub const MoeWorkspace = struct {
     bucket_expert_token_offsets_off: u64,
     bucket_unique_stride_u32: u32,
     bucket_offsets_stride_u32: u32,
+    // Preallocated M9.15 Stage-2 CSR schedule & per-scheme buckets (zero-race
+    // two-stage async MoE overlap; ~13 KiB at E=256, zero hot-path alloc).
+    stage2_schedule_header_off: u64,
+    stage2_unique_experts_off: u64,
+    stage2_expert_token_offsets_off: u64,
+    stage2_bucket_headers_off: u64,
+    stage2_bucket_unique_experts_off: u64,
+    stage2_bucket_expert_token_offsets_off: u64,
     // Preallocated G7 shared-expert scalar gate & optional dedicated intermediate scratch.
     shared_gate_scores_off: u64,
     shared_inter_off: u64,
@@ -573,6 +604,13 @@ pub const MoeWorkspace = struct {
     bucket_headers_raw: []u8,
     bucket_unique_experts: []u32,
     bucket_expert_token_offsets: []u32,
+    stage2_schedule_header_raw: []u8,
+    stage2_schedule_header: *ScheduleHeader,
+    stage2_unique_experts: []u32,
+    stage2_expert_token_offsets: []u32,
+    stage2_bucket_headers_raw: []u8,
+    stage2_bucket_unique_experts: []u32,
+    stage2_bucket_expert_token_offsets: []u32,
     shared_gate_scores: []f32,
     shared_inter: []f16,
     short_suffix_worklist_hdr: *ShortSuffixWorklistHeader,
@@ -615,6 +653,13 @@ pub const MoeWorkspace = struct {
             std.math.mul(usize, assignments, @sizeOf(f32)) catch return error.Overflow,
             std.math.mul(usize, inter_elems, @sizeOf(f16)) catch return error.Overflow,
             std.math.mul(usize, down_elems, @sizeOf(f32)) catch return error.Overflow,
+            NUM_SCHEME_BUCKETS * BUCKET_HEADER_STRIDE,
+            NUM_SCHEME_BUCKETS * bucket_u_stride,
+            NUM_SCHEME_BUCKETS * bucket_o_stride,
+            // Stage-2 schedule & per-scheme buckets (M9.15 G31).
+            BUCKET_HEADER_STRIDE,
+            std.math.mul(usize, n_exp, @sizeOf(u32)) catch return error.Overflow,
+            std.math.mul(usize, n_exp + 1, @sizeOf(u32)) catch return error.Overflow,
             NUM_SCHEME_BUCKETS * BUCKET_HEADER_STRIDE,
             NUM_SCHEME_BUCKETS * bucket_u_stride,
             NUM_SCHEME_BUCKETS * bucket_o_stride,
@@ -681,6 +726,12 @@ pub const MoeWorkspace = struct {
         const bucket_hdrs_raw = try arena.allocAligned(bucket_hdrs_bytes, 64);
         const bucket_uniq_raw = try arena.allocAligned(bucket_uniq_bytes, 64);
         const bucket_offs_raw = try arena.allocAligned(bucket_offs_bytes, 64);
+        const stage2_sched_hdr_raw = try arena.allocAligned(BUCKET_HEADER_STRIDE, 64);
+        const stage2_uniq_raw = try arena.allocAligned(uniq_bytes, 64);
+        const stage2_offs_raw = try arena.allocAligned(offs_bytes, 64);
+        const stage2_bucket_hdrs_raw = try arena.allocAligned(bucket_hdrs_bytes, 64);
+        const stage2_bucket_uniq_raw = try arena.allocAligned(bucket_uniq_bytes, 64);
+        const stage2_bucket_offs_raw = try arena.allocAligned(bucket_offs_bytes, 64);
         const shared_gate_raw = try arena.allocAligned(shared_gate_bytes, 64);
         const shared_inter_raw: ?[]u8 = if (shared_inter_bytes > 0)
             try arena.allocAligned(shared_inter_bytes, 64)
@@ -691,9 +742,12 @@ pub const MoeWorkspace = struct {
 
         @memset(sched_hdr_raw, 0);
         @memset(bucket_hdrs_raw, 0);
+        @memset(stage2_sched_hdr_raw, 0);
+        @memset(stage2_bucket_hdrs_raw, 0);
         @memset(shared_gate_raw, 0);
         @memset(ss_hdr_raw, 0);
 
+        const sched_hdr_off = arena.offsetOf(sched_hdr_raw.ptr);
         const inter_off = arena.offsetOf(inter_raw.ptr);
         const shared_inter_off = if (shared_inter_raw) |sr| arena.offsetOf(sr.ptr) else inter_off;
         const shared_inter_slice: []f16 = if (shared_inter_raw) |sr| @alignCast(std.mem.bytesAsSlice(f16, sr)) else &.{};
@@ -701,7 +755,8 @@ pub const MoeWorkspace = struct {
         return .{
             .spec = spec,
             .router_logits_off = arena.offsetOf(router_logits_raw.ptr),
-            .schedule_header_off = arena.offsetOf(sched_hdr_raw.ptr),
+            .schedule_header_off = sched_hdr_off,
+            .base_schedule_header_off = sched_hdr_off,
             .unique_experts_off = arena.offsetOf(uniq_raw.ptr),
             .expert_token_offsets_off = arena.offsetOf(offs_raw.ptr),
             .token_indices_off = arena.offsetOf(tok_idx_raw.ptr),
@@ -716,6 +771,12 @@ pub const MoeWorkspace = struct {
             .bucket_expert_token_offsets_off = arena.offsetOf(bucket_offs_raw.ptr),
             .bucket_unique_stride_u32 = @intCast(bucket_u_stride_bytes / @sizeOf(u32)),
             .bucket_offsets_stride_u32 = @intCast(bucket_o_stride_bytes / @sizeOf(u32)),
+            .stage2_schedule_header_off = arena.offsetOf(stage2_sched_hdr_raw.ptr),
+            .stage2_unique_experts_off = arena.offsetOf(stage2_uniq_raw.ptr),
+            .stage2_expert_token_offsets_off = arena.offsetOf(stage2_offs_raw.ptr),
+            .stage2_bucket_headers_off = arena.offsetOf(stage2_bucket_hdrs_raw.ptr),
+            .stage2_bucket_unique_experts_off = arena.offsetOf(stage2_bucket_uniq_raw.ptr),
+            .stage2_bucket_expert_token_offsets_off = arena.offsetOf(stage2_bucket_offs_raw.ptr),
             .shared_gate_scores_off = arena.offsetOf(shared_gate_raw.ptr),
             .shared_inter_off = shared_inter_off,
             .short_suffix_worklist_hdr_off = arena.offsetOf(ss_hdr_raw.ptr),
@@ -736,6 +797,13 @@ pub const MoeWorkspace = struct {
             .bucket_headers_raw = bucket_hdrs_raw,
             .bucket_unique_experts = @alignCast(std.mem.bytesAsSlice(u32, bucket_uniq_raw)),
             .bucket_expert_token_offsets = @alignCast(std.mem.bytesAsSlice(u32, bucket_offs_raw)),
+            .stage2_schedule_header_raw = stage2_sched_hdr_raw,
+            .stage2_schedule_header = @ptrCast(@alignCast(stage2_sched_hdr_raw.ptr)),
+            .stage2_unique_experts = @alignCast(std.mem.bytesAsSlice(u32, stage2_uniq_raw)),
+            .stage2_expert_token_offsets = @alignCast(std.mem.bytesAsSlice(u32, stage2_offs_raw)),
+            .stage2_bucket_headers_raw = stage2_bucket_hdrs_raw,
+            .stage2_bucket_unique_experts = @alignCast(std.mem.bytesAsSlice(u32, stage2_bucket_uniq_raw)),
+            .stage2_bucket_expert_token_offsets = @alignCast(std.mem.bytesAsSlice(u32, stage2_bucket_offs_raw)),
             .shared_gate_scores = @alignCast(std.mem.bytesAsSlice(f32, shared_gate_raw)),
             .shared_inter = shared_inter_slice,
             .short_suffix_worklist_hdr = @ptrCast(@alignCast(ss_hdr_raw.ptr)),
@@ -922,6 +990,251 @@ pub const MoeWorkspace = struct {
             self.spec.intermediate_size,
             self.spec.hidden_size,
         );
+    }
+
+    /// Zero-allocation CPU-side two-stage CSR partitioner (`M9.15` `G31`).
+    ///
+    /// Partitions the active routed schedule currently in `self` (while the GPU
+    /// is idle after router `flushFrame`) into two strictly disjoint, read-only
+    /// `MoeWorkspace` views:
+    /// - `stage1_ws`: resident experts (`eid < resident_mask.len and resident_mask[eid]`),
+    ///   using `self.base_schedule_header_off` (NEVER overwriting an external
+    ///   per-layer `layer_sched_hdr_raw[l]` redirected onto `self.schedule_header`!)
+    ///   and CSR assignment / `inter` range `[0 .. stage1_assignments)`.
+    /// - `stage2_ws`: pending experts (`!is_resident`), using preallocated
+    ///   `stage2_*` schedule/bucket storage and CSR assignment / `inter` range
+    ///   `[stage1_assignments .. total_assignments)`.
+    ///
+    /// When `expert_dtypes` is non-null (G13 heterogeneous MoE), both stages
+    /// compact assignments in ascending scheme-bucket order and populate their
+    /// respective per-scheme CSR buckets and G20 indirect dispatch args.
+    ///
+    /// Uses stack scratch `[TWO_STAGE_MAX_ASSIGNMENTS]` (`64 * MAX_TOP_K`, ~12 KiB)
+    /// and NEVER aliases `self.down_out` (preserving skipped cold-tail zero rows
+    /// written by `filterColdTailWorkspace`). Returns `null` without mutating
+    /// `self` when ineligible (`total_assignments > TWO_STAGE_MAX_ASSIGNMENTS`,
+    /// malformed offsets, or either stage has 0 active experts).
+    pub fn partitionTwoStageCpu(
+        self: *MoeWorkspace,
+        resident_mask: []const bool,
+        expert_dtypes: ?[]const quant.WeightDType,
+    ) ?TwoStagePartition {
+        const hdr = self.schedule_header.*;
+        const num_u: usize = hdr.num_unique_experts;
+        const total_a: usize = hdr.total_assignments;
+        if (num_u == 0 or total_a == 0) return null;
+        if (num_u > MAX_EXPERTS or total_a > TWO_STAGE_MAX_ASSIGNMENTS) return null;
+        if (total_a > self.token_indices.len or num_u > self.unique_experts.len or num_u + 1 > self.expert_token_offsets.len) {
+            return null;
+        }
+        if (self.expert_token_offsets[0] != 0 or self.expert_token_offsets[num_u] != total_a) {
+            return null;
+        }
+
+        var res_u_check: u32 = 0;
+        var pend_u_check: u32 = 0;
+        for (0..num_u) |ui| {
+            const s0 = self.expert_token_offsets[ui];
+            const s1 = self.expert_token_offsets[ui + 1];
+            if (s0 > s1 or s1 > total_a) return null;
+            const eid = self.unique_experts[ui];
+            if (expert_dtypes) |ed| {
+                if (eid >= ed.len) return null;
+            }
+            if (eid < resident_mask.len and resident_mask[eid]) {
+                res_u_check += 1;
+            } else {
+                pend_u_check += 1;
+            }
+        }
+        if (res_u_check == 0 or pend_u_check == 0) return null;
+
+        var orig_u: [MAX_EXPERTS]u32 = undefined;
+        var orig_off: [MAX_EXPERTS + 1]u32 = undefined;
+        @memcpy(orig_u[0..num_u], self.unique_experts[0..num_u]);
+        @memcpy(orig_off[0 .. num_u + 1], self.expert_token_offsets[0 .. num_u + 1]);
+
+        var stack_tok: [TWO_STAGE_MAX_ASSIGNMENTS]u32 = undefined;
+        var stack_rw: [TWO_STAGE_MAX_ASSIGNMENTS]f32 = undefined;
+        var stack_sk: [TWO_STAGE_MAX_ASSIGNMENTS]u32 = undefined;
+        const orig_tok = stack_tok[0..total_a];
+        const orig_rw = stack_rw[0..total_a];
+        const orig_sk = stack_sk[0..total_a];
+        @memcpy(orig_tok, self.token_indices[0..total_a]);
+        @memcpy(orig_rw, self.routing_weights[0..total_a]);
+        @memcpy(orig_sk, self.slot_k_indices[0..total_a]);
+
+        var stage1_ws = self.*;
+        stage1_ws.schedule_header_off = self.base_schedule_header_off;
+        stage1_ws.schedule_header_raw = self.schedule_header_raw;
+        stage1_ws.schedule_header = @ptrCast(@alignCast(self.schedule_header_raw.ptr));
+
+        var stage2_ws = self.*;
+        stage2_ws.schedule_header_off = self.stage2_schedule_header_off;
+        stage2_ws.schedule_header_raw = self.stage2_schedule_header_raw;
+        stage2_ws.schedule_header = self.stage2_schedule_header;
+        stage2_ws.unique_experts_off = self.stage2_unique_experts_off;
+        stage2_ws.unique_experts = self.stage2_unique_experts;
+        stage2_ws.expert_token_offsets_off = self.stage2_expert_token_offsets_off;
+        stage2_ws.expert_token_offsets = self.stage2_expert_token_offsets;
+        stage2_ws.bucket_headers_off = self.stage2_bucket_headers_off;
+        stage2_ws.bucket_headers_raw = self.stage2_bucket_headers_raw;
+        stage2_ws.bucket_unique_experts_off = self.stage2_bucket_unique_experts_off;
+        stage2_ws.bucket_unique_experts = self.stage2_bucket_unique_experts;
+        stage2_ws.bucket_expert_token_offsets_off = self.stage2_bucket_expert_token_offsets_off;
+        stage2_ws.bucket_expert_token_offsets = self.stage2_bucket_expert_token_offsets;
+
+        var run_a: u32 = 0;
+        var s1_u: u32 = 0;
+        var s2_u: u32 = 0;
+        var s1_a: u32 = 0;
+        var s2_a: u32 = 0;
+
+        if (expert_dtypes) |ed| {
+            const stages = [_]struct { ws: *MoeWorkspace, want_res: bool }{
+                .{ .ws = &stage1_ws, .want_res = true },
+                .{ .ws = &stage2_ws, .want_res = false },
+            };
+            for (stages) |st| {
+                const stage_a_start = run_a;
+                var stage_u: u32 = 0;
+                for (0..NUM_SCHEME_BUCKETS) |s_idx| {
+                    const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
+                    const u_base: usize = s_idx * self.bucket_unique_stride_u32;
+                    const o_base: usize = s_idx * self.bucket_offsets_stride_u32;
+                    var u_s: u32 = 0;
+                    var a_s: u32 = 0;
+                    for (0..num_u) |ui| {
+                        const eid = orig_u[ui];
+                        const is_res = eid < resident_mask.len and resident_mask[eid];
+                        if (is_res != st.want_res) continue;
+                        if (ed[eid] != scheme) continue;
+                        const slot_start = run_a;
+                        st.ws.bucket_unique_experts[u_base + u_s] = eid;
+                        st.ws.bucket_expert_token_offsets[o_base + u_s] = slot_start;
+                        st.ws.unique_experts[stage_u] = eid;
+                        st.ws.expert_token_offsets[stage_u] = slot_start;
+                        const s0 = orig_off[ui];
+                        const s1 = orig_off[ui + 1];
+                        for (s0..s1) |ai| {
+                            self.token_indices[run_a] = orig_tok[ai];
+                            self.routing_weights[run_a] = orig_rw[ai];
+                            self.slot_k_indices[run_a] = orig_sk[ai];
+                            run_a += 1;
+                            a_s += 1;
+                        }
+                        u_s += 1;
+                        stage_u += 1;
+                    }
+                    st.ws.bucket_expert_token_offsets[o_base + u_s] = run_a;
+                    st.ws.bucketHeaderMut(scheme).* = .{
+                        .num_unique_experts = u_s,
+                        .total_assignments = a_s,
+                        .m = hdr.m,
+                        .top_k = hdr.top_k,
+                    };
+                    writeScheduleSlotIndirect(
+                        st.ws.bucket_headers_raw.ptr + s_idx * BUCKET_HEADER_STRIDE,
+                        u_s,
+                        self.spec.intermediate_size,
+                        self.spec.hidden_size,
+                    );
+                }
+                const stage_a = run_a - stage_a_start;
+                st.ws.expert_token_offsets[stage_u] = run_a;
+                st.ws.schedule_header.* = .{
+                    .num_unique_experts = stage_u,
+                    .total_assignments = stage_a,
+                    .m = hdr.m,
+                    .top_k = hdr.top_k,
+                };
+                writeScheduleSlotIndirect(
+                    st.ws.schedule_header_raw.ptr,
+                    stage_u,
+                    self.spec.intermediate_size,
+                    self.spec.hidden_size,
+                );
+                if (st.want_res) {
+                    s1_u = stage_u;
+                    s1_a = stage_a;
+                } else {
+                    s2_u = stage_u;
+                    s2_a = stage_a;
+                }
+            }
+        } else {
+            // Homogeneous MoE fast path: compact [0..s1_a) resident then [s1_a..total_a) pending.
+            for (0..num_u) |ui| {
+                const eid = orig_u[ui];
+                if (!(eid < resident_mask.len and resident_mask[eid])) continue;
+                stage1_ws.unique_experts[s1_u] = eid;
+                stage1_ws.expert_token_offsets[s1_u] = run_a;
+                const s0 = orig_off[ui];
+                const s1 = orig_off[ui + 1];
+                for (s0..s1) |ai| {
+                    self.token_indices[run_a] = orig_tok[ai];
+                    self.routing_weights[run_a] = orig_rw[ai];
+                    self.slot_k_indices[run_a] = orig_sk[ai];
+                    run_a += 1;
+                }
+                s1_u += 1;
+            }
+            s1_a = run_a;
+            stage1_ws.expert_token_offsets[s1_u] = s1_a;
+            stage1_ws.schedule_header.* = .{
+                .num_unique_experts = s1_u,
+                .total_assignments = s1_a,
+                .m = hdr.m,
+                .top_k = hdr.top_k,
+            };
+            writeScheduleSlotIndirect(
+                stage1_ws.schedule_header_raw.ptr,
+                s1_u,
+                self.spec.intermediate_size,
+                self.spec.hidden_size,
+            );
+
+            for (0..num_u) |ui| {
+                const eid = orig_u[ui];
+                if (eid < resident_mask.len and resident_mask[eid]) continue;
+                stage2_ws.unique_experts[s2_u] = eid;
+                stage2_ws.expert_token_offsets[s2_u] = run_a;
+                const s0 = orig_off[ui];
+                const s1 = orig_off[ui + 1];
+                for (s0..s1) |ai| {
+                    self.token_indices[run_a] = orig_tok[ai];
+                    self.routing_weights[run_a] = orig_rw[ai];
+                    self.slot_k_indices[run_a] = orig_sk[ai];
+                    run_a += 1;
+                }
+                s2_u += 1;
+            }
+            s2_a = run_a - s1_a;
+            stage2_ws.expert_token_offsets[s2_u] = run_a;
+            stage2_ws.schedule_header.* = .{
+                .num_unique_experts = s2_u,
+                .total_assignments = s2_a,
+                .m = hdr.m,
+                .top_k = hdr.top_k,
+            };
+            writeScheduleSlotIndirect(
+                stage2_ws.schedule_header_raw.ptr,
+                s2_u,
+                self.spec.intermediate_size,
+                self.spec.hidden_size,
+            );
+        }
+
+        std.debug.assert(s1_u + s2_u == num_u);
+        std.debug.assert(s1_a + s2_a == total_a);
+        return .{
+            .stage1_ws = stage1_ws,
+            .stage2_ws = stage2_ws,
+            .stage1_unique = s1_u,
+            .stage2_unique = s2_u,
+            .stage1_assignments = s1_a,
+            .stage2_assignments = s2_a,
+        };
     }
 };
 
@@ -2622,33 +2935,121 @@ pub const MoePipelines = struct {
         }
     }
 
-    /// Encodes the optional shared-expert pre-reduce stages (`ami_moe_shared_gate`,
-    /// `ami_moe_shared_gate_up_swiglu*`), then `ami_moe_reduce_f16`, then
-    /// `ami_moe_shared_down_accum*` accumulating into `args.out`.
-    /// Running shared Gate/GateUp BEFORE `encodeReduce` keeps `args.x` untouched
-    /// even if `args.x` aliases `args.out`, and safely reuses `workspace.inter`
-    /// after routed `DownProj` when `workspace.spec.shared_intermediate_size == 0`.
-    fn encodeReduceAndOptionalShared(
+    /// Returns `true` iff `args.shared_expert` can safely execute its pre-reduce
+    /// stage (`shared_gate` + `shared_gate_up_swiglu`) concurrently with Stage-1
+    /// routed experts without aliasing `workspace.inter` or `workspace.down_out`
+    /// (`M9.15` `G31`, 0-ULP bit-exact).
+    ///
+    /// Requires dedicated `workspace.shared_inter` (`shared_intermediate_size > 0`)
+    /// and a native `MoePipelines` shared-expert dtype (`!se_needs_qf`; `quant_formats`
+    /// shared experts alias `down_out` as `up_bind` and must run post-reduce).
+    pub fn canSplitSharedExpertPreReduce(args: MoELayerArgs, se_needs_qf: bool) bool {
+        if (args.shared_expert == null or se_needs_qf) return false;
+        if (args.workspace.spec.shared_intermediate_size == 0) return false;
+        const se_inter = if (args.shared_intermediate_size > 0) args.shared_intermediate_size else args.intermediate_size;
+        return se_inter > 0 and se_inter <= args.workspace.spec.shared_intermediate_size;
+    }
+
+    /// Returns `true` iff `args.base.shared_expert` requires `QuantFormatPipelines`
+    /// (heterogeneous shared-expert projections or non-legacy quant_formats dtype).
+    pub fn sharedExpertNeedsQuantFormats(args: MoELayerMultiFormatArgs) bool {
+        const se_gate_amf = args.shared_expert_amf_dtype orelse args.scheme_descs[0].gate_up_dtype;
+        const se_up_amf = args.shared_expert_up_amf_dtype orelse se_gate_amf;
+        const se_dn_amf = args.shared_expert_down_amf_dtype orelse se_gate_amf;
+        const se_gate_gs = args.shared_expert_group_size;
+        const se_up_gs = if (args.shared_expert_up_group_size != 0) args.shared_expert_up_group_size else se_gate_gs;
+        const se_dn_gs = if (args.shared_expert_down_group_size != 0) args.shared_expert_down_group_size else se_gate_gs;
+        const se_hetero = (se_gate_amf != se_up_amf) or (se_gate_amf != se_dn_amf) or
+            (se_gate_gs != se_up_gs) or (se_gate_gs != se_dn_gs);
+        return se_hetero or
+            dequant.usesQuantFormats(se_gate_amf, se_gate_gs) or
+            dequant.usesQuantFormats(se_up_amf, se_up_gs) or
+            dequant.usesQuantFormats(se_dn_amf, se_dn_gs);
+    }
+
+    /// Encodes ONLY the shared-expert pre-reduce stages (`ami_moe_shared_gate`
+    /// if gated + `ami_moe_shared_gate_up_swiglu*`) into `workspace.shared_gate_scores`
+    /// and `workspace.shared_inter`.
+    ///
+    /// For two-stage async MoE overlap (Stage 1), callers must verify
+    /// `canSplitSharedExpertPreReduce(args, se_needs_qf)` so writes go strictly
+    /// to dedicated `workspace.shared_inter` (disjoint from routed `inter`), then
+    /// complete Stage 2 with `encodeReduce` -> `encodeSharedExpertDownAccum` (or
+    /// `encodeReduceAndOptionalSharedPost(..., true, true)`) for 0-ULP parity.
+    pub fn encodeSharedExpertPreReduce(
         self: MoePipelines,
         frame: *metal.Compute.Frame,
         args: MoELayerArgs,
         default_shared_dtype: quant.WeightDType,
+        insert_barrier_before: bool,
+    ) EncodeError!void {
+        const se = args.shared_expert orelse return error.InvalidArgument;
+        const se_dtype = args.shared_expert_dtype orelse default_shared_dtype;
+        const se_inter = if (args.shared_intermediate_size > 0) args.shared_intermediate_size else args.intermediate_size;
+        const se_weights = args.shared_weights_base orelse args.weights_base;
+        try self.encodeSharedExpertPreReduceImpl(frame, se_dtype, se, se_weights, args, se_inter, insert_barrier_before);
+    }
+
+    /// Encodes ONLY `ami_moe_shared_down_accum*`, accumulating the previously
+    /// computed `workspace.shared_inter` (and optional `workspace.shared_gate_scores`)
+    /// into `args.out` via `out[o] = half(float(out[o]) + y_f32)`.
+    ///
+    /// Must execute AFTER `encodeReduce` (`insert_barrier_before = true`) to
+    /// preserve exact 0-ULP rounding `half(float(half(res + routed)) + y)`.
+    pub fn encodeSharedExpertDownAccum(
+        self: MoePipelines,
+        frame: *metal.Compute.Frame,
+        args: MoELayerArgs,
+        default_shared_dtype: quant.WeightDType,
+        insert_barrier_before: bool,
+    ) EncodeError!void {
+        const se = args.shared_expert orelse return error.InvalidArgument;
+        const se_dtype = args.shared_expert_dtype orelse default_shared_dtype;
+        const se_inter = if (args.shared_intermediate_size > 0) args.shared_intermediate_size else args.intermediate_size;
+        const se_weights = args.shared_weights_base orelse args.weights_base;
+        try self.encodeSharedExpertDownAccumImpl(frame, se_dtype, se, se_weights, args, se_inter, insert_barrier_before);
+    }
+
+    /// Encodes `ami_moe_reduce_f16` (fixed `k = 0..top_k-1` FP32 sum + optional
+    /// residual -> `args.out`) and optional shared expert. When `shared_pre_reduced`
+    /// is `true`, skips `encodeSharedExpertPreReduce` (already executed in Stage 1)
+    /// and runs `encodeReduce` -> `encodeSharedExpertDownAccum`, preserving exact
+    /// 0-ULP bit-for-bit rounding `half(float(half(res + routed)) + y)`.
+    pub fn encodeReduceAndOptionalSharedPost(
+        self: MoePipelines,
+        frame: *metal.Compute.Frame,
+        args: MoELayerArgs,
+        default_shared_dtype: quant.WeightDType,
+        shared_pre_reduced: bool,
+        insert_barrier_before: bool,
     ) EncodeError!void {
         if (args.shared_expert) |se| {
             const se_dtype = args.shared_expert_dtype orelse default_shared_dtype;
             const se_inter = if (args.shared_intermediate_size > 0) args.shared_intermediate_size else args.intermediate_size;
             const se_weights = args.shared_weights_base orelse args.weights_base;
-            try self.encodeSharedExpertPreReduce(frame, se_dtype, se, se_weights, args, se_inter, true);
-            try self.encodeReduce(frame, .{
-                .workspace = args.workspace,
-                .workspace_buf = args.workspace_buf,
-                .residual = args.residual,
-                .out = args.out,
-                .m = args.m,
-                .hidden_size = args.hidden_size,
-                .top_k = args.top_k,
-            }, true);
-            try self.encodeSharedExpertDownAccum(frame, se_dtype, se, se_weights, args, se_inter, true);
+            if (!shared_pre_reduced) {
+                try self.encodeSharedExpertPreReduceImpl(frame, se_dtype, se, se_weights, args, se_inter, insert_barrier_before);
+                try self.encodeReduce(frame, .{
+                    .workspace = args.workspace,
+                    .workspace_buf = args.workspace_buf,
+                    .residual = args.residual,
+                    .out = args.out,
+                    .m = args.m,
+                    .hidden_size = args.hidden_size,
+                    .top_k = args.top_k,
+                }, true);
+            } else {
+                try self.encodeReduce(frame, .{
+                    .workspace = args.workspace,
+                    .workspace_buf = args.workspace_buf,
+                    .residual = args.residual,
+                    .out = args.out,
+                    .m = args.m,
+                    .hidden_size = args.hidden_size,
+                    .top_k = args.top_k,
+                }, insert_barrier_before);
+            }
+            try self.encodeSharedExpertDownAccumImpl(frame, se_dtype, se, se_weights, args, se_inter, true);
         } else {
             try self.encodeReduce(frame, .{
                 .workspace = args.workspace,
@@ -2658,8 +3059,23 @@ pub const MoePipelines = struct {
                 .m = args.m,
                 .hidden_size = args.hidden_size,
                 .top_k = args.top_k,
-            }, true);
+            }, insert_barrier_before);
         }
+    }
+
+    /// Encodes the optional shared-expert pre-reduce stages (`ami_moe_shared_gate`,
+    /// `ami_moe_shared_gate_up_swiglu*`), then `ami_moe_reduce_f16`, then
+    /// `ami_moe_shared_down_accum*` accumulating into `args.out`.
+    /// Running shared Gate/GateUp BEFORE `encodeReduce` keeps `args.x` untouched
+    /// even if `args.x` aliases `args.out`, and safely reuses `workspace.inter`
+    /// after routed `DownProj` when `workspace.spec.shared_intermediate_size == 0`.
+    pub fn encodeReduceAndOptionalShared(
+        self: MoePipelines,
+        frame: *metal.Compute.Frame,
+        args: MoELayerArgs,
+        default_shared_dtype: quant.WeightDType,
+    ) EncodeError!void {
+        try self.encodeReduceAndOptionalSharedPost(frame, args, default_shared_dtype, false, true);
     }
 
     fn resolveSharedInterOffset(workspace: *const MoeWorkspace, m: u32, se_inter: u32) EncodeError!u64 {
@@ -2676,7 +3092,7 @@ pub const MoePipelines = struct {
         return workspace.inter_off;
     }
 
-    fn encodeSharedExpertPreReduce(
+    fn encodeSharedExpertPreReduceImpl(
         self: MoePipelines,
         frame: *metal.Compute.Frame,
         se_dtype: quant.WeightDType,
@@ -2788,7 +3204,7 @@ pub const MoePipelines = struct {
         }
     }
 
-    fn encodeSharedExpertDownAccum(
+    fn encodeSharedExpertDownAccumImpl(
         self: MoePipelines,
         frame: *metal.Compute.Frame,
         se_dtype: quant.WeightDType,
@@ -2881,8 +3297,8 @@ pub const MoePipelines = struct {
         const se = args.shared_expert orelse return error.InvalidArgument;
         const se_inter = if (args.shared_intermediate_size > 0) args.shared_intermediate_size else args.intermediate_size;
         const se_weights = args.shared_weights_base orelse args.weights_base;
-        try self.encodeSharedExpertPreReduce(frame, dtype, se, se_weights, args, se_inter, insert_barrier_before);
-        try self.encodeSharedExpertDownAccum(frame, dtype, se, se_weights, args, se_inter, true);
+        try self.encodeSharedExpertPreReduceImpl(frame, dtype, se, se_weights, args, se_inter, insert_barrier_before);
+        try self.encodeSharedExpertDownAccumImpl(frame, dtype, se, se_weights, args, se_inter, true);
     }
 
     /// Encodes the optional router projection (f32 / f16 / bf16 / quantized
@@ -3432,19 +3848,31 @@ pub const MoePipelines = struct {
         }
 
         // Shared expert + routed reduction.
+        try self.encodeReduceAndOptionalSharedMultiFormat(frame, args, false, true);
+    }
+
+    /// Encodes `ami_moe_reduce_f16` + optional shared expert (both native
+    /// `MoePipelines` and `QuantFormatPipelines` paths) for multi-format layers.
+    /// When `shared_pre_reduced` is `true` (valid only when `!sharedExpertNeedsQuantFormats(args)`),
+    /// skips shared pre-reduce and runs `encodeReduce` -> `encodeSharedExpertDownAccum`
+    /// with exact 0-ULP parity.
+    pub fn encodeReduceAndOptionalSharedMultiFormat(
+        self: MoePipelines,
+        frame: *metal.Compute.Frame,
+        args: MoELayerMultiFormatArgs,
+        shared_pre_reduced: bool,
+        insert_barrier_before: bool,
+    ) EncodeError!void {
+        const base = args.base;
         const se_gate_amf = args.shared_expert_amf_dtype orelse args.scheme_descs[0].gate_up_dtype;
         const se_up_amf = args.shared_expert_up_amf_dtype orelse se_gate_amf;
         const se_dn_amf = args.shared_expert_down_amf_dtype orelse se_gate_amf;
         const se_gate_gs = args.shared_expert_group_size;
         const se_up_gs = if (args.shared_expert_up_group_size != 0) args.shared_expert_up_group_size else se_gate_gs;
         const se_dn_gs = if (args.shared_expert_down_group_size != 0) args.shared_expert_down_group_size else se_gate_gs;
-        const se_hetero = (se_gate_amf != se_up_amf) or (se_gate_amf != se_dn_amf) or
-            (se_gate_gs != se_up_gs) or (se_gate_gs != se_dn_gs);
-        const se_needs_qf = se_hetero or
-            dequant.usesQuantFormats(se_gate_amf, se_gate_gs) or
-            dequant.usesQuantFormats(se_up_amf, se_up_gs) or
-            dequant.usesQuantFormats(se_dn_amf, se_dn_gs);
+        const se_needs_qf = sharedExpertNeedsQuantFormats(args);
         if (base.shared_expert != null and se_needs_qf) {
+            std.debug.assert(!shared_pre_reduced);
             try self.encodeReduce(frame, .{
                 .workspace = base.workspace,
                 .workspace_buf = base.workspace_buf,
@@ -3453,7 +3881,7 @@ pub const MoePipelines = struct {
                 .m = base.m,
                 .hidden_size = base.hidden_size,
                 .top_k = base.top_k,
-            }, true);
+            }, insert_barrier_before);
             const se = base.shared_expert.?;
             const qf = args.qf_pipes orelse return error.PipelineNotInitialized;
             const qf_gate_dt = quant_formats.DType.fromAmf(se_gate_amf) orelse return error.InvalidArgument;
@@ -3601,7 +4029,7 @@ pub const MoePipelines = struct {
             }
         } else {
             const default_se = dequant.legacyWeightDTypeForAmf(args.scheme_descs[0].gate_up_dtype);
-            try self.encodeReduceAndOptionalShared(frame, base, default_se);
+            try self.encodeReduceAndOptionalSharedPost(frame, base, default_se, shared_pre_reduced, insert_barrier_before);
         }
     }
 
@@ -9317,4 +9745,510 @@ test "G30: short-suffix SRAM-MMA prefill at M=32 and M=128 across q3_affine, q4_
             try std.testing.expect(cos_sim >= 0.99995);
         }
     }
+}
+
+fn verifyTwoStageBitExactCase(
+    pipes: MoePipelines,
+    device: metal.Device,
+    compute: *metal.Compute,
+    is_hetero: bool,
+    m: u32,
+    with_shared: bool,
+    with_residual: bool,
+    simulate_cold_tail_skip: bool,
+) !void {
+    const num_experts: u32 = 16;
+    const top_k: u32 = 4;
+    const hidden_size: u32 = 128;
+    const intermediate_size: u32 = 64;
+    const shared_inter_size: u32 = if (with_shared) 64 else 0;
+
+    var expert_dtypes: [num_experts]quant.WeightDType = undefined;
+    var scheme_counts: [NUM_SCHEME_BUCKETS]u32 = @splat(0);
+    for (&expert_dtypes, 0..) |*dt, e| {
+        dt.* = if (!is_hetero)
+            .q4_affine
+        else if (e < 6)
+            .q4_affine
+        else if (e < 11)
+            .q3_affine
+        else
+            .q2_affine;
+        scheme_counts[@backingInt(dt.*)] += 1;
+    }
+
+    var total_weight_bytes: usize = 0;
+    for (expert_dtypes) |dt| {
+        total_weight_bytes += amf.align64(@intCast(try singleExpertBytesForDType(dt, hidden_size, intermediate_size))) + 512;
+    }
+    if (with_shared) {
+        total_weight_bytes += amf.align64(@intCast(try singleExpertBytesForDType(.q4_affine, hidden_size, shared_inter_size))) + 1024;
+    }
+
+    const ws_spec: WorkspaceSpec = .{
+        .max_tokens = m,
+        .num_experts = num_experts,
+        .top_k = top_k,
+        .hidden_size = hidden_size,
+        .intermediate_size = intermediate_size,
+        .shared_intermediate_size = shared_inter_size,
+    };
+    const ws_bytes = try MoeWorkspace.requiredBytes(ws_spec);
+    const x_bytes = @as(usize, m) * hidden_size * @sizeOf(f16);
+    const logits_bytes = @as(usize, m) * num_experts * @sizeOf(f32);
+    const arena_cap = try page.alignUp(
+        total_weight_bytes + 2 * ws_bytes + 4 * x_bytes + logits_bytes + 16384,
+    ) + page.APPLE_PAGE_SIZE;
+    var arena = try makeTestArena(arena_cap);
+    defer arena.deinit();
+
+    var ws_ref = try MoeWorkspace.init(&arena, ws_spec);
+    var ws_two = try MoeWorkspace.init(&arena, ws_spec);
+    // Simulate `exec_core.zig`'s per-layer `layer_sched_hdr_raw[l]` redirect on `ws_two`.
+    const ext_layer_hdr_raw = try arena.allocAligned(BUCKET_HEADER_STRIDE, 64);
+    @memset(ext_layer_hdr_raw, 0);
+    const ext_layer_hdr: *ScheduleHeader = @ptrCast(@alignCast(ext_layer_hdr_raw.ptr));
+    ws_two.schedule_header_off = arena.offsetOf(ext_layer_hdr_raw.ptr);
+    ws_two.schedule_header = ext_layer_hdr;
+
+    const table_raw = try arena.allocAligned(@as(usize, num_experts) * @sizeOf(ExpertWeights), 64);
+    const table: []ExpertWeights = @alignCast(std.mem.bytesAsSlice(ExpertWeights, table_raw));
+    for (0..num_experts) |e| {
+        table[e] = try fillSyntheticExpertForDType(&arena, expert_dtypes[e], hidden_size, intermediate_size, e + 11);
+    }
+
+    const shared_ew: ?ExpertWeights = if (with_shared)
+        try fillSyntheticExpertForDType(&arena, .q4_affine, hidden_size, shared_inter_size, 777)
+    else
+        null;
+    const shared_gate_raw: ?[]u8 = if (with_shared) blk: {
+        const raw = try arena.allocAligned(@as(usize, hidden_size) * @sizeOf(f16), 64);
+        const s: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw));
+        for (s, 0..) |*v, i| v.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 5) % 19)) - 9)) * 0.03125);
+        break :blk raw;
+    } else null;
+
+    const schemes_raw = try arena.allocAligned(num_experts, 64);
+    for (0..num_experts) |e| schemes_raw[e] = @backingInt(expert_dtypes[e]);
+
+    const x_raw = try arena.allocAligned(x_bytes, 64);
+    const resid_raw = try arena.allocAligned(x_bytes, 64);
+    const out_ref_raw = try arena.allocAligned(x_bytes, 64);
+    const out_two_raw = try arena.allocAligned(x_bytes, 64);
+    const logits_raw = try arena.allocAligned(logits_bytes, 64);
+    @memset(out_ref_raw, 0);
+    @memset(out_two_raw, 0);
+
+    const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_raw));
+    const resid_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, resid_raw));
+    const logits_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, logits_raw));
+    for (x_f16, 0..) |*v, i| v.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 17 + 3) % 23)) - 11)) * 0.03125);
+    for (resid_f16, 0..) |*v, i| v.* = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 9) % 17)) - 8)) * 0.0625);
+    for (0..m) |tok| {
+        for (0..num_experts) |e| {
+            // Ensure active experts span multiple scheme buckets and share some overlap across tokens.
+            const base_v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(((tok * 11 + e * 5) % 29))) - 14)) * 0.05;
+            const boost: f32 = if (e == (tok % 4) or e == 6 + (tok % 3) or e == 11 + (tok % 3) or e == 14) 3.5 else 0.0;
+            logits_f32[tok * num_experts + e] = base_v + boost;
+        }
+    }
+
+    const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer gpu_buf.close();
+    try compute.makeResident(&.{gpu_buf});
+
+    // Step 1: GPU route into both `ws_ref` and `ws_two` (then wait idle, matching router `flushFrame`).
+    {
+        var f = try compute.beginFrame(5000);
+        errdefer f.abort();
+        if (is_hetero) {
+            try pipes.encodeRouteTopKBucketed(&f, .f32, .{
+                .logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) },
+                .expert_schemes = .{ .buffer = gpu_buf, .offset = arena.offsetOf(schemes_raw.ptr) },
+                .workspace = &ws_ref,
+                .workspace_buf = gpu_buf,
+                .m = m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .norm_topk_prob = true,
+            }, false);
+            try pipes.encodeRouteTopKBucketed(&f, .f32, .{
+                .logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) },
+                .expert_schemes = .{ .buffer = gpu_buf, .offset = arena.offsetOf(schemes_raw.ptr) },
+                .workspace = &ws_two,
+                .workspace_buf = gpu_buf,
+                .m = m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .norm_topk_prob = true,
+            }, false);
+        } else {
+            try pipes.encodeRouteTopK(&f, .f32, .{
+                .logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) },
+                .workspace = &ws_ref,
+                .workspace_buf = gpu_buf,
+                .m = m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .norm_topk_prob = true,
+            }, false);
+            try pipes.encodeRouteTopK(&f, .f32, .{
+                .logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) },
+                .workspace = &ws_two,
+                .workspace_buf = gpu_buf,
+                .m = m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .norm_topk_prob = true,
+            }, false);
+        }
+        try compute.wait(try f.commit(), 5000);
+    }
+
+    // Fill `down_out` with a non-zero sentinel on both workspaces so any missing row is caught.
+    @memset(ws_ref.down_out, 9876.5);
+    @memset(ws_two.down_out, 9876.5);
+
+    // Optional cold-tail row skip simulation (mirrors `filterColdTailWorkspace`: zero skipped
+    // `(tok, k)` rows in `down_out` and remove them from the routed CSR).
+    if (simulate_cold_tail_skip) {
+        var counts: [num_experts]u32 = @splat(0);
+        var cursors: [num_experts]u32 = @splat(0);
+        for (0..m) |tok| {
+            for (0..top_k) |ki| {
+                const flat = tok * top_k + ki;
+                if ((tok % 2) == 0 and ki == top_k - 1) {
+                    const d_base = flat * hidden_size;
+                    @memset(ws_ref.down_out[d_base .. d_base + hidden_size], 0.0);
+                    @memset(ws_two.down_out[d_base .. d_base + hidden_size], 0.0);
+                } else {
+                    counts[ws_ref.scratch_topk_experts[flat]] += 1;
+                }
+            }
+        }
+        var new_u: u32 = 0;
+        var new_a: u32 = 0;
+        for (0..num_experts) |e| {
+            if (counts[e] == 0) continue;
+            ws_ref.unique_experts[new_u] = @intCast(e);
+            ws_ref.expert_token_offsets[new_u] = new_a;
+            cursors[e] = new_a;
+            new_a += counts[e];
+            new_u += 1;
+        }
+        ws_ref.expert_token_offsets[new_u] = new_a;
+        for (0..m) |tok| {
+            for (0..top_k) |ki| {
+                if ((tok % 2) == 0 and ki == top_k - 1) continue;
+                const flat = tok * top_k + ki;
+                const e = ws_ref.scratch_topk_experts[flat];
+                const dst = cursors[e];
+                cursors[e] += 1;
+                ws_ref.token_indices[dst] = @intCast(tok);
+                ws_ref.routing_weights[dst] = ws_ref.scratch_topk_weights[flat];
+                ws_ref.slot_k_indices[dst] = @intCast(ki);
+            }
+        }
+        ws_ref.schedule_header.* = .{
+            .num_unique_experts = new_u,
+            .total_assignments = new_a,
+            .m = m,
+            .top_k = top_k,
+        };
+        writeScheduleSlotIndirect(ws_ref.schedule_header_raw.ptr, new_u, intermediate_size, hidden_size);
+        if (is_hetero) {
+            ws_ref.rebuildSchemeBucketsCpu(&expert_dtypes);
+        }
+
+        // Mirror filtered CSR onto `ws_two` (with `ws_two.schedule_header` still pointing to `ext_layer_hdr`).
+        @memcpy(ws_two.unique_experts[0..new_u], ws_ref.unique_experts[0..new_u]);
+        @memcpy(ws_two.expert_token_offsets[0 .. new_u + 1], ws_ref.expert_token_offsets[0 .. new_u + 1]);
+        @memcpy(ws_two.token_indices[0..new_a], ws_ref.token_indices[0..new_a]);
+        @memcpy(ws_two.routing_weights[0..new_a], ws_ref.routing_weights[0..new_a]);
+        @memcpy(ws_two.slot_k_indices[0..new_a], ws_ref.slot_k_indices[0..new_a]);
+        ext_layer_hdr.* = ws_ref.schedule_header.*;
+    }
+
+    // Step 2: Partition `ws_two` into Stage-1 (resident) and Stage-2 (pending).
+    const ext_hdr_before = ext_layer_hdr.*;
+    const num_u_orig: usize = ext_hdr_before.num_unique_experts;
+    const total_a_orig: usize = ext_hdr_before.total_assignments;
+    try std.testing.expect(num_u_orig >= 2);
+
+    var resident_mask: [num_experts]bool = @splat(false);
+    for (0..num_u_orig) |ui| {
+        if ((ui % 2) == 0) {
+            resident_mask[ws_two.unique_experts[ui]] = true;
+        }
+    }
+
+    const part = ws_two.partitionTwoStageCpu(&resident_mask, if (is_hetero) &expert_dtypes else null) orelse
+        return error.TestUnexpectedResult;
+
+    // External per-layer schedule header (`layer_sched_hdr_raw[l]`) MUST NEVER be overwritten.
+    try std.testing.expectEqual(ext_hdr_before.num_unique_experts, ext_layer_hdr.num_unique_experts);
+    try std.testing.expectEqual(ext_hdr_before.total_assignments, ext_layer_hdr.total_assignments);
+    try std.testing.expectEqual(ext_hdr_before.m, ext_layer_hdr.m);
+    try std.testing.expectEqual(ext_hdr_before.top_k, ext_layer_hdr.top_k);
+    try std.testing.expectEqual(ws_two.base_schedule_header_off, part.stage1_ws.schedule_header_off);
+    try std.testing.expectEqual(ws_two.stage2_schedule_header_off, part.stage2_ws.schedule_header_off);
+
+    // Disjoint CSR / `inter` offset invariants and G20 indirect grid counts.
+    try std.testing.expectEqual(@as(u32, @intCast(num_u_orig)), part.stage1_unique + part.stage2_unique);
+    try std.testing.expectEqual(@as(u32, @intCast(total_a_orig)), part.stage1_assignments + part.stage2_assignments);
+    try std.testing.expectEqual(@as(u32, 0), part.stage1_ws.expert_token_offsets[0]);
+    try std.testing.expectEqual(part.stage1_assignments, part.stage1_ws.expert_token_offsets[part.stage1_unique]);
+    try std.testing.expectEqual(part.stage1_assignments, part.stage2_ws.expert_token_offsets[0]);
+    try std.testing.expectEqual(@as(u32, @intCast(total_a_orig)), part.stage2_ws.expert_token_offsets[part.stage2_unique]);
+    try std.testing.expectEqual(part.stage1_unique, part.stage1_ws.scheduleIndirectGateUpQ().threadgroups_per_grid[1]);
+    try std.testing.expectEqual(part.stage2_unique, part.stage2_ws.scheduleIndirectGateUpQ().threadgroups_per_grid[1]);
+
+    // Skipped cold-tail zero rows in `down_out` MUST be untouched by `partitionTwoStageCpu`.
+    if (simulate_cold_tail_skip) {
+        for (0..m) |tok| {
+            if ((tok % 2) != 0) continue;
+            const d_base = (tok * top_k + (top_k - 1)) * hidden_size;
+            for (ws_two.down_out[d_base .. d_base + hidden_size]) |v| {
+                try std.testing.expectEqual(@as(f32, 0.0), v);
+            }
+        }
+    }
+
+    const residual_opt: ?metal.BufferBinding = if (with_residual)
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(resid_raw.ptr) }
+    else
+        null;
+    const shared_gate_opt: ?metal.BufferBinding = if (shared_gate_raw) |sg|
+        .{ .buffer = gpu_buf, .offset = arena.offsetOf(sg.ptr) }
+    else
+        null;
+
+    const base_ref: MoELayerArgs = .{
+        .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+        .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) }, .dtype = .f32 } },
+        .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+        .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+        .workspace = &ws_ref,
+        .workspace_buf = gpu_buf,
+        .residual = residual_opt,
+        .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_ref_raw.ptr) },
+        .m = m,
+        .num_experts = num_experts,
+        .top_k = top_k,
+        .hidden_size = hidden_size,
+        .intermediate_size = intermediate_size,
+        .norm_topk_prob = true,
+        .shared_expert = shared_ew,
+        .shared_expert_dtype = if (with_shared) .q4_affine else null,
+        .shared_intermediate_size = shared_inter_size,
+        .shared_gate_weight = shared_gate_opt,
+        .shared_gate_dtype = .f16,
+        .skip_routing = true,
+    };
+
+    // Step 3: Single-stage reference execution (`out_ref_raw`).
+    {
+        var f = try compute.beginFrame(5000);
+        errdefer f.abort();
+        if (is_hetero) {
+            try pipes.encodeMoELayerHetero(&f, .{
+                .base = base_ref,
+                .expert_schemes = .{ .buffer = gpu_buf, .offset = arena.offsetOf(schemes_raw.ptr) },
+                .scheme_counts = scheme_counts,
+            }, false);
+        } else {
+            try pipes.encodeMoELayer(&f, .q4, base_ref, false);
+        }
+        try compute.wait(try f.commit(), 5000);
+    }
+
+    // Step 4: Two-stage async overlap execution (`out_two_raw`) across Metal 4 frame slots 0 & 1!
+    var stage1_args = base_ref;
+    stage1_args.workspace = &part.stage1_ws;
+    stage1_args.out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_two_raw.ptr) };
+
+    var stage2_args = base_ref;
+    stage2_args.workspace = &part.stage2_ws;
+    stage2_args.out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_two_raw.ptr) };
+
+    const shared_pre = MoePipelines.canSplitSharedExpertPreReduce(stage1_args, false);
+    try std.testing.expectEqual(with_shared, shared_pre);
+
+    // Stage 1 (frame slot 0): optional SharedExpertPreReduce + NO barrier + resident routed -> async commit!
+    const sig1 = blk: {
+        var f1 = try compute.beginFrame(5000);
+        errdefer f1.abort();
+        if (shared_pre) {
+            try pipes.encodeSharedExpertPreReduce(&f1, stage1_args, .q4_affine, false);
+        }
+        if (is_hetero) {
+            try pipes.encodeGateUpDownHetero(&f1, stage1_args, scheme_counts, true, false);
+        } else {
+            try pipes.encodeGateUpSwiglu(&f1, .q4, .{
+                .x = stage1_args.x,
+                .weights_base = stage1_args.weights_base,
+                .expert_table = stage1_args.expert_table,
+                .workspace = &part.stage1_ws,
+                .workspace_buf = gpu_buf,
+                .m = m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden_size,
+                .intermediate_size = intermediate_size,
+                .use_indirect = false,
+            }, false);
+            try pipes.encodeDownProj(&f1, .q4, .{
+                .weights_base = stage1_args.weights_base,
+                .expert_table = stage1_args.expert_table,
+                .workspace = &part.stage1_ws,
+                .workspace_buf = gpu_buf,
+                .m = m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden_size,
+                .intermediate_size = intermediate_size,
+                .use_indirect = false,
+            }, true);
+        }
+        break :blk try f1.commit();
+    };
+
+    // Stage 2 (frame slot 1, opened immediately without waiting on sig1; relies on Metal 4 auto queue barrier):
+    // pending routed -> encodeReduce (`barrier = true`) -> optional encodeSharedExpertDownAccum!
+    const sig2 = blk: {
+        var f2 = try compute.beginFrame(5000);
+        errdefer f2.abort();
+        if (is_hetero) {
+            try pipes.encodeGateUpDownHetero(&f2, stage2_args, scheme_counts, true, false);
+        } else {
+            try pipes.encodeGateUpSwiglu(&f2, .q4, .{
+                .x = stage2_args.x,
+                .weights_base = stage2_args.weights_base,
+                .expert_table = stage2_args.expert_table,
+                .workspace = &part.stage2_ws,
+                .workspace_buf = gpu_buf,
+                .m = m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden_size,
+                .intermediate_size = intermediate_size,
+                .use_indirect = false,
+            }, false);
+            try pipes.encodeDownProj(&f2, .q4, .{
+                .weights_base = stage2_args.weights_base,
+                .expert_table = stage2_args.expert_table,
+                .workspace = &part.stage2_ws,
+                .workspace_buf = gpu_buf,
+                .m = m,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden_size,
+                .intermediate_size = intermediate_size,
+                .use_indirect = false,
+            }, true);
+        }
+        if (m == 1 and shared_pre) {
+            try pipes.encodeReduce(&f2, .{
+                .workspace = &part.stage2_ws,
+                .workspace_buf = gpu_buf,
+                .residual = stage2_args.residual,
+                .out = stage2_args.out,
+                .m = m,
+                .hidden_size = hidden_size,
+                .top_k = top_k,
+            }, true);
+            try pipes.encodeSharedExpertDownAccum(&f2, stage2_args, .q4_affine, true);
+        } else {
+            try pipes.encodeReduceAndOptionalSharedPost(&f2, stage2_args, .q4_affine, shared_pre, true);
+        }
+        break :blk try f2.commit();
+    };
+    try std.testing.expect(sig2 > sig1);
+    try compute.wait(sig2, 5000);
+
+    // 0-ULP bit-exact (`u16` identical!) comparison vs single-stage reference.
+    const out_ref_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, out_ref_raw));
+    const out_two_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, out_two_raw));
+    try std.testing.expectEqualSlices(u16, out_ref_u16, out_two_u16);
+}
+
+test "M9.15 G31 two-stage MoE partitionTwoStageCpu and 0-ULP shared-expert split match single-stage bit-exact" {
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try MoePipelines.init(device, library);
+    defer pipes.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+
+    // 1. m = 1 homogeneous .q4 with & without gated shared_expert.
+    try verifyTwoStageBitExactCase(pipes, device, &compute, false, 1, true, true, false);
+    try verifyTwoStageBitExactCase(pipes, device, &compute, false, 1, false, true, false);
+    // 2. m = 8 (`verifyTree`) homogeneous .q4 with gated shared_expert + skipped cold-tail rows.
+    try verifyTwoStageBitExactCase(pipes, device, &compute, false, 8, true, true, true);
+    // 3. m = 8 heterogeneous 3-bucket {q4, q3, q2} with gated shared_expert + skipped cold-tail rows.
+    try verifyTwoStageBitExactCase(pipes, device, &compute, true, 8, true, true, true);
+
+    // 4. Guard & ineligibility invariants (0 mutation when ineligible).
+    const spec_no_sh: WorkspaceSpec = .{
+        .max_tokens = 4,
+        .num_experts = 8,
+        .top_k = 2,
+        .hidden_size = 64,
+        .intermediate_size = 64,
+        .shared_intermediate_size = 0,
+    };
+    var arena = try makeTestArena(try MoeWorkspace.requiredBytes(spec_no_sh) + 4096);
+    defer arena.deinit();
+    var ws = try MoeWorkspace.init(&arena, spec_no_sh);
+    ws.schedule_header.* = .{ .num_unique_experts = 2, .total_assignments = 2, .m = 1, .top_k = 2 };
+    ws.unique_experts[0] = 1;
+    ws.unique_experts[1] = 3;
+    ws.expert_token_offsets[0] = 0;
+    ws.expert_token_offsets[1] = 1;
+    ws.expert_token_offsets[2] = 2;
+    ws.token_indices[0] = 0;
+    ws.token_indices[1] = 0;
+
+    // All-resident or all-pending -> null without mutating schedule.
+    const all_res: [8]bool = @splat(true);
+    const all_pend: [8]bool = @splat(false);
+    try std.testing.expect(ws.partitionTwoStageCpu(&all_res, null) == null);
+    try std.testing.expect(ws.partitionTwoStageCpu(&all_pend, null) == null);
+    try std.testing.expectEqual(@as(u32, 1), ws.unique_experts[0]);
+    try std.testing.expectEqual(@as(u32, 3), ws.unique_experts[1]);
+
+    // Overflowing `TWO_STAGE_MAX_ASSIGNMENTS` -> null without mutating schedule.
+    ws.schedule_header.total_assignments = @intCast(TWO_STAGE_MAX_ASSIGNMENTS + 1);
+    var mixed_mask: [8]bool = @splat(false);
+    mixed_mask[1] = true;
+    try std.testing.expect(ws.partitionTwoStageCpu(&mixed_mask, null) == null);
+
+    // `canSplitSharedExpertPreReduce` rejects `shared_intermediate_size == 0` and `se_needs_qf == true`.
+    const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer gpu_buf.close();
+    const dummy_args: MoELayerArgs = .{
+        .x = .{ .buffer = gpu_buf, .offset = 0 },
+        .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = 0 }, .dtype = .f32 } },
+        .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+        .expert_table = .{ .buffer = gpu_buf, .offset = 0 },
+        .workspace = &ws,
+        .workspace_buf = gpu_buf,
+        .out = .{ .buffer = gpu_buf, .offset = 0 },
+        .m = 1,
+        .num_experts = 8,
+        .top_k = 2,
+        .hidden_size = 64,
+        .intermediate_size = 64,
+        .shared_expert = std.mem.zeroes(ExpertWeights),
+        .shared_intermediate_size = 64,
+    };
+    try std.testing.expect(!MoePipelines.canSplitSharedExpertPreReduce(dummy_args, false));
+    var ws_with_sh = ws;
+    ws_with_sh.spec.shared_intermediate_size = 64;
+    var ok_args = dummy_args;
+    ok_args.workspace = &ws_with_sh;
+    try std.testing.expect(MoePipelines.canSplitSharedExpertPreReduce(ok_args, false));
+    try std.testing.expect(!MoePipelines.canSplitSharedExpertPreReduce(ok_args, true));
 }
