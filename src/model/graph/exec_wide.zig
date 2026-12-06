@@ -340,6 +340,7 @@ pub fn prefillWideChunk(
         (self.aux_layer_ids[0] == last_l or self.aux_layer_ids[1] == last_l or self.aux_layer_ids[2] == last_l);
     const allow_tail_prune = (!is_ced) and self.enable_prompt_tail_pruning and !self.compute_all_logits and
         !preserve_all_top_hidden and !aux_needs_last and !self.hasDFlareCtxHistory() and
+        self.dflare_tap_count == 0 and
         self.wp_mhc_arena == null and !self.has_qwen4_hc and !self.is_ds_v41_attn and
         !self.config.axes.hasMlaDsa() and !self.config.axes.hasKda();
     const prune_non_final_last = allow_tail_prune and (!is_final_chunk or !compute_logits);
@@ -731,6 +732,8 @@ pub fn prefillWideChunk(
     if (self.hasDFlareCtxHistory()) {
         self.dflare_ctx_hist_len = @max(self.dflare_ctx_hist_len, base_pos + m);
         self.syncDFlareTapsFromRingPos(base_pos + m - 1);
+    } else if (self.dflare_tap_count > 0 and self.dflare_taps_gpu_off > 0) {
+        self.syncDFlareTapsFromTreeNode(0);
     }
     try self.retireExcessCompletedChunks();
 
@@ -783,6 +786,43 @@ pub fn execLayerWide(
             }
         }
         try self.encodeQwen4HcPre(frame, layer.qwen4_hc.?.attn, true, m, self.wp_x_norm_bind, true);
+        // Qwen4 HC DFlash2 tap capture (SGLang PR #55681 `qwen4_exp.py` / `qwen3_5_text.py`):
+        // `target_layer_ids` (`tap_l`) maps to `capture_layer = tap_l + 1`, capturing the
+        // collapsed hidden state produced by `layers[tap_l + 1].attn_hc` (`attn_boundary.prepare`,
+        // written directly into `wp_x_norm_bind`; Qwen4 HC layers have no separate `input_layernorm`).
+        if (is_final_pass and !tail_m1_last and self.dflare_tap_count > 0) {
+            const tap_slot_bytes: u64 = @as(u64, self.max_tree_nodes) * h * @sizeOf(f16);
+            for (self.dflare_target_layers[0..self.dflare_tap_count], 0..) |tap_l, slot| {
+                const capture_l: usize = @as(usize, tap_l) + 1;
+                if (capture_l < self.layers.len and capture_l == l) {
+                    if (self.hasDFlareCtxHistory()) {
+                        try self.hybrid_pipes.encodeG26CaptureTapRing(frame, .{
+                            .src = self.wp_x_norm_bind,
+                            .ring = .{ .buffer = self.scratch_buf, .offset = self.dflare_ctx_hist_off },
+                            .num_rows = m,
+                            .hidden_size = h,
+                            .base_pos = base_pos,
+                            .ring_cap = self.dflare_ctx_hist_cap,
+                            .num_taps = @intCast(self.dflare_tap_count),
+                            .tap_idx = @intCast(slot),
+                        }, true);
+                    } else if (self.dflare_taps_gpu_off > 0) {
+                        const last_src: metal.BufferBinding = .{
+                            .buffer = self.wp_x_norm_bind.buffer,
+                            .offset = self.wp_x_norm_bind.offset + @as(u64, m - 1) * h * @sizeOf(f16),
+                        };
+                        try self.moe_pipes.encodeCopyStrided(frame, .{
+                            .src = last_src,
+                            .dst = .{ .buffer = self.scratch_buf, .offset = self.dflare_taps_gpu_off + @as(u64, @intCast(slot)) * tap_slot_bytes },
+                            .num_rows = 1,
+                            .copy_cols = h,
+                            .src_stride = h,
+                            .dst_stride = h,
+                        }, true);
+                    }
+                }
+            }
+        }
     } else if (self.wp_mhc_arena) |*mhc| {
         if (layer.ds_engram) |eng_w| {
             if (self.ple_rt) |prt| {
@@ -2518,10 +2558,15 @@ pub fn execLayerWide(
         }
     }
 
-    // Capture pure-GraphModel `DFlash` target hidden taps into circular GPU ring.
-    if (self.hasDFlareCtxHistory() and is_final_pass and !tail_m1_last) {
+    // Capture pure-GraphModel `DFlash` target hidden taps into circular GPU ring (or last-token staging).
+    if (is_final_pass and !tail_m1_last and self.dflare_tap_count > 0 and (self.hasDFlareCtxHistory() or self.dflare_taps_gpu_off > 0)) {
+        const tap_slot_bytes: u64 = @as(u64, self.max_tree_nodes) * h * @sizeOf(f16);
         for (self.dflare_target_layers[0..self.dflare_tap_count], 0..) |tap_l, slot| {
             if (tap_l == @as(u32, @intCast(l))) {
+                // Qwen4 HC taps with `tap_l + 1 < layers.len` are captured at pre-attention of
+                // layer `tap_l + 1` (`layers[tap_l + 1].attn_hc`); keep post-layer `qwen4_hc_mixer`
+                // fallback ONLY when `tap_l == layers.len - 1` (synthetic small-layer tests).
+                if (self.has_qwen4_hc and @as(usize, tap_l) + 1 < self.layers.len) continue;
                 if (self.has_qwen4_hc) {
                     if (self.qwen4_hc_mixer) |mixer| {
                         try self.encodeQwen4HcPre(frame, mixer, true, m, self.wp_x_bind, true);
@@ -2538,16 +2583,31 @@ pub fn execLayerWide(
                 } else if (self.wp_mhc_arena) |*mhc| {
                     try self.encodeMhcCollapseAny(frame, mhc.binding(self.scratch_buf), self.wp_x_bind, true, m, true);
                 }
-                try self.hybrid_pipes.encodeG26CaptureTapRing(frame, .{
-                    .src = self.wp_x_bind,
-                    .ring = .{ .buffer = self.scratch_buf, .offset = self.dflare_ctx_hist_off },
-                    .num_rows = m,
-                    .hidden_size = h,
-                    .base_pos = base_pos,
-                    .ring_cap = self.dflare_ctx_hist_cap,
-                    .num_taps = @intCast(self.dflare_tap_count),
-                    .tap_idx = @intCast(slot),
-                }, true);
+                if (self.hasDFlareCtxHistory()) {
+                    try self.hybrid_pipes.encodeG26CaptureTapRing(frame, .{
+                        .src = self.wp_x_bind,
+                        .ring = .{ .buffer = self.scratch_buf, .offset = self.dflare_ctx_hist_off },
+                        .num_rows = m,
+                        .hidden_size = h,
+                        .base_pos = base_pos,
+                        .ring_cap = self.dflare_ctx_hist_cap,
+                        .num_taps = @intCast(self.dflare_tap_count),
+                        .tap_idx = @intCast(slot),
+                    }, true);
+                } else if (self.dflare_taps_gpu_off > 0) {
+                    const last_src: metal.BufferBinding = .{
+                        .buffer = self.wp_x_bind.buffer,
+                        .offset = self.wp_x_bind.offset + @as(u64, m - 1) * h * @sizeOf(f16),
+                    };
+                    try self.moe_pipes.encodeCopyStrided(frame, .{
+                        .src = last_src,
+                        .dst = .{ .buffer = self.scratch_buf, .offset = self.dflare_taps_gpu_off + @as(u64, @intCast(slot)) * tap_slot_bytes },
+                        .num_rows = 1,
+                        .copy_cols = h,
+                        .src_stride = h,
+                        .dst_stride = h,
+                    }, true);
+                }
             }
         }
     }

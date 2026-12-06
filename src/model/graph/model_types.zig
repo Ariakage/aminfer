@@ -205,7 +205,7 @@ pub const GraphLoadOptions = struct {
     /// Force-enable `DFlash` target tap capture on non-`mimo_v2` `GraphModel` runs.
     enable_dflare_taps: bool = false,
     /// Circular `GpuContextHistory` ring capacity in tokens (clamped to `max_seq_len`).
-    dflare_ctx_hist_cap: u32 = 1024,
+    dflare_ctx_hist_cap: u32 = 2048,
 };
 
 pub const M7Stats = struct {

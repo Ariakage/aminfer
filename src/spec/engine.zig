@@ -20,6 +20,7 @@ const budget_mod = @import("../mem/budget.zig");
 const arena_mod = @import("../mem/arena.zig");
 const metal = @import("../bridge/metal.zig");
 const quant = @import("../quant/spec.zig");
+const quant_formats = @import("../gpu/quant_formats.zig");
 const moe = @import("../gpu/moe.zig");
 const attention = @import("../gpu/attention.zig");
 const qwen3 = @import("../model/qwen3.zig");
@@ -1880,6 +1881,7 @@ pub const SpecEngine = struct {
     sampler_cand_ids: []u32,
     grammar_mask: []u32,
     router_emb_scratch: []f32,
+    router_dequant_row_scratch: []f32,
     router_logits_scratch: []f32,
     dspark_aux_taps_scratch: []f32 = &.{},
     penalty_tracker: *sampling_mod.DefaultPenaltyTracker,
@@ -2091,6 +2093,8 @@ pub const SpecEngine = struct {
         @memset(grammar_mask, 0xFFFF_FFFF);
         const router_emb_scratch = try allocator.alloc(f32, @max(@as(usize, 1), target.hiddenSize()));
         errdefer allocator.free(router_emb_scratch);
+        const router_dequant_row_scratch = try allocator.alloc(f32, @max(@as(usize, 1), target.hiddenSize()));
+        errdefer allocator.free(router_dequant_row_scratch);
         const router_logits_scratch = try allocator.alloc(f32, tree_mod.ExpertBitset.MAX_EXPERTS);
         errdefer allocator.free(router_logits_scratch);
         const dspark_aux_taps_scratch: []f32 = if (dspark_proposer != null and dspark_proposer.?.is3L())
@@ -2245,6 +2249,7 @@ pub const SpecEngine = struct {
             .sampler_cand_ids = sampler_cand_ids,
             .grammar_mask = grammar_mask,
             .router_emb_scratch = router_emb_scratch,
+            .router_dequant_row_scratch = router_dequant_row_scratch,
             .router_logits_scratch = router_logits_scratch,
             .dspark_aux_taps_scratch = dspark_aux_taps_scratch,
             .penalty_tracker = penalty_tracker,
@@ -2283,6 +2288,7 @@ pub const SpecEngine = struct {
         allocator.destroy(self.penalty_tracker);
         if (self.dspark_aux_taps_scratch.len > 0) allocator.free(self.dspark_aux_taps_scratch);
         allocator.free(self.router_logits_scratch);
+        allocator.free(self.router_dequant_row_scratch);
         allocator.free(self.router_emb_scratch);
         allocator.free(self.grammar_mask);
         allocator.free(self.sampler_cand_ids);
@@ -3499,15 +3505,13 @@ pub const SpecEngine = struct {
                         const need_taps: usize = dfp.config.num_target_taps;
                         var df_state = self.grammar_state.snapshot();
                         const gpu_taps_opt: ?dflare_dfly.GpuTargetTaps = if (dfp.hasGpu()) blk: {
-                            if (g.m82) |rt| {
-                                if (rt.dflareGpuTargetTaps()) |gt| {
-                                    if (gt.taps.len == need_taps) break :blk gt;
-                                }
+                            if (g.dflareGpuTargetTaps()) |gt| {
+                                if (gt.taps.len == need_taps) break :blk gt;
                             }
                             break :blk null;
                         } else null;
                         const pr = if (gpu_taps_opt) |gt| blk: {
-                            const gch = if (g.m82) |rt| rt.dflareGpuContextHistory() else null;
+                            const gch = g.dflareGpuContextHistory();
                             break :blk if (grammar_active)
                                 try dfp.proposeIntoConstrainedGpu(
                                     MAX_TREE_NODES,
@@ -3529,7 +3533,7 @@ pub const SpecEngine = struct {
                                 );
                         } else blk: {
                             var tap_buf: [dflare_dfly.MAX_TARGET_TAPS][]const f32 = undefined;
-                            const raw_taps: []const []const f32 = if (g.m82) |rt| rt.dflareTargetTaps() else &.{};
+                            const raw_taps: []const []const f32 = g.dflareTargetTaps();
                             const fallback_h = g.lastDecoderHiddenF32();
                             for (0..need_taps) |ti| {
                                 tap_buf[ti] = if (ti < raw_taps.len and raw_taps[ti].len == dfp.config.hidden_size)
@@ -4580,8 +4584,140 @@ pub const SpecEngine = struct {
         }
     }
 
+    fn resolveGraphRouterQuantDType(layer: anytype) ?quant_formats.DType {
+        if (quant_formats.DType.fromAmf(layer.router_amf_dtype)) |dt| {
+            if (dt == .fp8_e4m3_tensor and layer.router_tensor_scale_per_row) {
+                return .fp8_e4m3_row;
+            }
+            return dt;
+        }
+        if (layer.router_quant_dtype) |rqd| {
+            return switch (rqd) {
+                .q2_affine => .q2_affine,
+                .q3_affine => .q3_affine,
+                .q4_affine => .q4_affine,
+                else => null,
+            };
+        }
+        return null;
+    }
+
+    fn predictQuantizedRouterTopKGrouped(
+        dtype: quant_formats.DType,
+        group_size: u16,
+        qweight: []const u8,
+        params: []const u8,
+        hidden_f32: []const f32,
+        num_experts: u32,
+        top_k: u32,
+        score_bias_f32: ?[]const f32,
+        use_sigmoid: bool,
+        n_group: u32,
+        topk_group: u32,
+        row_scratch: []f32,
+        logits_scratch: []f32,
+    ) quant_formats.CpuRefError!tree_mod.ExpertBitset {
+        var bs = tree_mod.ExpertBitset.empty();
+        const h: usize = hidden_f32.len;
+        const n_exp: usize = @min(@as(usize, num_experts), @min(logits_scratch.len, tree_mod.ExpertBitset.MAX_EXPERTS));
+        const eff_k: usize = @min(@as(usize, top_k), n_exp);
+        if (h == 0 or n_exp == 0 or eff_k == 0) return bs;
+        if (row_scratch.len < h) return error.BufferTooSmall;
+
+        for (0..n_exp) |e| {
+            try quant_formats.dequantRowCpuRef(
+                dtype,
+                group_size,
+                qweight,
+                params,
+                e,
+                num_experts,
+                h,
+                row_scratch[0..h],
+            );
+            var dot: f32 = 0.0;
+            for (0..h) |d| {
+                dot = @mulAdd(f32, row_scratch[d], hidden_f32[d], dot);
+            }
+            var score = if (use_sigmoid) 1.0 / (1.0 + @exp(-dot)) else dot;
+            if (score_bias_f32) |sb| {
+                if (e < sb.len) score += sb[e];
+            }
+            logits_scratch[e] = score;
+        }
+
+        // Mirror `tree_mod.predictRouterTopKGrouped` `group_limited_topk` selection.
+        const use_groups = (n_group > 1 and topk_group > 0 and topk_group < n_group and
+            n_group <= 32 and (n_exp % @as(usize, n_group)) == 0);
+        if (use_groups) {
+            const ng: usize = @intCast(n_group);
+            const group_sz: usize = n_exp / ng;
+            var group_scores: [32]f32 = @splat(-std.math.inf(f32));
+            for (0..ng) |gr| {
+                const g_start = gr * group_sz;
+                var top1: f32 = -std.math.inf(f32);
+                var top2: f32 = -std.math.inf(f32);
+                for (0..group_sz) |off| {
+                    const v = logits_scratch[g_start + off];
+                    if (v >= top1) {
+                        top2 = top1;
+                        top1 = v;
+                    } else if (v > top2) {
+                        top2 = v;
+                    }
+                }
+                group_scores[gr] = top1 + (if (group_sz >= 2 and std.math.isFinite(top2)) top2 else 0.0);
+            }
+
+            var group_allow_mask: u32 = 0;
+            for (0..topk_group) |_| {
+                var best_g: usize = ng;
+                var best_gs: f32 = -std.math.inf(f32);
+                for (0..ng) |gr| {
+                    if (((group_allow_mask >> @intCast(gr)) & 1) != 0) continue;
+                    const gs = group_scores[gr];
+                    if (best_g == ng or gs > best_gs) {
+                        best_gs = gs;
+                        best_g = gr;
+                    }
+                }
+                if (best_g < ng) {
+                    group_allow_mask |= (@as(u32, 1) << @intCast(best_g));
+                }
+            }
+
+            for (0..n_exp) |e| {
+                const gr: u5 = @intCast(e / group_sz);
+                if (((group_allow_mask >> gr) & 1) == 0) {
+                    logits_scratch[e] = -std.math.inf(f32);
+                }
+            }
+        }
+
+        // Deterministic top-`eff_k` selection (tie-break by lower expert ID).
+        for (0..eff_k) |_| {
+            var best_e: usize = 0;
+            var best_v: f32 = -std.math.inf(f32);
+            var found = false;
+            for (0..n_exp) |e| {
+                if (bs.contains(@intCast(e))) continue;
+                const sc = logits_scratch[e];
+                if (!std.math.isFinite(sc)) continue;
+                if (!found or sc > best_v) {
+                    best_v = sc;
+                    best_e = e;
+                    found = true;
+                }
+            }
+            if (!found) break;
+            bs.set(@intCast(best_e));
+        }
+        return bs;
+    }
+
     /// Zero-allocation `D7` router predictor for MoE `GraphModel` targets (both dense+MoE
-    /// hybrids and pure MoE, up to `512` experts, with `cold_experts_by_layer` NVMe bitmasks).
+    /// hybrids and pure MoE, up to `512` experts, float or quantized routers such as
+    /// `Q4_AFFINE`, with `cold_experts_by_layer` NVMe bitmasks).
     fn predictGraphMoEExpertsForTokens(
         self: *SpecEngine,
         g: *const graph.GraphModel,
@@ -4593,11 +4729,14 @@ pub const SpecEngine = struct {
             return .{ .sampled = 0, .has_cold = false };
         }
 
-        // Collect all eligible MoE layer indices whose router weights are unquantized floats.
+        // Collect all eligible MoE layer indices (both float and quantized routers).
         var moe_indices: [256]usize = undefined;
         var moe_count: usize = 0;
         for (g.layers, 0..) |layer, li| {
-            if (layer.expert_table_host.len == 0 or layer.router_quant_dtype != null) continue;
+            if (layer.expert_table_host.len == 0) continue;
+            if (resolveGraphRouterQuantDType(layer)) |qdt| {
+                qdt.validateShape(n_experts, h, layer.router_group_size) catch continue;
+            }
             if (moe_count < moe_indices.len) {
                 moe_indices[moe_count] = li;
                 moe_count += 1;
@@ -4608,7 +4747,10 @@ pub const SpecEngine = struct {
         const sampled: u32 = @intCast(@min(moe_count, MAX_PRED_LAYERS));
         var picked_layers: [MAX_PRED_LAYERS]usize = undefined;
         var router_slices: [MAX_PRED_LAYERS][]const u8 = undefined;
-        var router_fmts: [MAX_PRED_LAYERS]tree_mod.RouterWeightFormat = undefined;
+        var router_fmts: [MAX_PRED_LAYERS]tree_mod.RouterWeightFormat = @splat(.f32);
+        var router_quant_dts: [MAX_PRED_LAYERS]?quant_formats.DType = @splat(null);
+        var router_group_sizes: [MAX_PRED_LAYERS]u16 = @splat(64);
+        var router_param_slices: [MAX_PRED_LAYERS][]const u8 = @splat(&.{});
         var router_bias_slices: [MAX_PRED_LAYERS]?[]const u8 = @splat(null);
         var router_bias_fmts: [MAX_PRED_LAYERS]tree_mod.RouterWeightFormat = @splat(.f32);
         var has_cold = false;
@@ -4622,14 +4764,6 @@ pub const SpecEngine = struct {
             picked_layers[s] = li;
 
             const layer = g.layers[li];
-            const fmt: tree_mod.RouterWeightFormat = switch (layer.router_dtype) {
-                .f32 => .f32,
-                .f16 => .f16,
-                .bf16 => .bf16,
-            };
-            const elem_bytes: usize = if (fmt == .f32) 4 else 2;
-            const need_bytes: usize = @as(usize, n_experts) * @as(usize, h) * elem_bytes;
-
             var shard_bytes_opt: ?[]const u8 = null;
             for (g.weight_shards) |*ws| {
                 if (ws.buffer.handle == layer.router_binding.buffer.handle) {
@@ -4639,9 +4773,47 @@ pub const SpecEngine = struct {
             }
             const shard_bytes = shard_bytes_opt orelse return .{ .sampled = 0, .has_cold = false };
             const off: usize = @intCast(layer.router_binding.offset);
-            if (off + need_bytes > shard_bytes.len) return .{ .sampled = 0, .has_cold = false };
-            router_slices[s] = shard_bytes[off .. off + need_bytes];
-            router_fmts[s] = fmt;
+
+            if (resolveGraphRouterQuantDType(layer)) |qdt| {
+                const need_w = qdt.packedWeightBytes(n_experts, h, layer.router_group_size) catch {
+                    return .{ .sampled = 0, .has_cold = false };
+                };
+                if (off + need_w > shard_bytes.len) return .{ .sampled = 0, .has_cold = false };
+                const need_p = qdt.paramsBytes(n_experts, h, layer.router_group_size) catch {
+                    return .{ .sampled = 0, .has_cold = false };
+                };
+                if (need_p > 0) {
+                    const sb = layer.router_scale_bias orelse return .{ .sampled = 0, .has_cold = false };
+                    var p_shard_opt: ?[]const u8 = null;
+                    for (g.weight_shards) |*ws| {
+                        if (ws.buffer.handle == sb.buffer.handle) {
+                            p_shard_opt = ws.arena.bytes();
+                            break;
+                        }
+                    }
+                    const p_shard = p_shard_opt orelse return .{ .sampled = 0, .has_cold = false };
+                    const p_off: usize = @intCast(sb.offset);
+                    if (p_off + need_p > p_shard.len) return .{ .sampled = 0, .has_cold = false };
+                    router_param_slices[s] = p_shard[p_off .. p_off + need_p];
+                } else {
+                    router_param_slices[s] = &.{};
+                }
+                router_slices[s] = shard_bytes[off .. off + need_w];
+                router_quant_dts[s] = qdt;
+                router_group_sizes[s] = layer.router_group_size;
+            } else {
+                const fmt: tree_mod.RouterWeightFormat = switch (layer.router_dtype) {
+                    .f32 => .f32,
+                    .f16 => .f16,
+                    .bf16 => .bf16,
+                };
+                const elem_bytes: usize = if (fmt == .f32) 4 else 2;
+                const need_bytes: usize = @as(usize, n_experts) * @as(usize, h) * elem_bytes;
+                if (off + need_bytes > shard_bytes.len) return .{ .sampled = 0, .has_cold = false };
+                router_slices[s] = shard_bytes[off .. off + need_bytes];
+                router_fmts[s] = fmt;
+                router_quant_dts[s] = null;
+            }
 
             if (layer.router_bias) |rb| {
                 const bfmt: tree_mod.RouterWeightFormat = switch (layer.router_bias_dtype) {
@@ -4694,6 +4866,7 @@ pub const SpecEngine = struct {
         }
 
         const emb = self.router_emb_scratch[0..h];
+        const dequant_row = self.router_dequant_row_scratch[0..h];
         var bias_f32_buf: [tree_mod.ExpertBitset.MAX_EXPERTS]f32 = undefined;
         const use_sigmoid = g.config.moe_scoring_sigmoid;
         for (tokens, 0..) |tid, ni| {
@@ -4719,18 +4892,36 @@ pub const SpecEngine = struct {
                         },
                     }
                 }
-                self.node_experts[ni * sampled + s] = tree_mod.predictRouterTopKGrouped(
-                    router_slices[s],
-                    router_fmts[s],
-                    emb,
-                    n_experts,
-                    top_k,
-                    bias_opt,
-                    use_sigmoid,
-                    g.config.moe_n_group,
-                    g.config.moe_topk_group,
-                    self.router_logits_scratch,
-                );
+                if (router_quant_dts[s]) |qdt| {
+                    self.node_experts[ni * sampled + s] = predictQuantizedRouterTopKGrouped(
+                        qdt,
+                        router_group_sizes[s],
+                        router_slices[s],
+                        router_param_slices[s],
+                        emb,
+                        n_experts,
+                        top_k,
+                        bias_opt,
+                        use_sigmoid,
+                        g.config.moe_n_group,
+                        g.config.moe_topk_group,
+                        dequant_row,
+                        self.router_logits_scratch,
+                    ) catch return .{ .sampled = 0, .has_cold = false };
+                } else {
+                    self.node_experts[ni * sampled + s] = tree_mod.predictRouterTopKGrouped(
+                        router_slices[s],
+                        router_fmts[s],
+                        emb,
+                        n_experts,
+                        top_k,
+                        bias_opt,
+                        use_sigmoid,
+                        g.config.moe_n_group,
+                        g.config.moe_topk_group,
+                        self.router_logits_scratch,
+                    );
+                }
             }
         }
         return .{ .sampled = sampled, .has_cold = has_cold };
@@ -8957,4 +9148,556 @@ test "Wave 3 P5.3 + P5.4: M=1 verifySingleAndCommit fast path and candidate_cap=
     for (ref_model.readLastLogitsF16(), spec_model.readLastLogitsF16()) |a, b| {
         try std.testing.expectEqual(@as(u16, @bitCast(a)), @as(u16, @bitCast(b)));
     }
+}
+
+test "M9.14 pure-GraphModel DFlare GPU taps & ctx history ring (g.m82 == null) lossless SpecEngine decode" {
+    const allocator = std.testing.allocator;
+    const h: u32 = 64;
+    const v: u32 = 64;
+    const n_layers: u32 = 2;
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 1;
+    const head_dim: u32 = 32;
+    const inter: u32 = 128;
+
+    var bundle = try graph.buildSynthLoopDenseBundle(allocator, .{
+        .hidden_size = h,
+        .vocab_size = v,
+        .num_layers = n_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .intermediate_size = inter,
+        .start_layer = 0,
+        .end_layer = n_layers,
+        .mode = .single_pass,
+        .max_loops = 1,
+    });
+    defer bundle.deinit(allocator);
+
+    const tap_layers = [_]u16{ 0, 1 };
+    var ref_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .startup_canary = false,
+    });
+    defer ref_model.deinit(allocator);
+
+    var spec_model = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .dflare_target_layers = &tap_layers,
+        .startup_canary = false,
+    });
+    defer spec_model.deinit(allocator);
+
+    // Pure GraphModel (`m82 == null`) exposes live GPU target taps and context history ring.
+    try std.testing.expect(spec_model.m82 == null);
+    try std.testing.expect(spec_model.dflareGpuTargetTaps() != null);
+    try std.testing.expectEqual(@as(usize, 2), spec_model.dflareGpuTargetTaps().?.taps.len);
+    try std.testing.expect(spec_model.dflareGpuContextHistory() != null);
+    try std.testing.expectEqual(@as(u32, 64), spec_model.dflareGpuContextHistory().?.cap);
+
+    const df_cfg: dflare_dfly.DFlareConfig = .{
+        .variant = .dflash2,
+        .dflash_version = 2,
+        .num_layers = 1,
+        .block_size = 4,
+        .top_k_per_pos = 1,
+        .max_tree_nodes = 8,
+        .hidden_size = h,
+        .intermediate_size = inter,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .vocab_size = v,
+        .markov_rank = 0,
+        .num_target_taps = 2,
+        .target_layer_ids = .{ 0, 1, 0, 0, 0, 0, 0, 0 },
+        .rms_eps = 1e-6,
+        .rope_theta = 10_000.0,
+        .sliding_window = 64,
+        .mask_token_id = 0,
+        .temperature = 1.0,
+    };
+    var df_ws = try dflare_dfly.DFlareWorkspace.init(df_cfg, null);
+    defer df_ws.deinit();
+
+    const fc = try allocator.alloc(f32, @as(usize, h) * 2 * h);
+    defer allocator.free(fc);
+    @memset(fc, 0.0);
+    for (0..h) |d| {
+        fc[d * (2 * h) + d] = 0.5;
+        fc[d * (2 * h) + h + d] = 0.5;
+    }
+    const norm_ones = try allocator.alloc(f32, h);
+    defer allocator.free(norm_ones);
+    @memset(norm_ones, 1.0);
+    const wq = try allocator.alloc(f32, @as(usize, n_heads * head_dim) * h);
+    defer allocator.free(wq);
+    @memset(wq, 0.02);
+    const wk = try allocator.alloc(f32, @as(usize, n_kv * head_dim) * h);
+    defer allocator.free(wk);
+    @memset(wk, 0.02);
+    const wv = try allocator.alloc(f32, @as(usize, n_kv * head_dim) * h);
+    defer allocator.free(wv);
+    @memset(wv, 0.02);
+    const wo = try allocator.alloc(f32, @as(usize, h) * (n_heads * head_dim));
+    defer allocator.free(wo);
+    @memset(wo, 0.02);
+    const wgate = try allocator.alloc(f32, @as(usize, inter) * h);
+    defer allocator.free(wgate);
+    @memset(wgate, 0.01);
+    const wup = try allocator.alloc(f32, @as(usize, inter) * h);
+    defer allocator.free(wup);
+    @memset(wup, 0.01);
+    const wdown = try allocator.alloc(f32, @as(usize, h) * inter);
+    defer allocator.free(wdown);
+    @memset(wdown, 0.01);
+    const layer_arr = [_]dflare_dfly.TransformerBlockWeights{.{
+        .in_norm_weight = norm_ones,
+        .q_proj = wq,
+        .k_proj = wk,
+        .v_proj = wv,
+        .o_proj = wo,
+        .post_norm_weight = norm_ones,
+        .mlp_gate_proj = wgate,
+        .mlp_up_proj = wup,
+        .mlp_down_proj = wdown,
+    }};
+    const tok_e = try allocator.alloc(f32, @as(usize, v) * h);
+    defer allocator.free(tok_e);
+    @memset(tok_e, 0.0);
+    for (0..v) |t| tok_e[t * h + (t % h)] = 0.5;
+    const mask_e = try allocator.alloc(f32, h);
+    defer allocator.free(mask_e);
+    @memset(mask_e, 0.1);
+    const lm_h = try allocator.alloc(f32, @as(usize, v) * h);
+    defer allocator.free(lm_h);
+    @memset(lm_h, 0.0);
+    for (0..v) |t| lm_h[t * h + (t % h)] = 1.0;
+
+    var df_proposer = try dflare_dfly.DFlareProposer.init(allocator, df_cfg, .{
+        .target_fusion_proj = fc,
+        .target_fusion_norm = norm_ones,
+        .final_norm = norm_ones,
+        .mask_embed = mask_e,
+        .tok_embed = tok_e,
+        .layers = &layer_arr,
+        .lm_head = .{ .dense_f32 = lm_h },
+    }, &df_ws);
+    defer df_proposer.deinit();
+
+    const target_lm_head_gpu: dflare_dfly.GpuLinearBinding = .{
+        .amf_dtype = spec_model.lm_head.amf_dtype,
+        .group_size = spec_model.lm_head.group_size,
+        .tensor_scale_per_row = spec_model.lm_head.tensor_scale_per_row,
+        .weight = spec_model.lm_head.weight,
+        .params = spec_model.lm_head.scale_bias,
+        .n = spec_model.lm_head.n,
+        .k = spec_model.lm_head.k,
+    };
+    try df_proposer.attachGpu(.{
+        .device = spec_model.device,
+        .library = spec_model.library,
+        .compute = &spec_model.compute,
+        .dequant_pipes = &spec_model.dequant_pipes,
+        .qf_pipes = if (spec_model.qf_pipes) |*qfp| qfp else null,
+        .target_lm_head = target_lm_head_gpu,
+        .timeout_ms = spec_model.timeout_ms,
+    });
+    try std.testing.expect(df_proposer.hasGpu());
+
+    var eng = try SpecEngine.initWithDFlare(allocator, &spec_model, &df_proposer, .{
+        .mode = .dflare,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 4,
+        .temperature = 0.0,
+        .enable_pruning = false,
+    });
+    defer eng.deinit(allocator);
+
+    const prompt = [_]u32{ 1, 4, 9, 15 };
+    const ref_t0 = try ref_model.prefillChunk(&prompt, 0, true);
+    const spec_t0 = try eng.prefill(&prompt, null);
+    try std.testing.expectEqual(ref_t0, spec_t0);
+    try std.testing.expectEqual(@as(u32, prompt.len), spec_model.dflareGpuContextHistory().?.len);
+
+    var ref_out: [6]u32 = undefined;
+    var rcur = ref_t0;
+    for (0..ref_out.len) |s| {
+        rcur = try ref_model.stepDecode(rcur, @intCast(prompt.len + s));
+        ref_out[s] = rcur;
+    }
+
+    var spec_out: [16]u32 = undefined;
+    var got: usize = 0;
+    while (got < ref_out.len) {
+        var rbuf: [MAX_TREE_NODES]u32 = undefined;
+        const rs = try eng.stepRound(null, &rbuf);
+        try std.testing.expect(rs.emitted_count >= 1);
+        const take = @min(rs.emitted_count, ref_out.len - got);
+        @memcpy(spec_out[got .. got + take], rbuf[0..take]);
+        got += take;
+    }
+    try std.testing.expectEqualSlices(u32, &ref_out, spec_out[0..ref_out.len]);
+    try std.testing.expect(eng.stats.dflare_rounds >= 1);
+    try std.testing.expect(eng.stats.dflare_inserted_nodes > 0);
+    // Live GPU context history ring was actually consumed on pure-GraphModel (`g.m82 == null`)!
+    try std.testing.expect(df_proposer.ctx_cache_len >= prompt.len);
+}
+
+test "M9.14 D7 quantized-router (Q4_AFFINE gs=64) prediction and cold-expert-aware pruning on GraphModel" {
+    const allocator = std.testing.allocator;
+    const n_exp: usize = 16;
+    const h: usize = 128;
+    const gs: u16 = 64;
+    const Ops = quant.QuantOps(.{ .bits = .q4, .group_size = 64 });
+    const groups_per_row = try Ops.groupsPerRow(h);
+    const row_w_bytes = try Ops.rowWeightBytes(h);
+    const w_bytes_len = n_exp * row_w_bytes;
+    const p_bytes_len = n_exp * groups_per_row * @sizeOf(quant.ScaleBias);
+
+    // 1. Direct bit-exact parity of `predictQuantizedRouterTopKGrouped` vs `predictRouterTopKGrouped`
+    //    on dequantized f32 weights (both standard top-k and `group_limited_topk` with sigmoid + bias).
+    const qweight = try allocator.alloc(u8, w_bytes_len);
+    defer allocator.free(qweight);
+    const params = try allocator.alloc(u8, p_bytes_len);
+    defer allocator.free(params);
+    const sb_slice: []quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, params));
+
+    for (0..n_exp) |e| {
+        for (0..groups_per_row) |g| {
+            var codes: [64]u8 = undefined;
+            for (0..64) |j| {
+                codes[j] = @intCast(((e * 7 + g * 3 + j * 5) % 15) + 1);
+            }
+            var gpack: [Ops.groupWeightBytes()]u8 = undefined;
+            Ops.packGroup(&codes, &gpack);
+            @memcpy(qweight[e * row_w_bytes + g * Ops.groupWeightBytes() ..][0..Ops.groupWeightBytes()], &gpack);
+            const scale_f: f32 = 0.02 + 0.005 * @as(f32, @floatFromInt((e + g) % 7));
+            const bias_f: f32 = -0.15 + 0.02 * @as(f32, @floatFromInt(e % 5));
+            sb_slice[e * groups_per_row + g] = .{ .scale = @floatCast(scale_f), .bias = @floatCast(bias_f) };
+        }
+    }
+
+    const deq_f32 = try allocator.alloc(f32, n_exp * h);
+    defer allocator.free(deq_f32);
+    for (0..n_exp) |e| {
+        try quant_formats.dequantRowCpuRef(.q4_affine, gs, qweight, params, e, n_exp, h, deq_f32[e * h ..][0..h]);
+    }
+    var hidden: [h]f32 = undefined;
+    for (0..h) |d| {
+        hidden[d] = @sin(@as(f32, @floatFromInt(d)) * 0.17 + 0.3);
+    }
+    var score_bias: [n_exp]f32 = undefined;
+    for (0..n_exp) |e| score_bias[e] = @as(f32, @floatFromInt(e % 4)) * 0.05;
+
+    var row_scratch: [h]f32 = undefined;
+    var logits_q: [tree_mod.ExpertBitset.MAX_EXPERTS]f32 = undefined;
+    var logits_ref: [tree_mod.ExpertBitset.MAX_EXPERTS]f32 = undefined;
+
+    const bs_q_std = try SpecEngine.predictQuantizedRouterTopKGrouped(
+        .q4_affine,
+        gs,
+        qweight,
+        params,
+        &hidden,
+        n_exp,
+        4,
+        &score_bias,
+        false,
+        0,
+        0,
+        &row_scratch,
+        &logits_q,
+    );
+    const bs_ref_std = tree_mod.predictRouterTopKGrouped(
+        std.mem.sliceAsBytes(deq_f32),
+        .f32,
+        &hidden,
+        n_exp,
+        4,
+        &score_bias,
+        false,
+        0,
+        0,
+        &logits_ref,
+    );
+    try std.testing.expectEqual(bs_ref_std, bs_q_std);
+    try std.testing.expectEqual(@as(u32, 4), bs_q_std.count());
+
+    const bs_q_grp = try SpecEngine.predictQuantizedRouterTopKGrouped(
+        .q4_affine,
+        gs,
+        qweight,
+        params,
+        &hidden,
+        n_exp,
+        4,
+        &score_bias,
+        true,
+        4,
+        2,
+        &row_scratch,
+        &logits_q,
+    );
+    const bs_ref_grp = tree_mod.predictRouterTopKGrouped(
+        std.mem.sliceAsBytes(deq_f32),
+        .f32,
+        &hidden,
+        n_exp,
+        4,
+        &score_bias,
+        true,
+        4,
+        2,
+        &logits_ref,
+    );
+    try std.testing.expectEqual(bs_ref_grp, bs_q_grp);
+    try std.testing.expectEqual(@as(u32, 4), bs_q_grp.count());
+
+    // 2. End-to-end `GraphModel` with `Q4_AFFINE (gs=64)` routers + cold experts (`layer.router_quant_dtype == .q4_affine`).
+    const tmp_dir = try graph.makeTestTempDir(allocator, "m914_q4_router");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    const m_h: u32 = 64;
+    const m_vocab: u32 = 16;
+    const m_nexp: u32 = 8;
+    const m_topk: u32 = 2;
+    const m_inter: u32 = 64;
+    const m_nl: u32 = 2;
+
+    const layer_attns = try allocator.alloc(graph.AttentionKind, m_nl);
+    @memset(layer_attns, .gqa_full);
+    var m_cfg: graph.GraphConfig = .{
+        .axes = .{
+            .backbone_kind = .decoder_only,
+            .layer_attention_kinds = layer_attns,
+            .ffn_kind = .moe_swiglu,
+            .has_shared_expert = false,
+            .residual_kind = .single_stream,
+            .memory_lookup_kind = .none,
+        },
+        .vocab_size = m_vocab,
+        .hidden_size = m_h,
+        .num_hidden_layers = m_nl,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 32,
+        .moe_intermediate_size = m_inter,
+        .num_experts = m_nexp,
+        .num_experts_per_tok = m_topk,
+        .norm_topk_prob = true,
+    };
+    defer m_cfg.deinit(allocator);
+
+    var blobs: std.ArrayListUnmanaged(graph.TestTensorBlob) = .empty;
+    var owned_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (blobs.items) |b| allocator.free(b.bytes);
+        blobs.deinit(allocator);
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+    }
+
+    const addBlob = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(graph.TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            dt: amf.DType,
+            layer: u16,
+            exp_id: u16,
+            shape: [4]u32,
+            ndim: u8,
+            data: []u8,
+            data_ov: u64,
+            p_off: u64,
+            p_len: u64,
+        ) !void {
+            const dup = try alloc.dupe(u8, nm);
+            try names.append(alloc, dup);
+            try list.append(alloc, .{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layer = layer,
+                .expert = exp_id,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = data,
+                .data_bytes_override = data_ov,
+                .params_offset = p_off,
+                .params_bytes = p_len,
+            });
+        }
+    }.call;
+
+    // Embeddings: token 1 has positive values in [0..32) (selects hot experts 0, 1);
+    // token 2 has positive values in [32..64) (selects cold experts 6, 7).
+    const emb_bytes = try allocator.alloc(u8, @as(usize, m_vocab) * m_h * 2);
+    const emb_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, emb_bytes));
+    @memset(emb_f16, @as(f16, 0.0));
+    for (0..32) |d| emb_f16[1 * m_h + d] = @as(f16, 1.0);
+    for (32..64) |d| emb_f16[2 * m_h + d] = @as(f16, 1.0);
+    for (0..64) |d| emb_f16[0 * m_h + d] = @as(f16, 0.25);
+    try addBlob(allocator, &blobs, &owned_names, "embed_tokens", .embedding, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ m_vocab, m_h, 0, 0 }, 2, emb_bytes, 0, 0, 0);
+
+    const ones_bf16 = try allocator.alloc(u8, m_h * 2);
+    for (0..m_h) |d| std.mem.writeInt(u16, ones_bf16[d * 2 ..][0..2], 0x3F80, .little);
+    try addBlob(allocator, &blobs, &owned_names, "norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ m_h, 0, 0, 0 }, 1, ones_bf16, 0, 0, 0);
+
+    const lm_bytes = try allocator.alloc(u8, @as(usize, m_vocab) * m_h * 2);
+    @memset(lm_bytes, 0);
+    try addBlob(allocator, &blobs, &owned_names, "lm_head", .dense, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ m_vocab, m_h, 0, 0 }, 2, lm_bytes, 0, 0, 0);
+
+    const r_w_bytes: usize = m_nexp * (try Ops.rowWeightBytes(m_h));
+    const r_p_off: usize = amf.align64(r_w_bytes);
+    const r_p_bytes: usize = m_nexp * (try Ops.groupsPerRow(m_h)) * @sizeOf(quant.ScaleBias);
+    const r_total_bytes: usize = r_p_off + r_p_bytes;
+
+    var nbuf: [160]u8 = undefined;
+    for (0..m_nl) |l| {
+        const l16: u16 = @intCast(l);
+        const ln_in = try allocator.dupe(u8, ones_bf16);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.input_layernorm.weight", .{l}), .norm, .bf16, l16, amf.NO_EXPERT, .{ m_h, 0, 0, 0 }, 1, ln_in, 0, 0, 0);
+        const ln_post = try allocator.dupe(u8, ones_bf16);
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.post_attention_layernorm.weight", .{l}), .norm, .bf16, l16, amf.NO_EXPERT, .{ m_h, 0, 0, 0 }, 1, ln_post, 0, 0, 0);
+
+        for ([_][]const u8{ "q_proj", "o_proj" }) |pn| {
+            const z = try allocator.alloc(u8, m_h * m_h * 2);
+            @memset(z, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.{s}", .{ l, pn }), .dense, .f16, l16, amf.NO_EXPERT, .{ m_h, m_h, 0, 0 }, 2, z, 0, 0, 0);
+        }
+        for ([_][]const u8{ "k_proj", "v_proj" }) |pn| {
+            const z = try allocator.alloc(u8, 32 * m_h * 2);
+            @memset(z, 0);
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.{s}", .{ l, pn }), .dense, .f16, l16, amf.NO_EXPERT, .{ 32, m_h, 0, 0 }, 2, z, 0, 0, 0);
+        }
+
+        // Pack `Q4_AFFINE (gs=64)` router weights:
+        // - Experts 0, 1 (hot): high weights on [0..32), zero on [32..64).
+        // - Experts 6, 7 (cold): zero on [0..32), high weights on [32..64).
+        // - Experts 2..5: near-zero everywhere.
+        const r_blob = try allocator.alloc(u8, r_total_bytes);
+        @memset(r_blob, 0);
+        const r_sb: []quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, r_blob[r_p_off .. r_p_off + r_p_bytes]));
+        for (0..m_nexp) |e| {
+            var codes: [64]u8 = @splat(0);
+            if (e == 0 or e == 1) {
+                for (0..32) |j| codes[j] = if (e == 0) 15 else 14;
+                r_sb[e] = .{ .scale = @as(f16, 0.25), .bias = @as(f16, 0.0) };
+            } else if (e == 6 or e == 7) {
+                for (32..64) |j| codes[j] = if (e == 6) 15 else 14;
+                r_sb[e] = .{ .scale = @as(f16, 0.25), .bias = @as(f16, 0.0) };
+            } else {
+                r_sb[e] = .{ .scale = @as(f16, 0.01), .bias = @as(f16, 0.0) };
+            }
+            var gpack: [Ops.groupWeightBytes()]u8 = undefined;
+            Ops.packGroup(&codes, &gpack);
+            @memcpy(r_blob[e * Ops.groupWeightBytes() ..][0..Ops.groupWeightBytes()], &gpack);
+        }
+        try addBlob(
+            allocator,
+            &blobs,
+            &owned_names,
+            try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate.weight", .{l}),
+            .router,
+            .q4_affine,
+            l16,
+            amf.NO_EXPERT,
+            .{ m_nexp, m_h, 0, 0 },
+            2,
+            r_blob,
+            r_w_bytes,
+            r_p_off,
+            r_p_bytes,
+        );
+
+        // Experts 0..3 hot, 4..7 cold.
+        for (0..m_nexp) |e| {
+            const ekind: amf.TensorKind = if (e >= 4) .cold_expert else .hot_expert;
+            for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |ep| {
+                const ez = try allocator.alloc(u8, m_inter * m_h * 2);
+                @memset(ez, 0);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.experts.{d}.{s}", .{ l, e, ep }), ekind, .f16, l16, @intCast(e), .{ m_inter, m_h, 0, 0 }, 2, ez, 0, 0, 0);
+            }
+        }
+    }
+
+    const amf_bytes = try graph.buildTestAmf(allocator, "test-m914-q4-router-d7", blobs.items);
+    defer allocator.free(amf_bytes);
+    const amf_path = try std.fmt.allocPrintSentinel(allocator, "{s}/model.amf", .{tmp_dir}, 0);
+    defer {
+        _ = std.c.unlink(amf_path);
+        allocator.free(amf_path);
+    }
+    {
+        const fd = std.c.open(amf_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return error.Unexpected;
+        defer _ = std.c.close(fd);
+        var written: usize = 0;
+        while (written < amf_bytes.len) {
+            const rc = std.c.write(fd, amf_bytes.ptr + written, amf_bytes.len - written);
+            if (rc <= 0) return error.Unexpected;
+            written += @intCast(rc);
+        }
+    }
+
+    var q4_model = try graph.GraphModel.loadFromFile(allocator, amf_path, m_cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 8,
+        .cold_slot_count = 16,
+        .startup_canary = false,
+    });
+    defer q4_model.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?quant.WeightDType, .q4_affine), q4_model.layers[0].router_quant_dtype);
+    try std.testing.expect(q4_model.hasColdExperts());
+
+    var eng = try SpecEngine.initWithGraph(allocator, &q4_model, null, .{
+        .mode = .l1_only,
+        .max_tree_nodes = 8,
+        .enable_pruning = true,
+        .cost_model = .{
+            .t_fixed_us = 100.0,
+            .c_tok_us = 1.0,
+            .num_layers = m_nl,
+            .num_experts = m_nexp,
+            .beta_gbs_by_m = @splat(100.0),
+            .expert_bytes = 64.0 * 1024.0,
+            .cold_expert_io_us = 5000.0,
+        },
+    });
+    defer eng.deinit(allocator);
+
+    const pred_toks = [_]u32{ 0, 1, 2 };
+    const pred = try eng.predictGraphMoEExpertsForTokens(&q4_model, &pred_toks);
+    try std.testing.expectEqual(@as(u32, m_nl), pred.sampled);
+    try std.testing.expect(pred.has_cold);
+
+    // Token 1 -> hot experts {0, 1}; Token 2 -> cold experts {6, 7}!
+    for (0..m_nl) |s| {
+        const bs_hot = eng.node_experts[1 * m_nl + s];
+        const bs_cold = eng.node_experts[2 * m_nl + s];
+        try std.testing.expect(bs_hot.contains(0) and bs_hot.contains(1));
+        try std.testing.expect(bs_cold.contains(6) and bs_cold.contains(7));
+        try std.testing.expect(!eng.cold_masks[s].contains(0) and !eng.cold_masks[s].contains(1));
+        try std.testing.expect(eng.cold_masks[s].contains(6) and eng.cold_masks[s].contains(7));
+    }
+
+    // D7 pruning with equal draft probability (`0.7`) and `hard_cap = 2` MUST keep the hot child (tok 1)
+    // and prune the cold-expert child (tok 2)!
+    var tree: tree_mod.DraftTree(MAX_TREE_NODES) = tree_mod.DraftTree(MAX_TREE_NODES).init(0);
+    _ = tree.insertChild(0, 2, 0.7, .l2).?; // cold child inserted first
+    _ = tree.insertChild(0, 1, 0.7, .l2).?; // hot child inserted second
+    _ = try eng.pruneTreeInPlace(&tree, 0.0, 2);
+    try std.testing.expectEqual(@as(u16, 2), tree.count);
+    try std.testing.expectEqual(@as(u32, 1), tree.nodes[1].token_id);
 }

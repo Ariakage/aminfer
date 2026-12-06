@@ -11,9 +11,11 @@ const loop_cd_mod = @import("../../spec/loop_cd.zig");
 
 const batch_runtime_mod = @import("batch_runtime.zig");
 const config_mod = @import("config.zig");
+const loader_mod = @import("loader.zig");
 const model_types_mod = @import("model_types.zig");
 const multimodal_lora_mod = @import("multimodal_lora.zig");
 const synth_fixtures_mod = @import("synth_fixtures.zig");
+const dflare_dfly = @import("../../spec/dflare_dfly.zig");
 
 const DsaIndexerMode = config_mod.DsaIndexerMode;
 const AttentionKind = config_mod.AttentionKind;
@@ -4153,4 +4155,332 @@ test "Wave 2 P2.1 + P3.1: multi-class Q3+Q4+Q6 cold ExpertSlotPool reduces wired
     try std.testing.expectEqual(@as(usize, 0), crt.expert_cache.pinned_slot_count);
     try std.testing.expect(!m_cold_tight.cold_rt.?.pending_frame_pins);
     try std.testing.expectEqual(@as(usize, 0), m_cold_tight.cold_rt.?.expert_cache.pinned_slot_count);
+}
+
+test "M9.14 GraphLoadOptions dflare_ctx_hist_cap=2048 default and nl=40 is_qwen4_exp canonical [19,23,27,31,35] taps" {
+    const default_opts: model_types_mod.GraphLoadOptions = .{};
+    try std.testing.expectEqual(@as(u32, 2048), default_opts.dflare_ctx_hist_cap);
+
+    const qwen4_cfg: GraphConfig = .{
+        .axes = .{
+            .backbone_kind = .decoder_only,
+            .ffn_kind = .moe_swiglu,
+            .residual_kind = .gated_4branch,
+            .residual_branches = 4,
+            .memory_lookup_kind = .ple_ngram,
+        },
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 40,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .is_qwen4_exp = true,
+    };
+
+    var out_taps: [dflare_dfly.MAX_TARGET_TAPS]u16 = @splat(0);
+    // Plain decode MUST NOT auto-enable DFlare taps on `is_qwen4_exp` (0 MiB overhead).
+    const plain_n = try loader_mod.resolveDFlareTargetLayers(qwen4_cfg, .{}, &out_taps);
+    try std.testing.expectEqual(@as(usize, 0), plain_n);
+
+    // Enabling taps without explicit `dflare_target_layers` picks canonical `[19, 23, 27, 31, 35]`.
+    const qwen4_n = try loader_mod.resolveDFlareTargetLayers(qwen4_cfg, .{ .enable_dflare_taps = true }, &out_taps);
+    try std.testing.expectEqual(@as(usize, 5), qwen4_n);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 19, 23, 27, 31, 35 }, out_taps[0..qwen4_n]);
+
+    // Explicit `dflare_target_layers` overrides the canonical fallback.
+    const explicit_layers = [_]u16{ 2, 10, 20 };
+    const custom_n = try loader_mod.resolveDFlareTargetLayers(qwen4_cfg, .{
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &explicit_layers,
+    }, &out_taps);
+    try std.testing.expectEqual(@as(usize, 3), custom_n);
+    try std.testing.expectEqualSlices(u16, &explicit_layers, out_taps[0..custom_n]);
+}
+
+fn buildSynthQwen4HcDFlareAmf(allocator: std.mem.Allocator, hc_mixer_norm_val: f32) !struct { cfg: GraphConfig, bytes: []u8 } {
+    const n_layers: u32 = 4;
+    const h: u32 = 64;
+    const vocab: u32 = 32;
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 1;
+    const head_dim: u32 = 32;
+    const q_dim: u32 = n_heads * head_dim;
+    const kv_dim: u32 = n_kv * head_dim;
+    const dense_inter: u32 = 64;
+    const hc_lr: u32 = 16;
+
+    const layer_attns = try allocator.alloc(AttentionKind, n_layers);
+    @memset(layer_attns, .gqa_full);
+
+    const cfg: GraphConfig = .{
+        .axes = .{
+            .backbone_kind = .decoder_only,
+            .layer_attention_kinds = layer_attns,
+            .ffn_kind = .dense_swiglu,
+            .has_shared_expert = false,
+            .residual_kind = .gated_4branch,
+            .residual_branches = 4,
+            .memory_lookup_kind = .none,
+            .loop_schedule = .{
+                .mode = .single_pass,
+                .start_layer = 0,
+                .end_layer = n_layers,
+                .max_loops = 1,
+            },
+        },
+        .vocab_size = vocab,
+        .hidden_size = h,
+        .num_hidden_layers = n_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .intermediate_size = dense_inter,
+        .hc_lowrank = hc_lr,
+        .is_qwen4_exp = true,
+        .rmsnorm_unit_offset = true,
+    };
+
+    var blobs: std.ArrayListUnmanaged(TestTensorBlob) = .empty;
+    var owned_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (blobs.items) |b| allocator.free(b.bytes);
+        blobs.deinit(allocator);
+        for (owned_names.items) |n| allocator.free(n);
+        owned_names.deinit(allocator);
+    }
+
+    const addBlob = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            dt: amf.DType,
+            layer: u16,
+            shape: [4]u32,
+            ndim: u8,
+            data: []u8,
+        ) !void {
+            const dup = try alloc.dupe(u8, nm);
+            try names.append(alloc, dup);
+            try list.append(alloc, .{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layer = layer,
+                .expert = amf.NO_EXPERT,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = data,
+            });
+        }
+    }.call;
+
+    try addBlob(allocator, &blobs, &owned_names, "embed_tokens", .embedding, .f16, amf.NO_LAYER, .{ vocab, h, 0, 0 }, 2, try fillDeterministicF16(allocator, 91401, vocab * h, 0.25));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf.NO_LAYER, .{ 4 * h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, 4 * h, hc_mixer_norm_val));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.in_mix_dn", .dense, .f16, amf.NO_LAYER, .{ hc_lr, 4 * h, 0, 0 }, 2, try fillDeterministicF16(allocator, 91402, hc_lr * 4 * h, 0.08));
+    try addBlob(allocator, &blobs, &owned_names, "hc_mixer.in_mix_up", .dense, .f16, amf.NO_LAYER, .{ 4 * h, hc_lr, 0, 0 }, 2, try fillDeterministicF16(allocator, 91403, 4 * h * hc_lr, 0.08));
+    try addBlob(allocator, &blobs, &owned_names, "lm_head", .dense, .f16, amf.NO_LAYER, .{ vocab, h, 0, 0 }, 2, try fillDeterministicF16(allocator, 91404, vocab * h, 0.14));
+
+    var nbuf: [160]u8 = undefined;
+    for (0..n_layers) |l| {
+        const sb: u64 = 92000 + l * 100;
+        for ([_][]const u8{ "attn_hc", "mlp_hc" }, 0..) |sub, si| {
+            const s0 = sb + si * 10;
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.hc_norm.weight", .{ l, sub }), .norm, .bf16, @intCast(l), .{ 4 * h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, s0 + 0, 4 * h, 0.2));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_dn", .{ l, sub }), .dense, .f16, @intCast(l), .{ hc_lr, 4 * h, 0, 0 }, 2, try fillDeterministicF16(allocator, s0 + 1, hc_lr * 4 * h, 0.08));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_up", .{ l, sub }), .dense, .f16, @intCast(l), .{ 4 * h, hc_lr, 0, 0 }, 2, try fillDeterministicF16(allocator, s0 + 2, 4 * h * hc_lr, 0.08));
+            try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.blk_inj", .{ l, sub }), .dense, .f16, @intCast(l), .{ 4, 4 * h, 0, 0 }, 2, try fillDeterministicF16(allocator, s0 + 3, 4 * 4 * h, 0.08));
+        }
+
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_proj", .{l}), .dense, .f16, @intCast(l), .{ q_dim, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 30, q_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_proj", .{l}), .dense, .f16, @intCast(l), .{ kv_dim, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 31, kv_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.v_proj", .{l}), .dense, .f16, @intCast(l), .{ kv_dim, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 32, kv_dim * h, 0.08));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.o_proj", .{l}), .dense, .f16, @intCast(l), .{ h, q_dim, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 33, h * q_dim, 0.08));
+
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate_proj", .{l}), .dense, .f16, @intCast(l), .{ dense_inter, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 40, dense_inter * h, 0.07));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.up_proj", .{l}), .dense, .f16, @intCast(l), .{ dense_inter, h, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 41, dense_inter * h, 0.07));
+        try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.down_proj", .{l}), .dense, .f16, @intCast(l), .{ h, dense_inter, 0, 0 }, 2, try fillDeterministicF16(allocator, sb + 42, h * dense_inter, 0.07));
+    }
+
+    const bytes = try buildTestAmf(allocator, "test-m914-qwen4-hc-taps", blobs.items);
+    return .{ .cfg = cfg, .bytes = bytes };
+}
+
+test "M9.14 Qwen4 HC pre-attention tap_l+1 capture parity across prefill, stepDecode, verifyTree+commitTreeKv, and nl-1 fallback" {
+    const allocator = std.testing.allocator;
+    var base_b = try buildSynthQwen4HcDFlareAmf(allocator, 0.5);
+    defer {
+        allocator.free(base_b.bytes);
+        base_b.cfg.deinit(allocator);
+    }
+    var alt_mixer_b = try buildSynthQwen4HcDFlareAmf(allocator, 3.0);
+    defer {
+        allocator.free(alt_mixer_b.bytes);
+        alt_mixer_b.cfg.deinit(allocator);
+    }
+
+    // `tap_l = 0` -> pre-attn `layers[1].attn_hc`, `tap_l = 2` -> pre-attn `layers[3].attn_hc`,
+    // `tap_l = 3 == nl - 1` -> post-layer `qwen4_hc_mixer` fallback.
+    const tap_layers = [_]u16{ 0, 2, 3 };
+    const h: usize = base_b.cfg.hidden_size;
+
+    var m_wide = try GraphModel.loadFromBytes(allocator, base_b.bytes, base_b.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .gpu_prefill_mode = .wide,
+        .dflare_target_layers = &tap_layers,
+        .startup_canary = false,
+    });
+    defer m_wide.deinit(allocator);
+
+    var m_serial = try GraphModel.loadFromBytes(allocator, base_b.bytes, base_b.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .gpu_prefill_mode = .tree64,
+        .dflare_target_layers = &tap_layers,
+        .startup_canary = false,
+    });
+    defer m_serial.deinit(allocator);
+
+    var m_alt_mixer = try GraphModel.loadFromBytes(allocator, alt_mixer_b.bytes, alt_mixer_b.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .gpu_prefill_mode = .wide,
+        .dflare_target_layers = &tap_layers,
+        .startup_canary = false,
+    });
+    defer m_alt_mixer.deinit(allocator);
+
+    var m_nocap = try GraphModel.loadFromBytes(allocator, base_b.bytes, base_b.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 8,
+        .gpu_prefill_mode = .wide,
+        .dflare_target_layers = &tap_layers,
+        .dflare_ctx_hist_cap = 0,
+        .startup_canary = false,
+    });
+    defer m_nocap.deinit(allocator);
+
+    try std.testing.expect(m_wide.has_qwen4_hc);
+    try std.testing.expect(m_wide.qwen4_hc_mixer != null);
+    try std.testing.expect(m_wide.dflareGpuTargetTaps() != null);
+    try std.testing.expect(m_wide.dflareGpuContextHistory() != null);
+    try std.testing.expectEqual(@as(u32, 64), m_wide.dflareGpuContextHistory().?.cap);
+    try std.testing.expect(!m_nocap.hasDFlareCtxHistory());
+    try std.testing.expect(m_nocap.dflareGpuTargetTaps() != null);
+
+    // 1. Prefill parity: wide prefill vs serial token-by-token prefill/stepDecode + `m_nocap` last-token tap.
+    const prompt = [_]u32{ 2, 5, 9, 14, 19, 27 };
+    const t_wide = try m_wide.prefillChunk(&prompt, 0, true);
+    const t_nocap = try m_nocap.prefillChunk(&prompt, 0, true);
+    _ = try m_alt_mixer.prefillChunk(&prompt, 0, true);
+    var t_ser: u32 = 0;
+    for (prompt, 0..) |tok, pi| {
+        if (pi + 1 < prompt.len) {
+            try m_serial.prefillToken(tok, @intCast(pi));
+        } else {
+            t_ser = try m_serial.stepDecode(tok, @intCast(pi));
+        }
+    }
+    try std.testing.expectEqual(t_ser, t_wide);
+    try std.testing.expectEqual(t_ser, t_nocap);
+    try std.testing.expectEqual(@as(u32, prompt.len), m_wide.dflare_ctx_hist_len);
+    try std.testing.expectEqual(@as(u32, prompt.len), m_serial.dflare_ctx_hist_len);
+
+    var tap_w: [64]f32 = undefined;
+    var tap_s: [64]f32 = undefined;
+    var tap_a: [64]f32 = undefined;
+    for (0..prompt.len) |pos_u| {
+        const pos: u32 = @intCast(pos_u);
+        for (0..tap_layers.len) |slot| {
+            try std.testing.expect(m_wide.readDFlareCtxTapF32(pos, slot, &tap_w));
+            try std.testing.expect(m_serial.readDFlareCtxTapF32(pos, slot, &tap_s));
+            try std.testing.expect(m_alt_mixer.readDFlareCtxTapF32(pos, slot, &tap_a));
+            var max_ws: f32 = 0.0;
+            var max_wa: f32 = 0.0;
+            var norm_sq: f32 = 0.0;
+            for (0..h) |d| {
+                try std.testing.expect(std.math.isFinite(tap_w[d]));
+                norm_sq += tap_w[d] * tap_w[d];
+                max_ws = @max(max_ws, @abs(tap_w[d] - tap_s[d]));
+                max_wa = @max(max_wa, @abs(tap_w[d] - tap_a[d]));
+            }
+            try std.testing.expect(norm_sq > 0.0);
+            try std.testing.expect(max_ws < 2e-2);
+            if (slot < 2) {
+                // Slots 0 & 1 (`tap_l = 0, 2`) capture `layers[1].attn_hc` & `layers[3].attn_hc`,
+                // completely independent of terminal `hc_mixer`!
+                try std.testing.expectEqual(@as(f32, 0.0), max_wa);
+            } else {
+                // Slot 2 (`tap_l = 3 == nl - 1`) uses the `qwen4_hc_mixer` fallback and MUST differ!
+                try std.testing.expect(max_wa > 1e-2);
+            }
+        }
+    }
+
+    // Last-token tap (`dflareTargetTaps()`) after prefill matches across `m_wide`, `m_serial`, and `m_nocap`.
+    const wtaps = m_wide.dflareTargetTaps();
+    const ntaps = m_nocap.dflareTargetTaps();
+    try std.testing.expectEqual(@as(usize, 3), wtaps.len);
+    try std.testing.expectEqual(@as(usize, 3), ntaps.len);
+    for (0..3) |slot| {
+        for (0..h) |d| {
+            try std.testing.expectApproxEqAbs(wtaps[slot][d], ntaps[slot][d], 1e-6);
+        }
+    }
+
+    // 2. Branching `verifyTree` + `commitTreeKv` vs serial `stepDecode` tap parity!
+    const base_pos: u32 = @intCast(prompt.len);
+    const vocab = base_b.cfg.vocab_size;
+    const tree_toks = [_]u32{ t_ser, (t_ser + 3) % vocab, (t_ser + 7) % vocab, (t_ser + 11) % vocab };
+    const tree_pos = [_]u32{ base_pos, base_pos + 1, base_pos + 2, base_pos + 1 };
+    const tree_masks = [_]u64{ 0b0001, 0b0011, 0b0111, 0b1001 }; // accept branch A: 0 -> 1 -> 2
+    _ = try m_wide.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    try m_wide.commitTreeKv(base_pos, &.{ 0, 1, 2 });
+    _ = try m_alt_mixer.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    try m_alt_mixer.commitTreeKv(base_pos, &.{ 0, 1, 2 });
+
+    for (0..3) |step_i| {
+        _ = try m_serial.stepDecode(tree_toks[step_i], base_pos + @as(u32, @intCast(step_i)));
+    }
+    try std.testing.expectEqual(base_pos + 3, m_wide.dflare_ctx_hist_len);
+    try std.testing.expectEqual(base_pos + 3, m_serial.dflare_ctx_hist_len);
+
+    for (0..3) |step_i| {
+        const pos = base_pos + @as(u32, @intCast(step_i));
+        for (0..tap_layers.len) |slot| {
+            try std.testing.expect(m_wide.readDFlareCtxTapF32(pos, slot, &tap_w));
+            try std.testing.expect(m_serial.readDFlareCtxTapF32(pos, slot, &tap_s));
+            try std.testing.expect(m_alt_mixer.readDFlareCtxTapF32(pos, slot, &tap_a));
+            var max_ws: f32 = 0.0;
+            var max_wa: f32 = 0.0;
+            for (0..h) |d| {
+                max_ws = @max(max_ws, @abs(tap_w[d] - tap_s[d]));
+                max_wa = @max(max_wa, @abs(tap_w[d] - tap_a[d]));
+            }
+            try std.testing.expect(max_ws < 2e-2);
+            if (slot < 2) {
+                try std.testing.expectEqual(@as(f32, 0.0), max_wa);
+            } else {
+                try std.testing.expect(max_wa > 1e-2);
+            }
+        }
+    }
+
+    // 3. `verifySingleAndCommit` + subsequent `stepDecode` tap parity!
+    const next_in = (t_ser + 13) % vocab;
+    _ = try m_wide.verifySingleAndCommit(next_in, base_pos + 3);
+    _ = try m_serial.stepDecode(next_in, base_pos + 3);
+    try std.testing.expectEqual(base_pos + 4, m_wide.dflare_ctx_hist_len);
+    for (0..tap_layers.len) |slot| {
+        try std.testing.expect(m_wide.readDFlareCtxTapF32(base_pos + 3, slot, &tap_w));
+        try std.testing.expect(m_serial.readDFlareCtxTapF32(base_pos + 3, slot, &tap_s));
+        for (0..h) |d| {
+            try std.testing.expect(@abs(tap_w[d] - tap_s[d]) < 2e-2);
+            try std.testing.expectApproxEqAbs(tap_w[d], m_wide.dflareTargetTaps()[slot][d], 1e-6);
+        }
+    }
 }

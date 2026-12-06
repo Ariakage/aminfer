@@ -1730,6 +1730,11 @@ pub fn commitTreeKv(self: *GraphModel, base_pos: u32, accepted_nodes: []const u1
         if (last_acc < self.max_tree_nodes) {
             self.syncDFlareTapsFromTreeNode(last_acc);
         }
+    } else if (self.dflare_tap_count > 0 and self.dflare_taps_gpu_off > 0) {
+        const last_acc = accepted_nodes[accepted_nodes.len - 1];
+        if (last_acc < self.max_tree_nodes) {
+            self.syncDFlareTapsFromTreeNode(last_acc);
+        }
     }
 
     // Update DSpark `last_decoder_hidden` to the last accepted node's top hidden state.
@@ -2362,9 +2367,13 @@ pub fn runForwardInternalEx(
         const st_last = self.qwen4_hc_scratch.stream_host[@as(usize, m - 1) * 4 * h ..][0 .. 4 * h];
         for (0..4 * @as(usize, h)) |d| self.last_four_stream_hidden_host[d] = @floatCast(st_last[d]);
     }
-    if (commit_state_on_final and self.hasDFlareCtxHistory()) {
-        self.dflare_ctx_hist_len = @max(self.dflare_ctx_hist_len, base_pos + m);
-        self.syncDFlareTapsFromTreeNode(m - 1);
+    if (commit_state_on_final) {
+        if (self.hasDFlareCtxHistory()) {
+            self.dflare_ctx_hist_len = @max(self.dflare_ctx_hist_len, base_pos + m);
+            self.syncDFlareTapsFromTreeNode(m - 1);
+        } else if (self.dflare_tap_count > 0 and self.dflare_taps_gpu_off > 0) {
+            self.syncDFlareTapsFromTreeNode(m - 1);
+        }
     }
     if (phase != .ced_encoder_only and self.ced_last_decoder_hidden_host.len == h) {
         if (commit_state_on_final or kv_len_override != null) {
@@ -2487,6 +2496,38 @@ pub fn execLayerEx(
         }
         const f = try self.ensureFrame(frame_opt);
         try self.encodeQwen4HcPre(f, layer.qwen4_hc.?.attn, false, m, self.x_norm_bind, true);
+        // Qwen4 HC DFlash2 tap capture (SGLang PR #55681 `qwen4_exp.py` / `qwen3_5_text.py`):
+        // `target_layer_ids` (`tap_l`) maps to `capture_layer = tap_l + 1`, capturing the
+        // collapsed hidden state produced by `layers[tap_l + 1].attn_hc` (`attn_boundary.prepare`,
+        // written directly into `x_norm_bind`; Qwen4 HC layers have no separate `input_layernorm`).
+        if (is_final_pass and self.dflare_tap_count > 0 and self.dflare_taps_gpu_off > 0) {
+            const tap_slot_bytes: u64 = @as(u64, self.max_tree_nodes) * h * @sizeOf(f16);
+            for (self.dflare_target_layers[0..self.dflare_tap_count], 0..) |tap_l, slot| {
+                const capture_l: usize = @as(usize, tap_l) + 1;
+                if (capture_l < self.layers.len and capture_l == l) {
+                    try self.moe_pipes.encodeCopyStrided(f, .{
+                        .src = self.x_norm_bind,
+                        .dst = .{ .buffer = self.scratch_buf, .offset = self.dflare_taps_gpu_off + @as(u64, @intCast(slot)) * tap_slot_bytes },
+                        .num_rows = m,
+                        .copy_cols = h,
+                        .src_stride = h,
+                        .dst_stride = h,
+                    }, true);
+                    if (commit_kv_and_gdn and self.hasDFlareCtxHistory()) {
+                        try self.hybrid_pipes.encodeG26CaptureTapRing(f, .{
+                            .src = self.x_norm_bind,
+                            .ring = .{ .buffer = self.scratch_buf, .offset = self.dflare_ctx_hist_off },
+                            .num_rows = m,
+                            .hidden_size = h,
+                            .base_pos = base_pos,
+                            .ring_cap = self.dflare_ctx_hist_cap,
+                            .num_taps = @intCast(self.dflare_tap_count),
+                            .tap_idx = @intCast(slot),
+                        }, true);
+                    }
+                }
+            }
+        }
     } else if (self.mhc_arena) |*mhc| {
         if (layer.ds_engram) |eng_w| {
             if (self.ple_rt) |prt| {
@@ -2758,6 +2799,10 @@ pub fn execLayerEx(
         const tap_slot_bytes: u64 = @as(u64, self.max_tree_nodes) * h * @sizeOf(f16);
         for (self.dflare_target_layers[0..self.dflare_tap_count], 0..) |tap_l, slot| {
             if (tap_l == @as(u32, @intCast(l))) {
+                // Qwen4 HC taps with `tap_l + 1 < layers.len` are captured at pre-attention of
+                // layer `tap_l + 1` (`layers[tap_l + 1].attn_hc`); keep post-layer `qwen4_hc_mixer`
+                // fallback ONLY when `tap_l == layers.len - 1` (synthetic small-layer tests).
+                if (self.has_qwen4_hc and @as(usize, tap_l) + 1 < self.layers.len) continue;
                 const f = try self.ensureFrame(frame_opt);
                 if (self.has_qwen4_hc) {
                     if (self.qwen4_hc_mixer) |mixer| {

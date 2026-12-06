@@ -504,6 +504,9 @@ pub const DFlareConfig = struct {
     num_target_taps: u8 = 3,
     target_layer_ids: [MAX_TARGET_TAPS]u16 = .{ 2, 11, 20, 0, 0, 0, 0, 0 },
     rms_eps: f32 = 1e-6,
+    /// Unit-offset / Gemma RMSNorm (`(1 + w)`). `DFlare`/`DFlash2` kernels use standard
+    /// `x * inv_rms * w` (`use_gemma_norm = false`, confirmed on `RadixArk/Qwen4-35B-A3B-Dflash2`).
+    rmsnorm_unit_offset: bool = false,
     rope_theta: f32 = 0.0,
     /// Optional partial NeoX RoPE dimension (`0` => full `head_dim`; `64` on MiMo-V2.6 `DFlash`).
     rope_dim: u32 = 0,
@@ -640,6 +643,7 @@ pub const DFlareConfig = struct {
         }
         if (self.num_target_taps == 0 or self.num_target_taps > MAX_TARGET_TAPS) return error.InvalidConfig;
         if (!std.math.isFinite(self.rms_eps) or self.rms_eps <= 0.0) return error.InvalidConfig;
+        if (self.rmsnorm_unit_offset) return error.InvalidConfig;
         if (!std.math.isFinite(self.temperature) or self.temperature <= 0.0) return error.InvalidConfig;
         if (self.l1_max_draft_len > MAX_L1_DRAFT_LEN) return error.InvalidConfig;
     }
@@ -656,6 +660,7 @@ pub const DFlareConfig = struct {
         if (parsed.value != .object) return error.InvalidConfig;
         const obj = parsed.value.object;
         const df_obj: ?std.json.ObjectMap = if (obj.get("dflash_config")) |dv| (if (dv == .object) dv.object else null) else null;
+        const rope_obj: ?std.json.ObjectMap = if (obj.get("rope_parameters")) |rv| (if (rv == .object) rv.object else null) else null;
 
         const explicit_dflash_ver: u8 = @intCast(jsonU32Opt(obj, "dflash_version") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "dflash_version") else null) orelse 0);
@@ -701,9 +706,19 @@ pub const DFlareConfig = struct {
         const markov_rank_opt = jsonU32Opt(obj, "markov_rank");
         const markov_rank: u32 = markov_rank_opt orelse (if (is_dflash_arch) @as(u32, 0) else DFLARE_MARKOV_RANK);
         const rms_eps: f32 = jsonF32Opt(obj, "rms_norm_eps") orelse 1e-6;
-        const rope_theta: f32 = jsonF32Opt(obj, "rope_theta") orelse (if (is_dflash_arch) @as(f32, 10_000.0) else 0.0);
-        const explicit_rope_dim = jsonU32Opt(obj, "rope_dim") orelse jsonU32Opt(obj, "rotary_dim");
-        const partial_rotary_factor: f32 = jsonF32Opt(obj, "partial_rotary_factor") orelse 1.0;
+        const rmsnorm_unit_offset: bool = jsonBoolOpt(obj, "rmsnorm_unit_offset") orelse
+            jsonBoolOpt(obj, "use_gemma_norm") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "rmsnorm_unit_offset") orelse jsonBoolOpt(dfo, "use_gemma_norm") else null) orelse false;
+        const rope_theta: f32 = jsonF32Opt(obj, "rope_theta") orelse
+            (if (rope_obj) |ro| jsonF32Opt(ro, "rope_theta") else null) orelse
+            (if (df_obj) |dfo| jsonF32Opt(dfo, "rope_theta") else null) orelse
+            (if (is_dflash_arch) @as(f32, 10_000.0) else 0.0);
+        const explicit_rope_dim = jsonU32Opt(obj, "rope_dim") orelse
+            jsonU32Opt(obj, "rotary_dim") orelse
+            (if (rope_obj) |ro| jsonU32Opt(ro, "rope_dim") orelse jsonU32Opt(ro, "rotary_dim") else null);
+        const partial_rotary_factor: f32 = jsonF32Opt(obj, "partial_rotary_factor") orelse
+            (if (rope_obj) |ro| jsonF32Opt(ro, "partial_rotary_factor") else null) orelse
+            (if (df_obj) |dfo| jsonF32Opt(dfo, "partial_rotary_factor") else null) orelse 1.0;
         const rope_dim: u32 = if (explicit_rope_dim) |rd|
             rd
         else if (partial_rotary_factor > 0.0 and partial_rotary_factor < 1.0) blk: {
@@ -713,7 +728,8 @@ pub const DFlareConfig = struct {
         const v_scale: f32 = jsonF32Opt(obj, "attention_value_scale") orelse
             (if (df_obj) |dfo| jsonF32Opt(dfo, "attention_value_scale") else null) orelse 1.0;
         const sliding_window: u32 = jsonU32Opt(obj, "sliding_window") orelse
-            jsonU32Opt(obj, "sliding_window_size") orelse 0;
+            jsonU32Opt(obj, "sliding_window_size") orelse
+            (if (df_obj) |dfo| jsonU32Opt(dfo, "sliding_window") orelse jsonU32Opt(dfo, "sliding_window_size") else null) orelse 0;
         const mask_token_id: ?u32 = jsonU32Opt(obj, "mask_token_id") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "mask_token_id") else null);
         const refinement_iters: u8 = @intCast(jsonU32Opt(obj, "refinement_iters") orelse 1);
@@ -732,7 +748,8 @@ pub const DFlareConfig = struct {
         const output_multiplier: f32 = jsonF32Opt(obj, "output_multiplier") orelse
             (if (df_obj) |dfo| jsonF32Opt(dfo, "output_multiplier") else null) orelse 1.0;
         const unpadded_vocab: u32 = jsonU32Opt(obj, "unpadded_vocab_size") orelse 0;
-        const final_softcap: f32 = jsonF32Opt(obj, "final_logit_softcapping") orelse 0.0;
+        const final_softcap: f32 = jsonF32Opt(obj, "final_logit_softcapping") orelse
+            (if (df_obj) |dfo| jsonF32Opt(dfo, "final_logit_softcapping") else null) orelse 0.0;
 
         var tap_ids: [MAX_TARGET_TAPS]u16 = .{ 5, 23, 41, 48, 0, 0, 0, 0 };
         var num_taps: u8 = 4;
@@ -771,6 +788,7 @@ pub const DFlareConfig = struct {
             .num_target_taps = num_taps,
             .target_layer_ids = tap_ids,
             .rms_eps = rms_eps,
+            .rmsnorm_unit_offset = rmsnorm_unit_offset,
             .rope_theta = rope_theta,
             .rope_dim = rope_dim,
             .attention_value_scale = v_scale,
@@ -8962,6 +8980,12 @@ fn jsonU32Opt(obj: std.json.ObjectMap, key: []const u8) ?u32 {
     return null;
 }
 
+fn jsonBoolOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const v = obj.get(key) orelse return null;
+    if (v == .bool) return v.bool;
+    return null;
+}
+
 fn jsonF32Opt(obj: std.json.ObjectMap, key: []const u8) ?f32 {
     const v = obj.get(key) orelse return null;
     return switch (v) {
@@ -12599,4 +12623,130 @@ test "C30+D17 DFlareProposer.stepBatchSlots (Xoshiro256 + C22 mask) and verifyCo
         &out_toks,
     );
     try std.testing.expect(sres.accept.emitted_token_count >= 1);
+}
+
+test "M9.14 DFlash2 fromJson RadixArk/Qwen4-35B-A3B-Dflash2 schema & nested rope_parameters/dflash_config fallbacks" {
+    const allocator = std.testing.allocator;
+
+    // 1. Exact `RadixArk/Qwen4-35B-A3B-Dflash2` `config.json` schema (#772).
+    const qwen4_dflash2_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "model_type": "qwen3",
+        \\  "dtype": "bfloat16",
+        \\  "has_embed_tokens": false,
+        \\  "tie_word_embeddings": false,
+        \\  "num_hidden_layers": 5,
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 6144,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 128,
+        \\  "is_causal": true,
+        \\  "sliding_window": 2048,
+        \\  "rope_theta": 10000000,
+        \\  "partial_rotary_factor": 1.0,
+        \\  "rope_is_neox_style": true,
+        \\  "rms_norm_eps": 1e-6,
+        \\  "use_gemma_norm": false,
+        \\  "dflash_config": {
+        \\    "block_size": 8,
+        \\    "target_layer_ids": [19, 23, 27, 31, 35],
+        \\    "mask_token_id": 248077,
+        \\    "conv_kernel_size": 2,
+        \\    "conv_group_size": 16,
+        \\    "selector_rank": 256,
+        \\    "selector_top_k": 16,
+        \\    "output_multiplier": 1.0,
+        \\    "final_logit_softcapping": null,
+        \\    "attention_value_scale": null
+        \\  }
+        \\}
+    ;
+    const cfg = try DFlareConfig.fromJson(allocator, qwen4_dflash2_json, 2048, 248320);
+    try std.testing.expectEqual(DFlareVariant.dflash2, cfg.variant);
+    try std.testing.expectEqual(@as(u8, 2), cfg.dflash_version);
+    try std.testing.expectEqual(@as(u8, 5), cfg.num_layers);
+    try std.testing.expectEqual(@as(u8, 8), cfg.block_size);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.hidden_size);
+    try std.testing.expectEqual(@as(u32, 6144), cfg.intermediate_size);
+    try std.testing.expectEqual(@as(u32, 16), cfg.num_attention_heads);
+    try std.testing.expectEqual(@as(u32, 2), cfg.num_key_value_heads);
+    try std.testing.expectEqual(@as(u32, 128), cfg.head_dim);
+    try std.testing.expectEqual(@as(u32, 0), cfg.markov_rank);
+    try std.testing.expectEqual(@as(u32, 2048), cfg.sliding_window);
+    try std.testing.expectApproxEqAbs(@as(f32, 10_000_000.0), cfg.rope_theta, 1.0);
+    try std.testing.expectEqual(@as(u32, 128), cfg.rope_dim);
+    try std.testing.expectEqual(@as(u8, 5), cfg.num_target_taps);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 19, 23, 27, 31, 35 }, cfg.target_layer_ids[0..cfg.num_target_taps]);
+    try std.testing.expectEqual(@as(?u32, 248077), cfg.mask_token_id);
+    try std.testing.expectEqual(@as(u8, 2), cfg.conv_kernel_size);
+    try std.testing.expectEqual(@as(u32, 16), cfg.conv_group_size);
+    try std.testing.expectEqual(@as(u32, 256), cfg.selector_rank);
+    try std.testing.expectEqual(@as(u8, 16), cfg.selector_top_k);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cfg.output_multiplier, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), cfg.attention_value_scale, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), cfg.final_logit_softcapping, 1e-6);
+    try std.testing.expect(!cfg.rmsnorm_unit_offset);
+
+    // 2. Nested `rope_parameters` + `dflash_config` fallbacks when top-level keys are omitted.
+    const nested_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "num_hidden_layers": 5,
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 6144,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 128,
+        \\  "rope_parameters": {
+        \\    "rope_theta": 5000000,
+        \\    "partial_rotary_factor": 0.5
+        \\  },
+        \\  "dflash_config": {
+        \\    "block_size": 8,
+        \\    "target_layer_ids": [19, 23, 27, 31, 35],
+        \\    "mask_token_id": 248077,
+        \\    "conv_kernel_size": 2,
+        \\    "conv_group_size": 16,
+        \\    "selector_rank": 256,
+        \\    "selector_top_k": 16,
+        \\    "sliding_window": 2048,
+        \\    "final_logit_softcapping": 30.0,
+        \\    "use_gemma_norm": false
+        \\  }
+        \\}
+    ;
+    const nested_cfg = try DFlareConfig.fromJson(allocator, nested_json, 2048, 248320);
+    try std.testing.expectApproxEqAbs(@as(f32, 5_000_000.0), nested_cfg.rope_theta, 1.0);
+    try std.testing.expectEqual(@as(u32, 64), nested_cfg.rope_dim);
+    try std.testing.expectEqual(@as(u32, 2048), nested_cfg.sliding_window);
+    try std.testing.expectApproxEqAbs(@as(f32, 30.0), nested_cfg.final_logit_softcapping, 1e-6);
+    try std.testing.expectEqual(@as(u8, 8), nested_cfg.block_size);
+    try std.testing.expectEqual(@as(?u32, 248077), nested_cfg.mask_token_id);
+    try std.testing.expectEqual(@as(u8, 2), nested_cfg.conv_kernel_size);
+    try std.testing.expectEqual(@as(u32, 16), nested_cfg.conv_group_size);
+    try std.testing.expectEqual(@as(u32, 256), nested_cfg.selector_rank);
+    try std.testing.expectEqual(@as(u8, 16), nested_cfg.selector_top_k);
+    try std.testing.expectEqualSlices(u16, &[_]u16{ 19, 23, 27, 31, 35 }, nested_cfg.target_layer_ids[0..nested_cfg.num_target_taps]);
+    try std.testing.expect(!nested_cfg.rmsnorm_unit_offset);
+
+    // 3. `use_gemma_norm = true` / `rmsnorm_unit_offset = true` is rejected cleanly instead of silently miscomputing.
+    const gemma_norm_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "num_hidden_layers": 5,
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 6144,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 128,
+        \\  "use_gemma_norm": true,
+        \\  "dflash_config": {
+        \\    "block_size": 8,
+        \\    "target_layer_ids": [19, 23, 27, 31, 35]
+        \\  }
+        \\}
+    ;
+    try std.testing.expectError(error.InvalidConfig, DFlareConfig.fromJson(allocator, gemma_norm_json, 2048, 248320));
 }

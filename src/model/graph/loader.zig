@@ -1087,53 +1087,7 @@ pub fn loadInternal(
 
     // Pure-GraphModel `DFlash` (`D15`) target hidden tap configuration (`m82 == null`).
     var dflare_target_layers: [dflare_dfly.MAX_TARGET_TAPS]u16 = @splat(0);
-    var dflare_tap_count: usize = 0;
-    if (config.m82_family == .none) {
-        if (options.dflare_target_layers) |custom| {
-            const n_taps = @min(custom.len, dflare_dfly.MAX_TARGET_TAPS);
-            for (0..n_taps) |ti| {
-                if (custom[ti] >= config.num_hidden_layers) return error.InvalidConfig;
-                dflare_target_layers[ti] = @intCast(custom[ti]);
-            }
-            dflare_tap_count = n_taps;
-        } else if (config.is_mimo_v2 or config.is_glm5_next or options.enable_dflare_taps) {
-            const nl = config.num_hidden_layers;
-            if (nl == 45 and config.is_glm5_next) {
-                // Canonical `lablup/GLM-5.3-Flash-DFlash2-Agentic` 5-tap indices (`[5, 14, 24, 33, 42]`).
-                dflare_target_layers[0] = 5;
-                dflare_target_layers[1] = 14;
-                dflare_target_layers[2] = 24;
-                dflare_target_layers[3] = 33;
-                dflare_target_layers[4] = 42;
-                dflare_tap_count = 5;
-            } else if (nl == 48) {
-                dflare_target_layers[0] = 0;
-                dflare_target_layers[1] = 11;
-                dflare_target_layers[2] = 23;
-                dflare_target_layers[3] = 35;
-                dflare_target_layers[4] = 47;
-                dflare_tap_count = 5;
-            } else if (nl == 70) {
-                dflare_target_layers[0] = 0;
-                dflare_target_layers[1] = 15;
-                dflare_target_layers[2] = 31;
-                dflare_target_layers[3] = 47;
-                dflare_target_layers[4] = 69;
-                dflare_tap_count = 5;
-            } else if (nl >= 5) {
-                const last = nl - 1;
-                dflare_target_layers[0] = 0;
-                dflare_target_layers[1] = @intCast(last / 4);
-                dflare_target_layers[2] = @intCast(last / 2);
-                dflare_target_layers[3] = @intCast((last * 3) / 4);
-                dflare_target_layers[4] = @intCast(last);
-                dflare_tap_count = 5;
-            } else {
-                for (0..nl) |ti| dflare_target_layers[ti] = @intCast(ti);
-                dflare_tap_count = nl;
-            }
-        }
-    }
+    const dflare_tap_count: usize = try resolveDFlareTargetLayers(config, options, &dflare_target_layers);
     const dflare_ctx_hist_cap: u32 = if (dflare_tap_count > 0 and options.dflare_ctx_hist_cap > 0)
         @min(options.max_seq_len, options.dflare_ctx_hist_cap)
     else
@@ -5425,6 +5379,68 @@ pub fn loadInternal(
 // ===========================================================================
 // Section 6: Loader Helpers (Step-LoRA Parsing, DType Conversion, Expert Weights)
 // ===========================================================================
+
+pub fn resolveDFlareTargetLayers(
+    config: GraphConfig,
+    options: GraphLoadOptions,
+    out: *[dflare_dfly.MAX_TARGET_TAPS]u16,
+) GraphLoadError!usize {
+    if (config.m82_family != .none) return 0;
+    if (options.dflare_target_layers) |custom| {
+        const n_taps = @min(custom.len, dflare_dfly.MAX_TARGET_TAPS);
+        for (0..n_taps) |ti| {
+            if (custom[ti] >= config.num_hidden_layers) return error.InvalidConfig;
+            out[ti] = @intCast(custom[ti]);
+        }
+        return n_taps;
+    }
+    if (config.is_mimo_v2 or config.is_glm5_next or options.enable_dflare_taps) {
+        const nl = config.num_hidden_layers;
+        if (nl == 45 and config.is_glm5_next) {
+            // Canonical `lablup/GLM-5.3-Flash-DFlash2-Agentic` 5-tap indices (`[5, 14, 24, 33, 42]`).
+            out[0] = 5;
+            out[1] = 14;
+            out[2] = 24;
+            out[3] = 33;
+            out[4] = 42;
+            return 5;
+        } else if (nl == 40 and config.is_qwen4_exp) {
+            // Canonical `RadixArk/Qwen4-35B-A3B-Dflash2` 5-tap indices (`[19, 23, 27, 31, 35]`).
+            out[0] = 19;
+            out[1] = 23;
+            out[2] = 27;
+            out[3] = 31;
+            out[4] = 35;
+            return 5;
+        } else if (nl == 48) {
+            out[0] = 0;
+            out[1] = 11;
+            out[2] = 23;
+            out[3] = 35;
+            out[4] = 47;
+            return 5;
+        } else if (nl == 70) {
+            out[0] = 0;
+            out[1] = 15;
+            out[2] = 31;
+            out[3] = 47;
+            out[4] = 69;
+            return 5;
+        } else if (nl >= 5) {
+            const last = nl - 1;
+            out[0] = 0;
+            out[1] = @intCast(last / 4);
+            out[2] = @intCast(last / 2);
+            out[3] = @intCast((last * 3) / 4);
+            out[4] = @intCast(last);
+            return 5;
+        } else {
+            for (0..nl) |ti| out[ti] = @intCast(ti);
+            return nl;
+        }
+    }
+    return 0;
+}
 
 pub fn amfToWeightDType(dt: amf.DType) ?quant.WeightDType {
     return switch (dt) {
