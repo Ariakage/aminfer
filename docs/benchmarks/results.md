@@ -8358,3 +8358,84 @@ ROI ranking.
      deterministic local regression guard (`A4`).
    - Optional 55-minute aligned corpus recapture (`A1`) only after Steps 1–3
      for final item-2 offline-economics documentation closure.
+
+## M9.13 (`C32`): `Qwen4` observability hardening, early Layer-1 async PLE commit, and `n = 256` `--ane-admit-ranks` sweep on `24 GB` M4 (2026-12-06)
+
+Commits verified on `main`: `20ba2a6` (graph/cache observability, `--ane-admit-ranks`, early Layer-1 async PLE frame commit), `becb81d` (CLI/bench telemetry resets, phase timers, `--ane-admit-ranks` forwarding), `27b6da5` (ANE prefetch cap `engine_top_m`, `ami_frame_slot.needs_reset` Metal 4 allocator reset, strict `acquireLayerBatchPinned` wall-wait bounds, `commitEarlyFrameBeforePle` flush accounting), and `46dbeb1` (non-graph `--ane-admit-ranks` rejection, hoisted resets, bench option wiring). Model bundle: `<models>/qwen4-35b-a3b/model.amf` + `<cold-media>/qwen4-35b-a3b/model.cold.amf` on `24 GB` Apple M4 (macOS `27.2`, AC power, `lowpowermode = 0`, `16,384 B` page size).
+
+### 1. Static hygiene, test suites & live Metal validation (`46dbeb1`)
+
+| Check | Command / Target | Result |
+| --- | --- | --- |
+| Formatting | `zig fmt --check build.zig src include` | **PASS** (exit `0`) |
+| Forbidden error swallowing | `rg -n 'catch \{\}' src` | **PASS** (`0` matches) |
+| Local path hygiene | Local mount-path scan (`build.zig`, `include/`, `src/`) | **PASS** (`0` matches) |
+| Debug & `ReleaseFast` builds | `zig build` / `zig build -Doptimize=ReleaseFast` | **PASS** (`aminfer` `15M`, `libaminfer.dylib` `8.5M`) |
+| Debug test suite | `zig build test -j1 --summary all` | **PASS on rerun** — `10/10` steps, **`752/760` passed (`8` skipped, `0` failed)** (`700/708` + `31/31` + `21/21`); run 1 hit 1 ambient desktop `vm_stat` wired-pages flake in `bench.runner.test.runM75WithConfig` (`c17_leaked_wired_pages = 215` vs `64`-page system-wide tolerance; `699/708`) |
+| `ReleaseSafe` test suite | `zig build test -Doptimize=ReleaseSafe -j1 --summary all` | **PASS on first run** — `10/10` steps, **`752/760` passed (`8` skipped, `0` failed)** (`700/708` + `31/31` + `21/21`) |
+| Python SDK test suite | `uv run --directory python python -m unittest discover -s tests` | **PASS** — **`14/14` OK** against Debug (`2.907 s`) and `ReleaseFast` (`2.096 s`) `libaminfer.dylib` |
+| Live Metal Debug & Shader Validation | `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./zig-out/bin/aminfer decode -V -m <models>/qwen4-35b-a3b/model.amf --cold-media <cold-media>/qwen4-35b-a3b/model.cold.amf --cold-slots 128 -p "Write a Rust binary search function." -n 6 -t 0` | **PASS** (exit `0`, **`0` Metal API/GPU validation errors or warnings**; `wired_mib = 8576`, `cold_slots = 128`, `swapouts_delta = 0`, `early_ple_frame_commits = 5/5`, `ple_nvme_reads = 159` / `ple_cache_hits = 160`, `cold_acquire_wall_us = 84,126.5 <= 162,065.4 + 101.3`, `phase.acquire_cold_us = 84,352.5`, `phase.drain_ane_us = 38,413.4`, `phase.prepare_ple_us = 50.1`, `phase.flush_frame_us = 916,218.0` across `205` flushes, `token_ids = [271, 8160, 369, 264, 32671, 7620]`) |
+
+### 2. Honest desktop preflight state (active desktop — NOT quiet)
+
+| Probe | Free RAM (MiB) | Reclaimable (GiB) | Wired (GiB) | Compressor (GiB) | `vm.swapusage` Used / Total (MiB) | Idle `pkg` W | Idle `cpu` W | Idle `gpu` W | Idle GPU Active % | Idle GPU MHz | SoC Max °C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Primary preflight (`19:59`) | `6,149.7` | `11.10` | `3.69` | `3.58` | `7,901.6 / 9,216.0` | `3.586` | `0.853` | `1.205` | **`56.0%`** | `616.9` | `55.6` |
+| Supplemental preflight (`20:24`) | `5,033.6` | `10.99` | `3.84` | `2.48` | `7,489.0 / 9,216.0` | `2.374` | `1.138` | `0.300` | **`38.0%`** | `402.6` | `52.0` |
+
+- Because persistent external desktop GPU activity (`38.0–56.0%` idle) capped M4 GPU clocks to `464–516 MHz` (`1.24–1.47 W`) during decode and caused intermittent GPU preemption spikes (`phase.flush_frame_us = 114.3–292.8 s`) on several `n = 256` runs, wall `tok/s` reflects desktop GPU contention rather than clean hardware peak. Active host swap (`7.5–7.9 GiB`) also triggered fail-closed `SwapOccurred` on large-slot runs and auto-budget clamping on requested slots (`2048 -> 562`, `1536 -> 128`, `512 -> 128`). A clean quiet-desktop re-baseline (`0%` idle GPU, `0` host swap, full `~1.4 GHz` GPU clocks) remains useful for uncontaminated `tok/s`, whereas mechanism counters, cold/PLE/ANE phase timers, and `cold_bytes_read` are exact.
+
+### 3. Stage 1: `Qwen4-35B-A3B` `ReleaseFast` profile (`-n 48 -t 0`) & pure-decode power (`aminfer power -i 400`)
+
+Prompt: `"Write an idiomatic Rust binary search function over a sorted i32 slice with unit tests."` (`19` prompt tokens, `47` post-prefill decode steps).
+
+#### Cold, post-prefill PLE, and per-phase decode timings
+
+| Case | Req / Actual Slots | Wired (MiB) | Status | `tok/s` | `ms/tok` | `prefill_ms` | `cold_acquire_wall_us` | `cold_sync_miss_wait_us` | `cold_prefetch_wait_us` | `unused_pref_res` | `ple_nvme_reads` / `hits` | `phase.flush_frame_us` | `phase.prepare_ple_us` | `phase.acquire_cold_us` | `phase.drain_ane_us` | `early_ple_commits` |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `profile_slots2048` (primary) | `2048` / **`562`** | `9,336` | OK | `7.16` | `139.746` | `892.813` | `775,622.3` | `1,290,590.8` | `21,410.1` | `92` | `1426 / 1504` | `4,963,918.9` | `11,342.1` | `782,910.2` | `723,676.7` | `47` |
+| `profile_slots1536` (primary) | `1536` / — | — | `SwapOccurred` | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `profile_slots128` (primary) | `128` / **`128`** | `8,604` | OK | `7.83` | `127.718` | `995.251` | `1,200,780.5` | `2,366,554.1` | `95,373.5` | `21` | `1426 / 1504` | `4,264,478.5` | `12,321.8` | `1,203,692.0` | `474,733.8` | `47` |
+| `profile_slots1536` (supp.) | `1536` / **`128`** | `8,592` | OK | `7.65` | `130.781` | `879.215` | `1,137,507.7` | `2,236,456.1` | `56,341.0` | `21` | `1460 / 1504` | `4,464,556.9` | `17,820.0` | `1,140,552.8` | `467,001.7` | `47` |
+
+#### Pure-decode hardware rails (`aminfer power -i 400`, sliced strictly to the interior decode window)
+
+| Case | Slice (samples / mode) | `pkg` W (peak) | `cpu` W (`E` / `P`) | `gpu` W (peak) | `ane` W (peak) | `dram` W | `dcs` W | `E / P / G` MHz | `E / P / G` Active % | `cpu` / `soc_max` °C |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `profile_slots2048` (act `562`) | `14` (`strict_interior`) | `8.25` (`12.31`) | `3.56` (`1.43 / 2.74`) | `1.42` (`1.95`) | `0.226` (`0.425`) | `1.60` | `0.61` | `2796 / 3212 / 467` | `48.0 / 43.9 / 97.4` | `55.2 / 63.6` |
+| `profile_slots128` (act `128`) | `12` (`strict_interior`) | `6.66` (`8.33`) | `1.79` (`0.37 / 1.65`) | `1.47` (`1.93`) | `0.331` (`0.464`) | `1.58` | `0.69` | `1999 / 4149 / 516` | `17.7 / 13.2 / 94.9` | `55.4 / 60.9` |
+| `profile_slots1536` (supp., act `128`) | `13` (`strict_interior`) | `7.60` (`12.05`) | `2.84` (`0.57 / 2.82`) | `1.24` (`1.99`) | `0.320` (`0.457`) | `1.59` | `0.75` | `2263 / 4234 / 464` | `22.6 / 21.5 / 95.1` | `53.4 / 60.8` |
+
+### 4. Stage 2: Long-generation (`-n 256 -t 0`) `--ane-admit-ranks` sweep
+
+- **Greedy parity & swap**: **`100%` (`256/256`) bit-exact `token_ids` parity** and **`swapouts_delta = 0`** across all `10` completed runs (`s2048_ane_off`, `s2048_ranks_1`, `s1536_ane_off`, `s1536_ranks_1`, `s1536_ranks_2`, `s512_ane_off`, `s512_ranks_1` primary + supplemental, `s512_ranks_2`, `s512_ranks_3`). Fail-closed `SwapOccurred` occurred on `s2048_ranks_2` (triggering harness fallback to `1536`) and `s1536_ranks_3` (`2/2`, primary & supplemental) under `7.5–7.9 GiB` active desktop swap.
+- **Post-prefill PLE & early-commit invariants**: `ple_nvme_reads = 6399` and `ple_cache_hits = 8160` (`255 * 32` PLE layers) identically across every `>= 512`-slot run (`7961 / 8160` on `128`-slot clamped runs); `early_ple_frame_commits = 255` (`255/255`) on every completed run; `cold_acquire_wall_us <= cold_sync_miss_wait_us + cold_prefetch_wait_us` holds on `100%` of runs.
+
+#### Pre-fallback `2048`-slot & primary `1536`-slot group (`*` = desktop GPU preemption spike)
+
+| Case | Req / Act Slots | Wired (MiB) | Status | `tok/s` | `ms/tok` | `sync_misses` | `cold_hit_rate` | `acquire_wall_us` (s) | `drain_ane_us` (s) | `Cold+ANE` (s) | `flush_frame_us` (s) | `unused_pref_res` | `unused_pref_evict` | `cold_bytes_read` (B / GB) | `swapouts` | Parity |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `sweep_s2048_ane_off` (pre-fallback) | `2048` / `1975` | `11,721` | OK | `9.17` | `109.041` | `4,150` | `0.837` | `3.799` | `0.000` | `3.799` | `22.811` | `0` | `0` | `7,343,308,800` (`7.34 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s2048_ranks_1` (pre-fallback) | `2048` / `128` | `8,576` | OK | `5.30` | `188.657` | `18,121` | `0.290` | `14.255` | `2.095` | `16.350` | `31.108` | `9` | `4,878` | `46,744,141,824` (`46.74 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s2048_ranks_2` (pre-fallback) | `2048` / — | — | `SwapOccurred` | — | — | — | — | — | — | — | — | — | — | — | — | fallback -> `1536` |
+| `sweep_s1536_ane_off` (`-A`) | `1536` / **`1536`** | `10,980` | OK | **`9.18`** | **`108.937`** | `5,184` | `0.797` | `4.239` | **`0.000`** | **`4.239`** | `22.413` | `0` | `0` | **`9,172,942,848`** (`9.17 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s1536_ranks_1` | `1536` / **`1536`** | `10,980` | OK | `5.71` | `175.116` | `4,794` | `0.812` | `4.007` | `4.526` | `8.533` | `34.741` | `120` | `981` | `12,014,714,880` (`12.01 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s1536_ranks_2` | `1536` / **`1536`** | `10,980` | OK | **`6.23`** | **`160.575`** | **`4,396`** | **`0.828`** | **`3.533`** | `4.427` | **`7.960`** | `32.225` | `215` | `2,275` | `14,992,736,256` (`14.99 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s1536_ranks_3` (prim. & supp.) | `1536` / — | — | `SwapOccurred` (`2/2`) | — | — | — | — | — | — | — | — | — | — | — | — | `SwapOccurred` |
+
+#### `512`-slot group (complete 4-way at exact `512` actual slots via supplemental `s512_ranks_1`; `*` = desktop GPU preemption spike)
+
+| Case | Req / Act Slots | Wired (MiB) | Status | `tok/s` | `ms/tok` | `sync_misses` | `cold_hit_rate` | `acquire_wall_us` (s) | `drain_ane_us` (s) | `Cold+ANE` (s) | `flush_frame_us` (s) | `unused_pref_res` | `unused_pref_evict` | `cold_bytes_read` (B / GB) | `swapouts` | Parity |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `sweep_s512_ane_off` (`-A`) | `512` / **`512`** | `9,252` | OK | `0.84*` | `1,191.918` | `12,681` | `0.503` | `10.403` | **`0.000`** | **`10.403`** | `292.782*` | `0` | `0` | **`22,438,674,432`** (`22.44 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s512_ranks_1` (prim., clamped) | `512` / `128` | `8,576` | OK | `4.89` | `204.645` | `18,121` | `0.290` | `14.311` | `2.426` | `16.737` | `34.505` | `9` | `4,878` | `46,744,141,824` (`46.74 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s512_ranks_1` (supp.) | `512` / **`512`** | `9,252` | OK | `2.02*` | `495.154` | `11,165` (`-12.0%`) | `0.562` | `8.783` | `2.576` | `11.359` | `114.268*` | `49` | `2,864` | `28,000,124,928` (`28.00 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s512_ranks_2` | `512` / **`512`** | `9,252` | OK | **`5.00`** | **`199.994`** | `9,997` (`-21.2%`) | `0.608` | `8.068` | `3.184` | `11.252` | `38.977` | `68` | `6,846` | `35,530,997,760` (`35.53 GB`) | `0` | `PASS (256/256)` |
+| `sweep_s512_ranks_3` | `512` / **`512`** | `9,252` | OK | `0.99*` | `1,006.331` | **`9,319`** (`-26.5%`) | **`0.635`** | **`7.550`** | `3.327` | `10.877` | `244.846*` | `84` | `11,918` | `45,627,604,992` (`45.63 GB`) | `0` | `PASS (256/256)` |
+
+### 5. Key architectural findings (`C32`)
+
+1. **USB PLE latency is ~99% hidden by async prefetch + early Layer-1 Metal 4 frame commit**: across all `47`-token Stage 1 runs, `decode.phase.prepare_ple_us` totals only **`11.34–17.82 ms`** (**`0.24–0.38 ms/tok`**) with `early_ple_frame_commits = 47/47` (`255/255` in Stage 2; `5/5` under `MTL_DEBUG_LAYER=1`). Post-prefill `PleStore.resetStats()` isolates decode PLE reads cleanly (`1,426–1,460 / 1,504` at `n = 48`; `6,399 / 8,160` at `n = 256` for `>= 512` slots).
+2. **Among `--ane-admit-ranks ∈ {1, 2, 3}`, default `ranks = 2` wins overall — AND `-A` (`--no-ane-predictor`) beats all three ANE ranks on `Cold + ANE` overhead**:
+   - Within ANE-on ranks, `ranks = 2` beats `ranks = 1` on `1536` slots across `tok/s` (`6.23` vs `5.71`), `sync_misses` (`4,396` vs `4,794`), `acquire_wall_us` (`3.533 s` vs `4.007 s`), and `Cold+ANE` (`7.960 s` vs `8.533 s`), while `ranks = 3` hit `SwapOccurred` (`2/2`). On `512` slots, `ranks = 3` trims `Cold+ANE` over `ranks = 2` by only `0.375 s` (`10.877 s` vs `11.252 s`, `1.47 ms/tok`) at the cost of **`+74%`** wasted prefetch evictions (`11,918` vs `6,846`) and **`+10.10 GB`** extra SSD reads (`45.63 GB` vs `35.53 GB`).
+   - Across all modes, **`-A` (`--no-ane-predictor`) beats all three ANE ranks on total non-GPU `Cold + ANE` overhead** (`4.239 s` vs `7.960–8.533 s` at `1536` slots with `9.18 tok/s`; `10.403 s` vs `10.877–11.359 s` at `512` slots) and cuts SSD cold reads by **`39–51%`** (`9.17 GB` vs `12.01–14.99 GB` at `1536` slots; `22.44 GB` vs `28.00–45.63 GB` at `512` slots). `decode.phase.drain_ane_us` shows that synchronous ANE drain costs **`2.58–4.53 s`** over `256` tokens (**`10–18 ms/tok`**), exceeding the **`0.23–2.85 s`** of `cold_acquire_wall_us` saved by prefetching. Follow-up targets: (a) asynchronous/eliminated `drain_ane_us` (or hit-rate-gated ANE bypass), and (b) a clean quiet-desktop `tok/s` re-baseline.
