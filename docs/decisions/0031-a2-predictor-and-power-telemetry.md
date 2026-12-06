@@ -170,6 +170,11 @@ verification equally.
   — offline forward-function equivalence with production must be verified,
   not assumed, for any future offline harness.
   macOS-26 table derivation likewise completed same day (item 6 path).
-  Remaining open items: aligned-capture recall re-measurement, and
+  Remaining open items: aligned-capture recall re-measurement,
   oracle-vs-raw recall headroom (no known method captures it without
-  memorization — documented open research problem).
+  memorization — documented open research problem), and — added from `M9.13`
+  (`C32`) live phase profiling ([benchmarks/results.md](../benchmarks/results.md#m913-c32-qwen4-observability-hardening-early-layer-1-async-ple-commit-and-n--256---ane-admit-ranks-sweep-on-24-gb-m4-2026-12-06),
+  tracked in [process.md](../process.md#deferred-improvements--temporary-todo-backlog)) —
+  eliminating synchronous `drain_ane_us` (`10–18 ms/tok`) or gating ANE
+  prefetch bypass by cache hit rate / slot budget, plus a quiet-desktop
+  `M9.13` `tok/s` re-baseline once host GPU/swap load is idle.
