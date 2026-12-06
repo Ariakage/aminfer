@@ -55,8 +55,18 @@ community `GGUF` quants keep `*_norm` tensors unquantized. They stay `bf16`.
 
 ### Performance trade-off accepted by the user direction
 
+> **Audit correction (2026-12-06 — see `## Audit correction` below)**: The
+> statement below that `--max-bits 4` disables `G18` fused QKV / `SharedExpert`
+> operators was factually mistaken. Source inspection (`src/gpu/dequant.zig`,
+> `src/gpu/moe.zig`, `src/kernels/{dequant_gemm,moe_ffn}.metal`) and binary
+> inspection of the reconverted `model.amf` confirm `usesQuantFormats(.q4_affine,
+> 64) == false`, so `G18` fused `q4` QKV and `SharedExpert` kernels remained
+> **active** throughout. The capacity trade-off therefore incurred **zero**
+> `G18` fusion deactivation penalty.
+
 Quantizing the fused groups disables the `G18` fused operators
-(`ami_fused_qkv` / fused `SharedExpert`) at runtime — a throughput
+(`ami_fused_qkv` / fused `SharedExpert`) at runtime *(retracted 2026-12-06 — see
+erratum above)* — a throughput
 regression on the hot path, **not** a correctness or zero-swap regression.
 The user explicitly prioritized capacity over this fusion path. The router
 `gate` matrices (`40 MiB` bf16, −13 MiB quantized) are included despite
@@ -199,8 +209,37 @@ in `docs/benchmarks/results.md`.
   desktop coexistence on the 24 GB target.
 - `G18` fused QKV / SharedExpert execution paths deactivate for this model;
   per-projection dequant+GEMV fallback executes instead (throughput cost,
-  not correctness).
+  not correctness). *(Retracted 2026-12-06 — see Audit correction below:
+  `G18` fused `q4_affine (g64)` QKV and `SharedExpert` kernels remain active.)*
 - The PLE FP8 shards, MTP and tokenizer/config metadata are unaffected;
   the reconversion reuses the incident-tested resume path.
 - `--max-bits` is available for future checkpoints independently of the
   `M9.11` floor knobs.
+
+## Audit correction (2026-12-06): `G18` fusion remains active under `--max-bits 4`
+
+An independent source and binary audit (2026-12-06) established that the
+original claim in this ADR — that quantizing QSA QKV and `shared_expert` from
+`bf16` to `q4_affine (g64)` disables `G18` fusion — was based on a misreading of
+`dequant.usesQuantFormats`:
+
+- **Code proof**: `src/gpu/dequant.zig:502-508` returns
+  `usesQuantFormats(.q4_affine, 64) == false` (only non-64 group sizes or
+  `q5`/`q6`/`q8` route through `QuantFormatPipelines`). Both
+  `ami_fused_qkv_gemv` (`p_q4`, `src/kernels/dequant_gemm.metal:1493-1511`,
+  `src/gpu/dequant.zig:678-717`) and `ami_moe_shared_gate_up_swiglu` /
+  `ami_moe_shared_down_accum` (`q4`, `src/kernels/moe_ffn.metal:2766-2899`,
+  `src/gpu/moe.zig:1644-1676`) are implemented, compiled, and dispatched by
+  `execQsaAttention` (`src/model/graph/exec_core.zig:2992`) and `execMoeFfn` ->
+  `encodeMoEFfnOnlyDispatch` (`src/model/graph/exec_core.zig:3933, 4517-4528`).
+- **Binary proof**: Direct `AmfReader` inspection of the reconverted
+  `Qwen4-35B-A3B` `model.amf` confirmed `dtype=Q4_AFFINE, g=64` on
+  `layers.0.mlp.shared_expert.{gate,up,down}_proj`, `shared_expert_gate`, and
+  `layers.3.self_attn.{q,k,v,q_gate,o}_proj`.
+- **Impact**: `--max-bits 4` delivered the full `~1 GiB` wired-RAM reduction
+  without turning off `G18` QKV / `SharedExpert` fusion. Future kernel fusion
+  work for `Qwen4-35B-A3B` should target the genuinely unfused hotspots
+  documented in
+  [benchmarks/results.md](../benchmarks/results.md#adversarial-audit-corrections--revised-engineering-verdict-2026-12-06)
+  (4-stream `Qwen4 HC` `HcPre`/`HcPost` at `560` dispatches/tok and 30-layer
+  GDN `q/k/v/g` at `90` dispatches/tok).

@@ -8066,9 +8066,10 @@ mechanism counters are exact deterministic functions of configuration.
    rises with cache size (`0.460 -> 0.785`) — prefetch becomes *relatively
    more* valuable per remaining cold activation, the opposite of dilution.
 2. **`unused_prefetched` hits exact zero at 2048 slots** (2075→1065→419→0) —
-   when cold activations are rare, rank-2 cold-masked admissions stop
-   misfiring entirely. The bandwidth-cost objection to prefetching
-   evaporates in the big-cache regime; the trade becomes nearly free.
+   *(Retracted 2026-12-06 — see [Adversarial audit corrections](#adversarial-audit-corrections--revised-engineering-verdict-2026-12-06)
+   below: `unused_prefetched_experts` is incremented only on eviction in
+   `src/storage/cache.zig:2047-2049`; with `evictions == 0` at `n = 48`,
+   `504/796` (`63.3%`) prefetched experts remained unused in cache.)*
 3. **Auto-sizing vindicated — the morning's "too conservative" reading is
    retracted**: given a genuinely quiet desktop (11.8 GiB reclaimable), auto
    expansion converged to `1998` slots ≈ the manual `2048` optimum, with
@@ -8212,9 +8213,148 @@ excluding startup model load and teardown):
      `.positional.bak` backup frees space); opt-in lossy `--cold-expert-min-weight
      0.12` cuts `sync_miss_wait` to `2.7 ms/tok` (`0.03` skips `0` experts on
      Qwen4 top-8).
-   - *Code-level levers to push past `14 tok/s` toward `20+ tok/s`*: (a) keep
-     hot/cached-expert layers inside coalesced Metal 4 command buffers without
-     per-layer host sync so GPU DVFS ramps to `1.2–1.4 GHz`; (b) implement
-     `q4_affine` `G18` fused QKV / `SharedExpert` kernels (currently disabled
-     under `ADR-0029` `q4` weights); and (c) overlap next-layer PLE N-gram
-     `pread`s asynchronously on E-cores with current-layer GPU execution.
+   - *Code-level levers to push past `14 tok/s` toward `20+ tok/s`* *(audited and
+     revised 2026-12-06 — see the adversarial audit section immediately below)*:
+     (a) keep hot/cached-expert layers inside coalesced Metal 4 command buffers
+     without per-layer host sync so GPU DVFS ramps to `1.2–1.4 GHz`; (b)
+     implement `q4_affine` `G18` fused QKV / `SharedExpert` kernels (currently
+     disabled under `ADR-0029` `q4` weights); and (c) overlap next-layer PLE
+     N-gram `pread`s asynchronously on E-cores with current-layer GPU execution.
+
+### Adversarial audit corrections & revised engineering verdict (2026-12-06)
+
+An independent source-level and raw-log adversarial audit (`e76a3aa` + binary
+inspection of `model.amf`) audited both the earlier 4-item next-step menu
+(`A1`–`A4`) and the 4 throughput diagnosis / code-level lever claims (`B0`–`B3`)
+above. Below are every confirmed error, every confirmed fact, and the revised
+ROI ranking.
+
+#### 1. Confirmed factual & methodological errors (retracted / corrected)
+
+1. **Error E1 — `G18` fused QKV & `SharedExpert` on `q4_affine` are ALREADY implemented and active (`B2` & `ADR-0029` retracted)**:
+   - `src/gpu/dequant.zig:502-508` defines `usesQuantFormats(.q4_affine, 64) == false`.
+   - `ami_fused_qkv_gemv` (`p_q4`, `src/kernels/dequant_gemm.metal:1493-1511`,
+     `src/gpu/dequant.zig:678-717`) and `ami_moe_shared_gate_up_swiglu` /
+     `ami_moe_shared_down_accum` (`q4`, `src/kernels/moe_ffn.metal:2766-2899`,
+     `src/gpu/moe.zig:1644-1676`) are compiled and executed in `execQsaAttention`
+     (`src/model/graph/exec_core.zig:2992`) and `execMoeFfn` ->
+     `encodeMoEFfnOnlyDispatch` (`src/model/graph/exec_core.zig:3933, 4517-4528`).
+   - Direct `AmfReader` binary inspection of `model.amf` confirmed
+     `dtype=Q4_AFFINE, g=64` on `layers.0.mlp.shared_expert.{gate,up,down}_proj`,
+     `shared_expert_gate`, and `layers.3.self_attn.{q,k,v,q_gate,o}_proj`.
+   - *Correction*: No `q4` `G18` QKV/`SharedExpert` implementation work is needed.
+2. **Error E2 — `unused_prefetched == 0` at `2048` slots is an eviction-only counter artifact (`results.md` big-cache finding #2 retracted)**:
+   - `src/storage/cache.zig:2031-2050` (`evictIfReady`) increments
+     `unused_prefetched_experts` **only upon eviction**; resident unused
+     prefetches (`countCurrentlyUnusedPrefetched()` at
+     `src/storage/cache.zig:1156-1162`) are never printed by
+     `src/main.zig:838-849`. Therefore `evictions == 0` forces the printed
+     counter to `0` by construction.
+   - Using the exact per-expert byte size from `06_nvme_2048_noane`
+     (`1,661,534,208 / 939 = 1,769,472 B = 1.6875 MiB`), `slots2048.log` read
+     `1,229` experts while consuming `433 + 292 = 725`, leaving **`504/796`
+     (`63.3%`, `891.8 MB`)** unused prefetched experts in cache; `08_nvme_2048`
+     read `1,432` vs `939` consumed, leaving **`493/829` (`59.5%`)** unused and
+     increasing total NVMe bytes read by **`+52.5%`** vs `A2` OFF. True waste
+     across `128 -> 512 -> 1024 -> 2048` slots only fell `78.8% -> 75.1% ->
+     66.3% -> 63.3%`. On long generations (`n >= 256`), unused prefetches will
+     compete for the `2048`-slot working set and must be measured directly.
+3. **Error E3 — `sync_miss_wait_ns` & `prefetch_wait_ns` sum concurrent E-core waits (`ms/tok = miss + pf + other` table biased in multi-miss layers)**:
+   - `src/storage/cache.zig:1682-1763` (`acquireLayerBatchPinned`) submits
+     multiple misses in the same layer concurrently to the 4-thread
+     `EcorePreadPool`, but lines `1726` and `1753` accumulate `now - submit_ns`
+     **per expert** (`sum(dt_i)`) rather than per-layer wall-clock `max(dt_i)`.
+   - Consequently, `miss + pf` overcounts wall-clock I/O stall whenever a layer
+     has `>= 2` concurrent misses (making `other = total - miss - pf` appear
+     artificially small in `128`-slot runs such as `01_usb_128` `79.8 ms` vs
+     `02_nvme_128` `119.5 ms`).
+   - At `2048` slots (`9.21` misses/tok across `40` layers), `8.90 + 0.44 =
+     9.34 ms/tok` in `slots2048.log` is a **strict upper bound** on true I/O
+     wall-clock stall (true wall clock `~6–8 ms/tok`; true quiet-desktop
+     non-I/O baseline `~63–65 ms/tok`).
+4. **Error E4 — PLE already prefetches asynchronously on E-cores before Layer 0, `Qwen4-35B-A3B` has only 1 PLE layer, and `43.3 reads/tok` was a counter-reset bug (`B3` retracted; new real serialization bug discovered)**:
+   - `Qwen4-35B-A3B` has only **one** PLE layer (`ple_layer_ids = [2]`,
+     confirmed by `loop_ple_r0_fills = 47` across `47` decode steps) — there is
+     no "next PLE layer".
+   - `prefetchInitialPleLayers` (`src/model/graph/exec_core.zig:1909-1912,
+     4699-4732`) already submits all `32` `16 KiB` pages (`<= MAX_INFLIGHT=64`)
+     to the 4-thread `EcorePreadPool` **before Layer 0**. Observed
+     `ple_cache_hits = 1,569` (`06`) / `1,572` (`slots2048`) equals
+     `47 * 32 (1,504 decode) + 64 (prefill prefetch cap) + 1..4 (dupes)`,
+     proving `~100%` of decode PLE pages hit async E-core prefetch (`0` P-core
+     synchronous `preadExact` calls).
+   - `src/main.zig:3197-3199` resets cold/loop/m82 stats after prefill but
+     omits the existing `PleStore.resetStats()` (`src/storage/ple.zig:1518`),
+     mixing `19` prefill tokens + `47` decode tokens into `2,033` reads
+     (`30.8` reads/tok, not `43.3`).
+   - **Real scheduling bug discovered**: At the end of Layer 1
+     (`src/model/graph/exec_core.zig:3931-3934`), `frame_opt` stays **open
+     (uncommitted)** when Layer 2 enters `prepareQwen4PleLayer` (`L2419`) and
+     blocks on `waitForInflightSlot`, serializing Layer 1's MoE FFN GPU compute
+     behind any USB PLE tail latency. Committing Layer 1's frame asynchronously
+     (without waiting) before `prepareQwen4PleLayer` fixes this for free.
+5. **Error E5 — Active-desktop GPU baseline distortion & exact `1,276` dispatch inventory (`B0` diagnosis refined)**:
+   - Raw telemetry `09_nvme_1536_ane_on.power.jsonl` (lines `16–42`) showed
+     external desktop processes already holding GPU at **`85%–97%` active
+     (`~400 MHz / 1.83 W`) during model load before `aminfer` submitted any
+     Metal compute** (dropping to `0.04 / 0.068 W` at `L66` when idle). Thus
+     the `80–162 ms/tok` non-I/O and `~550 MHz` figures above were heavily
+     contaminated by external GPU contention, while `slots2048.power-mid.json`
+     in the quiet big-cache matrix captured a startup/burst window (`pcpu=4.00 W,
+     gpu=0.52`). **No clean quiet-desktop pure-decode GPU clock trace exists
+     yet.**
+   - Exact single-token Metal dispatch count on `Qwen4-35B-A3B` (`m = 1, R = 1`):
+     `30` GDN layers (`31` dispatches / `22` barriers each = `930`) + `10` QSA
+     layers (`33` dispatches / `27` barriers each = `330`) + Embed/PLE/Coda
+     (`16`) = **`1,276` compute dispatches (`~940+` compute barriers) + `41`
+     `flushFrame` syncs per token**. Of these, **4-stream `Qwen4 HC`
+     (`HcPre` 6 micro-kernels x `81` + `HcPost` x `80`) accounts for `560`
+     dispatches (`44%` of the entire model)** — far larger than 30-layer GDN
+     `q/k/v/g` (`90` dispatches). Compared against 0-flush M4 references
+     (`MiMo-V2.6-Distill-Qwen-9B` `59.27 GB/s` at `~3.99 GB/tok`; `Inkling-2-Mini`
+     `42.85–47.1 GB/s`), lifting `Qwen4-35B-A3B` (`1.998 GB/tok`, currently
+     `~31–32 GB/s` non-I/O on quiet desktop) toward `45–59 GB/s` via micro-kernel
+     fusion + async MoE overlap makes **`18–23+ tok/s` physically achievable**.
+
+#### 2. Complete verdict table across all 8 audited proposals (`A1–A4` & `B0–B3`)
+
+| ID | Proposal | Verdict | Evidence & required revision |
+| --- | --- | --- | --- |
+| **A1** | Aligned corpus re-capture (`~55 min` GPU) + predictor economics re-eval ("highest value") | **Premise partially true; priority misranked** (doc closure, not top speedup lever) | Aligned capture did drop cold share `24.7% -> 10.9%` and invalidated old offline rank/oracle tables; however live `2048`-slot `sync_miss_wait` upper bound is only `8.90 ms/tok` (`~6–8 ms/tok` wall clock), capping even a 100% oracle at **`<= +11%–15%`** (`~15.6–16.2 tok/s`). Moreover `~13.7 tok/s` came from 128-slot arithmetic subtraction (`WT-NOTES-item2.md:146-149`), not bad capture. Live `n = 256` sweeps of `ADMIT_RANKS_PER_LAYER ∈ {1,2,3}` (printing `countCurrentlyUnusedPrefetched()`) answer the tuning question in minutes on production chunked trajectories; defer 55-min recapture to final doc closure. |
+| **A2** | Tune `auto` cold-slot expansion ("stuck at 128") | **Retracted / obsolete premise — do not prioritize** | Already retracted in `2bdddb3`: on quiet desktop (`11.8 GiB` reclaimable), `auto` expands to **`1,998` slots** (`rep2-auto.log`), matching `2048` bit-identically. Staying at `128` at `7.1 GiB` reclaimable is correct (`~8.60 GiB` required wired + `1 GiB` margin = `9.63 GiB`), and excluding `external` file cache in `idleZeroSwapBytes()` prevents active-desktop `SwapOccurred` (as seen in `04`/`05`). |
+| **A3** | Spike S9: replace host-wide `swapout` assertions | **Direction correct; requires 2 essential fixes** | (1) macOS lacks per-process `swapouts` (`ru_nswap` unused; `task_vm_info` has `compressed*` / `ledger_swapins`), and `mlock`'d arenas push *other* apps to swap while self-metrics stay `0`. **Tiered split required**: convert small synthetic unit tests in `zig build test` (both `checkNoSwap` and the 11 `src/bench/m*.zig` direct `swapoutDelta == 0` checks) to `task_vm_info` + load-aware reporting, while **keeping host-wide `swapouts_delta == 0` fail-closed on real large-model capacity benchmarks**. (2) Simultaneously decouple `runM78WithConfig`'s `g18_canary_passed < 350.0 us` wall-clock gate (`src/bench/runner.zig:16547`) from `zig build test` and silence `src/gpu/sampler.zig:2011` `std.debug.print` (G21 threshold is `1000/2000 us`, not `25 us`, eliminating `P15` stderr false positives). |
+| **A4** | Automated daily/per-commit deterministic regression guard | **Confirmed sound & cheap; add 3 guardrails** | `hits / misses / bytes_read / token_ids` are 100% bit-exact across `3.81–14.04 tok/s` (`slots2048`, `slots512` replicates), so mechanism regression does **not** even need a quiet window. Guardrails: (1) pin `--cold-slots` explicitly (never `auto`); (2) use `128` or `512` slots on busy desktops to avoid `SwapOccurred`; (3) run locally on M4 (requires `41 GiB` local weights; note theoretical `.inflight` LRU race only under extreme I/O stalls). |
+| **B0** | Diagnosis: GPU locked at `~600 MHz` by 40 host-syncs (`80–120 ms/tok` non-I/O) | **Directionally right that non-I/O dominates; baseline & cause distorted** | Active-desktop `01..11` had `85%–97%` external GPU load before inference started; quiet-desktop non-I/O is `~63–65 ms/tok` (not `80–120 ms/tok`), driven by `1,276` dispatches/tok (`44%` `Qwen4 HC`) + `~940+` barriers + `41` `flushFrame`s + synchronous read stalls. Clean quiet-desktop per-phase profiling + GPU clock trace is the required prerequisite. |
+| **B1** | Coalesce Metal 4 CBs & skip per-layer host-sync on hot/cached hits | **Architecturally infeasible as stated; replace with two-stage async MoE overlap** | Metal 4 `MTL4CommandBuffer` cannot conditionally pause mid-CB for CPU `pread`; all-hot layers already take the 0-flush path (`exec_core.zig:3947-3978`); dropping `L3818` `flushFrame` breaks `A2` delta-1 ANE prediction (`adm_p1 0.320 -> 0.202` at `delta >= 2`). **Feasible replacement**: keep `flushFrame` and overlap `SharedExpert` (depends only on `x_norm`) + same-layer hot/cached routed experts on GPU while `EcorePreadPool` fetches the `1–2` missing cold experts in parallel, then dispatch only the newly loaded cold experts and reduce. |
+| **B2** | Implement `q4_affine` `G18` fused QKV / `SharedExpert` kernels | **Factually false — already implemented & active** | Proven in source (`dequant.zig:502-508`, `dequant_gemm.metal:1493`, `moe_ffn.metal:2766`) and `model.amf` binary (`Q4_AFFINE g=64`). Real unfused fusion targets are **`Qwen4 HC` (`560` dispatches/tok, `-400..480` dispatches/barriers)** and **30-layer GDN `q/k/v/g` (`90` dispatches/tok)**. |
+| **B3** | Add async E-core prefetch for next PLE layer | **Factually false on 3 counts; uncovered real Layer-1 open-frame bug** | Single PLE layer (`L2`), Layer-0 async E-core prefetch already live (`~100%` decode hit rate), and `43.3` reads/tok was missing `PleStore.resetStats()`. Real fixes: (1) commit Layer 1's open frame asynchronously before `prepareQwen4PleLayer` (`exec_core.zig:2419, 3932`); (2) relocate `19.7 GiB` PLE shards to internal NVMe (`~0.8 ms` @ 4 threads, fully hidden inside Layer 0+1). |
+
+#### 3. Revised prioritized engineering roadmap (by true ROI)
+
+1. **Step 1 — Observability fixes + single clean quiet-desktop profile (prerequisite, ~0.5 day)**:
+   - Add per-layer `acquire_wall_ns` in `src/storage/cache.zig:1726-1753`, print
+     `countCurrentlyUnusedPrefetched()` in `src/main.zig:838`, call
+     `ple_rt.store.resetStats()` in `src/main.zig:3197`, and add microsecond
+     per-phase breakdown timers (`flushFrame`, `prepareQwen4PleLayer`,
+     `acquireLayerBatchPinned`, `drainAnePrefetch`).
+   - Run one clean quiet-desktop `decode` + `aminfer power -i 400` trace to
+     attribute the exact `~63–65 ms/tok` non-I/O budget and uncontaminated GPU
+     frequency curve before choosing kernel implementation order.
+2. **Step 2 — Top verified speedup levers (targeting `18–23+ tok/s`)**:
+   - **2a. `Qwen4 HC` (`HcPre`+`HcPost`) & 30-layer GDN `q/k/v/g` kernel fusion**:
+     eliminates `~500` dispatches/tok (`-39%` of `1,276`) and `~400+` compute
+     barriers.
+   - **2b. Two-stage async MoE overlap + early Layer-1 frame commit before
+     Layer-2 `prepareQwen4PleLayer`**: hides remaining `~6–8 ms/tok` cold-miss
+     wall-clock stalls and USB PLE tail latency within legal Metal 4 semantics
+     while preserving `A2` delta-1.
+   - **2c. Zero-code storage & long-sequence predictor check**: move PLE shards
+     to internal NVMe, and run `n = 256` live sweeps over
+     `ADMIT_RANKS_PER_LAYER ∈ {1, 2, 3}` with resident unused-prefetch tracking.
+3. **Step 3 — Infrastructure & doc closure**:
+   - Tiered **Spike S9** (`task_vm_info` + decouple `g18_canary < 350 us` +
+     silence `sampler.zig:2011` stderr for `zig build test`; keep host-wide
+     `swapouts_delta == 0` on real model benchmarks) + fixed-slot (`512`)
+     deterministic local regression guard (`A4`).
+   - Optional 55-minute aligned corpus recapture (`A1`) only after Steps 1–3
+     for final item-2 offline-economics documentation closure.
