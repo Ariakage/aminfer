@@ -141,6 +141,7 @@ Confirmed, or before an accepted design is tuned.
 | S6 | ANE attention block: CoreML compilation, static shapes for a growing KV length, fp16 numerics, throughput vs GPU | [ADR-0010](decisions/0010-hybrid-wavefront-prefill.md), A3 | M4 | Closed |
 | S7 | Bare-metal M4+ SME2 throughput (`M=1..4` `ZT0-LUT+Dot`, `M=5..16` `1×4` `ZA`, `M>=32` `2×2` `ZA`) vs `Accelerate`/`BNNS`, P-cluster threads-per-cluster saturation, `otool` zero-spill check, and unified-memory bus contention gate vs Metal GPU | [ADR-0018](decisions/0018-bare-metal-armv9-sme2-engine.md), C13 | M4.5 | Closed |
 | S8 | `Apple10+` (M5+) `NAX` `mpp::tensor_ops::matmul2d` (`f16`/`bf16`, staged group-64 `q2`/`q3`/`q4_affine`, `FP4` `e2m1`), `G19` `NAX` FlashAttention-2 (including banded `1024`-SWA epilogue for `Inkling 2`), TFLOP/s, numerical parity, `G16` canary margins vs offline `metalfe`, and GPU-only vs ANE wavefront prefill crossover on physical `Apple10+` silicon | [ADR-0021](decisions/0021-multi-generation-apple-silicon-and-nax-tensorops.md), [ADR-0027](decisions/0027-m98-loopcd-short-chunk-expert-mma-and-long-context-split-kv.md), G17, C16 | M6.9 | Open (requires Apple10+ host) |
+| S9 | System-wide `swapouts_delta == 0` bench assertions are unsatisfiable on shared machines (any desktop app's swapout fails the test); evaluate process-level assertion or load-aware degradation — evidence: 2026-12-06 converging flake forensics across three independent sessions | test methodology, all bench gates | — | Open |
 
 ## M0 task list
 
