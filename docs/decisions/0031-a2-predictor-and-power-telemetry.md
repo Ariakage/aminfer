@@ -148,6 +148,19 @@ same day are recorded in the results.md forensics note (pipeline exit-code
 trap; terminal-mode seeds must be valid hex) and apply to all future
 verification equally.
 
+### 9. Post-M9.13 async ANE drain audit and negative-optimization analysis
+
+Code inspection of the `M9.13` (`C32`) phase-timing finding (`decode.phase.drain_ane_us = 2.58–4.53 s` / `10–18 ms/tok` over `256` tokens, making `-A` beat all three ANE ranks `{1, 2, 3}` on `Cold + ANE` overhead in [benchmarks/results.md](../benchmarks/results.md#m913-c32-qwen4-observability-hardening-early-layer-1-async-ple-commit-and-n--256---ane-admit-ranks-sweep-on-24-gb-m4-2026-12-06)) identified a scheduling bug rather than a lack of ANE concurrency support:
+
+- **Actual scheduling bug in `exec_core.zig`**: `AneExpertPredictor` already spawns a dedicated `USER_INITIATED` background worker thread (`enable_async_thread = true` in `src/model/graph/loader.zig:5128-5139`, lock-free `SpscRing` + `tryPollAsync`/`waitAsync` in `src/ane/predictor.zig:1024-1188`). However, `src/model/graph/exec_core.zig:3894-4001` submits ANE at line `3894`, runs `acquireLayerBatchPinned` (`~2–5 us` on cache-hit layers, which are `~80%+` of layers at `1536` slots), calls `encodeMoEFfnOnlyDispatch` (`~10–20 us` CPU command encoding only — **without committing** the open Metal 4 frame to GPU), and immediately blocks on `drainAnePrefetch` (`waitAsync` -> `futexWaitU32`, `~400–450 us/layer`) at line `3994`. Because GPU has not even launched Layer `l`'s MoE FFN yet, CPU and idle GPU stall together every layer, causing both `drain_ane_us` (`4.43 s` at `1536` slots) and inflated `flush_frame_us` (`32.23 s` vs `22.41 s` for `-A`).
+- **Zero-lock three-engine overlap design (milestone `M9.13.1`, capability `A4`)**: relocate `drainAnePrefetch` from line `3994` into the post-`f.commit()` / pre-`waitWithTimeoutDrain(sig)` window so `GPU` (`Layer l MoE + Layer l+1 Attn/Router`, `~2.0–2.5 ms`), `ANE` (`~0.45 ms`), and `E-core NVMe pread` (`~0.69 ms/expert`) truly run in parallel while keeping `ExpertCache.prefetch` single-threaded on the main thread. For a single layer's critical path, `max(T_gpu, T_ane + T_io) <= T_ane + max(T_gpu, T_io)` strictly improves on or equals the current synchronous ANE schedule.
+- **Documented negative-optimization and regression risks (must be measured and guarded in `M9.13.1`)**:
+  1. **Shortened prefetch lead time (`T_gpu - 0.42 ms`) & NVMe queue / slot contention**: launching GPU `~0.42 ms` earlier shrinks `prefetch(l+1)`'s lead window from `T_gpu + 0.03 ms` to `T_gpu - 0.42 ms`. If quiet-desktop `1.4 GHz` clocks or post-`M9.15` fusion reduce `T_gpu` to `~0.8–1.0 ms`, `T_gpu - 0.42 ms` falls below one `~0.69 ms` internal-NVMe read; mispredicted `.inflight` prefetches (`~57%` miss rate at `delta = 1`) will still occupy `EcorePreadPool` workers (`availableSlots()`) and non-evictable cache slots when Layer `l+1` hits a real cold miss in `acquireLayerBatchPinned` (`src/storage/cache.zig:1715-1742`), potentially inflating `prefetch_wait_us` or triggering `NoEvictableSlot` pressure on tight (`128`-slot) caches.
+  2. **Unified memory bus contention (`Spike S4` / [ADR-0008](0008-benchmark-gated-draft-placement.md))**: overlapping ANE with active GPU MoE/Attention streams `~3.0 MiB` of router weights (`2048 x 256 x 3 x fp16`) in `~0.45 ms` (`~6.7 GB/s`, `~5.5%` of M4 `120 GB/s` bandwidth). On large-slot (`1536–2048`) internal NVMe where async ANE's total cold-wait savings ceiling vs `-A` is only `~2.8 ms/tok` (`0.706 s / 255`, `+2%–4%`), even a `2–3 ms/tok` GPU bus slowdown leaves async ANE flat or slightly net-negative vs `-A`.
+  3. **SSD read amplification & thermal/power overhead**: even with `drain_ane_us = 0`, `ranks = 2` still adds `+39%–63%` extra SSD cold reads (`14.99 GB` vs `9.17 GB` at `1536` slots) plus `~0.23–0.33 W` ANE and E-core I/O power, which can erode sustained thermal headroom on battery or long runs.
+  4. **PLE early-commit frame-boundary hazard**: `Qwen4` PLE layers call `commitEarlyFrameBeforePle` (`src/model/graph/exec_core.zig:2449`) before `flushFrame`, setting `frame_opt.* = null` and `pending_async_frame_sig != 0`. Placing `drainAnePrefetch` only inside `flushFrame`'s `if (frame_opt.*)` branch would defer drain into the next layer, hitting the `ane_inflight_layer != cur_layer` staleness guard and silently dropping prefetch hits to zero; both commit sites must drain while preserving `pending_frame_pins` until GPU completion.
+- **Resulting architectural verdict**: post-`commit()` async drain is a clear net win vs current synchronous ANE and provides substantial upside vs `-A` on tight caches (`512` slots: up to `~9.2–11.2 ms/tok`, `+10%–15%`) and slow USB storage (`3.25x` slower reads: `+20%–30%+`), while large-slot fast internal NVMe remains marginal or net-negative vs `-A`. Accordingly, milestone **`M9.13.1`** (`A4`) pairs post-`commit()` async ANE drain with a benchmark-gated adaptive hit-rate / cost-benefit ANE auto-bypass (explicit `--ane-admit-ranks` / `-A` overrides preserved).
+
 ## Consequences
 
 - `cold_prefetch_hits` is nonzero in production for the first time
@@ -172,9 +185,9 @@ verification equally.
   macOS-26 table derivation likewise completed same day (item 6 path).
   Remaining open items: aligned-capture recall re-measurement,
   oracle-vs-raw recall headroom (no known method captures it without
-  memorization — documented open research problem), and — added from `M9.13`
-  (`C32`) live phase profiling ([benchmarks/results.md](../benchmarks/results.md#m913-c32-qwen4-observability-hardening-early-layer-1-async-ple-commit-and-n--256---ane-admit-ranks-sweep-on-24-gb-m4-2026-12-06),
-  tracked in [process.md](../process.md#deferred-improvements--temporary-todo-backlog)) —
-  eliminating synchronous `drain_ane_us` (`10–18 ms/tok`) or gating ANE
-  prefetch bypass by cache hit rate / slot budget, plus a quiet-desktop
-  `M9.13` `tok/s` re-baseline once host GPU/swap load is idle.
+  memorization — documented open research problem), and milestone **`M9.13.1`**
+  (`A4`, tracked in [process.md](../process.md#milestones) and
+  [status.md](../status.md#neural-engine)): post-`commit()` async ANE drain
+  with negative-optimization verification + benchmark-gated hit-rate /
+  cost-benefit ANE auto-bypass, plus a clean quiet-desktop `M9.13` /
+  `M9.13.1` `tok/s` re-baseline once host GPU/swap load is idle.
