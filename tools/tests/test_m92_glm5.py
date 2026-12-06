@@ -259,6 +259,8 @@ class Glm5M92Tests(unittest.TestCase):
                 self.assertEqual(dcfg["conv_kernel_size"], 2)
                 self.assertEqual(dcfg["conv_groups"], 16)
                 self.assertEqual(dcfg["selector_top_k"], 8)
+                self.assertFalse(dcfg["attention_causal"])
+                self.assertFalse(dcfg["is_causal"])
                 self.assertIn("layers.0.attn_conv.kernel_projection.weight", dr.by_name)
                 self.assertIn("candidate_selector.hidden_projection.weight", dr.by_name)
 

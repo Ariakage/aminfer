@@ -1706,7 +1706,12 @@ class TestM914Qwen4Dflash2Export(unittest.TestCase):
     """M9.14 `Qwen4-35B-A3B-Dflash2` config builder, standalone `pack-amf`, and GSQ-RCO codebook protection tests."""
 
     @staticmethod
-    def _write_dflash2_fixture(df2_dir: pathlib.Path) -> tuple[dict[str, object], int]:
+    def _write_dflash2_fixture(
+        df2_dir: pathlib.Path,
+        *,
+        is_causal: bool | None = True,
+        layer_types: tuple[str, ...] | list[str] | None = ("sliding_attention",),
+    ) -> tuple[dict[str, object], int]:
         h, inter, qh, kvh, hd, vocab, sel_r, conv_k, conv_g = 128, 256, 4, 2, 32, 128, 64, 2, 16
         kp_rows = 2 * conv_k * (h // conv_g)
         cfg: dict[str, object] = {
@@ -1742,6 +1747,10 @@ class TestM914Qwen4Dflash2Export(unittest.TestCase):
                 "attention_value_scale": None,
             },
         }
+        if is_causal is not None:
+            cfg["is_causal"] = is_causal
+        if layer_types is not None:
+            cfg["layer_types"] = list(layer_types)
         rng = random.Random(914)
 
         def _bf16(cnt: int, scale: float = 0.05) -> bytes:
@@ -1814,7 +1823,77 @@ class TestM914Qwen4Dflash2Export(unittest.TestCase):
         self.assertAlmostEqual(out["output_multiplier"], 1.25)
         self.assertAlmostEqual(out["final_logit_softcapping"], 30.0)
         self.assertAlmostEqual(out["attention_value_scale"], 0.612)
+        self.assertFalse(out["attention_causal"])
+        self.assertFalse(out["is_causal"])
+        self.assertNotIn("layer_types", out)
         self.assertEqual(build_glm5_dflash2_config_dict(out), out)
+
+        # Target config causality must not bleed into legacy GLM-5 / MiMo-V2 bidirectional draft configs.
+        legacy_with_target = build_glm5_dflash2_config_dict(
+            cfg,
+            target_cfg={"is_causal": True, "layer_types": ["sliding_attention"] * 4},
+        )
+        self.assertFalse(legacy_with_target["attention_causal"])
+        self.assertFalse(legacy_with_target["is_causal"])
+
+        # Explicit `is_causal=True` (Qwen4-35B-A3B-Dflash2) -> True, with and without `layer_types`.
+        qwen4_explicit = build_glm5_dflash2_config_dict(
+            {
+                **cfg,
+                "is_causal": True,
+                "layer_types": ["sliding_attention"] * 5,
+            }
+        )
+        self.assertTrue(qwen4_explicit["attention_causal"])
+        self.assertTrue(qwen4_explicit["is_causal"])
+        self.assertEqual(qwen4_explicit["layer_types"], ["sliding_attention"] * 5)
+        self.assertEqual(build_glm5_dflash2_config_dict(qwen4_explicit), qwen4_explicit)
+
+        qwen4_no_ltypes = build_glm5_dflash2_config_dict({**cfg, "is_causal": True})
+        self.assertTrue(qwen4_no_ltypes["attention_causal"])
+        self.assertTrue(qwen4_no_ltypes["is_causal"])
+        self.assertNotIn("layer_types", qwen4_no_ltypes)
+
+        # Omitted `is_causal` (absent or None) + all-`sliding_attention` `layer_types` -> True (SGLang rule).
+        swa_inferred = build_glm5_dflash2_config_dict(
+            {
+                **cfg,
+                "is_causal": None,
+                "layer_types": ["sliding_attention"] * 5,
+            }
+        )
+        self.assertTrue(swa_inferred["attention_causal"])
+        self.assertTrue(swa_inferred["is_causal"])
+        self.assertEqual(swa_inferred["layer_types"], ["sliding_attention"] * 5)
+
+        # Nested `dflash_config.is_causal` / `dflash_config.attention_causal` fallback.
+        dc_cfg = cfg["dflash_config"]
+        assert isinstance(dc_cfg, dict)
+        nested_causal = build_glm5_dflash2_config_dict(
+            {**cfg, "dflash_config": {**dc_cfg, "is_causal": True}}
+        )
+        self.assertTrue(nested_causal["attention_causal"])
+        self.assertTrue(nested_causal["is_causal"])
+        nested_attn_causal = build_glm5_dflash2_config_dict(
+            {**cfg, "dflash_config": {**dc_cfg, "attention_causal": True}}
+        )
+        self.assertTrue(nested_attn_causal["attention_causal"])
+        self.assertTrue(nested_attn_causal["is_causal"])
+
+        # Explicit `is_causal=False` overrides `sliding_attention` `layer_types`.
+        explicit_false_over_swa = build_glm5_dflash2_config_dict(
+            {**cfg, "is_causal": False, "layer_types": ["sliding_attention"] * 5}
+        )
+        self.assertFalse(explicit_false_over_swa["attention_causal"])
+        self.assertFalse(explicit_false_over_swa["is_causal"])
+        self.assertEqual(explicit_false_over_swa["layer_types"], ["sliding_attention"] * 5)
+
+        # Empty, full_attention, or mixed `layer_types` stay non-causal.
+        for non_causal_lt in ([], ["full_attention", "full_attention"], ["sliding_attention", "full_attention"]):
+            non_causal = build_glm5_dflash2_config_dict({**cfg, "layer_types": non_causal_lt})
+            self.assertFalse(non_causal["attention_causal"])
+            self.assertFalse(non_causal["is_causal"])
+            self.assertEqual(non_causal["layer_types"], non_causal_lt)
 
     def test_pack_amf_standalone_dflash2_bf16_and_gsq_rco_codebook_protection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1860,6 +1939,9 @@ class TestM914Qwen4Dflash2Export(unittest.TestCase):
                 self.assertFalse(meta_cfg["has_embed_tokens"])
                 self.assertEqual(meta_cfg["rope_theta"], 10000000.0)
                 self.assertEqual(meta_cfg["output_multiplier"], 1.0)
+                self.assertTrue(meta_cfg["attention_causal"])
+                self.assertTrue(meta_cfg["is_causal"])
+                self.assertEqual(meta_cfg["layer_types"], ["sliding_attention"])
                 self.assertNotIn("final_logit_softcapping", meta_cfg)
                 self.assertNotIn("attention_value_scale", meta_cfg)
 
@@ -2001,3 +2083,9 @@ class TestM914Qwen4Dflash2Export(unittest.TestCase):
                 weights = [m for m in rdr.entries if m.kind != TensorKind.METADATA]
                 self.assertEqual(len(weights), 81)
                 self.assertLessEqual(max(len(m.name.encode("utf-8")) for m in weights), 43)
+                real_meta_cfg = json.loads(rdr.read_metadata_bytes(META_CONFIG_JSON, verify_crc=True))
+                real_disk_cfg = json.loads(out_cfg.read_text(encoding="utf-8"))
+                self.assertTrue(real_meta_cfg["attention_causal"])
+                self.assertTrue(real_meta_cfg["is_causal"])
+                self.assertEqual(real_meta_cfg["layer_types"], ["sliding_attention"] * 5)
+                self.assertEqual(real_meta_cfg, real_disk_cfg)

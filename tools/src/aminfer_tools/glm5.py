@@ -1560,6 +1560,24 @@ def build_glm5_dflash2_config_dict(
         default=1.0,
     )
     r_dim = _cfg_int(src_cfg.get("rope_dim"), src_cfg.get("rotary_dim"), default=int(hd * prf))
+    raw_layer_types = _pick_first_not_none(src_cfg.get("layer_types"), dc.get("layer_types"))
+    layer_types = (
+        [str(x) for x in raw_layer_types]
+        if isinstance(raw_layer_types, Sequence) and not isinstance(raw_layer_types, (str, bytes))
+        else None
+    )
+    raw_causal = _pick_first_not_none(
+        src_cfg.get("attention_causal"),
+        src_cfg.get("is_causal"),
+        dc.get("attention_causal"),
+        dc.get("is_causal"),
+    )
+    if raw_causal is not None:
+        attention_causal = bool(raw_causal)
+    elif layer_types and all(lt == "sliding_attention" for lt in layer_types):
+        attention_causal = True
+    else:
+        attention_causal = False
     out: dict[str, Any] = {
         "model_type": str(_pick_first_not_none(src_cfg.get("model_type"), "dflash2")),
         "architectures": ["DFlash2DraftModel"],
@@ -1583,7 +1601,8 @@ def build_glm5_dflash2_config_dict(
         "partial_rotary_factor": prf,
         "rope_dim": r_dim,
         "rms_norm_eps": _cfg_float(src_cfg.get("rms_norm_eps"), default=1e-5),
-        "attention_causal": False,
+        "is_causal": attention_causal,
+        "attention_causal": attention_causal,
         "conv_kernel_size": _cfg_int(dc.get("conv_kernel_size"), src_cfg.get("conv_kernel_size"), default=2),
         "conv_groups": conv_gs,
         "conv_group_size": conv_gs,
@@ -1591,6 +1610,8 @@ def build_glm5_dflash2_config_dict(
         "selector_top_k": _cfg_int(dc.get("selector_top_k"), src_cfg.get("selector_top_k"), default=16),
         "conv_layout": "attn_conv",
     }
+    if layer_types is not None:
+        out["layer_types"] = layer_types
     use_gemma_norm = _pick_first_not_none(src_cfg.get("use_gemma_norm"), dc.get("use_gemma_norm"))
     out["use_gemma_norm"] = bool(use_gemma_norm) if use_gemma_norm is not None else False
     has_embed = _pick_first_not_none(src_cfg.get("has_embed_tokens"), dc.get("has_embed_tokens"))
