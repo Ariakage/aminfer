@@ -8495,3 +8495,105 @@ Prompt: `"Write an idiomatic Rust binary search function over a sorted i32 slice
 2. **Tight-cache internal NVMe wins cleanly; slow USB confirms Risk 1 queue contention**: On internal NVMe, post-`commit()` async ANE beat `-A` on both `128` slots (`9.00` vs `7.98 tok/s`, `+12.8%`, `0` `NoEvictableSlot` failures) and `512` slots (`7.02` vs `5.88 tok/s`, `+19.4%`, `acquire_wall` `10.52 -> 8.27–9.09 s`). On slow `735 MiB/s` USB (`512 -> 512`), however, although `sync_misses` fell `-23.3%` (`1,300 -> 997`) and wall `tok/s` was higher (`5.56` vs `5.09` via lower `flush_frame_us`), **`acquire_wall_us` rose `+23%` (`2.896 -> 3.565 s`, `prefetch_wait = 0.72 s`, `2.30x` reads)** because `ranks = 2` mispredicted prefetches queued ahead of demand misses on the slower single USB channel — directly confirming `ADR-0031 §9` Risk 1 on slow media.
 3. **Unified-memory bus contention negligible at `~800 MHz` (Risk 2), while `auto` delivers major SSD/power savings (Risk 3)**: At `1536` slots, `always_r2` (`21.81 s` `flush_frame_us`, `803.4 MHz`, **`9.63 tok/s`**) beat `M9.13` `-A` (`22.41 s`, `9.18 tok/s`), showing no measurable GPU bus slowdown at active-desktop clocks. Calibrated **`--ane-policy auto`** (`480L` warmup, `240L` window, `0.75 / 0.65` hysteresis) eliminated all `512`-slot flapping (`9,945 / 0` active, `tr = 0`, vs `6` transitions under the initial `160L / 0.72` prototype) while auto-bypassing **`90.6%`** of `1536`-slot layers (`936 / 9,009`), cutting SSD reads **`-33.6%`** (`14.99 -> 9.96 GB`), wasted prefetch evictions **`-84.0%`** (`2,275 -> 364`), ANE power **`-86.9%`** (`0.130 -> 0.017 W`), and package power **`-16.7%`** (`7.73 -> 6.44 W`).
 4. **Operational policy guidance**: default **`--ane-policy auto`** balances tight-cache speedup (`128`/`512` slots full async ANE) with large-cache SSD/power efficiency (`1536`/`2048` slots auto-bypass); pass **`--ane-policy always`** for maximum raw `1536`-slot throughput (`9.63 tok/s`) or **`-A` / `--ane-policy off`** for minimum SSD reads (`9.17 GB`) and zero ANE compile overhead.
+
+## M9.14 (D18) — RadixArk/Qwen4-35B-A3B-Dflash2 Block-Diffusion Speculative Integration & 24 GB M4 A/B (2026-12-07)
+
+### 1. Verified commits & W28 checkpoint summary
+
+Commits landed on `main` (`54ec0e8..308ca43`):
+
+- `a2b56e7` (`feat(cli)`): enabled `gcfg.is_qwen4_exp` DFlash2 sibling auto-discovery (`dflash2.amf`, `dflash2_config.json`, embedded `__meta.config_json` fallback) and `runChatGraph` `enable_dflare_taps` wiring (`src/main.zig`).
+- `d57d9a4` (`feat(spec)`): wired `Qwen4 HC` pre-attention `tap_l + 1` DFlash2 tap capture (`src/model/graph/{exec_core,exec_wide,loader}.zig`), canonical `nl == 40` `is_qwen4_exp` `[19, 23, 27, 31, 35]` defaults, `dflare_ctx_hist_cap = 2048` default (`src/model/graph/model_types.zig`), and `Q4_AFFINE` quantized-router `D7` pruning (`src/spec/{engine,dflare_dfly}.zig`).
+- `61665c9` (`feat(tools)`): fixed `mimo_v2.py` `_read_weight_map_keys` single-file safetensors crash and `is_mimo_v2_config` DFlash2 misclassification, added `_collect_tensors` fallback in `validate_glm5_dflash2_metadata_dir`, auto-enabled single-pass `eff_dflash2_mode` + `gsq-rco` codebook float pinning in `amf.py`/`gsq_rco.py`, and wired DFlash2 standalone/companion export in `qwen4_exp.py`/`cli.py`.
+- `7a1850b` (`fix(tools)`): derived `is_causal` / `attention_causal` in `build_glm5_dflash2_config_dict` (`tools/src/aminfer_tools/glm5.py`) from HF `is_causal` and all-`sliding_attention` `layer_types`.
+- `1ca7c16` (`fix(spec)`): enforced causal + left-SWA (`window_size = (W - 1, 0)`) intra-block attention in `DFlare` CPU (`runTransformerBlock`) and Metal (`dflare_block_gqa_attn`) kernels (`src/spec/dflare_dfly.zig`, `src/kernels/dflare_gpu.metal`) and inverted the `Q4_AFFINE` `D7` router (`predictQuantizedRouterTopKGroupedBatch`, `src/spec/engine.zig`).
+- `0b7c867` (`fix(spec)`): promoted `DFlareWorkspace` / `DFlareGpuContext` GPU `slot_hiddens` to `f32` (`gpu_slot_hiddens_f32`, `64 KiB` at `w=8, h=2048`) to prevent BF16 massive-activation `f16` residual overflow (`src/kernels/dflare_gpu.metal`, `src/spec/dflare_dfly.zig`).
+- `308ca43` (`fix(cli)`): updated `resolveM82DraftSpecAlloc` (`src/main.zig`) to search both `dirname(amf_path_target)` and `dirname(config_path)` for split-dir DFlash2 auto-discovery and wired matching `is_qwen4_exp` DFlash2 parity into `src/sdk/c_api.zig`.
+
+Staged W28 checkpoint & normalized AMF export (`RadixArk/Qwen4-35B-A3B-Dflash2`, HF commit `cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7`, `specforge_artifact` `sglang_commit` `c19e9c7d19a873498c4fee1d789596c1a2b6e6f0`):
+
+| Artifact / Field | Measured / Verified Value |
+| --- | --- |
+| Source safetensors (`<dflash2-hf-dir>/model.safetensors`) | `790,326,352` B (`~790.3 MB`; `SHA-256 = 50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d`; `hdr_len = 8776`) |
+| Tensor inventory | `81` BF16 tensors, `395,158,784` params (`790,317,568` tensor bytes): `6` global (`fc.weight [2048, 10240]`, `hidden_norm.weight [2048]`, `norm.weight [2048]`, `candidate_selector.{hidden_projection [256, 2048], predecessor_codebook [248320, 256], successor_codebook [248320, 256]}`) + `15 x 5 = 75` per-layer tensors (`l = 0..4`); `has_embed_tokens = false`, `tie_word_embeddings = false` |
+| Architecture & draft parameters | `architectures = ["DFlash2DraftModel"]`, `model_type = "qwen3"`, `5` causal GQA layers (`hidden_size = 2048`, `intermediate_size = 6144`, `16` Q / `2` KV heads, `head_dim = 128`, `vocab_size = 248320`), `is_causal = true`, `attention_causal = true`, `layer_types = 5x "sliding_attention"`, `sliding_window = 2048`, `max_position_embeddings = 1048576`, `rope_theta = 10000000`, `rms_norm_eps = 1e-06`, `use_gemma_norm = false` (standard `x * w`, verified empirically on BF16 weights vs target Qwen4 `1 + w`); `block_size = 8`, `target_layer_ids = [19, 23, 27, 31, 35]`, `mask_token_id = 248077` (`"<\|MASK\|>"`), `conv_kernel_size = 2`, `conv_group_size = 16`, `CandidateSelector` `rank = 256`, `top_k = 16` |
+| Normalized AMF export (`<amf-dir>/dflash2.amf` + `<amf-dir>/dflash2_config.json`) | `790,675,456` B (`754.05 MiB`), `82` AMF entries (`81` `BF16` weights + `1` embedded `__meta.config_json` `894 B`), `wired_bytes = 790,626,304`, `cold_bytes = 0`, `meta_bytes = 16,384`; raw `max_name_bytes = 48 B` (`5` `.attention_conv.kernel_projection.weight` keys) compacted via `.attn_conv.` -> **`max_name_bytes = 43 <= 47 B`** (`long_names = 0`); `verify-amf` `amf.status ok`, `dflash2_config.json` == embedded `__meta.config_json` with `"is_causal": true` and `"attention_causal": true` |
+
+### 2. Real-hardware engineering findings resolved before Stage C A/B
+
+1. **`Qwen4 HC` pre-attention `tap_l + 1` capture (`d57d9a4`)**: `Qwen4` uses `hc_count = 4` gated residual mixing across layers; `target_layer_ids = [19, 23, 27, 31, 35]` maps to `capture_layer = tap_l + 1` (`layers[20, 24, 28, 32, 36].attn_hc`, matching SGLang PR `#55681`), capturing the collapsed hidden stream written to `x_norm_bind` by `encodeQwen4HcPre` in both `exec_core.zig` and `exec_wide.zig` (retaining post-layer `qwen4_hc_mixer` fallback only when `tap_l == layers.len - 1`).
+2. **Causal + left-SWA (`window_size = (W - 1, 0)`) intra-block attention (`7a1850b`, `1ca7c16`)**: `tools/` (`glm5.py`) resolves `attention_causal = true` from HF `is_causal` / all-`sliding_attention` `layer_types`, and `runTransformerBlock` (CPU) + `dflare_block_gqa_attn` (Metal, `DFlareBlockGqaParams` widened to `64 B`) enforce `blk_end = q_pos + 1` with `ctx_skip` and `blk_start` bounded to `q_abs - k_abs < W` while keeping legacy bidirectional `[0..seq_len)` attention when `!is_causal` (`GLM-5`, `MiMo-V2`), verified to `< 1e-4` CPU==GPU max abs diff and bit-exact future-slot / out-of-window invariance.
+3. **BF16 massive-activation `f16` residual overflow -> `f32` GPU residual stream (`0b7c867`)**: live `lldb` dumps on initial Stage B runs (`mean_accept_len = 1.000`, `16,384/16,384` `NaN` in `gpu_slot_hiddens_f16`) paired with an independent FP32 vs FP16-truncated reference forward pass proved that while all non-residual intermediates remained well within FP16 (`<= 3,763.8`), the BF16-trained DFlash2 residual stream exhibits massive activations exceeding FP16 max (`65,504`): `L0 post_mlp = 37,976.7`, `L1 post_mlp = 46,849.4`, **`L2 post_mlp = 66,367.8`**, **`L3 post_attn = 105,870.2`, `L3 post_mlp = 122,323.6`**, **`L4 post_attn = 140,226.5`**, `L4 post_mlp = 60,570.5`, normalizing back to `FINAL norm = 68.13`. Promoting `DFlareWorkspace` / `DFlareGpuContext` `slot_hiddens` to `f32` (`gpu_slot_hiddens_f32`, `64 KiB` at `w=8, h=2048`) across `dflare_seed_block`, `dflare_rmsnorm_rows` (`x_is_f32 = 1, write_f32 = 0`), `dflash2_grouped_conv` (`res_out_is_f32`), and `dflare_add_f16_to_f32` eliminated the overflow while keeping `norm_b`, `lm_head`, and `CandidateSelector` in `f16` (`cos >= 0.9999` CPU==GPU parity on `> 100k` spikes).
+4. **Batched quantized-router `D7` pruning (`d57d9a4`, `1ca7c16`)**: added `predictQuantizedRouterTopKGrouped` and `predictQuantizedRouterTopKGroupedBatch` (`src/spec/engine.zig`) using preallocated `router_emb_scratch` (`MAX_TREE_NODES * H`) and `router_logits_scratch` (`MAX_TREE_NODES * MAX_EXPERTS`) and inverting the `Q4_AFFINE` MoE router loop so sampled layers and gate rows are dequantized once per round across all `M` candidate tokens instead of `M` times (bit-exact vs per-token reference across standard and group-limited top-k).
+5. **Split config/AMF directory auto-discovery & C-ABI SDK parity (`308ca43`)**: updated `resolveM82DraftSpecAlloc` (`src/main.zig`) across `spec-decode`, `serve`, and `chat` to probe deduplicated `dirname(amf_path_target)` and `dirname(config_path)` for `{dflash2,dflash,dflare}.amf` and `_config.json` (plus embedded `__meta.config_json` fallback and `estimateExternalDraftReserveBytes` accounting) without hijacking explicit `-M mtp` / `-d`, and wired matching split-dir auto-discovery plus `.enable_dflare_taps` / `.dflare_target_layers` into `src/sdk/c_api.zig` (`is_qwen4_exp`).
+
+### 3. Stage A & Stage B verification gates (`308ca43`)
+
+| Gate | Command / Scope | Result |
+| --- | --- | --- |
+| Formatting | `zig fmt --check src/ build.zig` | **PASS** |
+| Forbidden `catch {}` & local mount hygiene | `rg -n 'catch {}' src/`; diff scan (`54ec0e8..308ca43`) | **PASS** (`0` `catch {}`; `0` local mount paths) |
+| Debug build & full Zig test suite | `zig build` + `zig build test -j1 --summary all` | **PASS** (`10/10` steps; **`764/772` passed, `8` skipped, `0` failed** — `709/717` + `33/33` + `22/22`) |
+| `ReleaseSafe` full Zig test suite | `zig build test -j1 -Doptimize=ReleaseSafe --summary all` | **PASS** (`10/10` steps; **`764/772` passed, `8` skipped, `0` failed**) |
+| `ReleaseFast` build | `zig build -Doptimize=ReleaseFast` | **PASS** (`aminfer` `15M`, `libaminfer.dylib` `8.5M`) |
+| Python SDK test suite | `uv run --directory python --with pytest pytest -q` | **PASS** (`14 passed, 92 subtests passed in 3.13s`) |
+| `tools/` test suite (with live `W28` models) | `AMINFER_MODELS_DIR=<models> uv run --directory tools python -m unittest discover -s tests` | **PASS** (**`221` tests ran, `OK (skipped=4)`** in `149.293s`) |
+| Stage B split-dir auto-discovery + `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` | `-c <hf-dir>/config.json -m <amf-dir>/model.amf -k <hf-dir>/tokenizer.json --cold-media <cold-dir>/model.cold.amf` (**NO `-d` / `--draft-config`**), `--cold-slots 128`, raw prompt `"Explain Apple Silicon unified memory in two sentences."`, `-n 16 --temperature 0` | **PASS** (exit `0`, auto-discovered `dflash2.amf` `754.05 MiB` + `dflash2_config.json`, **`0` Metal API/Shader Validation errors/warnings**, `swapouts_delta = 0`, `wired_mib = 8645`, `rounds = 11` = `10` `dflare_rounds` / `6` `verifyTree` `gdn_scratch_evals = 180` + `5` `single_commit`, `mean_accept_len = 1.364`, `1.88 tok/s` under Shader Validation; an initial run right after LLVM builds saw `5181 MiB` reclaimable RAM and hit `SwapOccurred` before reclaim to `9958 MiB`) |
+| Stage B raw prompt `ReleaseFast` `--no-prune` | Same split-dir raw prompt, `-n 32 --temperature 0 --no-prune`, `128` effective slots | **PASS** (`mean_accept_len = 2.067`, `15` rounds, `gdn_scratch_evals = 450`, `2.75 tok/s`, `swapouts_delta = 0`, `16/16` exact parity vs `-M mtp`) |
+
+### 4. Host baseline, active-desktop load disclosure & Stage C `24 GB` M4 A/B matrix
+
+- **Host baseline (`Mac16,12`, Apple M4 `24 GB`, `4P+6E`, `10c` GPU, `16c` ANE, active desktop)**: `budget.wired_limit_mib = 18186`, `vm.live_zero_swap_reclaimable_mib = 10014..10432 MiB`, `vm.swapusage: total = 9216.00M, used = 8341..8597M`. Idle `aminfer power -i 400 -n 3`: CPU `2.58–3.18 W`, GPU `1.70–2.00 W` (`480–553 MHz`, **`77–83%` active desktop**), ANE `0.00 W`, DRAM `1.10–1.27 W`, package `6.52–7.63 W`, `soc_max 61.8–62.2 C`.
+- **Common Stage C configuration**: `Qwen4-35B-A3B` `96/256` hot + internal NVMe `<cold-dir>/model.cold.amf`, `--temperature 0`, `--ane-policy auto`, `--reasoning-effort medium` (ChatML + `<think>`, matching RadixArk DFlash2 eval regime; `prompt_tokens = 26`), auto-discovered `-M dflash2` / `-M mtp` (**NO `-d`**), **`swapouts_delta = 0` across all reported runs**.
+- **Active-desktop R9 ceiling disclosure**: forcing `--cold-slots 512` on `-M dflash2` hits fail-closed `SwapOccurred` because `~9293 + 818 MiB = ~10.11 GiB` reaches the `~10.12 GiB` active-desktop zero-swap reclaimable ceiling; R9-admitted safe active-desktop cold-slot range for `-M dflash2` is `128..256` slots (up to `384` when `~10.4 GiB` is reclaimable), while a clean `0%`-GPU quiet-desktop `1536–2048` cold-slot / `160/256` hot re-baseline remains optionally open.
+
+#### Prompt A (`"Write a concise Zig function that computes the Fibonacci sequence iteratively and explain its time complexity."`, `-n 64`) — `64/64` (`100%`) bit-exact greedy parity across all 9 runs
+
+| Config | Req/Eff Slots | Wired MiB (Model) | Rounds (Tree/1x) | Mean AL | `tok/s` (`ms/tok`) | Cold Hit | Cold Read (GiB / B) | `acquire_cold` ms | `flush_frame` ms | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `decode` | `512 / 512` | `9252` | `63 (0/63)` | `1.000` | `8.83` (`113.27`) | `0.664` | `6.536` (`7017725952`) | `1319.1` | `5670.2` | `ref (64/64)` |
+| `decode` | `256 / 256` | `8820` | `63 (0/63)` | `1.000` | `7.98` (`125.35`) | `0.534` | `9.547` (`10250551296`) | `1768.3` | `5902.7` | `64/64` |
+| `decode` | `128 / 128` | `8604` | `63 (0/63)` | `1.000` | `5.75` (`174.05`) | `0.485` | `10.738` (`11529879552`) | `2073.5` | `8675.5` | `64/64` |
+| `-M dflash2` (D7 ON) | `384 / 226` | `8811 (+818)` | `30 (20/10)` | **`2.100`** | **`6.38`** (`156.63`) | `0.242` | **`5.743`** (`6166609920`) | `2248.1` | **`5047.1`** | **`64/64`** |
+| `-M dflash2` (D7 ON) | `256 / 128` | `8617 (+818)` | `28 (18/10)` | **`2.250`** | **`6.03`** (`165.92`) | `0.185` | **`5.952`** (`6391332864`) | `2353.9` | **`4979.1`** | **`64/64`** |
+| `-M dflash2` (D7 ON) | `128 / 128` | `8645 (+818)` | `28 (19/9)` | **`2.250`** | **`5.93`** (`168.69`) | `0.176` | **`5.989`** (`6430261248`) | `2399.2` | **`5302.0`** | **`64/64`** |
+| `-M dflash2 --no-prune` | `256 / 256` | `8861 (+818)` | `21 (20/1)` | **`3.000`** | `2.01` (`497.54`) | `0.197` | `9.082` (`9751560192`) | `3951.3` | `—` | **`64/64`** |
+| `-M mtp` (`sme2`) | `512 / 512` | `9743` | `58 (19/39)` | `1.086` | `3.11` (`321.95`) | `0.557` | `6.757` (`7254835200`) | `2041.8` | `8722.8` | **`64/64`** |
+| `-M mtp` (`sme2`)* | `256 / 256` | `9311` | `58 (21/37)` | `1.086` | `1.05` (`948.66`)* | `0.369` | `9.654` (`10365566976`) | `2933.6` | `29053.2*` | **`64/64`** |
+
+- **Prompt A `-n 64` takeaways**:
+  - **D7 pruning win**: **`3.17x`** faster than `--no-prune` (`6.38` vs `2.01 tok/s`), **`-36.8%`** NVMe bytes read (`5.74` vs `9.08 GiB`), and **`-43.1%`** cold acquire wall time (`2.25` vs `3.95 s`).
+  - **DFlash2 vs MTP**: **`2.05x`** faster than `-M mtp@512` (`6.38` vs `3.11 tok/s`, `2.10–3.00` vs `1.086` AL) and `5.7–6.1x` faster than `-M mtp@256`, confirming `-M mtp` non-regression alongside sibling `dflash2.amf`.
+  - **Equal-slot `128` comparison**: `-M dflash2` D7 ON beats `decode@128` (`5.93–6.03` vs `5.75 tok/s`, `+3.1%..+4.9%`), cutting NVMe reads by `-44.6%` (`5.95–5.99` vs `10.74 GiB`) and GPU frame time by `-39%..-43%`.
+
+#### Prompt B (`"Explain why Apple Silicon unified memory benefits MoE LLM inference compared to discrete GPUs."`, `-n 64`)
+
+| Config | Req/Eff Slots | Wired MiB | Rounds (Tree/1x) | Mean AL | `tok/s` (`ms/tok`) | Cold Hit | Cold Read (GiB / B) | `acquire_cold` ms | `flush_frame` ms | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `decode` | `512 / 512` | `9252` | `63 (0/63)` | `1.000` | `6.31` (`158.56`) | `0.682` | `6.514` (`6994722816`) | `1437.7` | `8240.3` | `ref (64/64)` |
+| `decode` | `256 / 256` | `8820` | `63 (0/63)` | `1.000` | `5.64` (`177.30`) | `0.550` | `9.912` (`10643374080`) | `1993.1` | `8920.6` | `64/64` |
+| `-M dflash2` (D7 ON) | `256 / 134` | `8655 (+818)` | `30 (20/10)` | **`2.100`** | **`5.44`** (`183.91`) | `0.219` | **`6.735`** (`7231832064`) | `2676.7` | **`5869.7`** | **`64/64`** |
+| `-M dflash2` (D7 ON)* | `384 / 384` | `9077 (+818)` | `31 (18/13)` | `2.032` | `1.68` (`595.75`)* | `0.467` | `5.852` (`6283395072`) | `2458.0` | `31534.4*` | `32/64 (tie #33)` |
+| `-M dflash2 --no-prune` | `256 / 256` | `8861 (+818)` | `22 (21/1)` | **`2.864`** | `4.20` (`238.33`) | `0.214` | `12.702` (`13639090176`) | `5392.0` | `7458.9` | `32/64 (tie #33)` |
+| `-M mtp` (`sme2`)* | `256 / 256` | `9311` | `59 (20/39)` | `1.068` | `0.99` (`1014.44`)* | `0.378` | `10.377` (`11142365184`) | `3240.2` | `36485.3*` | `64/64` |
+
+*(Asterisk `*` marks active-desktop GPU contention spikes where `flush_frame_us` rose to `29–36 s`.)*
+
+#### Prompt A longer `-n 128` run + concurrent `aminfer power -i 400 --json` telemetry — `128/128` (`100%`) bit-exact parity across all 3 runs
+
+| Config | Req/Eff Slots | Wired MiB | Rounds (Tree/1x) | Mean AL | `tok/s` (`ms/tok`) | Cold Hit | Cold Read (GiB / B) | `acquire_cold` ms | `flush_frame` ms | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `decode` | `512 / 512` | `9252` | `127 (0/127)` | `1.000` | `6.10` (`163.83`) | `0.623` | `14.884` (`15981871104`) | `3144.5` | `17213.9` | `ref (128/128)` |
+| `-M dflash2` (D7 ON) | `384 / 128` | `8617 (+818)` | `48 (36/12)` | **`2.646`** | **`6.23`** (`160.57`) | `0.140` | **`13.474`** (`14467203072`) | `5506.5` | **`8874.1`** | **`128/128`** |
+| `-M dflash2 --no-prune` | `256 / 256` | `8861 (+818)` | `35 (35/0)` | **`3.629`** | `4.76` (`209.99`) | `0.161` | `20.805` (`22339584000`) | `8976.5` | `13936.4` | **`128/128`** |
+
+- **Sustained coding highlight (`-n 128`)**: unpruned `mean_accept_len` rose from `3.000` (tokens 1–64 `<think>`) to **`3.629`** overall (**`4.57` tok/round** across tokens 65–128 Zig Fibonacci code emission, matching RadixArk's published `4.817–4.933` coding AL). With D7 ON, `-M dflash2` at `128` cold slots **beat `decode` at `512` cold slots** (`6.23` vs `6.10 tok/s`, **`+2.1%`**, using `4x` fewer cold slots), cut GPU frame time by **`-48.4%`** (`8.87` vs `17.21 s`), cut NVMe reads by **`-9.5%` vs `decode@512` and `-35.2%` vs `--no-prune`**, and achieved `+30.9%` net speedup over `--no-prune` (`6.23` vs `4.76 tok/s`) at `swapouts_delta = 0`.
+- **Concurrent `aminfer power -i 400 --json` (`125` samples during `pA_n128_dflash2_d7on_s384`)**: `package_w` mean `9.43 W` (`p50` `9.34`, max `14.75`), `cpu_w` mean `3.95 W` (max `6.33`), `gpu_w` mean `2.59 W` (max `6.66`, `gpu_mhz` mean `679.2`, peak `1414.1 MHz`), `ane_w` mean `0.01 W` (max `0.10`), `dram_w` mean `1.46 W` (max `2.32`), `pcpu_mhz` mean `3104.7` (max `3942.5`), `ecpu_mhz` mean `1919.9` (max `2414.1`), `soc_max` mean `65.46 C` (max `67.15 C`).
+
+### 5. Transparent `verifyTree` `M > 1` FP16 near-tie parity notes
+
+Because `verifyTree` runs batched `M > 1` GEMV whereas plain `decode` runs `M = 1` GEMV, rare FP16 rounding ties can flip near-equal candidate logits:
+
+- **Prompt A `-n 64` (all `9` runs) & `-n 128` (all `3` runs)**: **`100%` bit-exact (`64/64`, `128/128`)**.
+- **Prompt B `-n 64`**: `decode@512 == decode@256 == -M dflash2 D7 ON @134 == -M mtp@256` (**`64/64` exact**); in `-M dflash2 D7 ON @384` and `--no-prune @256`, token `#33` (`idx = 32`) flipped on a near-tie article `411 (' this')` vs `279 (' the')` (matching `1..32`; those two runs matched `1..46` before token `#47` `2805 ('/c')` vs `318 (' (')`).
+- **Stage B raw prompt (`-n 16`)**: `stageB_mtp` matched `stageB_raw_noprune` `16/16` (`8343 ' traditional'` at `#16` vs `decode` `1144 ' need'`), and `MTL_SHADER_VALIDATION=1` flipped token `#11` (`1788 ' same'` vs `17128 ' processor'`).
