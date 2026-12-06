@@ -43,6 +43,10 @@ const multimodal_lora_mod = @import("multimodal_lora.zig");
 const exec_wide_mod = @import("exec_wide.zig");
 const exec_core_mod = @import("exec_core.zig");
 const hybrid_families_mod = @import("hybrid_families.zig");
+const graph_predictor_mod = @import("predictor.zig");
+
+pub const AnePolicy = graph_predictor_mod.AnePolicy;
+pub const AneAutoGate = graph_predictor_mod.AneAutoGate;
 
 const DsaIndexerMode = config_mod.DsaIndexerMode;
 const AdapterProjKind = config_mod.AdapterProjKind;
@@ -94,6 +98,10 @@ pub const GraphLoadOptions = struct {
     /// Number of top-ranked delta-1 predicted cold experts admitted per layer by
     /// the `A2` ANE cross-layer predictor (`M9.13`, valid range `1..3`, default `2`).
     ane_admit_ranks: u32 = 2,
+    /// `M9.13.1` (`A4`): runtime policy for `A2` ANE cross-layer prefetch (`auto`
+    /// default = post-`commit()` async drain + deterministic hit-rate auto-bypass;
+    /// `always` = force async ANE without auto-bypass; `off` = skip ANE compile).
+    ane_policy: AnePolicy = .auto,
     /// Learned cross-layer expert predictor (ADR-0030 item 2 continuation):
     /// optional path to a trained `.xlp` artifact (per-layer-pair bottleneck
     /// MLPs). When present and valid, prefetch admission is driven by
@@ -228,6 +236,15 @@ pub const DecodePhaseTimings = struct {
     acquire_cold_count: u64 = 0,
     drain_ane_ns: u64 = 0,
     drain_ane_count: u64 = 0,
+    /// `M9.13.1`: subset of `drain_ane_count` executed overlapped after `f.commit()`
+    /// (while GPU runs concurrently) or via non-blocking `tryPollAsync`.
+    drain_ane_overlapped_count: u64 = 0,
+    /// `M9.13.1`: drains completed immediately via non-blocking `tryPollAsync` (0 futex wait).
+    drain_ane_poll_hits: u64 = 0,
+    /// `M9.13.1`: decode cold-MoE layers where ANE prediction was submitted vs skipped by auto-bypass.
+    ane_active_layers: u64 = 0,
+    ane_bypass_layers: u64 = 0,
+    ane_bypass_transitions: u64 = 0,
     early_ple_frame_commits: u64 = 0,
 
     pub fn flushFrameUs(self: DecodePhaseTimings) f64 {
@@ -958,12 +975,15 @@ pub const ColdRuntime = struct {
     ane_req_seq: u64 = 0,
     ane_inflight: bool = false,
     /// Layer whose router input the in-flight prediction was submitted from.
-    /// Drains only consume the result when this matches the draining layer —
-    /// predictions that outlive their decode step (early EOS) are discarded
-    /// rather than issuing cross-step-stale prefetches.
+    /// Drains only consume the result when step ID matches and target layer
+    /// `ane_inflight_layer + 1 >= current_layer` — stale predictions are discarded.
     ane_inflight_layer: u32 = 0,
+    /// Monotonic `GraphModel.decode_step_gen` stamp of the in-flight ANE request (`M9.13.1`).
+    ane_inflight_step_id: u64 = 0,
     /// Configured ANE delta-1 prefetch admission rank depth (`1..3`, default `2`).
     ane_admit_ranks: u32 = 2,
+    /// `M9.13.1` (`A4`): deterministic rolling-window auto-bypass controller.
+    ane_gate: AneAutoGate = .{},
 };
 
 pub const LoopAdapterRuntime = struct {
@@ -1163,6 +1183,13 @@ pub const GraphModel = struct {
     pre_commit_bench_ctx: ?*anyopaque = null,
     /// `M9.13`: runtime-configured ANE delta-1 prefetch admission rank depth (`1..3`, default `2`).
     ane_admit_ranks: u32 = 2,
+    /// `M9.13.1`: effective ANE predictor policy (`auto` | `always` | `off`).
+    ane_policy: AnePolicy = .auto,
+    /// `M9.13.1`: monotonic forward-step generation stamp for cross-step ANE staleness checks.
+    decode_step_gen: u64 = 0,
+    /// `M9.13.1`: active layer index and admission eligibility for post-`commit()` ANE drain.
+    active_ane_drain_layer: u32 = 0,
+    active_ane_drain_allow_admit: bool = false,
     /// `M9.13`: zero-alloc microsecond per-phase decode timing counters.
     decode_phase_timings: DecodePhaseTimings = .{},
     /// `M9.13`: signal of an asynchronously committed frame whose GPU completion
@@ -1823,6 +1850,8 @@ pub const GraphModel = struct {
     pub const decodePhaseTimings = exec_core_mod.decodePhaseTimings;
     pub const resetDecodePhaseTimings = exec_core_mod.resetDecodePhaseTimings;
     pub const aneAdmitRanks = exec_core_mod.aneAdmitRanks;
+    pub const anePolicy = exec_core_mod.anePolicy;
+    pub const aneAutoBypassed = exec_core_mod.aneAutoBypassed;
     pub const hasColdExperts = exec_core_mod.hasColdExperts;
     pub const setColdExpertMinWeight = exec_core_mod.setColdExpertMinWeight;
     pub const coldExpertMinWeight = exec_core_mod.coldExpertMinWeight;

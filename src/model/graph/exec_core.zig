@@ -553,6 +553,16 @@ pub fn aneAdmitRanks(self: *const GraphModel) u32 {
     return self.ane_admit_ranks;
 }
 
+pub fn anePolicy(self: *const GraphModel) graph_predictor.AnePolicy {
+    if (self.cold_rt) |crt| return crt.ane_gate.policy;
+    return self.ane_policy;
+}
+
+pub fn aneAutoBypassed(self: *const GraphModel) bool {
+    if (self.cold_rt) |crt| return crt.ane_gate.bypassed;
+    return false;
+}
+
 pub fn hasColdExperts(self: *const GraphModel) bool {
     return self.cold_rt != null;
 }
@@ -593,6 +603,7 @@ pub fn shardCount(self: *const GraphModel) usize {
 pub fn resetColdTelemetry(self: *GraphModel) void {
     if (self.cold_rt) |crt| {
         crt.expert_cache.resetTelemetry();
+        crt.ane_gate.reset();
     }
 }
 
@@ -1936,6 +1947,10 @@ pub fn runForwardInternalEx(
         try self.prefetchInitialPleLayers(token_ids, ancestor_masks, base_pos, m, phase_start, phase_end);
     }
     self.ds_active_multimodal = (vis_override != null);
+    self.decode_step_gen +%= 1;
+    if (self.decode_step_gen == 0) self.decode_step_gen = 1;
+    self.active_ane_drain_layer = 0;
+    self.active_ane_drain_allow_admit = false;
 
     var frame_opt: ?metal.Compute.Frame = null;
     errdefer {
@@ -1944,7 +1959,11 @@ pub fn runForwardInternalEx(
             self.compute.waitIdleBestEffort();
             self.pending_async_frame_sig = 0;
         }
+        if (self.cold_rt) |crt| {
+            graph_predictor.settleAneInflight(crt);
+        }
         self.frame_has_qwen4_ple_read = false;
+        self.active_ane_drain_allow_admit = false;
         self.releasePendingColdPins();
     }
 
@@ -2115,6 +2134,7 @@ pub fn runForwardInternalEx(
                 const f = try self.ensureFrame(&frame_opt);
                 try self.encodeMhcCollapseStreams(f, mhc.binding(self.scratch_buf), self.x_bind, m, true);
             }
+            self.active_ane_drain_allow_admit = false;
             try self.flushFrame(&frame_opt);
             self.releasePendingColdPins();
             if (self.shouldEarlyExitCpu(m)) {
@@ -2332,6 +2352,7 @@ pub fn runForwardInternalEx(
         }
     }
 
+    self.active_ane_drain_allow_admit = false;
     try self.flushFrame(&frame_opt);
     self.releasePendingColdPins();
     if (compute_logits and run_loop_cd and !did_early_exit) {
@@ -2419,6 +2440,8 @@ pub fn execLayerEx(
 ) GraphStepError!void {
     const layer = &self.layers[l];
     const h = self.config.hidden_size;
+    self.active_ane_drain_layer = @intCast(l);
+    self.active_ane_drain_allow_admit = (loop_step == 0 and m == 1);
     if (self.config.isCausalEncDec()) {
         if (l < self.config.num_encoder_layers) {
             if (phase == .ced_encoder_only) {
@@ -3890,8 +3913,23 @@ pub fn execMoeFfn(
                 else
                     self.x_norm_host[0..h];
                 try graph_predictor.runXlpAdmission(crt, xlp_in, l, self.config.num_hidden_layers);
-            } else {
-                try graph_predictor.submitAnePrediction(crt, self.x_norm_host[0..h], l, self.config.num_hidden_layers, m);
+            } else if (crt.ane_predictor != null and l + 1 < self.config.num_hidden_layers) {
+                if (crt.ane_inflight) {
+                    try drainPendingAne(self, false, false, @intCast(l), false);
+                }
+                if (crt.ane_gate.shouldSubmit()) {
+                    try graph_predictor.submitAnePredictionForStep(
+                        crt,
+                        self.x_norm_host[0..h],
+                        l,
+                        self.config.num_hidden_layers,
+                        m,
+                        self.decode_step_gen,
+                    );
+                    self.decode_phase_timings.ane_active_layers += 1;
+                } else {
+                    self.decode_phase_timings.ane_bypass_layers += 1;
+                }
             }
         }
 
@@ -3924,6 +3962,12 @@ pub fn execMoeFfn(
         }
 
         const num_unique: usize = layer_ws.schedule_header.num_unique_experts;
+        const observe_ane_layer = (loop_step == 0 and m == 1 and crt.xlp == null and crt.ane_predictor != null);
+        const before_layer_hits: u64 = if (observe_ane_layer)
+            crt.expert_cache.stats.cache_hits + crt.expert_cache.stats.prefetch_hits
+        else
+            0;
+        const before_layer_misses: u64 = if (observe_ane_layer) crt.expert_cache.stats.sync_misses else 0;
         if (num_unique > 0) {
             std.debug.assert(self.pending_async_frame_sig == 0);
             const acq_t0 = monotonicNowNs();
@@ -3940,6 +3984,23 @@ pub fn execMoeFfn(
             }
             self.decode_phase_timings.acquire_cold_count += 1;
             crt.pending_frame_pins = true;
+        }
+
+        // `M9.13.1` (`A4`): update deterministic hit-rate auto-bypass gate using exact
+        // per-layer `(d_hits, d_misses)` deltas from `acquireLayerBatchPinned` (isolated
+        // from `m > 1` prefill/tree passes and `loop_step >= 1` pinned re-routes), and
+        // opportunistically reap any ANE prediction that already completed during cold-miss
+        // NVMe I/O via non-blocking `tryPollAsync` (0 futex wait; full `T_gpu` lead time).
+        if (observe_ane_layer) {
+            const after_layer_hits = crt.expert_cache.stats.cache_hits + crt.expert_cache.stats.prefetch_hits;
+            const d_hits = after_layer_hits -| before_layer_hits;
+            const d_misses = crt.expert_cache.stats.sync_misses -| before_layer_misses;
+            if (crt.ane_gate.observeLayerDelta(d_hits, d_misses)) {
+                self.decode_phase_timings.ane_bypass_transitions += 1;
+            }
+            if (crt.ane_inflight) {
+                try drainPendingAne(self, true, false, @intCast(l + 1), true);
+            }
         }
 
         if (loop_step >= 1) {
@@ -3981,24 +4042,11 @@ pub fn execMoeFfn(
             try self.encodeMoEFfnOnlyDispatch(f, layer, moe_args, false);
         }
 
-        // `A2` same-layer drain: the prediction submitted at this layer's
-        // router-input capture point has now overlapped the entire expert
-        // resolution + acquisition + dispatch encode path (~ms scale), so the
-        // ANE wait is effectively free. Admitted delta-1 candidates still get
-        // the next layer's attention phase as NVMe prefetch lead time.
-        // Skipped entirely when the `.xlp` artifact drives admission — its
-        // prefetch issues happen synchronously at the router-input capture
-        // point above and no ANE request is ever in flight.
-        if (loop_step == 0 and m == 1 and crt.xlp == null and crt.ane_inflight) {
-            const ane_t0 = monotonicNowNs();
-            try graph_predictor.drainAnePrefetch(crt, l, m);
-            if (ane_t0) |s| {
-                if (monotonicNowNs()) |e| {
-                    self.decode_phase_timings.drain_ane_ns += (e -| s);
-                }
-            }
-            self.decode_phase_timings.drain_ane_count += 1;
-        }
+        // `M9.13.1` (`A4`): do NOT block on `waitAsync` here before the open
+        // Metal 4 frame is committed to GPU. Remaining in-flight ANE predictions
+        // are drained asynchronously inside `commitEarlyFrameBeforePle` (non-blocking
+        // poll / pre-`prev_sig` wait) and `flushFrame` (post-`f.commit()`, pre-GPU
+        // wait), overlapping `GPU + ANE + E-core NVMe` concurrently.
     } else {
         // Fast all-wired MoE path: single command buffer, 0 CPU-GPU syncs!
         if (loop_step >= 1) {
@@ -5213,6 +5261,41 @@ pub fn releasePendingColdPins(self: *GraphModel) void {
     }
 }
 
+/// Drains an in-flight `A2` ANE prediction (`M9.13.1`, `A4`):
+/// - `nonblocking == true`: `tryPollAsync` (zero futex wait) after cold-miss
+///   acquisition or `commitEarlyFrameBeforePle` async commit.
+/// - `nonblocking == false`: `waitAsync` after `f.commit()` and before
+///   `waitWithTimeoutDrain`, overlapping ANE wait and E-core NVMe prefetch
+///   admission with concurrent GPU execution.
+fn drainPendingAne(
+    self: *GraphModel,
+    nonblocking: bool,
+    overlapped_with_gpu: bool,
+    min_target_layer: u32,
+    allow_admit: bool,
+) GraphStepError!void {
+    const crt = self.cold_rt orelse return;
+    if (!crt.ane_inflight or crt.xlp != null) return;
+    const ane_t0 = monotonicNowNs();
+    const drained = if (nonblocking)
+        try graph_predictor.tryDrainAnePrefetch(crt, self.decode_step_gen, min_target_layer, allow_admit)
+    else
+        try graph_predictor.drainAnePrefetchAfterCommit(crt, self.decode_step_gen, min_target_layer, allow_admit);
+    if (!drained) return;
+    if (ane_t0) |s| {
+        if (monotonicNowNs()) |e| {
+            self.decode_phase_timings.drain_ane_ns += (e -| s);
+        }
+    }
+    self.decode_phase_timings.drain_ane_count += 1;
+    if (nonblocking) {
+        self.decode_phase_timings.drain_ane_poll_hits += 1;
+    }
+    if (overlapped_with_gpu or nonblocking) {
+        self.decode_phase_timings.drain_ane_overlapped_count += 1;
+    }
+}
+
 /// Commits any open Metal 4 frame asynchronously before `prepareQwen4PleLayer`
 /// enters blocking PLE storage I/O (`M9.13`), overlapping the previous layer's
 /// GPU work (e.g., Layer `l-1` MoE FFN + HC post) with storage tail latency.
@@ -5226,7 +5309,9 @@ pub fn releasePendingColdPins(self: *GraphModel) void {
 ///   `flushFrame` so CPU cannot overwrite `emb_host` while GPU reads it.
 /// - Bounds in-flight async frames to at most 1 by draining any still-pending
 ///   earlier async frame before issuing a new non-blocking commit.
-pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Error!void {
+/// - `M9.13.1`: overlaps in-flight ANE drain with `prev_sig` GPU wait and runs
+///   a non-blocking `tryPollAsync` immediately after async `f.commit()`.
+pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.Frame) GraphStepError!void {
     if (frame_opt.* == null) return;
     if (self.frame_has_qwen4_ple_read) {
         try self.flushFrame(frame_opt);
@@ -5236,6 +5321,10 @@ pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.F
     if (self.pending_async_frame_sig != 0) {
         const t0 = monotonicNowNs();
         const prev_sig = self.pending_async_frame_sig;
+        var drain_err: ?GraphStepError = null;
+        drainPendingAne(self, false, true, self.active_ane_drain_layer, self.active_ane_drain_allow_admit) catch |e| {
+            drain_err = e;
+        };
         try self.waitWithTimeoutDrain(prev_sig);
         self.pending_async_frame_sig = 0;
         self.releasePendingColdPins();
@@ -5245,6 +5334,7 @@ pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.F
             }
         }
         self.decode_phase_timings.flush_frame_count += 1;
+        if (drain_err) |e| return e;
     }
     if (frame_opt.*) |*f| {
         if (self.pre_commit_bench_hook) |hook| {
@@ -5254,10 +5344,11 @@ pub fn commitEarlyFrameBeforePle(self: *GraphModel, frame_opt: *?metal.Compute.F
         frame_opt.* = null;
         self.pending_async_frame_sig = sig;
         self.decode_phase_timings.early_ple_frame_commits += 1;
+        try drainPendingAne(self, true, true, self.active_ane_drain_layer, self.active_ane_drain_allow_admit);
     }
 }
 
-pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Error!void {
+pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) GraphStepError!void {
     if (frame_opt.*) |*f| {
         const t0 = monotonicNowNs();
         if (self.pre_commit_bench_hook) |hook| {
@@ -5266,6 +5357,10 @@ pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Err
         const sig = try f.commit();
         frame_opt.* = null;
         self.pending_async_frame_sig = sig;
+        var drain_err: ?GraphStepError = null;
+        drainPendingAne(self, false, true, self.active_ane_drain_layer, self.active_ane_drain_allow_admit) catch |e| {
+            drain_err = e;
+        };
         try self.waitWithTimeoutDrain(sig);
         self.pending_async_frame_sig = 0;
         self.frame_has_qwen4_ple_read = false;
@@ -5276,9 +5371,14 @@ pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Err
             }
         }
         self.decode_phase_timings.flush_frame_count += 1;
+        if (drain_err) |e| return e;
     } else if (self.pending_async_frame_sig != 0) {
         const t0 = monotonicNowNs();
         const sig = self.pending_async_frame_sig;
+        var drain_err: ?GraphStepError = null;
+        drainPendingAne(self, false, true, self.active_ane_drain_layer, self.active_ane_drain_allow_admit) catch |e| {
+            drain_err = e;
+        };
         try self.waitWithTimeoutDrain(sig);
         self.pending_async_frame_sig = 0;
         self.frame_has_qwen4_ple_read = false;
@@ -5289,5 +5389,8 @@ pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Err
             }
         }
         self.decode_phase_timings.flush_frame_count += 1;
+        if (drain_err) |e| return e;
+    } else {
+        try drainPendingAne(self, false, false, self.active_ane_drain_layer, self.active_ane_drain_allow_admit);
     }
 }

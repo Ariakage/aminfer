@@ -135,7 +135,7 @@ const usage =
     \\                    [--cold-slots N] [--cold-media <sidecar.cold.amf>] [--cold-expert-min-weight <float>] [-W|--wired-cap-mib N] [--io-backend auto|aio|pread]
     \\                    [--prefill-mode auto|gpu|hybrid] [--gpu-prefill-mode wide|tree64]
     \\                    [--prefill-matmul-backend auto|simdgroup|nax] [-N|--strict-nax] [--bus-bandwidth-gbs F]
-    \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>]
+    \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
     \\                    [--kv-retire-q8-after-chunks N]
     \\                    [--ple-amf <path>] [--max-loops N] [--loop-adapter-amf <path>]
     \\                    [-E|--loop-early-exit] [--peer <ip:port>] [--rank N] [--world-size N]
@@ -159,7 +159,7 @@ const usage =
     \\                    [--act-quant <none|emulate|mxfp8_g32|fp8_g128|nvfp4_g16|fouroversix_mae>]
     \\                    [--reasoning-effort <none|no_think|minimal|low|medium|high|xhigh|max|0.0..0.99>]
     \\                    [--dump-router-trace <path.jsonl>]
-    \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>]
+    \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
     \\                    [-A|--no-ane-predictor] [-V|--no-verify-crc]
     \\  spec-decode       run speculative decoding (L1 SAM + C6 N-gram + EAGLE/MTP/Small/Self-Recurrent/DSpark/DFlare/DFly2)
     \\                    [-AEehlNPRSV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>] -p|--prompt <text>
@@ -182,7 +182,7 @@ const usage =
     \\                    [--prefill-matmul-backend auto|simdgroup|nax] [-N|--strict-nax] [--bus-bandwidth-gbs F]
     \\                    [--act-quant <none|emulate|mxfp8_g32|fp8_g128|nvfp4_g16|fouroversix_mae>]
     \\                    [--reasoning-effort <none|no_think|minimal|low|medium|high|xhigh|max|0.0..0.99>]
-    \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>]
+    \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
     \\                    [-A|--no-ane-predictor] [-n|--max-tokens N] [-e|--ignore-eos] [-V|--no-verify-crc]
     \\  serve             start the zero-allocation kqueue HTTP/SSE inference server (C7, C8, C14, C15, C18, C21, C22, C28, W19, W24, R10)
     \\                    [-ABEhMNPSV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>]
@@ -213,7 +213,7 @@ const usage =
     \\                    [--cold-expert-min-weight <float>] [-W|--wired-cap-mib N] [--io-backend auto|aio|pread]
     \\                    [--prefill-mode auto|gpu|hybrid] [--gpu-prefill-mode wide|tree64]
     \\                    [--prefill-matmul-backend auto|simdgroup|nax] [-N|--strict-nax] [--bus-bandwidth-gbs F]
-    \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>]
+    \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
     \\                    [-A|--no-ane-predictor] [-V|--no-verify-crc]
     \\
 ;
@@ -870,6 +870,11 @@ fn writeDecodePhaseTimings(prefix: []const u8, pt: aminfer.graph.DecodePhaseTimi
         \\{s}.phase.acquire_cold_count       {d}
         \\{s}.phase.drain_ane_us             {d:.1}
         \\{s}.phase.drain_ane_count          {d}
+        \\{s}.phase.drain_ane_overlapped     {d}
+        \\{s}.phase.drain_ane_poll_hits      {d}
+        \\{s}.phase.ane_active_layers        {d}
+        \\{s}.phase.ane_bypass_layers        {d}
+        \\{s}.phase.ane_bypass_transitions   {d}
         \\{s}.phase.early_ple_frame_commits  {d}
         \\
     , .{
@@ -881,6 +886,11 @@ fn writeDecodePhaseTimings(prefix: []const u8, pt: aminfer.graph.DecodePhaseTimi
         prefix, pt.acquire_cold_count,
         prefix, pt.drainAneUs(),
         prefix, pt.drain_ane_count,
+        prefix, pt.drain_ane_overlapped_count,
+        prefix, pt.drain_ane_poll_hits,
+        prefix, pt.ane_active_layers,
+        prefix, pt.ane_bypass_layers,
+        prefix, pt.ane_bypass_transitions,
         prefix, pt.early_ple_frame_commits,
     });
 }
@@ -915,8 +925,50 @@ fn tryParseAneAdmitRanksFlag(args: []const [:0]const u8, idx: *usize, out: *u32,
     return false;
 }
 
+fn tryParseAnePolicyFlag(
+    args: []const [:0]const u8,
+    idx: *usize,
+    out: *aminfer.graph.AnePolicy,
+    explicit_out: *bool,
+) !bool {
+    const flag = args[idx.*];
+    if (std.mem.eql(u8, flag, "--ane-policy")) {
+        idx.* += 1;
+        if (idx.* >= args.len) return error.MissingFlagValue;
+        out.* = try aminfer.graph.AnePolicy.parse(args[idx.*]);
+        explicit_out.* = true;
+        return true;
+    }
+    if (std.mem.startsWith(u8, flag, "--ane-policy=")) {
+        out.* = try aminfer.graph.AnePolicy.parse(flag["--ane-policy=".len..]);
+        explicit_out.* = true;
+        return true;
+    }
+    return false;
+}
+
+fn resolveAnePolicyFlags(
+    enable_ane_predictor: *bool,
+    ane_policy: *aminfer.graph.AnePolicy,
+    ane_policy_explicit: bool,
+) !void {
+    if (!enable_ane_predictor.* and ane_policy_explicit and ane_policy.* != .off) {
+        return error.InvalidFlagCombination;
+    }
+    if (!enable_ane_predictor.*) {
+        ane_policy.* = .off;
+    } else if (ane_policy.* == .off) {
+        enable_ane_predictor.* = false;
+    }
+}
+
 fn validateNonGraphAneAdmitRanks(ane_admit_ranks_explicit: bool) !void {
     if (ane_admit_ranks_explicit) return error.UnsupportedAneAdmitRanks;
+}
+
+fn validateNonGraphAneFlags(ane_admit_ranks_explicit: bool, ane_policy_explicit: bool) !void {
+    try validateNonGraphAneAdmitRanks(ane_admit_ranks_explicit);
+    if (ane_policy_explicit) return error.UnsupportedAnePolicy;
 }
 
 fn readFileAllocPosix(allocator: std.mem.Allocator, path: [:0]const u8, max_bytes: usize) ![]u8 {
@@ -2328,6 +2380,8 @@ const DecodeCliArgs = struct {
     xlp_path: ?[:0]const u8 = null,
     ane_admit_ranks: u32 = 2,
     ane_admit_ranks_explicit: bool = false,
+    ane_policy: aminfer.graph.AnePolicy = .auto,
+    ane_policy_explicit: bool = false,
     kv_retire_q8_after_chunks: u32 = 0,
     image_path: ?[:0]const u8 = null,
     vt_test_video: ?aminfer.metal.VtCodec = null,
@@ -2369,6 +2423,8 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
     var xlp_path: ?[:0]const u8 = null;
     var ane_admit_ranks: u32 = 2;
     var ane_admit_ranks_explicit = false;
+    var ane_policy: aminfer.graph.AnePolicy = .auto;
+    var ane_policy_explicit = false;
     var kv_retire_q8_after_chunks: u32 = 0;
     var image_path: ?[:0]const u8 = null;
     var vt_test_video: ?aminfer.metal.VtCodec = null;
@@ -2391,6 +2447,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         if (try m81.tryParseFlag(args, &i, false)) continue;
         if (try loop_cd.tryParseFlag(args, &i)) continue;
         if (try tryParseAneAdmitRanksFlag(args, &i, &ane_admit_ranks, &ane_admit_ranks_explicit)) continue;
+        if (try tryParseAnePolicyFlag(args, &i, &ane_policy, &ane_policy_explicit)) continue;
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--amf") or std.mem.eql(u8, flag, "-m")) {
             i += 1;
@@ -2534,6 +2591,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         }
     }
 
+    try resolveAnePolicyFlags(&enable_ane_predictor, &ane_policy, ane_policy_explicit);
     return .{
         .amf_path = amf_path orelse return error.MissingRequiredFlag,
         .config_path = config_path,
@@ -2560,6 +2618,8 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         .xlp_path = xlp_path,
         .ane_admit_ranks = ane_admit_ranks,
         .ane_admit_ranks_explicit = ane_admit_ranks_explicit,
+        .ane_policy = ane_policy,
+        .ane_policy_explicit = ane_policy_explicit,
         .kv_retire_q8_after_chunks = kv_retire_q8_after_chunks,
         .image_path = image_path,
         .vt_test_video = vt_test_video,
@@ -2598,6 +2658,8 @@ const BenchDecodeCliArgs = struct {
     xlp_path: ?[:0]const u8 = null,
     ane_admit_ranks: u32 = 2,
     ane_admit_ranks_explicit: bool = false,
+    ane_policy: aminfer.graph.AnePolicy = .auto,
+    ane_policy_explicit: bool = false,
     kv_retire_q8_after_chunks: u32 = 0,
     use_sme2_controllers: bool = false,
     m6: M6GraphCliFlags = .{},
@@ -2627,6 +2689,8 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
     var xlp_path: ?[:0]const u8 = null;
     var ane_admit_ranks: u32 = 2;
     var ane_admit_ranks_explicit = false;
+    var ane_policy: aminfer.graph.AnePolicy = .auto;
+    var ane_policy_explicit = false;
     var kv_retire_q8_after_chunks: u32 = 0;
     var use_sme2_controllers = false;
     var m6: M6GraphCliFlags = .{};
@@ -2639,6 +2703,7 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
         if (try m69.tryParseFlag(args, &i)) continue;
         if (try m7.tryParseFlag(args, &i)) continue;
         if (try tryParseAneAdmitRanksFlag(args, &i, &ane_admit_ranks, &ane_admit_ranks_explicit)) continue;
+        if (try tryParseAnePolicyFlag(args, &i, &ane_policy, &ane_policy_explicit)) continue;
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--amf") or std.mem.eql(u8, flag, "-m")) {
             i += 1;
@@ -2737,6 +2802,7 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
         }
     }
 
+    try resolveAnePolicyFlags(&enable_ane_predictor, &ane_policy, ane_policy_explicit);
     return .{
         .amf_path = amf_path orelse return error.MissingRequiredFlag,
         .config_path = config_path,
@@ -2759,6 +2825,8 @@ fn parseBenchDecodeArgs(args: []const [:0]const u8) !BenchDecodeCliArgs {
         .xlp_path = xlp_path,
         .ane_admit_ranks = ane_admit_ranks,
         .ane_admit_ranks_explicit = ane_admit_ranks_explicit,
+        .ane_policy = ane_policy,
+        .ane_policy_explicit = ane_policy_explicit,
         .kv_retire_q8_after_chunks = kv_retire_q8_after_chunks,
         .use_sme2_controllers = use_sme2_controllers,
         .m6 = m6,
@@ -3140,6 +3208,7 @@ fn runDecodeGraph(
         .enable_ane_predictor = cli.enable_ane_predictor,
         .xlp_path = cli.xlp_path,
         .ane_admit_ranks = cli.ane_admit_ranks,
+        .ane_policy = cli.ane_policy,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
     });
     defer model.deinit(allocator);
@@ -3535,6 +3604,8 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
             .xlp_path = cli.xlp_path,
             .ane_admit_ranks = cli.ane_admit_ranks,
             .ane_admit_ranks_explicit = cli.ane_admit_ranks_explicit,
+            .ane_policy = cli.ane_policy,
+            .ane_policy_explicit = cli.ane_policy_explicit,
             .kv_retire_q8_after_chunks = cli.kv_retire_q8_after_chunks,
             .use_sme2_controllers = cli.use_sme2_controllers,
             .m6 = cli.m6,
@@ -3550,7 +3621,7 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
     if (shouldUseGraphModel(cfg_bytes, cli.m6, cli.m7, cli.draft_mode)) {
         return runDecodeGraph(allocator, cli, cfg_bytes, tok_bytes, out);
     }
-    try validateNonGraphAneAdmitRanks(cli.ane_admit_ranks_explicit);
+    try validateNonGraphAneFlags(cli.ane_admit_ranks_explicit, cli.ane_policy_explicit);
     if (cli.image_path != null or cli.vt_test_video != null) {
         return error.UnsupportedVisionTarget;
     }
@@ -3855,6 +3926,7 @@ fn runBenchDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, 
             .enable_ane_predictor = cli.enable_ane_predictor,
             .xlp_path = cli.xlp_path,
             .ane_admit_ranks = cli.ane_admit_ranks,
+            .ane_policy = cli.ane_policy,
             .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
         });
         try res.write(out);
@@ -3874,7 +3946,7 @@ fn runBenchDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, 
         }
         return;
     }
-    try validateNonGraphAneAdmitRanks(cli.ane_admit_ranks_explicit);
+    try validateNonGraphAneFlags(cli.ane_admit_ranks_explicit, cli.ane_policy_explicit);
     const cfg = try aminfer.qwen3.ModelConfig.fromJson(allocator, cfg_bytes);
 
     const heat_bytes: ?[]u8 = if (cli.heat_profile_path) |hp|
@@ -4761,6 +4833,8 @@ const SpecDecodeCliArgs = struct {
     xlp_path: ?[:0]const u8 = null,
     ane_admit_ranks: u32 = 2,
     ane_admit_ranks_explicit: bool = false,
+    ane_policy: aminfer.graph.AnePolicy = .auto,
+    ane_policy_explicit: bool = false,
     kv_retire_q8_after_chunks: u32 = 0,
     use_sme2_controllers: bool = false,
     m6: M6GraphCliFlags = .{},
@@ -4809,6 +4883,8 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
     var xlp_path: ?[:0]const u8 = null;
     var ane_admit_ranks: u32 = 2;
     var ane_admit_ranks_explicit = false;
+    var ane_policy: aminfer.graph.AnePolicy = .auto;
+    var ane_policy_explicit = false;
     var kv_retire_q8_after_chunks: u32 = 0;
     var use_sme2_controllers = false;
     var m6: M6GraphCliFlags = .{};
@@ -4825,6 +4901,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
         if (try m81.tryParseFlag(args, &i, false)) continue;
         if (try loop_cd.tryParseFlag(args, &i)) continue;
         if (try tryParseAneAdmitRanksFlag(args, &i, &ane_admit_ranks, &ane_admit_ranks_explicit)) continue;
+        if (try tryParseAnePolicyFlag(args, &i, &ane_policy, &ane_policy_explicit)) continue;
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--amf") or std.mem.eql(u8, flag, "-m")) {
             i += 1;
@@ -4991,6 +5068,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
         }
     }
 
+    try resolveAnePolicyFlags(&enable_ane_predictor, &ane_policy, ane_policy_explicit);
     return .{
         .amf_path = amf_path orelse return error.MissingRequiredFlag,
         .config_path = config_path,
@@ -5030,6 +5108,8 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
         .xlp_path = xlp_path,
         .ane_admit_ranks = ane_admit_ranks,
         .ane_admit_ranks_explicit = ane_admit_ranks_explicit,
+        .ane_policy = ane_policy,
+        .ane_policy_explicit = ane_policy_explicit,
         .kv_retire_q8_after_chunks = kv_retire_q8_after_chunks,
         .use_sme2_controllers = use_sme2_controllers,
         .m6 = m6,
@@ -5196,6 +5276,7 @@ fn runSpecDecodeGraph(
         .enable_ane_predictor = cli.enable_ane_predictor,
         .xlp_path = cli.xlp_path,
         .ane_admit_ranks = cli.ane_admit_ranks,
+        .ane_policy = cli.ane_policy,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
     });
     defer model.deinit(allocator);
@@ -5584,7 +5665,7 @@ fn runSpecDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, o
     if (shouldUseGraphModel(cfg_bytes, cli.m6, cli.m7, cli.draft_mode)) {
         return runSpecDecodeGraph(allocator, cli, cfg_bytes, tok_bytes, out);
     }
-    try validateNonGraphAneAdmitRanks(cli.ane_admit_ranks_explicit);
+    try validateNonGraphAneFlags(cli.ane_admit_ranks_explicit, cli.ane_policy_explicit);
     const cfg = try aminfer.qwen3.ModelConfig.fromJson(allocator, cfg_bytes);
 
     const heat_bytes: ?[]u8 = if (cli.heat_profile_path) |hp|
@@ -6107,6 +6188,8 @@ const ServeCliArgs = struct {
     xlp_path: ?[:0]const u8 = null,
     ane_admit_ranks: u32 = 2,
     ane_admit_ranks_explicit: bool = false,
+    ane_policy: aminfer.graph.AnePolicy = .auto,
+    ane_policy_explicit: bool = false,
     m6: M6GraphCliFlags = .{},
     m69: M69CliFlags = .{},
     m81: M81CliFlags = .{},
@@ -6175,6 +6258,8 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     var xlp_path: ?[:0]const u8 = null;
     var ane_admit_ranks: u32 = 2;
     var ane_admit_ranks_explicit = false;
+    var ane_policy: aminfer.graph.AnePolicy = .auto;
+    var ane_policy_explicit = false;
     var m6: M6GraphCliFlags = .{};
     var m69: M69CliFlags = .{};
     var m81: M81CliFlags = .{};
@@ -6187,6 +6272,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
         if (try m81.tryParseFlag(args, &i, true)) continue;
         if (try loop_cd.tryParseFlag(args, &i)) continue;
         if (try tryParseAneAdmitRanksFlag(args, &i, &ane_admit_ranks, &ane_admit_ranks_explicit)) continue;
+        if (try tryParseAnePolicyFlag(args, &i, &ane_policy, &ane_policy_explicit)) continue;
         const flag = args[i];
         if (std.mem.eql(u8, flag, "--amf") or std.mem.eql(u8, flag, "-m")) {
             i += 1;
@@ -6446,6 +6532,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     if (tls_key_passphrase != null and tls_passphrase_env != null) {
         return error.ConflictingTlsPassphraseFlags;
     }
+    try resolveAnePolicyFlags(&enable_ane_predictor, &ane_policy, ane_policy_explicit);
 
     return .{
         .amf_path = amf_path orelse return error.MissingRequiredFlag,
@@ -6509,6 +6596,8 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
         .xlp_path = xlp_path,
         .ane_admit_ranks = ane_admit_ranks,
         .ane_admit_ranks_explicit = ane_admit_ranks_explicit,
+        .ane_policy = ane_policy,
+        .ane_policy_explicit = ane_policy_explicit,
         .m6 = m6,
         .m69 = m69,
         .m81 = m81,
@@ -9256,6 +9345,7 @@ fn runServeGraph(
         .enable_ane_predictor = cli.enable_ane_predictor,
         .xlp_path = cli.xlp_path,
         .ane_admit_ranks = cli.ane_admit_ranks,
+        .ane_policy = cli.ane_policy,
         .continuous_batch_only = use_continuous,
     });
     defer model.deinit(allocator);
@@ -9677,7 +9767,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
     if (shouldUseGraphModel(cfg_bytes, cli.m6, .{}, cli.draft_mode)) {
         return runServeGraph(allocator, cli, host_ipv4, cfg_bytes, tok_bytes, out);
     }
-    try validateNonGraphAneAdmitRanks(cli.ane_admit_ranks_explicit);
+    try validateNonGraphAneFlags(cli.ane_admit_ranks_explicit, cli.ane_policy_explicit);
     const cfg = try aminfer.qwen3.ModelConfig.fromJson(allocator, cfg_bytes);
 
     const heat_bytes: ?[]u8 = if (cli.heat_profile_path) |hp|
@@ -15330,7 +15420,54 @@ test "M9.13 --ane-admit-ranks CLI parsers and cold/phase telemetry writers" {
     try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.acquire_cold_count       6\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.drain_ane_us             2.4\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.drain_ane_count          7\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.drain_ane_overlapped     0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.drain_ane_poll_hits      0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.ane_active_layers        0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.ane_bypass_layers        0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.ane_bypass_transitions   0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, phase_txt, "spec.phase.early_ple_frame_commits  2\n") != null);
+
+    // M9.13.1 `--ane-policy` parsing, `-A` conflict fail-closed, and `--ane-policy=off` sync across all 4 commands.
+    for ([_]struct { raw: [:0]const u8, eq: [:0]const u8, expected: aminfer.graph.AnePolicy, enabled: bool }{
+        .{ .raw = "auto", .eq = "--ane-policy=auto", .expected = .auto, .enabled = true },
+        .{ .raw = "always", .eq = "--ane-policy=always", .expected = .always, .enabled = true },
+        .{ .raw = "off", .eq = "--ane-policy=off", .expected = .off, .enabled = false },
+    }) |pcase| {
+        const d1 = try parseDecodeArgs(&.{ "--amf", "m.amf", "--ane-policy", pcase.raw });
+        try std.testing.expectEqual(pcase.expected, d1.ane_policy);
+        try std.testing.expectEqual(pcase.enabled, d1.enable_ane_predictor);
+        try std.testing.expect(d1.ane_policy_explicit);
+        const d2 = try parseDecodeArgs(&.{ "--amf", "m.amf", pcase.eq });
+        try std.testing.expectEqual(pcase.expected, d2.ane_policy);
+        try std.testing.expectEqual(pcase.enabled, d2.enable_ane_predictor);
+
+        const b1 = try parseBenchDecodeArgs(&.{ "--amf", "m.amf", "--ane-policy", pcase.raw });
+        try std.testing.expectEqual(pcase.expected, b1.ane_policy);
+        try std.testing.expectEqual(pcase.enabled, b1.enable_ane_predictor);
+        const b2 = try parseBenchDecodeArgs(&.{ "--amf", "m.amf", pcase.eq });
+        try std.testing.expectEqual(pcase.expected, b2.ane_policy);
+
+        const s1 = try parseSpecDecodeArgs(&.{ "--amf", "m.amf", "--ane-policy", pcase.raw });
+        try std.testing.expectEqual(pcase.expected, s1.ane_policy);
+        try std.testing.expectEqual(pcase.enabled, s1.enable_ane_predictor);
+        const s2 = try parseSpecDecodeArgs(&.{ "--amf", "m.amf", pcase.eq });
+        try std.testing.expectEqual(pcase.expected, s2.ane_policy);
+
+        const v1 = try parseServeArgs(&.{ "--amf", "m.amf", "--ane-policy", pcase.raw });
+        try std.testing.expectEqual(pcase.expected, v1.ane_policy);
+        try std.testing.expectEqual(pcase.enabled, v1.enable_ane_predictor);
+        const v2 = try parseServeArgs(&.{ "--amf", "m.amf", pcase.eq });
+        try std.testing.expectEqual(pcase.expected, v2.ane_policy);
+    }
+    try std.testing.expectError(error.InvalidFlagValue, parseDecodeArgs(&.{ "--amf", "m.amf", "--ane-policy", "bad" }));
+    try std.testing.expectError(error.MissingFlagValue, parseDecodeArgs(&.{ "--amf", "m.amf", "--ane-policy" }));
+    try std.testing.expectError(error.InvalidFlagCombination, parseDecodeArgs(&.{ "--amf", "m.amf", "-A", "--ane-policy", "always" }));
+    try std.testing.expectError(error.InvalidFlagCombination, parseBenchDecodeArgs(&.{ "--amf", "m.amf", "--no-ane-predictor", "--ane-policy=auto" }));
+    try std.testing.expectError(error.InvalidFlagCombination, parseSpecDecodeArgs(&.{ "--amf", "m.amf", "-A", "--ane-policy=always" }));
+    try std.testing.expectError(error.InvalidFlagCombination, parseServeArgs(&.{ "--amf", "m.amf", "-A", "--ane-policy", "auto" }));
+    const off_combo = try parseDecodeArgs(&.{ "--amf", "m.amf", "-A", "--ane-policy", "off" });
+    try std.testing.expectEqual(aminfer.graph.AnePolicy.off, off_combo.ane_policy);
+    try std.testing.expect(!off_combo.enable_ane_predictor);
 }
 
 test "M9.13 non-graph Qwen3Model fails closed on explicit --ane-admit-ranks and graph -n 1 resets phase timings" {
@@ -15388,6 +15525,10 @@ test "M9.13 non-graph Qwen3Model fails closed on explicit --ane-admit-ranks and 
     try std.testing.expectError(error.UnsupportedAneAdmitRanks, runBenchDecode(alloc, &.{ "-m", graph_amf, "-c", q3_cfg_path, "--ane-admit-ranks", "3" }, &sink_aw.writer));
     try std.testing.expectError(error.UnsupportedAneAdmitRanks, runSpecDecode(alloc, &.{ "-m", graph_amf, "-c", q3_cfg_path, "-k", tok_path, "-p", "hi", "--ane-admit-ranks=1" }, &sink_aw.writer));
     try std.testing.expectError(error.UnsupportedAneAdmitRanks, runServe(alloc, &.{ "-m", graph_amf, "-c", q3_cfg_path, "-k", tok_path, "--ane-admit-ranks", "2" }, &sink_aw.writer));
+    try std.testing.expectError(error.UnsupportedAnePolicy, runDecode(alloc, &.{ "-m", graph_amf, "-c", q3_cfg_path, "-k", tok_path, "-p", "hi", "--ane-policy", "always" }, &sink_aw.writer));
+    try std.testing.expectError(error.UnsupportedAnePolicy, runBenchDecode(alloc, &.{ "-m", graph_amf, "-c", q3_cfg_path, "--ane-policy=auto" }, &sink_aw.writer));
+    try std.testing.expectError(error.UnsupportedAnePolicy, runSpecDecode(alloc, &.{ "-m", graph_amf, "-c", q3_cfg_path, "-k", tok_path, "-p", "hi", "--ane-policy", "off" }, &sink_aw.writer));
+    try std.testing.expectError(error.UnsupportedAnePolicy, runServe(alloc, &.{ "-m", graph_amf, "-c", q3_cfg_path, "-k", tok_path, "--ane-policy=always" }, &sink_aw.writer));
     if (runDecode(alloc, &.{ "-m", graph_amf, "-c", q3_cfg_path, "-k", tok_path, "-p", "hi" }, &sink_aw.writer)) {
         return error.TestUnexpectedResult;
     } else |err| {
@@ -15417,7 +15558,8 @@ test "M9.13 non-graph Qwen3Model fails closed on explicit --ane-admit-ranks and 
 
     var bench_aw: Io.Writer.Allocating = .init(alloc);
     defer bench_aw.deinit();
-    try runBenchDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "--prefill-tokens", "4", "--decode-steps", "2", "--io-backend", "pread", "--sme2-controllers", "--ane-admit-ranks", "3" }, &bench_aw.writer);
+    try runBenchDecode(alloc, &.{ "-m", graph_amf, "-c", graph_cfg, "--prefill-tokens", "4", "--decode-steps", "2", "--io-backend", "pread", "--sme2-controllers", "--ane-admit-ranks", "3", "--ane-policy", "always" }, &bench_aw.writer);
     const bench_out = bench_aw.written();
     try std.testing.expect(std.mem.indexOf(u8, bench_out, "graph_bench.phase.flush_frame_count") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bench_out, "graph_bench.ane_policy                    always\n") != null);
 }

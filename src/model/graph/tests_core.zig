@@ -2846,3 +2846,141 @@ test "M9.13 resetPleStats, DecodePhaseTimings, ane_admit_ranks, and early async 
     try std.testing.expectEqual(@as(u64, 3), m_mix_async.decodePhaseTimings().early_ple_frame_commits);
     try std.testing.expectEqual(@as(u64, 6), m_mix_async.decodePhaseTimings().prepare_ple_count);
 }
+
+test "M9.13.1 post-commit async ANE drain ordering, PLE boundary, and AnePolicy auto-bypass bit-exactness" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "m9131_async_ane");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    var bundle = try buildSynthQwen4HcPleColdBundle(allocator, tmp_dir, "m9131_ple", 8, 0b111, 0b100);
+    defer bundle.deinit(allocator);
+    const ple_paths = [_][:0]const u8{bundle.ple_path};
+
+    var m_always = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 16,
+        .enable_ane_predictor = true,
+        .ane_admit_ranks = 2,
+        .ane_policy = .always,
+        .startup_canary = false,
+    });
+    defer m_always.deinit(allocator);
+
+    var m_auto = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 16,
+        .enable_ane_predictor = true,
+        .ane_admit_ranks = 2,
+        .ane_policy = .auto,
+        .startup_canary = false,
+    });
+    defer m_auto.deinit(allocator);
+
+    var m_off = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 4,
+        .ple_paths = &ple_paths,
+        .cold_slot_count = 16,
+        .enable_ane_predictor = true,
+        .ane_policy = .off,
+        .startup_canary = false,
+    });
+    defer m_off.deinit(allocator);
+
+    try std.testing.expectEqual(.always, m_always.anePolicy());
+    try std.testing.expectEqual(.auto, m_auto.anePolicy());
+    try std.testing.expectEqual(.off, m_off.anePolicy());
+    try std.testing.expect(m_off.cold_rt.?.ane_predictor == null);
+    try std.testing.expect(m_off.aneAutoBypassed());
+
+    // Configure short deterministic warmup/window on `m_auto` (fast_media=true) to exercise
+    // live auto-bypass transition once all cold experts are warm in the 16-slot cache.
+    m_auto.cold_rt.?.ane_gate.fast_media = true;
+    m_auto.cold_rt.?.ane_gate.warmup_layers = 6;
+    m_auto.cold_rt.?.ane_gate.window_layers = 3;
+
+    // Hook `pre_commit_bench_hook` on `m_always` to verify `ane_inflight` can still be active
+    // at `f.commit()` (i.e. drain was NOT called synchronously before GPU commit).
+    const HookState = struct {
+        model: *GraphModel,
+        commits_seen: u64 = 0,
+        inflight_at_commit: u64 = 0,
+        fn onPreCommit(ctx: ?*anyopaque) void {
+            const st: *@This() = @ptrCast(@alignCast(ctx.?));
+            st.commits_seen += 1;
+            if (st.model.cold_rt) |crt| {
+                if (crt.ane_inflight) st.inflight_at_commit += 1;
+            }
+        }
+    };
+    var hook_st: HookState = .{ .model = &m_always };
+    m_always.pre_commit_bench_hook = HookState.onPreCommit;
+    m_always.pre_commit_bench_ctx = &hook_st;
+
+    const prompt = [_]u32{ 5, 9 };
+    for (prompt, 0..) |ptok, pi| {
+        try m_always.prefillToken(ptok, @intCast(pi));
+        try m_auto.prefillToken(ptok, @intCast(pi));
+        try m_off.prefillToken(ptok, @intCast(pi));
+    }
+    m_always.resetColdTelemetry();
+    m_always.resetDecodePhaseTimings();
+    m_auto.resetColdTelemetry();
+    m_auto.resetDecodePhaseTimings();
+    m_off.resetColdTelemetry();
+    m_off.resetDecodePhaseTimings();
+
+    var cur: u32 = 7;
+    const steps: usize = 6;
+    for (0..steps) |s| {
+        const pos: u32 = @intCast(prompt.len + s);
+        const tok_always = try m_always.stepDecode(cur, pos);
+        const tok_auto = try m_auto.stepDecode(cur, pos);
+        const tok_off = try m_off.stepDecode(cur, pos);
+        try std.testing.expectEqual(tok_off, tok_always);
+        try std.testing.expectEqual(tok_off, tok_auto);
+        for (m_off.readLastLogitsF16(), m_always.readLastLogitsF16(), m_auto.readLastLogitsF16()) |lo, la, lu| {
+            try std.testing.expectEqual(@as(u16, @bitCast(lo)), @as(u16, @bitCast(la)));
+            try std.testing.expectEqual(@as(u16, @bitCast(lo)), @as(u16, @bitCast(lu)));
+        }
+        try std.testing.expect(!m_always.cold_rt.?.ane_inflight);
+        try std.testing.expect(!m_always.cold_rt.?.pending_frame_pins);
+        try std.testing.expectEqual(@as(usize, 0), m_always.cold_rt.?.expert_cache.pinnedCount());
+        try std.testing.expect(!m_auto.cold_rt.?.ane_inflight);
+        try std.testing.expect(!m_auto.cold_rt.?.pending_frame_pins);
+        cur = tok_off;
+    }
+
+    const pt_always = m_always.decodePhaseTimings();
+    const pt_auto = m_auto.decodePhaseTimings();
+    const pt_off = m_off.decodePhaseTimings();
+    try std.testing.expectEqual(@as(u64, steps), pt_always.early_ple_frame_commits);
+    try std.testing.expect(hook_st.commits_seen > 0);
+    if (m_always.cold_rt.?.ane_predictor != null) {
+        // Every submitted layer (L0, L1 * 6 steps = 12) was drained overlapped (either via
+        // non-blocking `tryPollAsync` or post-`f.commit()` inside `flushFrame`).
+        try std.testing.expectEqual(@as(u64, 2 * steps), pt_always.ane_active_layers);
+        try std.testing.expectEqual(@as(u64, 0), pt_always.ane_bypass_layers);
+        try std.testing.expectEqual(@as(u64, 2 * steps), pt_always.drain_ane_count);
+        try std.testing.expectEqual(pt_always.drain_ane_count, pt_always.drain_ane_overlapped_count);
+        // Every non-polled drain must still be in-flight at `pre_commit_bench_hook`
+        // (proving ZERO synchronous pre-commit `waitAsync` stalls before `f.commit()`).
+        try std.testing.expect(hook_st.inflight_at_commit + pt_always.drain_ane_poll_hits >= pt_always.drain_ane_count);
+        // Auto-bypass must engage deterministically once warm in the 16-slot cache.
+        try std.testing.expect(m_auto.aneAutoBypassed());
+        try std.testing.expect(pt_auto.ane_bypass_transitions >= 1);
+        try std.testing.expect(pt_auto.ane_bypass_layers > 0);
+        try std.testing.expect(pt_auto.ane_active_layers < pt_always.ane_active_layers);
+        try std.testing.expectEqual(pt_auto.ane_active_layers, pt_auto.drain_ane_count);
+        try std.testing.expectEqual(pt_auto.drain_ane_count, pt_auto.drain_ane_overlapped_count);
+    }
+    try std.testing.expectEqual(@as(u64, 0), pt_off.drain_ane_count);
+    try std.testing.expectEqual(@as(u64, 0), pt_off.ane_active_layers);
+}

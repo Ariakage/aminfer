@@ -5101,9 +5101,14 @@ pub fn loadInternal(
             }
             crt.xlp = loaded;
         }
+        const effective_ane_policy: graph_predictor.AnePolicy = if (!options.enable_ane_predictor or options.ane_policy == .off)
+            .off
+        else
+            options.ane_policy;
+        crt.ane_gate = graph_predictor.AneAutoGate.init(effective_ane_policy, crt.sidecar_remapped_count > 0);
         // The raw-linear ANE router bank is skipped when the learned artifact
-        // is active: it would be compiled and never consulted.
-        if (options.enable_ane_predictor and crt.xlp == null and config.num_experts > 0 and
+        // is active or policy is `.off`: it would be compiled and never consulted.
+        if (effective_ane_policy != .off and crt.xlp == null and config.num_experts > 0 and
             config.num_hidden_layers >= 2 and config.num_experts <= predictor_mod.MAX_EXPERTS)
         {
             const n_exp_us: usize = @intCast(config.num_experts);
@@ -5178,6 +5183,7 @@ pub fn loadInternal(
         .ple_rt = ple_rt,
         .cold_rt = cold_rt,
         .ane_admit_ranks = ane_admit_ranks,
+        .ane_policy = if (!options.enable_ane_predictor or options.ane_policy == .off) .off else options.ane_policy,
         .cold_expert_min_weight = @max(@as(f32, 0.0), options.cold_expert_min_weight),
         .adapter_rt = adapter_rt,
         .token_history = token_history,

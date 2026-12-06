@@ -234,6 +234,137 @@ pub fn compileInMemory(
 ///
 /// These constants are deliberately plain module-level values — the learned
 /// predictor iteration (item 2 continuation) revisits this policy.
+/// Runtime policy governing `A2` ANE cross-layer prefetch submission (`M9.13.1`, `A4`).
+pub const AnePolicy = enum(u8) {
+    /// Default: run post-`commit()` async ANE prefetch during warmup and low/medium
+    /// cache-hit regimes, and automatically bypass ANE with hysteresis once
+    /// deterministic window hit rate enters the high-hit fast-storage regime where
+    /// `-A` avoids bus/NVMe contention and SSD read amplification.
+    auto,
+    /// Always run post-`commit()` async ANE prefetch (never auto-bypass; useful
+    /// for controlled A/B profiling or slow-storage workloads).
+    always,
+    /// Disable ANE predictor compilation and execution completely (equivalent to `-A`).
+    off,
+
+    pub fn parse(raw: []const u8) error{InvalidFlagValue}!AnePolicy {
+        if (std.mem.eql(u8, raw, "auto")) return .auto;
+        if (std.mem.eql(u8, raw, "always")) return .always;
+        if (std.mem.eql(u8, raw, "off")) return .off;
+        return error.InvalidFlagValue;
+    }
+
+    pub fn label(self: AnePolicy) []const u8 {
+        return switch (self) {
+            .auto => "auto",
+            .always => "always",
+            .off => "off",
+        };
+    }
+};
+
+/// Zero-allocation, 100% deterministic rolling-window auto-bypass controller for
+/// `A2` ANE cross-layer prefetch (`M9.13.1`, `A4`, ADR-0031 §9).
+///
+/// Uses only exact `ExpertCache` hit/miss counters (never noisy wall-clock timers)
+/// so mechanism counters (`sync_misses`, `cold_hit_rate`, `cold_bytes_read`,
+/// `token_ids`) remain strictly reproducible across runs.
+pub const AneAutoGate = struct {
+    /// Warmup cold-MoE layer count before auto-bypass may engage (`12` tokens x `40` layers).
+    pub const DEFAULT_WARMUP_LAYERS: u64 = 480;
+    /// Rolling evaluation window in cold-MoE layers (`6` tokens x `40` layers),
+    /// wide enough to avoid short-burst boilerplate flapping on tight `512`-slot caches.
+    pub const DEFAULT_WINDOW_LAYERS: u64 = 240;
+    /// Fast cold-media sidecar (`--cold-media` internal NVMe) bypass / resume hysteresis thresholds.
+    pub const FAST_MEDIA_BYPASS_HIT_RATE: f64 = 0.75;
+    pub const FAST_MEDIA_RESUME_HIT_RATE: f64 = 0.65;
+    /// Base/slower storage (e.g. external USB without `--cold-media`) hysteresis thresholds.
+    pub const BASE_MEDIA_BYPASS_HIT_RATE: f64 = 0.90;
+    pub const BASE_MEDIA_RESUME_HIT_RATE: f64 = 0.80;
+
+    policy: AnePolicy = .auto,
+    fast_media: bool = false,
+    warmup_layers: u64 = DEFAULT_WARMUP_LAYERS,
+    window_layers: u64 = DEFAULT_WINDOW_LAYERS,
+    bypassed: bool = false,
+    total_eval_layers: u64 = 0,
+    window_eval_layers: u64 = 0,
+    window_hits: u64 = 0,
+    window_misses: u64 = 0,
+    last_window_hit_rate: f64 = 0.0,
+
+    pub fn init(policy: AnePolicy, fast_media: bool) AneAutoGate {
+        return .{
+            .policy = policy,
+            .fast_media = fast_media,
+            .bypassed = (policy == .off),
+        };
+    }
+
+    pub fn bypassThreshold(self: *const AneAutoGate) f64 {
+        return if (self.fast_media) FAST_MEDIA_BYPASS_HIT_RATE else BASE_MEDIA_BYPASS_HIT_RATE;
+    }
+
+    pub fn resumeThreshold(self: *const AneAutoGate) f64 {
+        return if (self.fast_media) FAST_MEDIA_RESUME_HIT_RATE else BASE_MEDIA_RESUME_HIT_RATE;
+    }
+
+    pub fn reset(self: *AneAutoGate) void {
+        self.bypassed = (self.policy == .off);
+        self.total_eval_layers = 0;
+        self.window_eval_layers = 0;
+        self.window_hits = 0;
+        self.window_misses = 0;
+        self.last_window_hit_rate = 0.0;
+    }
+
+    pub fn shouldSubmit(self: *const AneAutoGate) bool {
+        return switch (self.policy) {
+            .off => false,
+            .always => true,
+            .auto => !self.bypassed,
+        };
+    }
+
+    /// Observes one `loop_step == 0, m == 1` decode cold-MoE layer using exact
+    /// per-layer `(d_hits, d_misses)` deltas from `acquireLayerBatchPinned` (never
+    /// global cumulative cache counters, preventing contamination from `m > 1`
+    /// prefill/tree passes, `loop_step >= 1` pinned re-routes, or multi-turn `serve`).
+    /// Returns `true` iff `self.bypassed` changed state on this window boundary.
+    pub fn observeLayerDelta(self: *AneAutoGate, d_hits: u64, d_misses: u64) bool {
+        if (self.policy != .auto) return false;
+        const eff_window = @max(@as(u64, 1), self.window_layers);
+        self.total_eval_layers += 1;
+        // Exclude initial cold-fill layers before the first decision window (`warmup -| eff_window`).
+        const accum_start = self.warmup_layers -| eff_window;
+        if (self.total_eval_layers <= accum_start) return false;
+
+        self.window_hits += d_hits;
+        self.window_misses += d_misses;
+        self.window_eval_layers += 1;
+        if (self.total_eval_layers < self.warmup_layers or self.window_eval_layers < eff_window) {
+            return false;
+        }
+
+        const win_hits = self.window_hits;
+        const win_total = win_hits + self.window_misses;
+        self.window_hits = 0;
+        self.window_misses = 0;
+        self.window_eval_layers = 0;
+        if (win_total == 0) return false;
+
+        const hr = @as(f64, @floatFromInt(win_hits)) / @as(f64, @floatFromInt(win_total));
+        self.last_window_hit_rate = hr;
+        const was_bypassed = self.bypassed;
+        if (!self.bypassed and hr >= self.bypassThreshold()) {
+            self.bypassed = true;
+        } else if (self.bypassed and hr < self.resumeThreshold()) {
+            self.bypassed = false;
+        }
+        return self.bypassed != was_bypassed;
+    }
+};
+
 /// Valid inclusive bounds for `GraphLoadOptions.ane_admit_ranks` (`M9.13`).
 pub const MIN_ANE_ADMIT_RANKS: u32 = 1;
 pub const DEFAULT_ANE_ADMIT_RANKS: u32 = 2;
@@ -282,14 +413,82 @@ pub fn admitAneCandidates(
     return admitted;
 }
 
-/// Drains the in-flight prediction and issues non-blocking prefetches for the
-/// admitted candidates. Same-layer drain protocol: the prediction in flight
-/// must have been submitted from THIS layer's router input (the drain runs at
-/// the end of the layer, after the FFN dispatch encode, so the ANE has had a
-/// full layer of wall-clock overlap and the wait is effectively free, while
-/// delta-1 candidates still enjoy the next layer's attention phase as NVMe
-/// lead time). Cross-step-stale predictions — submitted in a decode step that
-/// ended early — are waited out and discarded without issuing anything.
+/// Non-blocking poll of an in-flight ANE prediction (`M9.13.1`, `A4`).
+/// Returns `true` iff a completed prediction was drained (zero futex wait).
+/// Admits delta-1 candidates when `allow_admit` is true and the response belongs
+/// to `expected_step_id` with target layer `ane_inflight_layer + 1 >= min_target_layer`.
+pub fn tryDrainAnePrefetch(
+    crt: anytype,
+    expected_step_id: u64,
+    min_target_layer: u32,
+    allow_admit: bool,
+) (cache_mod.CacheError || predictor_mod.AneExpertPredictor.Error)!bool {
+    if (!crt.ane_inflight) return false;
+    const pred = crt.ane_predictor orelse {
+        crt.ane_inflight = false;
+        return false;
+    };
+    const engine_top_m: u32 = @intCast(crt.pred_cands.len);
+    // `tryPollAsync` pops `resp` and releases `slot_inflight` before returning any error;
+    // clear `ane_inflight` on error so `errdefer` -> `settleAneInflight` never deadlocks.
+    const ares_opt = pred.tryPollAsync(engine_top_m, crt.cold_masks_by_layer, &crt.pred_bitsets, &crt.pred_cands) catch |err| {
+        crt.ane_inflight = false;
+        return err;
+    };
+    const ares = ares_opt orelse return false;
+    crt.ane_inflight = false;
+
+    const fresh = allow_admit and
+        crt.ane_inflight_step_id == expected_step_id and
+        (@as(u64, crt.ane_inflight_layer) + 1 >= @as(u64, min_target_layer));
+    if (fresh) {
+        _ = try admitAneCandidates(
+            &crt.expert_cache,
+            crt.pred_cands[0..ares.result.prefetch_count],
+            crt.ane_inflight_layer,
+            crt.ane_admit_ranks,
+        );
+    }
+    return true;
+}
+
+/// Blocking drain of an in-flight ANE prediction invoked inside the post-`commit()` /
+/// pre-`waitWithTimeoutDrain` window (`M9.13.1`, `A4`), overlapping ANE wait and
+/// E-core NVMe prefetch admission with asynchronous GPU execution.
+/// Returns `true` iff an in-flight prediction was drained.
+pub fn drainAnePrefetchAfterCommit(
+    crt: anytype,
+    expected_step_id: u64,
+    min_target_layer: u32,
+    allow_admit: bool,
+) (cache_mod.CacheError || predictor_mod.AneExpertPredictor.Error)!bool {
+    if (!crt.ane_inflight) return false;
+    const pred = crt.ane_predictor orelse {
+        crt.ane_inflight = false;
+        return false;
+    };
+    const engine_top_m: u32 = @intCast(crt.pred_cands.len);
+    // Always clear `ane_inflight` once `waitAsync` pops `resp` (even on `resp.err`/unpack error)
+    // so downstream `errdefer` -> `settleAneInflight` never blocks forever on an empty ring.
+    defer crt.ane_inflight = false;
+    const ares = try pred.waitAsync(engine_top_m, crt.cold_masks_by_layer, &crt.pred_bitsets, &crt.pred_cands);
+
+    const fresh = allow_admit and
+        crt.ane_inflight_step_id == expected_step_id and
+        (@as(u64, crt.ane_inflight_layer) + 1 >= @as(u64, min_target_layer));
+    if (fresh) {
+        _ = try admitAneCandidates(
+            &crt.expert_cache,
+            crt.pred_cands[0..ares.result.prefetch_count],
+            crt.ane_inflight_layer,
+            crt.ane_admit_ranks,
+        );
+    }
+    return true;
+}
+
+/// Legacy same-layer blocking drain kept for direct unit tests; production decode
+/// uses `tryDrainAnePrefetch` + post-`commit()` `drainAnePrefetchAfterCommit`.
 pub fn drainAnePrefetch(
     crt: anytype,
     cur_layer: usize,
@@ -300,15 +499,12 @@ pub fn drainAnePrefetch(
         crt.ane_inflight = false;
         return;
     };
-    // Request the engine's full score-sorted candidate list across all lookahead
-    // layers (bounded by the preallocated `pred_cands` buffer — zero heap
-    // allocation). Truncating earlier by `pool.numSlots() / 4` or a small fixed
-    // cap lets higher-confidence `l+2`/`l+3` distractors crowd out `l+1` rank
-    // 1..3 candidates before `admitAneCandidates` filters to `delta == 1`.
     _ = m;
     const engine_top_m: u32 = @intCast(crt.pred_cands.len);
+    // Always clear `ane_inflight` once `waitAsync` pops `resp` (even on `resp.err`/unpack error)
+    // so downstream `errdefer` -> `settleAneInflight` never blocks forever on an empty ring.
+    defer crt.ane_inflight = false;
     const ares = try pred.waitAsync(engine_top_m, crt.cold_masks_by_layer, &crt.pred_bitsets, &crt.pred_cands);
-    crt.ane_inflight = false;
 
     // Staleness guard: the drain must pair with the same-layer submit.
     if (crt.ane_inflight_layer != @as(u32, @intCast(cur_layer))) return;
@@ -323,14 +519,14 @@ pub fn drainAnePrefetch(
 
 /// Submits this layer's router input (`x_norm` row 0, host-valid after the
 /// post-RouteTopK frame flush) for async cross-layer prediction of layers
-/// `l + 1 .. l + lookahead`. Double-buffered input slots allow submission
-/// while the previous request is still in flight.
-pub fn submitAnePrediction(
+/// `l + 1 .. l + lookahead`, stamped with `step_id` for cross-step staleness checks.
+pub fn submitAnePredictionForStep(
     crt: anytype,
     x_norm_row0: []const f16,
     l: usize,
     num_layers: usize,
     m: u32,
+    step_id: u64,
 ) predictor_mod.AneExpertPredictor.Error!void {
     const pred = crt.ane_predictor orelse return;
     if (l + 1 >= num_layers) return;
@@ -341,21 +537,35 @@ pub fn submitAnePrediction(
         crt.ane_req_seq += 1;
         crt.ane_inflight = true;
         crt.ane_inflight_layer = @intCast(l);
+        if (@hasField(@TypeOf(crt.*), "ane_inflight_step_id")) {
+            crt.ane_inflight_step_id = step_id;
+        }
     }
 }
 
-/// Waits out any in-flight prediction; used on runtime teardown so the worker
-/// thread never outlives its rings. Panics on failure — at this point the
-/// worker is unrecoverable and silently dropping the teardown would race the
-/// ring memory teardown.
+/// Convenience wrapper for tests without explicit step-generation tracking.
+pub fn submitAnePrediction(
+    crt: anytype,
+    x_norm_row0: []const f16,
+    l: usize,
+    num_layers: usize,
+    m: u32,
+) predictor_mod.AneExpertPredictor.Error!void {
+    return submitAnePredictionForStep(crt, x_norm_row0, l, num_layers, m, 0);
+}
+
+/// Waits out any in-flight prediction; used on runtime teardown and forward `errdefer`
+/// so the worker thread never outlives its rings or leaks a double-buffer slot.
+/// Never panics on async prediction errors (logs a warning and clears `ane_inflight`
+/// since `waitAsync` already popped `resp` and released `slot_inflight`).
 pub fn settleAneInflight(crt: anytype) void {
     if (!crt.ane_inflight) return;
+    defer crt.ane_inflight = false;
     if (crt.ane_predictor) |pred| {
         _ = pred.waitAsync(0, null, &crt.pred_bitsets, &crt.pred_cands) catch |err| {
-            std.debug.panic("ColdRuntime settle waitAsync failed: {}", .{err});
+            std.log.warn("ColdRuntime settle waitAsync failed: {}", .{err});
         };
     }
-    crt.ane_inflight = false;
 }
 
 /// Rank depth admitted per layer from the learned `.xlp` predictor. Offline
@@ -720,4 +930,276 @@ test "M9.13 drainAnePrefetch end-to-end lookahead=3 distractor resilience on tig
             try std.testing.expectEqual(submitted_before, crt.expert_cache.telemetry().prefetch_submitted);
         }
     }
+}
+
+test "M9.13.1 AnePolicy, AneAutoGate deterministic hysteresis, and post-commit drain staleness guards" {
+    const gpa = std.testing.allocator;
+
+    // 1. AnePolicy parsing & labels.
+    try std.testing.expectEqual(AnePolicy.auto, try AnePolicy.parse("auto"));
+    try std.testing.expectEqual(AnePolicy.always, try AnePolicy.parse("always"));
+    try std.testing.expectEqual(AnePolicy.off, try AnePolicy.parse("off"));
+    try std.testing.expectError(error.InvalidFlagValue, AnePolicy.parse(""));
+    try std.testing.expectError(error.InvalidFlagValue, AnePolicy.parse("sync"));
+    try std.testing.expectEqualStrings("auto", AnePolicy.auto.label());
+    try std.testing.expectEqualStrings("always", AnePolicy.always.label());
+    try std.testing.expectEqualStrings("off", AnePolicy.off.label());
+
+    // 2. AneAutoGate deterministic warmup, fast-media bypass (0.75), hysteresis band [0.65, 0.75), resume (< 0.65), and reset.
+    {
+        var gate = AneAutoGate.init(.auto, true);
+        gate.warmup_layers = 8;
+        gate.window_layers = 4;
+        try std.testing.expect(gate.shouldSubmit());
+        try std.testing.expectEqual(AneAutoGate.FAST_MEDIA_BYPASS_HIT_RATE, gate.bypassThreshold());
+        try std.testing.expectEqual(AneAutoGate.FAST_MEDIA_RESUME_HIT_RATE, gate.resumeThreshold());
+
+        // First 7 layers: warmup active (layers 1..4 cold-fill ignored, layers 5..7 accumulating); never bypasses yet.
+        for (0..7) |i| {
+            // Cold-fill layers 1..4 have 0% hits (must be excluded from first steady-state window 5..8!).
+            const dh: u64 = if (i < 4) 0 else 10;
+            const dm: u64 = if (i < 4) 10 else 0;
+            try std.testing.expect(!gate.observeLayerDelta(dh, dm));
+            try std.testing.expect(gate.shouldSubmit());
+        }
+        // Layer 8: end of warmup + post-cold-fill 4-layer window = 40/40 (1.0 >= 0.75) -> bypass engages.
+        try std.testing.expect(gate.observeLayerDelta(10, 0));
+        try std.testing.expect(gate.bypassed);
+        try std.testing.expect(!gate.shouldSubmit());
+
+        // Next 4-layer window at 70% hit rate (inside hysteresis band [0.65, 0.75)): stays bypassed, no flapping.
+        for (0..4) |_| {
+            try std.testing.expect(!gate.observeLayerDelta(7, 3)); // 28/40 = 0.70
+        }
+        try std.testing.expect(gate.bypassed);
+        try std.testing.expect(!gate.shouldSubmit());
+
+        // Next 4-layer window drops to 50% (< 0.65): resumes ANE cleanly.
+        var resumed = false;
+        for (0..4) |_| {
+            if (gate.observeLayerDelta(5, 5)) resumed = true;
+        }
+        try std.testing.expect(resumed);
+        try std.testing.expect(!gate.bypassed);
+        try std.testing.expect(gate.shouldSubmit());
+
+        // Reset restores active state and clears accumulators.
+        gate.bypassed = true;
+        gate.reset();
+        try std.testing.expect(!gate.bypassed);
+        try std.testing.expectEqual(@as(u64, 0), gate.total_eval_layers);
+        try std.testing.expectEqual(@as(u64, 0), gate.window_hits);
+        try std.testing.expectEqual(@as(u64, 0), gate.window_misses);
+    }
+
+    // 3. Base/slower storage keeps ANE active at 0.82 (only bypasses >= 0.90); `.always` never bypasses; `.off` always bypassed;
+    //    `warmup_layers < window_layers` and `window_layers == 0` edge cases stay safe and deterministic.
+    {
+        var base_gate = AneAutoGate.init(.auto, false);
+        base_gate.warmup_layers = 4;
+        base_gate.window_layers = 4;
+        for (0..4) |_| {
+            _ = base_gate.observeLayerDelta(82, 18); // 0.82 < 0.90 -> stays ON
+        }
+        try std.testing.expect(!base_gate.bypassed);
+        for (0..4) |_| {
+            _ = base_gate.observeLayerDelta(92, 8); // 0.92 >= 0.90 -> bypasses
+        }
+        try std.testing.expect(base_gate.bypassed);
+
+        // `warmup_layers < window_layers` (4 < 8): accumulates 8 full layers before evaluating.
+        var short_warm = AneAutoGate.init(.auto, true);
+        short_warm.warmup_layers = 4;
+        short_warm.window_layers = 8;
+        for (0..7) |_| {
+            try std.testing.expect(!short_warm.observeLayerDelta(10, 0));
+        }
+        try std.testing.expect(short_warm.observeLayerDelta(10, 0));
+        try std.testing.expect(short_warm.bypassed);
+
+        // `window_layers == 0` clamped safely to 1.
+        var zero_win = AneAutoGate.init(.auto, true);
+        zero_win.warmup_layers = 2;
+        zero_win.window_layers = 0;
+        try std.testing.expect(!zero_win.observeLayerDelta(0, 10));
+        try std.testing.expect(zero_win.observeLayerDelta(10, 0));
+        try std.testing.expect(zero_win.bypassed);
+
+        var always_gate = AneAutoGate.init(.always, true);
+        always_gate.warmup_layers = 2;
+        always_gate.window_layers = 2;
+        for (0..8) |_| {
+            try std.testing.expect(!always_gate.observeLayerDelta(100, 0));
+            try std.testing.expect(always_gate.shouldSubmit());
+        }
+
+        var off_gate = AneAutoGate.init(.off, false);
+        try std.testing.expect(off_gate.bypassed);
+        try std.testing.expect(!off_gate.shouldSubmit());
+    }
+
+    // 4. End-to-end `submitAnePredictionForStep` + `drainAnePrefetchAfterCommit` / `tryDrainAnePrefetch` staleness & freshness.
+    const num_layers: usize = 4;
+    const num_experts: usize = 4;
+    const h: usize = 64;
+    const top_k: usize = 2;
+    const lookahead: u32 = 3;
+
+    var w_buf: [num_layers][num_experts * h]f16 = @splat(@splat(@as(f16, 0.0)));
+    var ro_slices: [num_layers][]const f16 = undefined;
+    for (0..num_layers) |l| {
+        for (0..num_experts) |e| {
+            w_buf[l][e * h + 0] = @floatFromInt(e + 1);
+        }
+        ro_slices[l] = &w_buf[l];
+    }
+
+    const dev = try metal.Device.open();
+    defer dev.close();
+    const pred = try compileInMemory(gpa, dev, num_layers, num_experts, h, top_k, lookahead, 1, true, &ro_slices);
+    defer pred.deinit(gpa);
+
+    const page = @import("../../mem/page.zig");
+    const budget_mod = @import("../../mem/budget.zig");
+    const aio = @import("../../storage/aio.zig");
+    const expert = @import("../../expert/source.zig");
+    const ps = page.APPLE_PAGE_SIZE;
+    const triple_bytes: usize = 3 * ps;
+
+    const tmp_path = try std.fmt.allocPrintSentinel(gpa, "/tmp/aminfer_m9131_pred_{d}.bin", .{std.c.getpid()}, 0);
+    defer gpa.free(tmp_path);
+    defer _ = std.c.unlink(tmp_path.ptr);
+    const fd = std.c.open(tmp_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    const zero_page = try gpa.alloc(u8, ps);
+    defer gpa.free(zero_page);
+    @memset(zero_page, 0x2a);
+    for (0..(num_layers * num_experts * 3)) |_| {
+        try std.testing.expectEqual(@as(isize, @intCast(ps)), std.c.write(fd, zero_page.ptr, ps));
+    }
+
+    const spec: cache_mod.PoolSpec = .{
+        .num_slots = 8,
+        .gate_blob_bytes = ps,
+        .up_blob_bytes = ps,
+        .down_blob_bytes = ps,
+    };
+    const pool_bytes = try spec.totalBytes();
+    const bud: budget_mod.Budget = .{
+        .limit_bytes = pool_bytes * 2,
+        .binding_limit = .physical_headroom,
+        .raw_limit_bytes = pool_bytes * 2,
+    };
+
+    var cold_masks: [num_layers]tree_mod.ExpertBitset = undefined;
+    for (0..num_layers) |l| {
+        cold_masks[l] = tree_mod.ExpertBitset.empty();
+        for (0..num_experts) |e| cold_masks[l].set(@intCast(e));
+    }
+    var x_in: [h]f16 = @splat(@as(f16, 0.0));
+    x_in[0] = @as(f16, 1.0);
+
+    const FakeCrt = struct {
+        pool: cache_mod.ExpertSlotPool,
+        reader: aio.AsyncExpertReader,
+        expert_cache: cache_mod.ExpertCache,
+        ane_predictor: ?*predictor_mod.AneExpertPredictor,
+        cold_masks_by_layer: []tree_mod.ExpertBitset,
+        pred_bitsets: [predictor_mod.MAX_LOOKAHEAD]tree_mod.ExpertBitset = undefined,
+        pred_cands: [predictor_mod.MAX_LOOKAHEAD * predictor_mod.MAX_EXPERTS]predictor_mod.PrefetchCandidate = undefined,
+        ane_req_seq: u64 = 0,
+        ane_inflight: bool = false,
+        ane_inflight_layer: u32 = 0,
+        ane_inflight_step_id: u64 = 0,
+        ane_admit_ranks: u32 = 2,
+    };
+
+    var crt: FakeCrt = .{
+        .pool = try cache_mod.ExpertSlotPool.initOwned(bud, null, spec),
+        .reader = try aio.AsyncExpertReader.init(gpa, .{
+            .backend = .ecore_pread,
+            .max_inflight = 16,
+            .worker_count = 1,
+        }),
+        .expert_cache = undefined,
+        .ane_predictor = pred,
+        .cold_masks_by_layer = &cold_masks,
+        .ane_admit_ranks = 2,
+    };
+    defer {
+        settleAneInflight(&crt);
+        crt.expert_cache.deinit(gpa);
+        crt.reader.deinit(gpa);
+        crt.pool.deinit();
+    }
+    crt.expert_cache = try cache_mod.ExpertCache.init(gpa, &crt.pool, &crt.reader, .{
+        .num_layers = @intCast(num_layers),
+        .num_experts = @intCast(num_experts),
+        .working_set_ratio_pct = 0,
+    });
+    for (0..num_layers) |l| {
+        for (0..num_experts) |e| {
+            const base_off: u64 = (@as(u64, l) * num_experts + e) * triple_bytes;
+            try crt.expert_cache.registerCold(@intCast(l), @intCast(e), .{
+                .fd = fd,
+                .gate = try expert.NvmeExpert.init(0, base_off, ps),
+                .up = try expert.NvmeExpert.init(0, base_off + ps, ps),
+                .down = try expert.NvmeExpert.init(0, base_off + 2 * ps, ps),
+            });
+        }
+    }
+
+    // (a) Cross-step stale: step_id mismatch discards candidates.
+    try submitAnePredictionForStep(&crt, &x_in, 0, num_layers, 1, 10);
+    try std.testing.expect(try drainAnePrefetchAfterCommit(&crt, 11, 1, true));
+    try std.testing.expect(!crt.ane_inflight);
+    try std.testing.expectEqual(@as(u64, 0), crt.expert_cache.telemetry().prefetch_submitted);
+
+    // (b) End-of-step `allow_admit == false`: drains cleanly without issuing prefetch.
+    try submitAnePredictionForStep(&crt, &x_in, 0, num_layers, 1, 12);
+    try std.testing.expect(try drainAnePrefetchAfterCommit(&crt, 12, 1, false));
+    try std.testing.expect(!crt.ane_inflight);
+    try std.testing.expectEqual(@as(u64, 0), crt.expert_cache.telemetry().prefetch_submitted);
+
+    // (c) Stale layer (`ane_inflight_layer + 1 < min_target_layer`): L0->L1 drained at L2 is discarded.
+    try submitAnePredictionForStep(&crt, &x_in, 0, num_layers, 1, 13);
+    try std.testing.expect(try drainAnePrefetchAfterCommit(&crt, 13, 2, true));
+    try std.testing.expect(!crt.ane_inflight);
+    try std.testing.expectEqual(@as(u64, 0), crt.expert_cache.telemetry().prefetch_submitted);
+
+    // (d) Fresh cross-layer drain (L0 submitted, drained in L1 post-commit with min_target_layer=1): admits rank-2 L1 experts.
+    try submitAnePredictionForStep(&crt, &x_in, 0, num_layers, 1, 14);
+    try std.testing.expect(try drainAnePrefetchAfterCommit(&crt, 14, 1, true));
+    try std.testing.expect(!crt.ane_inflight);
+    try crt.expert_cache.drainInflight();
+    try std.testing.expectEqual(@as(u64, 2), crt.expert_cache.telemetry().prefetch_submitted);
+    try std.testing.expect(crt.expert_cache.isResidentOrInflight(1, 3));
+    try std.testing.expect(crt.expert_cache.isResidentOrInflight(1, 2));
+
+    // (e) Non-blocking `tryDrainAnePrefetch` returns false when nothing is in flight, and eventually reaps L1->L2 without blocking.
+    try std.testing.expect(!try tryDrainAnePrefetch(&crt, 14, 2, true));
+    try submitAnePredictionForStep(&crt, &x_in, 1, num_layers, 1, 14);
+    var polled = false;
+    for (0..5000) |_| {
+        if (try tryDrainAnePrefetch(&crt, 14, 2, true)) {
+            polled = true;
+            break;
+        }
+        std.atomic.spinLoopHint();
+    }
+    if (!polled) {
+        try std.testing.expect(try drainAnePrefetchAfterCommit(&crt, 14, 2, true));
+    }
+    try std.testing.expect(!crt.ane_inflight);
+    try crt.expert_cache.drainInflight();
+    try std.testing.expectEqual(@as(u64, 4), crt.expert_cache.telemetry().prefetch_submitted);
+    try std.testing.expect(crt.expert_cache.isResidentOrInflight(2, 3));
+    try std.testing.expect(crt.expert_cache.isResidentOrInflight(2, 2));
+
+    // (f) Error-path safety: `settleAneInflight` clears `crt.ane_inflight` idempotently without deadlock or panic.
+    try submitAnePredictionForStep(&crt, &x_in, 0, num_layers, 1, 15);
+    settleAneInflight(&crt);
+    try std.testing.expect(!crt.ane_inflight);
+    settleAneInflight(&crt); // idempotent no-op when not inflight
 }

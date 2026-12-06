@@ -30,6 +30,8 @@ pub const GraphConfig = config.GraphConfig;
 
 // Model types, options, stats, errors & executor (`graph/model_types.zig`)
 pub const GraphLoadOptions = model_types.GraphLoadOptions;
+pub const AnePolicy = model_types.AnePolicy;
+pub const AneAutoGate = model_types.AneAutoGate;
 pub const M7Stats = model_types.M7Stats;
 pub const DecodePhaseTimings = model_types.DecodePhaseTimings;
 pub const LoopIsolationStats = model_types.LoopIsolationStats;

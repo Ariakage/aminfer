@@ -6764,6 +6764,7 @@ pub const GraphDecodeBenchOptions = struct {
     enable_ane_predictor: bool = true,
     xlp_path: ?[:0]const u8 = null,
     ane_admit_ranks: u32 = 2,
+    ane_policy: graph.AnePolicy = .auto,
     cluster_coordinator: ?*expert_parallel.ExpertParallelCoordinator = null,
 };
 
@@ -6790,6 +6791,7 @@ pub const GraphDecodeBenchResult = struct {
     loop_isolation: graph.LoopIsolationStats,
     ple_stats: ?ple.Stats,
     decode_phase_timings: graph.DecodePhaseTimings = .{},
+    ane_policy: graph.AnePolicy = .auto,
     cold_stats: ?qwen3.ColdExpertStats,
     retired_kv_chunks: u32 = 0,
     kv_retire_events: u64 = 0,
@@ -6938,7 +6940,13 @@ pub const GraphDecodeBenchResult = struct {
             \\graph_bench.phase.acquire_cold_count      {d}
             \\graph_bench.phase.drain_ane_us            {d:.1}
             \\graph_bench.phase.drain_ane_count         {d}
+            \\graph_bench.phase.drain_ane_overlapped    {d}
+            \\graph_bench.phase.drain_ane_poll_hits     {d}
+            \\graph_bench.phase.ane_active_layers       {d}
+            \\graph_bench.phase.ane_bypass_layers       {d}
+            \\graph_bench.phase.ane_bypass_transitions  {d}
             \\graph_bench.phase.early_ple_frame_commits {d}
+            \\graph_bench.ane_policy                    {s}
             \\
         , .{
             pt.flushFrameUs(),
@@ -6949,7 +6957,13 @@ pub const GraphDecodeBenchResult = struct {
             pt.acquire_cold_count,
             pt.drainAneUs(),
             pt.drain_ane_count,
+            pt.drain_ane_overlapped_count,
+            pt.drain_ane_poll_hits,
+            pt.ane_active_layers,
+            pt.ane_bypass_layers,
+            pt.ane_bypass_transitions,
             pt.early_ple_frame_commits,
+            self.ane_policy.label(),
         });
     }
 };
@@ -6987,6 +7001,7 @@ pub fn runGraphDecodeBenchFromFile(
         .enable_ane_predictor = opts.enable_ane_predictor,
         .xlp_path = opts.xlp_path,
         .ane_admit_ranks = opts.ane_admit_ranks,
+        .ane_policy = opts.ane_policy,
         .cluster_coordinator = opts.cluster_coordinator,
     });
     defer model.deinit(allocator);
@@ -7047,6 +7062,7 @@ pub fn runGraphDecodeBenchFromFile(
         .loop_isolation = model.loopIsolationStats(),
         .ple_stats = model.pleStats(),
         .decode_phase_timings = model.decodePhaseTimings(),
+        .ane_policy = model.anePolicy(),
         .cold_stats = model.coldExpertStats(),
         .retired_kv_chunks = model.retiredKvChunks(),
         .kv_retire_events = model.kvRetireEvents(),
@@ -17726,6 +17742,8 @@ test "M9.13 GraphDecodeBenchResult.write and DecodeBenchResult.write emit cold a
     try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.cold_unused_prefetched_resident 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.cold_acquire_wall_us 3.1\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.flush_frame_us          11.0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.drain_ane_overlapped    0\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.ane_bypass_layers       0\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, g_txt, "graph_bench.phase.early_ple_frame_commits 1\n") != null);
 
     var d_aw: std.Io.Writer.Allocating = .init(gpa);
