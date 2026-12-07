@@ -1726,6 +1726,9 @@ pub fn loadInternal(
     addAligned(&persist_bytes, logits_cap * config.vocab_size * 2); // logits
     addAligned(&persist_bytes, @as(usize, max_m) * moe.MAX_TOP_K * @sizeOf(moe.TopKCandidate)); // topk
     addAligned(&persist_bytes, feat_cap * h * 2); // accepted_top
+    if (has_qwen4_hc and options.enable_feature_taps) {
+        addAligned(&persist_bytes, feat_cap * 4 * h * 2); // accepted_top_hc (pre-hc_mixer 4-stream [feat_cap, 4*H])
+    }
     addAligned(&persist_bytes, feat_cap * 3 * h * 2); // accepted_aux
     addAligned(&persist_bytes, @as(usize, config.num_hidden_layers) * 64); // per-layer sched headers
     if (options.enable_router_trace) {
@@ -2613,6 +2616,14 @@ pub fn loadInternal(
     const logits_raw = try scratch_arena.allocAligned(logits_cap * config.vocab_size * 2, 64);
     const topk_raw = try scratch_arena.allocAligned(@as(usize, max_m) * moe.MAX_TOP_K * @sizeOf(moe.TopKCandidate), 64);
     const acc_top_raw = try scratch_arena.allocAligned(feat_cap * h * 2, 64);
+    var acc_top_hc_host: []f16 = &.{};
+    var acc_top_hc_bind: metal.BufferBinding = .{ .buffer = scratch_buf, .offset = 0 };
+    if (has_qwen4_hc and options.enable_feature_taps) {
+        const acc_top_hc_raw = try scratch_arena.allocAligned(feat_cap * 4 * h * 2, 64);
+        @memset(acc_top_hc_raw, 0);
+        acc_top_hc_host = @alignCast(std.mem.bytesAsSlice(f16, acc_top_hc_raw[0 .. feat_cap * 4 * h * 2]));
+        acc_top_hc_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(acc_top_hc_raw.ptr) };
+    }
     const acc_aux_raw = try scratch_arena.allocAligned(feat_cap * 3 * h * 2, 64);
     const layer_sched_hdr_raw = try scratch_arena.allocAligned(@as(usize, config.num_hidden_layers) * 64, 64);
     @memset(layer_sched_hdr_raw, 0);
@@ -5178,6 +5189,7 @@ pub fn loadInternal(
         .dense_up_host = if (is_m82) &.{} else @alignCast(std.mem.bytesAsSlice(f16, dup_raw[0 .. @as(usize, max_m) * max_inter * 2])),
         .dense_act_host = if (is_m82) &.{} else @alignCast(std.mem.bytesAsSlice(f16, dact_raw[0 .. @as(usize, max_m) * max_inter * 2])),
         .accepted_top_host = @alignCast(std.mem.bytesAsSlice(f16, acc_top_raw[0 .. feat_cap * h * 2])),
+        .accepted_top_hc_host = acc_top_hc_host,
         .accepted_aux_host = @alignCast(std.mem.bytesAsSlice(f16, acc_aux_raw[0 .. feat_cap * 3 * h * 2])),
         .token_ids_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(tok_raw.ptr) },
         .positions_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(pos_raw.ptr) },
@@ -5221,6 +5233,7 @@ pub fn loadInternal(
         .hidden_capture_host = hidden_capture_host,
         .hidden_capture_valid = hidden_capture_valid,
         .accepted_top_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(acc_top_raw.ptr) },
+        .accepted_top_hc_bind = acc_top_hc_bind,
         .accepted_aux_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(acc_aux_raw.ptr) },
         .aux_tree_base_off = scratch_arena.offsetOf(aux_tree_raw.ptr),
         .dflare_target_layers = dflare_target_layers,

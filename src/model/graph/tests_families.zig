@@ -5066,3 +5066,151 @@ test "M9.15 G31 G18: Qwen4 HC ping-pong + quad GDN/QSA fusion parity (BF16, wide
     // `g18_qkv_gemm_min_m = 16` exercises `encodeFusedQuadGemm` (`64x64` MMA) on `prefill(M = 16)` as well!
     try runM915Qwen4ParitySuite(allocator, tmp_dir, "bf16", false, 16);
 }
+
+test "M9.17: Qwen4 pre-hc_mixer 4-stream accepted_top_hc capture across wide prefill, verifyTree/commitFeatureTaps, and verifySingleAndCommit (G18 ON == OFF)" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "m917_hc_tap");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    var bundle = try buildSynthM915Qwen4Bundle(allocator, tmp_dir, "q4_m917", true);
+    defer bundle.deinit(allocator);
+
+    const ple_paths = [_][:0]const u8{bundle.ple_path};
+    const tap_layers = [_]u16{ 0, 1, 2, 3 };
+    const h: usize = bundle.cfg.hidden_size;
+    const hc_h: usize = 4 * h;
+    const vocab: usize = bundle.cfg.vocab_size;
+
+    var m_fused = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .dflare_target_layers = &tap_layers,
+        .dflare_ctx_hist_cap = 64,
+        .enable_feature_taps = true,
+        .aux_layer_ids = .{ 1, 2, 2 },
+        .enable_g18_fusion = true,
+        .startup_canary = false,
+    });
+    defer m_fused.deinit(allocator);
+
+    var m_ref = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .dflare_target_layers = &tap_layers,
+        .dflare_ctx_hist_cap = 64,
+        .enable_feature_taps = true,
+        .aux_layer_ids = .{ 1, 2, 2 },
+        .enable_g18_fusion = false,
+        .startup_canary = false,
+    });
+    defer m_ref.deinit(allocator);
+
+    try std.testing.expect(m_fused.has_qwen4_hc and m_ref.has_qwen4_hc);
+    try std.testing.expect(m_fused.accepted_top_hc_host.len >= 16 * hc_h);
+    try std.testing.expect(m_ref.accepted_top_hc_host.len >= 16 * hc_h);
+
+    // 1. Wide prefill M = 16 (`ami_qwen4_hc_post_norm` in-place path when G18 ON).
+    const prompt16 = [_]u32{ 1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46 };
+    const t16_f = try m_fused.prefillChunkWithOptions(&prompt16, 0, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    const t16_r = try m_ref.prefillChunkWithOptions(&prompt16, 0, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    try std.testing.expectEqual(t16_r, t16_f);
+    try std.testing.expect(!m_fused.wp_qwen4_hc_scratch.pending_post);
+
+    for (0..prompt16.len) |r| {
+        const f_row = m_fused.accepted_top_hc_host[r * hc_h ..][0..hc_h];
+        const r_row = m_ref.accepted_top_hc_host[r * hc_h ..][0..hc_h];
+        try m94ExpectAllFiniteF16(f_row);
+        try std.testing.expect(m915CosineSimF16(f_row, r_row) >= 0.999999);
+        try std.testing.expect(m915CosineSimF16(
+            m_fused.accepted_top_host[r * h ..][0..h],
+            m_ref.accepted_top_host[r * h ..][0..h],
+        ) >= 0.999999);
+    }
+    // Last prefill row must match `lastFourStreamHiddenF32()` AND preserve distinct streams.
+    const hs4_16 = m_fused.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    var last16_f32: [4 * 64]f32 = undefined;
+    for (0..hc_h) |d| last16_f32[d] = @floatCast(m_fused.accepted_top_hc_host[(prompt16.len - 1) * hc_h + d]);
+    try std.testing.expect(m915CosineSimF32(last16_f32[0..hc_h], hs4_16[0..hc_h]) >= 0.999999);
+    // Verify streams 0 and 1 are distinct (not collapsed post-hc_mixer copies).
+    var stream_diff: f32 = 0.0;
+    for (0..h) |d| stream_diff += @abs(last16_f32[d] - last16_f32[h + d]);
+    try std.testing.expect(stream_diff > 1e-3);
+
+    // 2. Wide prefill M = 5 (ping-pong `Stage1_batch + Stage2_batch`, `stream_parity == 1` on fused vs `0` on ref).
+    const prompt5 = [_]u32{ 5, 11, 17, 23, 29 };
+    const t5_f = try m_fused.prefillChunkWithOptions(&prompt5, 16, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    const t5_r = try m_ref.prefillChunkWithOptions(&prompt5, 16, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    try std.testing.expectEqual(t5_r, t5_f);
+    try std.testing.expectEqual(@as(u1, 1), m_fused.wp_qwen4_hc_scratch.stream_parity);
+    try std.testing.expectEqual(@as(u1, 0), m_ref.wp_qwen4_hc_scratch.stream_parity);
+    for (0..prompt5.len) |r| {
+        const f_row = m_fused.accepted_top_hc_host[r * hc_h ..][0..hc_h];
+        const r_row = m_ref.accepted_top_hc_host[r * hc_h ..][0..hc_h];
+        try std.testing.expect(m915CosineSimF16(f_row, r_row) >= 0.999999);
+    }
+
+    // 3. Branching `verifyTree(M = 8)` + `commitTreeKv` on non-contiguous branch `&.{ 0, 5, 6 }`.
+    const base_pos: u32 = 21;
+    const v_u32: u32 = @intCast(vocab);
+    const tree_toks = [_]u32{
+        t5_r,
+        (t5_r + 3) % v_u32,
+        (t5_r + 7) % v_u32,
+        (t5_r + 11) % v_u32,
+        (t5_r + 17) % v_u32,
+        (t5_r + 23) % v_u32,
+        (t5_r + 29) % v_u32,
+        (t5_r + 31) % v_u32,
+    };
+    const tree_pos = [_]u32{ base_pos, base_pos + 1, base_pos + 2, base_pos + 3, base_pos + 4, base_pos + 1, base_pos + 2, base_pos + 2 };
+    const tree_masks = [_]u64{ 0b00000001, 0b00000011, 0b00000111, 0b00001111, 0b00011111, 0b00100001, 0b01100001, 0b10000011 };
+    const vr_f = try m_fused.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    const vr_r = try m_ref.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    try std.testing.expectEqual(@as(u1, 1), m_fused.qwen4_hc_scratch.stream_parity);
+    try std.testing.expectEqual(@as(u1, 0), m_ref.qwen4_hc_scratch.stream_parity);
+
+    // Snapshot pre-commit active streams for accepted nodes {0, 5, 6}.
+    const acc_nodes = [_]u16{ 0, 5, 6 };
+    var snap_ref: [3 * 4 * 64]f16 = undefined;
+    for (acc_nodes, 0..) |nid, i| {
+        @memcpy(
+            snap_ref[i * hc_h ..][0..hc_h],
+            m_ref.qwen4_hc_scratch.activeStreamHost()[@as(usize, nid) * hc_h ..][0..hc_h],
+        );
+    }
+
+    try m_fused.commitTreeKv(base_pos, &acc_nodes);
+    try m_ref.commitTreeKv(base_pos, &acc_nodes);
+    for (0..acc_nodes.len) |i| {
+        const f_row = m_fused.accepted_top_hc_host[i * hc_h ..][0..hc_h];
+        const r_row = m_ref.accepted_top_hc_host[i * hc_h ..][0..hc_h];
+        const exp_row = snap_ref[i * hc_h ..][0..hc_h];
+        try std.testing.expect(m915CosineSimF16(f_row, r_row) >= 0.999999);
+        try std.testing.expect(m915CosineSimF16(f_row, exp_row) >= 0.999999);
+        try std.testing.expect(m915CosineSimF16(
+            m_fused.accepted_top_host[i * h ..][0..h],
+            m_ref.accepted_top_host[i * h ..][0..h],
+        ) >= 0.999999);
+    }
+
+    // 4. Single-token `verifySingleAndCommit(tok, pos)` path.
+    const next_tok = vr_r.argmax_tokens[6];
+    try std.testing.expectEqual(next_tok, vr_f.argmax_tokens[6]);
+    const sv_f = try m_fused.verifySingleAndCommit(next_tok, base_pos + 3);
+    const sv_r = try m_ref.verifySingleAndCommit(next_tok, base_pos + 3);
+    try std.testing.expectEqual(sv_r.argmax_tokens[0], sv_f.argmax_tokens[0]);
+    try std.testing.expect(!m_fused.qwen4_hc_scratch.pending_post);
+    const single_f = m_fused.accepted_top_hc_host[0..hc_h];
+    const single_r = m_ref.accepted_top_hc_host[0..hc_h];
+    try std.testing.expect(m915CosineSimF16(single_f, single_r) >= 0.999999);
+    const hs4_sv = m_fused.lastFourStreamHiddenF32() orelse return error.TestUnexpectedResult;
+    var sv_f32: [4 * 64]f32 = undefined;
+    for (0..hc_h) |d| sv_f32[d] = @floatCast(single_f[d]);
+    try std.testing.expect(m915CosineSimF32(sv_f32[0..hc_h], hs4_sv[0..hc_h]) >= 0.999999);
+}

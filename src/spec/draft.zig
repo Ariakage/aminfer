@@ -205,6 +205,7 @@ pub const DraftConfig = struct {
     intermediate_size: u32,
     rms_norm_eps: f32 = 1e-6,
     rope_theta: f32 = 10_000.0,
+    rope_theta_explicit: bool = false,
     max_position_embeddings: u32 = 40960,
     norm_before_residual: bool = true,
     /// Optional explicit 0-indexed target transformer layer IDs for EAGLE-3 aux taps.
@@ -544,7 +545,9 @@ pub const DraftConfig = struct {
             jsonOptF32(obj, "rms_norm_eps") orelse
             jsonOptF32(obj, "layernorm_epsilon") orelse
             (if (mtp_arch == .glm_moe_dsa or mtp_arch == .glm5_next) @as(f32, 1e-5) else @as(f32, 1e-6));
-        const default_theta: f32 = if (mtp_arch == .glm_moe_dsa)
+        const default_theta: f32 = if (mtp_arch == .qwen4_exp)
+            10_000_000.0
+        else if (mtp_arch == .glm_moe_dsa)
             8_000_000.0
         else if (mtp_arch == .bailing_hybrid)
             6_000_000.0
@@ -552,9 +555,16 @@ pub const DraftConfig = struct {
             10_000.0
         else
             1_000_000.0;
-        const rope_theta = jsonOptF32(layer_obj, "rope_theta") orelse
+        const explicit_theta: ?f32 = jsonOptF32(layer_obj, "rope_theta") orelse
             jsonOptF32(obj, "rope_theta") orelse
-            jsonOptF32(obj, "swa_rope_theta") orelse default_theta;
+            jsonOptF32(obj, "swa_rope_theta") orelse blk_rp: {
+            const rp_val = layer_obj.get("rope_parameters") orelse obj.get("rope_parameters") orelse break :blk_rp null;
+            if (rp_val == .object) {
+                if (jsonOptF32(rp_val.object, "rope_theta")) |v| break :blk_rp v;
+            }
+            break :blk_rp null;
+        };
+        const rope_theta = explicit_theta orelse default_theta;
         const max_pos = jsonOptU32(layer_obj, "max_position_embeddings") orelse jsonOptU32(obj, "max_position_embeddings") orelse 40960;
         const norm_before_res = jsonOptBool(obj, "norm_before_residual") orelse true;
         const share_embed = jsonOptBool(obj, "share_embed_tokens") orelse false;
@@ -624,6 +634,7 @@ pub const DraftConfig = struct {
             .intermediate_size = inter,
             .rms_norm_eps = rms_eps,
             .rope_theta = rope_theta,
+            .rope_theta_explicit = (explicit_theta != null),
             .max_position_embeddings = max_pos,
             .norm_before_residual = norm_before_res,
             .aux_layer_ids = aux_ids,
@@ -1218,6 +1229,7 @@ pub const DraftHead = struct {
     /// Optional `Qwen3.8-Flash-Next` (`qwen4_exp_mtp`) fusion & 4-branch HC mixer bindings.
     qwen4_pre_fc_norm_emb: ?qwen3.NormBinding = null,
     qwen4_pre_fc_norm_hid: ?qwen3.NormBinding = null,
+    qwen4_pre_fc_norm_hid_unit_offset: bool = false,
     qwen4_pre_fc_norm_hid_full_f32: []const f32 = &.{},
     qwen4_fc_embedding: ?qwen3.LinearBinding = null,
     qwen4_fc_hidden: ?qwen3.LinearBinding = null,
@@ -1278,6 +1290,7 @@ pub const DraftHead = struct {
     proj_out_host: []f16 = &.{},
 
     // Preallocated zero-alloc `Qwen3.8-Flash-Next` (`qwen4_exp_mtp`) 4-branch HC & QSA indexer scratch.
+    qwen4_hidden_pool_hc_host: []f16 = &.{},
     qwen4_hc_state_host: []f16 = &.{},
     qwen4_hc_norm_host: []f16 = &.{},
     qwen4_hc_dn_host: []f16 = &.{},
@@ -1286,6 +1299,8 @@ pub const DraftHead = struct {
     qwen4_idx_qk_host: []f16 = &.{},
     qwen4_idx_k_ring_host: []f16 = &.{},
     qwen4_idx_scores_host: []f32 = &.{},
+    qwen4_hidden_pool_hc_bind: metal.BufferBinding = undefined,
+    qwen4_hc_state_bind: metal.BufferBinding = undefined,
     qwen4_hc_norm_bind: metal.BufferBinding = undefined,
     qwen4_hc_dn_bind: metal.BufferBinding = undefined,
     qwen4_hc_up_bind: metal.BufferBinding = undefined,
@@ -1443,6 +1458,7 @@ pub const DraftHead = struct {
         self.indexer_dispatches = 0;
         self.gpu_eh_proj_dispatches = 0;
         if (self.qwen4_idx_k_ring_host.len > 0) @memset(self.qwen4_idx_k_ring_host, @as(f16, 0.0));
+        if (self.qwen4_hidden_pool_hc_host.len > 0) @memset(self.qwen4_hidden_pool_hc_host, @as(f16, 0.0));
         self.clearSharedSparseIndices();
     }
 
@@ -3254,7 +3270,9 @@ pub const DraftHead = struct {
         const h_usize: usize = h;
         const m_usize: usize = m;
         const hc: usize = self.config.hc_count;
+        const hc_u32: u32 = self.config.hc_count;
         const hc_h: usize = hc * h_usize;
+        const hc_h_u32: u32 = hc_u32 * h;
         const total_tree_nodes = slot_start + m;
         const row_bytes = @as(u64, h) * @sizeOf(f16);
         const seq_b = target.act_quant_policy.isEnabled();
@@ -3265,57 +3283,93 @@ pub const DraftHead = struct {
         const fc_hid = self.qwen4_fc_hidden.?;
         const hc_mixer = self.qwen4_hc_mixer.?;
 
-        // 1. Optional D13 L2 SME2 offload for `fc_hidden(pre_fc_norm_hidden(h_in))` -> `proj_out_host`.
+        // 1. Optional D13 L2 SME2 offload for global GemmaRMSNorm(4*H) + per-stream
+        //    `fc_hidden(h_norm[m, 4, H])` -> `qwen4_hc_state_host [m, 4 * H]`.
         var sme_did_fc_hidden = false;
         if (self.effective_placement == .cpu_sme2) {
             if (self.sme_proj) |sp| {
-                if (sp.kind == .qwen4_fc_hidden and m <= sp.proj.max_m) {
-                    const h_src: []const f16 = if (is_target_sync) blk: {
-                        const off_bytes: usize = @intCast(target_features_bind.offset - target.accepted_top_bind.offset);
-                        const off_elems = off_bytes / @sizeOf(f16);
-                        break :blk target.accepted_top_host[off_elems .. off_elems + m_usize * h_usize];
+                if (sp.kind == .qwen4_fc_hidden and sp.proj.max_m >= hc) {
+                    const h_src_opt: ?[]const f16 = if (is_target_sync) blk: {
+                        if (@hasField(@TypeOf(target.*), "accepted_top_hc_bind") and
+                            target.accepted_top_hc_host.len >= m_usize * hc_h and
+                            target_features_bind.buffer.handle == target.accepted_top_hc_bind.buffer.handle and
+                            target_features_bind.offset >= target.accepted_top_hc_bind.offset)
+                        {
+                            const off_bytes: usize = @intCast(target_features_bind.offset - target.accepted_top_hc_bind.offset);
+                            const off_elems = off_bytes / @sizeOf(f16);
+                            if (off_elems + m_usize * hc_h <= target.accepted_top_hc_host.len) {
+                                break :blk target.accepted_top_hc_host[off_elems .. off_elems + m_usize * hc_h];
+                            }
+                        }
+                        break :blk null;
                     } else blk: {
                         for (0..m_usize) |r| {
                             const prow = self.parent_slots_host[r];
                             @memcpy(
-                                self.h_in_host[r * h_usize ..][0..h_usize],
-                                self.hidden_pool_host[@as(usize, prow) * h_usize ..][0..h_usize],
+                                self.qwen4_hc_up_host[r * hc_h ..][0..hc_h],
+                                self.qwen4_hidden_pool_hc_host[@as(usize, prow) * hc_h ..][0..hc_h],
                             );
                         }
-                        break :blk self.h_in_host[0 .. m_usize * h_usize];
+                        break :blk self.qwen4_hc_up_host[0 .. m_usize * hc_h];
                     };
-                    try sp.proj.evalFusedNormLinear(
-                        &sp.dispatcher,
-                        .{ .f16 = h_src },
-                        normToSmeSlice(pre_hid_norm, h),
-                        self.config.rms_norm_eps,
-                        null,
-                        std.mem.sliceAsBytes(self.proj_out_host[0 .. m_usize * h_usize]),
-                        m,
-                        .{ .out_dtype = .f16 },
-                    );
-                    sme_did_fc_hidden = true;
-                    self.sme2_eval_count += 1;
+                    if (h_src_opt) |h_src| {
+                        const act_dt: quant.FloatDType = if (sp.proj.weight.dtype.activationIsBf16()) .bf16 else .f16;
+                        const max_chunk_toks: usize = @max(@as(usize, 1), sp.proj.max_m / hc);
+                        const eps_f64: f64 = self.config.rms_norm_eps;
+                        const inv_hc_h_f64: f64 = 1.0 / @as(f64, @floatFromInt(hc_h));
+                        var tok_off: usize = 0;
+                        while (tok_off < m_usize) {
+                            const tok_take = @min(m_usize - tok_off, max_chunk_toks);
+                            const out_u16 = sp.proj.x_act_u16[0 .. tok_take * hc_h];
+                            for (0..tok_take) |tr| {
+                                const src_row = h_src[(tok_off + tr) * hc_h ..][0..hc_h];
+                                const dst_row = out_u16[tr * hc_h ..][0..hc_h];
+                                var sq: f64 = 0.0;
+                                for (0..hc_h) |k| {
+                                    const xf: f64 = @floatCast(src_row[k]);
+                                    sq += xf * xf;
+                                }
+                                const inv_rms: f32 = @floatCast(1.0 / @sqrt(sq * inv_hc_h_f64 + eps_f64));
+                                for (0..hc_h) |k| {
+                                    const v: f32 = (@as(f32, @floatCast(src_row[k])) * inv_rms) * self.qwen4_pre_fc_norm_hid_full_f32[k];
+                                    dst_row[k] = quant.f32ToFloatBits(act_dt, v);
+                                }
+                            }
+                            try sp.proj.evalU16(
+                                &sp.dispatcher,
+                                out_u16,
+                                null,
+                                std.mem.sliceAsBytes(self.qwen4_hc_state_host[tok_off * hc_h .. (tok_off + tok_take) * hc_h]),
+                                tok_take * hc,
+                                .{ .out_dtype = .f16 },
+                            );
+                            tok_off += tok_take;
+                        }
+                        sme_did_fc_hidden = true;
+                        self.sme2_eval_count += 1;
+                    }
                 }
             }
         }
 
-        // 2. Fusion frame: `x = fc_embedding(pre_fc_norm_emb(emb)) + fc_hidden(pre_fc_norm_hid(h_in))`.
+        // 2. Fusion frame:
+        //    - `emb_proj [m, H] = fc_embedding(GemmaRMSNorm_H(emb))` -> `x_bind`
+        //    - `hid_proj [m, 4, H] = fc_hidden(GemmaRMSNorm_{4H}(h_in).view(m, 4, H))` -> `qwen4_hc_state_bind`
         {
             var frame = try target.compute.beginFrame(self.timeout_ms);
             errdefer frame.abort();
 
-            var h_in_active = self.h_in_bind;
+            var h_in_active = self.qwen4_hc_up_bind;
             if (!sme_did_fc_hidden) {
                 if (is_target_sync) {
                     h_in_active = target_features_bind;
                 } else {
                     try target.moe_pipes.encodeGatherRows(&frame, .{
-                        .src = self.hidden_pool_bind,
+                        .src = self.qwen4_hidden_pool_hc_bind,
                         .indices = self.parent_slots_bind,
-                        .dst = self.h_in_bind,
+                        .dst = self.qwen4_hc_up_bind,
                         .count = m,
-                        .row_elems = h,
+                        .row_elems = hc_h_u32,
                     }, false);
                 }
             }
@@ -3343,38 +3397,65 @@ pub const DraftHead = struct {
                 .hidden_dim = h,
                 .eps = self.config.rms_norm_eps,
                 .w_dtype = pre_emb_norm.dtype,
+                .unit_offset = true,
             }, true);
             if (!sme_did_fc_hidden) {
                 try target.attn_pipes.encodeRmsNorm(&frame, .{
                     .x = h_in_active,
                     .w = pre_hid_norm.binding,
-                    .y = self.h_norm_bind,
+                    .y = self.qwen4_hc_norm_bind,
                     .num_rows = m,
-                    .hidden_dim = h,
+                    .hidden_dim = hc_h_u32,
                     .eps = self.config.rms_norm_eps,
                     .w_dtype = pre_hid_norm.dtype,
+                    .unit_offset = self.qwen4_pre_fc_norm_hid_unit_offset,
                 }, false);
             }
             try self.encodeDraftLinearBatched(target, &frame, fc_emb, self.e_norm_bind, self.x_bind, m, true);
             if (!sme_did_fc_hidden) {
-                try self.encodeDraftLinearBatched(target, &frame, fc_hid, self.h_norm_bind, self.proj_out_bind, m, seq_b);
+                if (!seq_b) {
+                    try self.encodeDraftLinearBatched(
+                        target,
+                        &frame,
+                        fc_hid,
+                        self.qwen4_hc_norm_bind,
+                        self.qwen4_hc_state_bind,
+                        m * hc_u32,
+                        false,
+                    );
+                } else {
+                    const total_rows: u32 = m * hc_u32;
+                    var row_off: u32 = 0;
+                    while (row_off < total_rows) {
+                        const chunk_r: u32 = @min(m, total_rows - row_off);
+                        const off_b: u64 = @as(u64, row_off) * row_bytes;
+                        try self.encodeDraftLinearBatched(
+                            target,
+                            &frame,
+                            fc_hid,
+                            .{ .buffer = self.qwen4_hc_norm_bind.buffer, .offset = self.qwen4_hc_norm_bind.offset + off_b },
+                            .{ .buffer = self.qwen4_hc_state_bind.buffer, .offset = self.qwen4_hc_state_bind.offset + off_b },
+                            chunk_r,
+                            true,
+                        );
+                        row_off += chunk_r;
+                    }
+                }
                 self.gpu_eh_proj_dispatches += 1;
             }
-            try target.moe_pipes.encodeResidualAdd(&frame, .{
-                .x = self.x_bind,
-                .delta = self.proj_out_bind,
-                .count = m * h,
-            }, true);
 
             const sig = try frame.commit();
             try target.compute.wait(sig, self.timeout_ms);
         }
 
-        // Expand fused `x [m, H]` across `hc_count` (= 4) streams in `qwen4_hc_state_host`.
+        // Combine per-stream `hid_proj [m, 4, H]` + broadcast `emb_proj [m, H]` -> 4 distinct streams in `qwen4_hc_state_host`.
         for (0..m_usize) |r| {
-            const src_x = self.x_host[r * h_usize ..][0..h_usize];
+            const emb_r = self.x_host[r * h_usize ..][0..h_usize];
             for (0..hc) |s| {
-                @memcpy(self.qwen4_hc_state_host[r * hc_h + s * h_usize ..][0..h_usize], src_x);
+                const dst_s = self.qwen4_hc_state_host[r * hc_h + s * h_usize ..][0..h_usize];
+                for (0..h_usize) |d| {
+                    dst_s[d] = @floatCast(@as(f32, @floatCast(dst_s[d])) + @as(f32, @floatCast(emb_r[d])));
+                }
             }
         }
 
@@ -3745,7 +3826,20 @@ pub const DraftHead = struct {
             }
         }
 
-        // 4. Final `hc_mixer` collapses 4-branch stream directly into `self.x_host [m, H]` (no extra `norm.weight`).
+        // 4a. Persist MTP's own pre-`hc_mixer` 4-stream state `[m, hc * H]` for depth >= 2 self-feed.
+        if (commit_kv) {
+            @memcpy(
+                self.qwen4_hidden_pool_hc_host[0..hc_h],
+                self.qwen4_hc_state_host[(m_usize - 1) * hc_h ..][0..hc_h],
+            );
+        } else {
+            @memcpy(
+                self.qwen4_hidden_pool_hc_host[@as(usize, 1 + slot_start) * hc_h ..][0 .. m_usize * hc_h],
+                self.qwen4_hc_state_host[0 .. m_usize * hc_h],
+            );
+        }
+
+        // 4b. Final `hc_mixer` collapses 4-branch stream directly into `self.x_host [m, H]` (no extra `norm.weight`).
         try self.runQwen4HcMix(target, hc_mixer, m, false);
 
         // 5. Persist feedback hidden state into `hidden_pool` + run `lm_head` -> `top_k`.
@@ -4811,9 +4905,77 @@ fn loadVecF32IntoArena(
     return out;
 }
 
+/// Loads `layers.{d}.mlp.shared_expert_gate(.weight)` (`[1, dim]` or `[dim]`) into an aligned
+/// `[]const f32` slice inside `arena`, supporting both unquantized float (`f16`/`bf16`/`f32`)
+/// and quantized (`q4_affine`, `q3_affine`, `q2_affine`, `q8_0`, etc.) checkpoints once at startup.
+fn loadSharedGateVecF32IntoArena(
+    allocator: std.mem.Allocator,
+    source: AmfSource,
+    entry: *const amf.TensorEntry,
+    dim: u32,
+    arena: *arena_mod.WiredArena,
+    verify_crc: bool,
+) DraftLoadError![]const f32 {
+    const dt = try entry.dataType();
+    if (dt == .f16 or dt == .bf16 or dt == .f32) {
+        return loadVecF32IntoArena(allocator, source, entry, dim, false, arena, verify_crc);
+    }
+    const qf_dt = quant_formats.DType.fromAmf(dt) orelse return error.UnexpectedTensorDType;
+    const valid_shape = (entry.rank == 2 and entry.shape[0] == 1 and entry.shape[1] == dim) or
+        (entry.rank == 1 and entry.shape[0] == dim);
+    if (!valid_shape) return error.UnexpectedTensorShape;
+
+    const blob_len: usize = @intCast(entry.blob_bytes);
+    const data_len: usize = @intCast(entry.data_bytes);
+    const p_off: usize = @intCast(entry.params_offset);
+    const p_len: usize = @intCast(entry.params_bytes);
+    if (data_len > blob_len) return error.BlobOutOfBounds;
+    if (p_len > 0 and (p_off > blob_len or p_len > blob_len - p_off)) return error.BlobOutOfBounds;
+
+    const raw = try allocator.alloc(u8, blob_len);
+    defer allocator.free(raw);
+    switch (source) {
+        .bytes => |b| {
+            const start: usize = @intCast(entry.blob_offset);
+            if (start + blob_len > b.raw.len) return error.BlobOutOfBounds;
+            @memcpy(raw, b.raw[start .. start + blob_len]);
+        },
+        .file => |f| {
+            var done: usize = 0;
+            while (done < blob_len) {
+                const rc = std.c.pread(f.fd, raw.ptr + done, blob_len - done, @intCast(entry.blob_offset + done));
+                if (rc < 0) {
+                    if (std.c.errno(rc) == .INTR) continue;
+                    return error.ReadFailed;
+                }
+                if (rc == 0) return error.ShortRead;
+                done += @intCast(rc);
+            }
+        },
+    }
+    if (verify_crc and std.hash.Crc32.hash(raw) != entry.blob_crc32) return error.BlobChecksumMismatch;
+
+    const dst_raw = try arena.allocAligned(@as(usize, dim) * @sizeOf(f32), 64);
+    const out: []f32 = @as([]f32, @alignCast(std.mem.bytesAsSlice(f32, dst_raw)))[0..dim];
+    const params: []const u8 = if (p_len > 0) raw[p_off .. p_off + p_len] else &.{};
+    quant_formats.dequantRowCpuRef(
+        qf_dt,
+        entry.group_size,
+        raw[0..data_len],
+        params,
+        0,
+        1,
+        dim,
+        out,
+    ) catch return error.UnexpectedTensorDType;
+    return out;
+}
+
 /// Loads `pre_fc_norm_hidden.weight` (`[hc_count * H]` or `[H]`) for `qwen4_exp_mtp`:
-/// returns both the full `(1+w)` f32 slice and a collapsed `[H]` `bf16` `NormBinding`
-/// (`1 + mean_s(w_s)` for `[m, H]` single-stream target hidden states).
+/// returns the full `[hc_count * H]` `(1+w)` f32 slice (for D13 SME2) AND the full
+/// `[hc_count * H]` GPU `NormBinding` (preserving native `bf16`/`f16` with `unit_offset=true`
+/// so `ami_rmsnorm` computes `float(w) + 1.0f` in FP32 without bf16 cancellation, or `f16`
+/// pre-baked `(1+w)` when source is `f32`).
 fn loadQwen4PreFcHiddenNorm(
     allocator: std.mem.Allocator,
     source: AmfSource,
@@ -4823,24 +4985,89 @@ fn loadQwen4PreFcHiddenNorm(
     arena: *arena_mod.WiredArena,
     buf: metal.Buffer,
     verify_crc: bool,
-) DraftLoadError!struct { collapsed: qwen3.NormBinding, full_f32: []const f32 } {
+) DraftLoadError!struct { binding: qwen3.NormBinding, unit_offset: bool, full_f32: []const f32 } {
+    const hc_h: u32 = hc_count * h;
     const dim = entry.shape[0];
-    if (dim != h and dim != hc_count * h) return error.UnexpectedTensorShape;
-    const full_f32 = try loadVecF32IntoArena(allocator, source, entry, dim, true, arena, verify_crc);
-    const dst_raw = try arena.allocAligned(@as(usize, h) * 2, 64);
-    const streams: usize = dim / h;
-    const inv_s: f32 = 1.0 / @as(f32, @floatFromInt(streams));
-    for (0..h) |d| {
-        var acc: f32 = 0.0;
-        for (0..streams) |s| acc += full_f32[s * h + d];
-        std.mem.writeInt(u16, dst_raw[d * 2 ..][0..2], quant.f32ToBf16(acc * inv_s), .little);
+    if (dim != h and dim != hc_h) return error.UnexpectedTensorShape;
+    const dt = try entry.dataType();
+    const elem_bytes: usize = switch (dt) {
+        .f16, .bf16 => 2,
+        .f32 => 4,
+        else => return error.UnexpectedTensorDType,
+    };
+    const need_raw: usize = @as(usize, dim) * elem_bytes;
+    const blob_len: usize = @intCast(entry.blob_bytes);
+    if (blob_len < need_raw) return error.UnexpectedTensorShape;
+    const raw = try allocator.alloc(u8, blob_len);
+    defer allocator.free(raw);
+    switch (source) {
+        .bytes => |b| {
+            const start: usize = @intCast(entry.blob_offset);
+            if (start + blob_len > b.raw.len) return error.BlobOutOfBounds;
+            @memcpy(raw, b.raw[start .. start + blob_len]);
+        },
+        .file => |f| {
+            var done: usize = 0;
+            while (done < blob_len) {
+                const rc = std.c.pread(f.fd, raw.ptr + done, blob_len - done, @intCast(entry.blob_offset + done));
+                if (rc < 0) {
+                    if (std.c.errno(rc) == .INTR) continue;
+                    return error.ReadFailed;
+                }
+                if (rc == 0) return error.ShortRead;
+                done += @intCast(rc);
+            }
+        },
+    }
+    if (verify_crc and std.hash.Crc32.hash(raw) != entry.blob_crc32) return error.BlobChecksumMismatch;
+
+    const full_raw = try arena.allocAligned(@as(usize, hc_h) * @sizeOf(f32), 64);
+    const full_f32: []f32 = @as([]f32, @alignCast(std.mem.bytesAsSlice(f32, full_raw)))[0..hc_h];
+    const dst_raw = try arena.allocAligned(@as(usize, hc_h) * 2, 64);
+
+    var out_dtype: quant.FloatDType = .bf16;
+    var unit_offset: bool = true;
+    switch (dt) {
+        .bf16 => {
+            out_dtype = .bf16;
+            unit_offset = true;
+            for (0..hc_h) |k| {
+                const src_i = k % dim;
+                const bits = std.mem.readInt(u16, raw[src_i * 2 ..][0..2], .little);
+                full_f32[k] = quant.bf16ToF32(bits) + 1.0;
+                std.mem.writeInt(u16, dst_raw[k * 2 ..][0..2], bits, .little);
+            }
+        },
+        .f16 => {
+            out_dtype = .f16;
+            unit_offset = true;
+            for (0..hc_h) |k| {
+                const src_i = k % dim;
+                const bits = std.mem.readInt(u16, raw[src_i * 2 ..][0..2], .little);
+                full_f32[k] = @as(f32, @floatCast(@as(f16, @bitCast(bits)))) + 1.0;
+                std.mem.writeInt(u16, dst_raw[k * 2 ..][0..2], bits, .little);
+            }
+        },
+        .f32 => {
+            out_dtype = .f16;
+            unit_offset = false;
+            for (0..hc_h) |k| {
+                const src_i = k % dim;
+                const v: f32 = @bitCast(std.mem.readInt(u32, raw[src_i * 4 ..][0..4], .little));
+                const plus1 = v + 1.0;
+                full_f32[k] = plus1;
+                std.mem.writeInt(u16, dst_raw[k * 2 ..][0..2], @bitCast(@as(f16, @floatCast(plus1))), .little);
+            }
+        },
+        else => unreachable,
     }
     return .{
-        .collapsed = .{
+        .binding = .{
             .binding = .{ .buffer = buf, .offset = arena.offsetOf(dst_raw.ptr) },
-            .dtype = .bf16,
-            .host_bytes = dst_raw[0 .. @as(usize, h) * 2],
+            .dtype = out_dtype,
+            .host_bytes = dst_raw[0 .. @as(usize, hc_h) * 2],
         },
+        .unit_offset = unit_offset,
         .full_f32 = full_f32,
     };
 }
@@ -5233,10 +5460,11 @@ fn loadInternal(
     } else null;
     const q4_pre_hid_e: ?*const amf.TensorEntry = if (is_qwen4_mtp) blk: {
         const e = try findRequired(parsed, "pre_fc_norm_hidden.weight");
+        const hc_h = config.hc_count * h;
         const dim = e.shape[0];
-        if (dim != h and dim != config.hc_count * h) return error.UnexpectedTensorShape;
+        if (dim != h and dim != hc_h) return error.UnexpectedTensorShape;
         _ = try validateNorm1D(e, dim);
-        weights_bytes += amf.align64(@as(usize, dim) * 4) + amf.align64(@as(usize, h) * 2) + page.APPLE_PAGE_SIZE;
+        weights_bytes += amf.align64(@as(usize, hc_h) * 4) + amf.align64(@as(usize, hc_h) * 2) + page.APPLE_PAGE_SIZE;
         break :blk e;
     } else null;
     const q4_fc_emb_e: ?*const amf.TensorEntry = if (is_qwen4_mtp) blk: {
@@ -5464,7 +5692,9 @@ fn loadInternal(
                     (try page.alignUp(@intCast(sdp.blob_bytes)));
                 if (s_inter > max_shared_inter) max_shared_inter = s_inter;
             }
-            if (parsed.find(std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.shared_expert_gate.weight", .{l}) catch unreachable)) |seg| {
+            const seg_chk_opt = parsed.find(std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.shared_expert_gate.weight", .{l}) catch unreachable) orelse
+                parsed.find(std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.shared_expert_gate", .{l}) catch unreachable);
+            if (seg_chk_opt) |seg| {
                 const seg_elems: u32 = if (seg.rank == 2) seg.shape[0] * seg.shape[1] else seg.shape[0];
                 if (seg_elems != h) return error.UnexpectedTensorShape;
                 weights_bytes += amf.align64(@as(usize, h) * 4) + page.APPLE_PAGE_SIZE;
@@ -5537,6 +5767,7 @@ fn loadInternal(
     const mla_gate_bytes: usize = if ((is_mla or config.q_output_gate_sigmoid or is_qwen4_mtp) and max_mla_gate_dim > 0) amf.align64(m_cap * @as(usize, max_mla_gate_dim) * @sizeOf(f16)) else 64;
     const q4_hc_h: usize = if (is_qwen4_mtp) @as(usize, config.hc_count) * h else 1;
     const q4_hc_lr: usize = if (is_qwen4_mtp) @max(@as(usize, config.hc_lowrank), 1) else 1;
+    const q4_hp_hc_bytes: usize = if (is_qwen4_mtp) amf.align64((1 + m_cap) * q4_hc_h * @sizeOf(f16)) else 64;
     const q4_hc_state_bytes: usize = if (is_qwen4_mtp) amf.align64(m_cap * q4_hc_h * @sizeOf(f16)) else 64;
     const q4_hc_dn_bytes: usize = if (is_qwen4_mtp) amf.align64(m_cap * q4_hc_lr * @sizeOf(f16)) else 64;
     const q4_hc_inj_bytes: usize = if (is_qwen4_mtp) amf.align64(m_cap * @as(usize, config.hc_count) * @sizeOf(f16)) else 64;
@@ -5587,6 +5818,7 @@ fn loadInternal(
         mla_kv_pass_bytes * 2 +
         mla_kv_b_bytes +
         mla_gate_bytes +
+        q4_hp_hc_bytes +
         q4_hc_state_bytes * 3 +
         q4_hc_dn_bytes +
         q4_hc_inj_bytes +
@@ -5751,6 +5983,7 @@ fn loadInternal(
     const mla_kvn_raw = try scratch_arena.allocAligned(mla_kv_pass_bytes, 64);
     const mla_kvb_raw = try scratch_arena.allocAligned(mla_kv_b_bytes, 64);
     const mla_gate_raw = try scratch_arena.allocAligned(mla_gate_bytes, 64);
+    const q4_hp_hc_raw = try scratch_arena.allocAligned(q4_hp_hc_bytes, 64);
     const q4_hc_st_raw = try scratch_arena.allocAligned(q4_hc_state_bytes, 64);
     const q4_hc_n_raw = try scratch_arena.allocAligned(q4_hc_state_bytes, 64);
     const q4_hc_u_raw = try scratch_arena.allocAligned(q4_hc_state_bytes, 64);
@@ -5775,6 +6008,7 @@ fn loadInternal(
     @memset(pos_pool_raw, 0);
     @memset(msk_raw, 0);
     @memset(hp_raw, 0);
+    @memset(q4_hp_hc_raw, 0);
     @memset(stage_prev_raw, 0);
     @memset(tk_out_raw, 0);
     @memset(sp_idx_raw, 0);
@@ -5839,6 +6073,7 @@ fn loadInternal(
     // Load real-HF `Qwen3.8-Flash-Next` (`qwen4_exp_mtp`) fusion & final 4-branch HC mixer weights.
     var q4_pre_emb_b: ?qwen3.NormBinding = null;
     var q4_pre_hid_b: ?qwen3.NormBinding = null;
+    var q4_pre_hid_unit_offset: bool = false;
     var q4_pre_hid_full_f32: []const f32 = &.{};
     var q4_fc_emb_b: ?qwen3.LinearBinding = null;
     var q4_fc_hid_b: ?qwen3.LinearBinding = null;
@@ -5846,9 +6081,10 @@ fn loadInternal(
     var q4_fc_hid_dt_opt: ?quant.WeightDType = null;
     var q4_hc_mixer_w: ?Qwen4HcWeights = null;
     if (is_qwen4_mtp) {
-        q4_pre_emb_b = try loadNormBindingPlusOneIntoArena(source, q4_pre_emb_e.?, h, &weights_arena, weights_buf, options.verify_crcs);
+        q4_pre_emb_b = try loadNormBindingIntoArena(source, q4_pre_emb_e.?, h, &weights_arena, weights_buf, options.verify_crcs);
         const hid_norm_loaded = try loadQwen4PreFcHiddenNorm(allocator, source, q4_pre_hid_e.?, h, config.hc_count, &weights_arena, weights_buf, options.verify_crcs);
-        q4_pre_hid_b = hid_norm_loaded.collapsed;
+        q4_pre_hid_b = hid_norm_loaded.binding;
+        q4_pre_hid_unit_offset = hid_norm_loaded.unit_offset;
         q4_pre_hid_full_f32 = hid_norm_loaded.full_f32;
         q4_fc_emb_b = (try loadLinearBlobAndBindingIntoArena(source, q4_fc_emb_e.?, h, h, &weights_arena, weights_buf, options.verify_crcs)).binding;
         const fch_res = try loadLinearBlobAndBindingIntoArena(source, q4_fc_hid_e.?, h, h, &weights_arena, weights_buf, options.verify_crcs);
@@ -6100,8 +6336,10 @@ fn loadInternal(
                 sd_b = (try loadLinearBlobAndBindingIntoArena(source, sd_e, h, s_inter, &weights_arena, weights_buf, options.verify_crcs)).binding;
             }
             var shared_gate_f32: ?[]const f32 = null;
-            if (parsed.find(std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.shared_expert_gate.weight", .{l}) catch unreachable)) |seg_e| {
-                shared_gate_f32 = try loadVecF32IntoArena(allocator, source, seg_e, h, false, &weights_arena, options.verify_crcs);
+            const seg_load_opt = parsed.find(std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.shared_expert_gate.weight", .{l}) catch unreachable) orelse
+                parsed.find(std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.shared_expert_gate", .{l}) catch unreachable);
+            if (seg_load_opt) |seg_e| {
+                shared_gate_f32 = try loadSharedGateVecF32IntoArena(allocator, source, seg_e, h, &weights_arena, options.verify_crcs);
             }
 
             const meta_raw = try weights_arena.allocAligned(@as(usize, config.num_experts) * @sizeOf(MtpExpertMeta), 64);
@@ -6264,10 +6502,14 @@ fn loadInternal(
             .mtp => {
                 if (is_qwen4_mtp) {
                     if (q4_fc_hid_blob_opt != null and q4_fc_hid_dt_opt != null and q4_fc_hid_b != null) {
-                        sme_proj = try tryInitSmeProjectionRuntime(allocator, q4_fc_hid_blob_opt.?, q4_fc_hid_dt_opt.?, .qwen4_fc_hidden, options.max_tree_slots, draft_budget);
+                        const sme_max_m: u32 = @min(
+                            @max(options.max_tree_slots * config.hc_count, config.hc_count),
+                            @as(u32, sme.MAX_STEP_LORA_M),
+                        );
+                        sme_proj = try tryInitSmeProjectionRuntime(allocator, q4_fc_hid_blob_opt.?, q4_fc_hid_dt_opt.?, .qwen4_fc_hidden, sme_max_m, draft_budget);
                         sme_gpu_lin_opt = q4_fc_hid_b;
-                        sme_gpu_in_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(hn_raw.ptr) };
-                        sme_gpu_out_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(po_raw.ptr) };
+                        sme_gpu_in_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(q4_hc_n_raw.ptr) };
+                        sme_gpu_out_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(q4_hc_st_raw.ptr) };
                     }
                 } else if (eh_blob_opt != null and eh_dt_opt != null and eh_proj_b != null) {
                     sme_proj = try tryInitSmeProjectionRuntime(allocator, eh_blob_opt.?, eh_dt_opt.?, .mtp_eh_proj, options.max_tree_slots, draft_budget);
@@ -6294,7 +6536,7 @@ fn loadInternal(
     if (eh_is_sme_packed) {
         // Pre-packed `sme2_panel64` `eh_proj`/`fc` cannot run on Metal GPU; pin directly to `.cpu_sme2`.
         const sp = sme_proj.?;
-        const cal_m: u32 = @min(options.max_tree_slots, 4);
+        const cal_m: u32 = @intCast(@min(sp.proj.max_m, 4));
         const noopGpu = struct {
             fn run(_: *anyopaque) anyerror!void {}
         }.run;
@@ -6316,7 +6558,7 @@ fn loadInternal(
         effective_placement = .cpu_sme2;
     } else if (options.placement == .cpu_sme2) {
         if (sme_proj) |sp| {
-            const cal_m: u32 = @min(options.max_tree_slots, 4);
+            const cal_m: u32 = @intCast(@min(sp.proj.max_m, 4));
             const sme_cal = try calibrateD13SmeVsGpu(
                 target,
                 sp,
@@ -6361,7 +6603,7 @@ fn loadInternal(
             }
         }
         if (sme_proj) |sp| {
-            const cal_m: u32 = @min(options.max_tree_slots, 4);
+            const cal_m: u32 = @intCast(@min(sp.proj.max_m, 4));
             const sme_cal = try calibrateD13SmeVsGpu(
                 target,
                 sp,
@@ -6456,6 +6698,7 @@ fn loadInternal(
         .final_norm = final_norm_b,
         .qwen4_pre_fc_norm_emb = q4_pre_emb_b,
         .qwen4_pre_fc_norm_hid = q4_pre_hid_b,
+        .qwen4_pre_fc_norm_hid_unit_offset = q4_pre_hid_unit_offset,
         .qwen4_pre_fc_norm_hid_full_f32 = q4_pre_hid_full_f32,
         .qwen4_fc_embedding = q4_fc_emb_b,
         .qwen4_fc_hidden = q4_fc_hid_b,
@@ -6502,6 +6745,7 @@ fn loadInternal(
         .x_host = @alignCast(std.mem.bytesAsSlice(f16, x_raw)),
         .x_norm_host = @alignCast(std.mem.bytesAsSlice(f16, xn_raw)),
         .proj_out_host = @alignCast(std.mem.bytesAsSlice(f16, po_raw)),
+        .qwen4_hidden_pool_hc_host = @alignCast(std.mem.bytesAsSlice(f16, q4_hp_hc_raw)),
         .qwen4_hc_state_host = @alignCast(std.mem.bytesAsSlice(f16, q4_hc_st_raw)),
         .qwen4_hc_norm_host = @alignCast(std.mem.bytesAsSlice(f16, q4_hc_n_raw)),
         .qwen4_hc_dn_host = @alignCast(std.mem.bytesAsSlice(f16, q4_hc_d_raw)),
@@ -6510,6 +6754,8 @@ fn loadInternal(
         .qwen4_idx_qk_host = @alignCast(std.mem.bytesAsSlice(f16, q4_idx_qk_raw)),
         .qwen4_idx_k_ring_host = @alignCast(std.mem.bytesAsSlice(f16, q4_idx_kr_raw)),
         .qwen4_idx_scores_host = @alignCast(std.mem.bytesAsSlice(f32, q4_idx_sc_raw)),
+        .qwen4_hidden_pool_hc_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(q4_hp_hc_raw.ptr) },
+        .qwen4_hc_state_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(q4_hc_st_raw.ptr) },
         .qwen4_hc_norm_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(q4_hc_n_raw.ptr) },
         .qwen4_hc_dn_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(q4_hc_d_raw.ptr) },
         .qwen4_hc_up_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(q4_hc_u_raw.ptr) },
@@ -8962,6 +9208,7 @@ test "M9.4 real-HF Qwen3.8-Flash-Next 1L MTP (qwen4_exp_mtp) loads qwen4-real-hf
         .shared_inter = 64,
         .num_experts = 8,
         .top_k = 2,
+        .use_qwen4_hc = true,
         .tmp_dir = tmp_dir,
     });
     defer synth.deinit(allocator);
@@ -9001,8 +9248,8 @@ test "M9.4 real-HF Qwen3.8-Flash-Next 1L MTP (qwen4_exp_mtp) loads qwen4-real-hf
     try std.testing.expect(dh_gpu.layers[0].moe.?.shared_expert_gate_f32 != null);
     try std.testing.expect(dh_gpu.qwen4_hc_mixer != null);
 
-    try dh_gpu.syncAcceptedForGraph(&target, &prompt, target.accepted_top_bind, 0, 4);
-    try dh_sme.syncAcceptedForGraph(&target, &prompt, target.accepted_top_bind, 0, 4);
+    try dh_gpu.syncAcceptedForGraph(&target, &prompt, target.accepted_top_hc_bind, 0, 4);
+    try dh_sme.syncAcceptedForGraph(&target, &prompt, target.accepted_top_hc_bind, 0, 4);
 
     const tree_toks = [_]u32{ 17, 29 };
     const tree_parents = [_]u32{ 0, 0 };
@@ -9057,4 +9304,871 @@ test "M9.4 real-HF Qwen3.8-Flash-Next 1L MTP (qwen4_exp_mtp) loads qwen4-real-hf
     const bs512 = tree_mod.predictRouterTopK(std.mem.sliceAsBytes(rw512), .f32, &probe512, ne512, 10, null, false, &r_scratch);
     try std.testing.expectEqual(@as(u32, 10), bs512.count());
     for (winners) |e| try std.testing.expect(bs512.contains(e));
+}
+
+pub const SynthQwen4MtpOptions = struct {
+    /// When true, zeros `o_proj`, MoE expert `down_proj`, and shared expert `down_proj`
+    /// so `layers.0` acts as an exact residual identity and `qwen4_hidden_pool_hc_host`
+    /// equals `fc_hidden(GlobalGemmaRMSNorm_{4H}(h_in)[s]) + fc_embedding(GemmaRMSNorm_H(emb))`.
+    zero_sublayers: bool = false,
+    /// Controls how `layers.0.mlp.shared_expert_gate` is stored in the synthetic `.amf`.
+    shared_gate_mode: enum { bf16_weight, q4_affine, absent } = .bf16_weight,
+    /// Optional explicit `[H]` f32 weights for `shared_expert_gate` (used when non-empty).
+    shared_gate_f32: []const f32 = &.{},
+    /// Stream means for `(1 + w)` in `pre_fc_norm_hidden.weight` (HF Qwen4-35B-A3B defaults).
+    pre_hid_stream_plus1_means: [4]f32 = .{ 0.8246, 0.7977, 0.9868, 0.0415 },
+    /// When true, omits `embed_tokens` and `lm_head` so `DraftHead` shares target's weights.
+    share_target_embed_lm: bool = true,
+};
+
+const SynthQuantRec = struct {
+    name: []const u8,
+    kind: amf.TensorKind,
+    dtype: amf.DType,
+    shape: [4]u32,
+    rank: u8,
+    quant_bits: u8 = 0,
+    group_size: u16 = 0,
+    data: []u8,
+    params: []u8 = &.{},
+};
+
+fn packRowQ4AffineGs64(allocator: std.mem.Allocator, row_f32: []const f32) !struct { qweight: []u8, params: []u8 } {
+    const gs: usize = 64;
+    std.debug.assert((row_f32.len % gs) == 0);
+    const num_groups = row_f32.len / gs;
+    const qweight = try allocator.alloc(u8, row_f32.len / 2);
+    errdefer allocator.free(qweight);
+    const params = try allocator.alloc(u8, num_groups * @sizeOf(quant.ScaleBias));
+    errdefer allocator.free(params);
+
+    for (0..num_groups) |g| {
+        const grp = row_f32[g * gs ..][0..gs];
+        var min_v: f32 = grp[0];
+        var max_v: f32 = grp[0];
+        for (grp[1..]) |v| {
+            if (v < min_v) min_v = v;
+            if (v > max_v) max_v = v;
+        }
+        const raw_scale: f32 = if (max_v > min_v) (max_v - min_v) / 15.0 else 0.0;
+        const scale_h: f16 = @floatCast(raw_scale);
+        const bias_h: f16 = @floatCast(min_v);
+        const scale_f: f32 = @floatCast(scale_h);
+        const bias_f: f32 = @floatCast(bias_h);
+
+        const sb_off = g * @sizeOf(quant.ScaleBias);
+        std.mem.writeInt(u16, params[sb_off..][0..2], @bitCast(scale_h), .little);
+        std.mem.writeInt(u16, params[sb_off + 2 ..][0..2], @bitCast(bias_h), .little);
+
+        const dst_g = qweight[g * (gs / 2) ..][0 .. gs / 2];
+        for (0..gs / 2) |i| {
+            const v0 = grp[2 * i];
+            const v1 = grp[2 * i + 1];
+            const q0_f: f32 = if (scale_f > 0.0) std.math.clamp(@round((v0 - bias_f) / scale_f), 0.0, 15.0) else 0.0;
+            const q1_f: f32 = if (scale_f > 0.0) std.math.clamp(@round((v1 - bias_f) / scale_f), 0.0, 15.0) else 0.0;
+            const q0: u8 = @intFromFloat(q0_f);
+            const q1: u8 = @intFromFloat(q1_f);
+            dst_g[i] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+        }
+    }
+    return .{ .qweight = qweight, .params = params };
+}
+
+/// Builds a deterministic in-memory 16 KiB-aligned synthetic `qwen4_exp_mtp` `.amf` image
+/// matching the real HF `Qwen4-35B-A3B` MTP tensor layout (`pre_fc_norm_embedding`,
+/// 4-stream `pre_fc_norm_hidden`, `fc_embedding`, `fc_hidden`, `attn_hc`, `mlp_hc`,
+/// `attn.idx`, `q_gate_proj`, routed MoE + `shared_expert` + `shared_expert_gate`, `hc_mixer`).
+pub fn buildSyntheticQwen4MtpAmfImage(
+    allocator: std.mem.Allocator,
+    cfg: DraftConfig,
+    seed: u64,
+    opts: SynthQwen4MtpOptions,
+) ![]u8 {
+    var recs: std.ArrayList(SynthQuantRec) = .empty;
+    defer {
+        for (recs.items) |r| {
+            allocator.free(r.name);
+            allocator.free(r.data);
+            if (r.params.len > 0) allocator.free(r.params);
+        }
+        recs.deinit(allocator);
+    }
+
+    const h = cfg.hidden_size;
+    const hc = cfg.hc_count;
+    const hc_h = hc * h;
+    const lr = cfg.hc_lowrank;
+    const q_dim = cfg.qDim();
+    const kv_dim = cfg.kvDim();
+    const v_dim = cfg.vDim();
+    const o_in_dim = cfg.oInDim();
+    const moe_inter = cfg.moe_intermediate_size;
+    const sh_inter = cfg.shared_expert_intermediate_size;
+    const inv_h = 0.4 / @sqrt(@as(f32, @floatFromInt(h)));
+    const inv_hc_h = 0.4 / @sqrt(@as(f32, @floatFromInt(hc_h)));
+    const inv_lr = 0.4 / @sqrt(@as(f32, @floatFromInt(lr)));
+    var tidx: u64 = 1;
+
+    const addBf16_2d = struct {
+        fn call(alloc: std.mem.Allocator, list: *std.ArrayList(SynthQuantRec), name: []const u8, kind: amf.TensorKind, n: u32, k: u32, amp: f32, s: u64) !void {
+            const nm = try alloc.dupe(u8, name);
+            errdefer alloc.free(nm);
+            const data = if (amp == 0.0) blk: {
+                const z = try alloc.alloc(u8, @as(usize, n) * k * 2);
+                @memset(z, 0);
+                break :blk z;
+            } else try fillBf16(alloc, @as(usize, n) * k, amp, false, s);
+            errdefer alloc.free(data);
+            try list.append(alloc, .{ .name = nm, .kind = kind, .dtype = .bf16, .shape = .{ n, k, 0, 0 }, .rank = 2, .data = data });
+        }
+    }.call;
+
+    const addNormRawBf16 = struct {
+        fn call(alloc: std.mem.Allocator, list: *std.ArrayList(SynthQuantRec), name: []const u8, dim: u32, amp: f32, s: u64) !void {
+            const nm = try alloc.dupe(u8, name);
+            errdefer alloc.free(nm);
+            // Zero-centered raw `w` (`(1 + w)` applied at runtime / load).
+            const data = try fillBf16(alloc, dim, amp, false, s);
+            errdefer alloc.free(data);
+            try list.append(alloc, .{ .name = nm, .kind = .norm, .dtype = .bf16, .shape = .{ dim, 0, 0, 0 }, .rank = 1, .data = data });
+        }
+    }.call;
+
+    if (!opts.share_target_embed_lm) {
+        try addBf16_2d(allocator, &recs, "embed_tokens.weight", .embedding, cfg.vocab_size, h, 0.25, seed + tidx);
+        tidx += 1;
+        try addBf16_2d(allocator, &recs, "lm_head.weight", .lm_head, cfg.draft_vocab_size, h, inv_h, seed + tidx);
+        tidx += 1;
+    }
+
+    try addNormRawBf16(allocator, &recs, "pre_fc_norm_embedding.weight", h, 0.15, seed + tidx);
+    tidx += 1;
+
+    // Asymmetric 4-stream `pre_fc_norm_hidden.weight` (raw zero-centered `w` so `(1 + w)` has stream means `pre_hid_stream_plus1_means`).
+    {
+        const nm = try allocator.dupe(u8, "pre_fc_norm_hidden.weight");
+        errdefer allocator.free(nm);
+        const data = try allocator.alloc(u8, @as(usize, hc_h) * 2);
+        errdefer allocator.free(data);
+        var rng = (seed + tidx) ^ 0x517C_C1B7_2722_0A95;
+        for (0..hc) |s| {
+            const mean_raw: f32 = opts.pre_hid_stream_plus1_means[s % 4] - 1.0;
+            for (0..h) |d| {
+                const u = @as(f32, @floatFromInt(nextRng(&rng) & 0xFFFF)) / 65535.0;
+                const jitter = (u * 2.0 - 1.0) * 0.03;
+                const w_val = mean_raw + jitter;
+                const idx = s * h + d;
+                std.mem.writeInt(u16, data[idx * 2 ..][0..2], quant.f32ToFloatBits(.bf16, w_val), .little);
+            }
+        }
+        try recs.append(allocator, .{ .name = nm, .kind = .norm, .dtype = .bf16, .shape = .{ hc_h, 0, 0, 0 }, .rank = 1, .data = data });
+        tidx += 1;
+    }
+
+    try addBf16_2d(allocator, &recs, "fc_embedding.weight", .dense, h, h, inv_h, seed + tidx);
+    tidx += 1;
+    try addBf16_2d(allocator, &recs, "fc_hidden.weight", .dense, h, h, inv_h, seed + tidx);
+    tidx += 1;
+
+    // Final `hc_mixer`
+    try addNormRawBf16(allocator, &recs, "hc_mixer.hc_norm.weight", hc_h, 0.10, seed + tidx);
+    tidx += 1;
+    try addBf16_2d(allocator, &recs, "hc_mixer.in_mix_dn.weight", .dense, lr, hc_h, inv_hc_h, seed + tidx);
+    tidx += 1;
+    try addBf16_2d(allocator, &recs, "hc_mixer.in_mix_up.weight", .dense, hc_h, lr, inv_lr, seed + tidx);
+    tidx += 1;
+
+    var nb: [96]u8 = undefined;
+    for (0..cfg.num_hidden_layers) |l| {
+        inline for (.{ "attn_hc", "mlp_hc" }) |tag| {
+            try addNormRawBf16(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.{s}.hc_norm.weight", .{ l, tag }) catch unreachable, hc_h, 0.10, seed + tidx);
+            tidx += 1;
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.{s}.in_mix_dn.weight", .{ l, tag }) catch unreachable, .dense, lr, hc_h, inv_hc_h, seed + tidx);
+            tidx += 1;
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.{s}.in_mix_up.weight", .{ l, tag }) catch unreachable, .dense, hc_h, lr, inv_lr, seed + tidx);
+            tidx += 1;
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.{s}.blk_inj.weight", .{ l, tag }) catch unreachable, .dense, hc, hc_h, inv_hc_h, seed + tidx);
+            tidx += 1;
+        }
+        if (cfg.indexer_head_dim > 0) {
+            const ihd = cfg.indexer_head_dim;
+            const iqk_n = (cfg.indexer_n_heads + cfg.indexer_kv_heads) * ihd;
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.attn.idx.qk_proj.weight", .{l}) catch unreachable, .dense, iqk_n, h, inv_h, seed + tidx);
+            tidx += 1;
+            try addNormRawBf16(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.attn.idx.q_norm.weight", .{l}) catch unreachable, ihd, 0.10, seed + tidx);
+            tidx += 1;
+            try addNormRawBf16(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.attn.idx.k_norm.weight", .{l}) catch unreachable, ihd, 0.10, seed + tidx);
+            tidx += 1;
+        }
+        try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj.weight", .{l}) catch unreachable, .dense, q_dim, h, inv_h, seed + tidx);
+        tidx += 1;
+        try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_gate_proj.weight", .{l}) catch unreachable, .dense, q_dim, h, inv_h, seed + tidx);
+        tidx += 1;
+        try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj.weight", .{l}) catch unreachable, .dense, kv_dim, h, inv_h, seed + tidx);
+        tidx += 1;
+        try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj.weight", .{l}) catch unreachable, .dense, v_dim, h, inv_h, seed + tidx);
+        tidx += 1;
+        try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{l}) catch unreachable, .dense, h, o_in_dim, if (opts.zero_sublayers) 0.0 else inv_h, seed + tidx);
+        tidx += 1;
+        try addNormRawBf16(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{l}) catch unreachable, cfg.head_dim, 0.10, seed + tidx);
+        tidx += 1;
+        try addNormRawBf16(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{l}) catch unreachable, cfg.head_dim, 0.10, seed + tidx);
+        tidx += 1;
+
+        // MoE router + experts + shared expert + shared_expert_gate
+        try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate.weight", .{l}) catch unreachable, .dense, cfg.num_experts, h, inv_h, seed + tidx);
+        tidx += 1;
+        for (0..cfg.num_experts) |e_idx| {
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.mlp.experts.{d}.gate_proj.weight", .{ l, e_idx }) catch unreachable, .dense, moe_inter, h, inv_h, seed + tidx);
+            tidx += 1;
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.mlp.experts.{d}.up_proj.weight", .{ l, e_idx }) catch unreachable, .dense, moe_inter, h, inv_h, seed + tidx);
+            tidx += 1;
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.mlp.experts.{d}.down_proj.weight", .{ l, e_idx }) catch unreachable, .dense, h, moe_inter, if (opts.zero_sublayers) 0.0 else inv_h, seed + tidx);
+            tidx += 1;
+        }
+        if (sh_inter > 0) {
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.mlp.shared_expert.gate_proj.weight", .{l}) catch unreachable, .dense, sh_inter, h, inv_h, seed + tidx);
+            tidx += 1;
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.mlp.shared_expert.up_proj.weight", .{l}) catch unreachable, .dense, sh_inter, h, inv_h, seed + tidx);
+            tidx += 1;
+            try addBf16_2d(allocator, &recs, std.fmt.bufPrint(&nb, "layers.{d}.mlp.shared_expert.down_proj.weight", .{l}) catch unreachable, .dense, h, sh_inter, if (opts.zero_sublayers) 0.0 else inv_h, seed + tidx);
+            tidx += 1;
+
+            if (opts.shared_gate_mode != .absent) {
+                const sg_f32 = try allocator.alloc(f32, h);
+                defer allocator.free(sg_f32);
+                if (opts.shared_gate_f32.len == h) {
+                    @memcpy(sg_f32, opts.shared_gate_f32);
+                } else {
+                    var rng = (seed + tidx) ^ 0x9E37_79B9_7F4A_7C15;
+                    for (0..h) |d| {
+                        const u = @as(f32, @floatFromInt(nextRng(&rng) & 0xFFFF)) / 65535.0;
+                        sg_f32[d] = (u * 2.0 - 1.0) * 0.5;
+                    }
+                }
+                tidx += 1;
+                switch (opts.shared_gate_mode) {
+                    .bf16_weight => {
+                        const nm = try allocator.dupe(u8, std.fmt.bufPrint(&nb, "layers.{d}.mlp.shared_expert_gate.weight", .{l}) catch unreachable);
+                        errdefer allocator.free(nm);
+                        const data = try allocator.alloc(u8, @as(usize, h) * 2);
+                        errdefer allocator.free(data);
+                        for (0..h) |d| {
+                            std.mem.writeInt(u16, data[d * 2 ..][0..2], quant.f32ToFloatBits(.bf16, sg_f32[d]), .little);
+                        }
+                        try recs.append(allocator, .{ .name = nm, .kind = .dense, .dtype = .bf16, .shape = .{ 1, h, 0, 0 }, .rank = 2, .data = data });
+                    },
+                    .q4_affine => {
+                        const nm = try allocator.dupe(u8, std.fmt.bufPrint(&nb, "layers.{d}.mlp.shared_expert_gate", .{l}) catch unreachable);
+                        errdefer allocator.free(nm);
+                        const packed_q4 = try packRowQ4AffineGs64(allocator, sg_f32);
+                        errdefer allocator.free(packed_q4.qweight);
+                        errdefer allocator.free(packed_q4.params);
+                        try recs.append(allocator, .{
+                            .name = nm,
+                            .kind = .dense,
+                            .dtype = .q4_affine,
+                            .shape = .{ 1, h, 0, 0 },
+                            .rank = 2,
+                            .quant_bits = 4,
+                            .group_size = 64,
+                            .data = packed_q4.qweight,
+                            .params = packed_q4.params,
+                        });
+                    },
+                    .absent => unreachable,
+                }
+            }
+        }
+    }
+
+    const dir_offset: usize = page.APPLE_PAGE_SIZE;
+    const dir_raw_len: usize = recs.items.len * @sizeOf(amf.TensorEntry);
+    const dir_bytes: usize = try page.alignUp(dir_raw_len);
+    var total_size: usize = dir_offset + dir_bytes;
+    for (recs.items) |r| {
+        const payload = if (r.params.len > 0) amf.align64(r.data.len) + r.params.len else r.data.len;
+        total_size += try page.alignUp(payload);
+    }
+
+    const image = try allocator.alloc(u8, total_size);
+    errdefer allocator.free(image);
+    @memset(image, 0);
+
+    const entries = try allocator.alloc(amf.TensorEntry, recs.items.len);
+    defer allocator.free(entries);
+
+    var cursor: usize = dir_offset + dir_bytes;
+    for (recs.items, 0..) |r, i| {
+        const p_off: usize = if (r.params.len > 0) amf.align64(r.data.len) else 0;
+        const payload: usize = if (r.params.len > 0) p_off + r.params.len else r.data.len;
+        const blob_bytes = try page.alignUp(payload);
+        @memcpy(image[cursor .. cursor + r.data.len], r.data);
+        if (r.params.len > 0) {
+            @memcpy(image[cursor + p_off .. cursor + p_off + r.params.len], r.params);
+        }
+        const crc = std.hash.Crc32.hash(image[cursor .. cursor + blob_bytes]);
+        var e = amf.TensorEntry.zeroed(r.name, r.kind, r.dtype);
+        e.rank = r.rank;
+        e.shape = r.shape;
+        e.quant_bits = r.quant_bits;
+        e.group_size = r.group_size;
+        e.blob_offset = cursor;
+        e.blob_bytes = blob_bytes;
+        e.data_bytes = r.data.len;
+        e.params_offset = p_off;
+        e.params_bytes = r.params.len;
+        e.blob_crc32 = crc;
+        entries[i] = e;
+        cursor += blob_bytes;
+    }
+
+    const dir_slice = std.mem.sliceAsBytes(entries);
+    @memcpy(image[dir_offset .. dir_offset + dir_slice.len], dir_slice);
+    const dir_crc = std.hash.Crc32.hash(dir_slice);
+
+    var hdr: amf.Header = .{
+        .magic = amf.MAGIC,
+        .version = amf.FORMAT_VERSION,
+        .flags = 0,
+        .page_size = page.APPLE_PAGE_SIZE,
+        .checksum_algo = amf.CHECKSUM_CRC32_IEEE,
+        .tensor_count = @intCast(entries.len),
+        .reserved0 = 0,
+        .directory_offset = dir_offset,
+        .directory_bytes = dir_bytes,
+        .directory_crc32 = dir_crc,
+        .header_crc32 = 0,
+        .model_id = @splat(0),
+        .reserved1 = 0,
+    };
+    const mid = "qwen4-mtp-test";
+    @memcpy(hdr.model_id[0..mid.len], mid);
+    hdr.header_crc32 = amf.computeHeaderCrc32(&hdr);
+    @memcpy(image[0..@sizeOf(amf.Header)], std.mem.asBytes(&hdr));
+    return image;
+}
+
+fn cosineSimF16Slices(a: []const f16, b: []const f16) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (0..a.len) |i| {
+        const av: f64 = @floatCast(a[i]);
+        const bv: f64 = @floatCast(b[i]);
+        dot += av * bv;
+        na += av * av;
+        nb += bv * bv;
+    }
+    return dot / (@sqrt(na) * @sqrt(nb) + 1e-12);
+}
+
+fn cosineSimF32Slices(a: []const f32, b: []const f32) f64 {
+    std.debug.assert(a.len == b.len);
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (0..a.len) |i| {
+        const av: f64 = a[i];
+        const bv: f64 = b[i];
+        dot += av * bv;
+        na += av * av;
+        nb += bv * bv;
+    }
+    return dot / (@sqrt(na) * @sqrt(nb) + 1e-12);
+}
+
+fn refBf16MatVec(w_bf16: []const u8, x: []const f32, n: usize, k: usize, out: []f32) void {
+    for (0..n) |row| {
+        var acc: f64 = 0.0;
+        for (0..k) |col| {
+            const idx = row * k + col;
+            const w = quant.bf16ToF32(std.mem.readInt(u16, w_bf16[idx * 2 ..][0..2], .little));
+            acc += @as(f64, w) * @as(f64, x[col]);
+        }
+        out[row] = @floatCast(acc);
+    }
+}
+
+test "M9.17: qwen4_exp_mtp rope_theta defaults to 1e7 when omitted and honors explicit JSON overrides" {
+    const allocator = std.testing.allocator;
+
+    const legacy_q4_json =
+        \\{"draft_format":"qwen4_exp_mtp","num_hidden_layers":1,"hidden_size":2048,"vocab_size":248320,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"hc_count":4,"hc_lowrank":256,"output_gate_type":"sigmoid","indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":128,"num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,"shared_expert_intermediate_size":512}
+    ;
+    const cfg_default = try DraftConfig.fromJson(allocator, legacy_q4_json);
+    try std.testing.expectEqual(MtpArch.qwen4_exp, cfg_default.mtp_arch);
+    try std.testing.expectEqual(@as(f32, 10_000_000.0), cfg_default.rope_theta);
+    try std.testing.expect(!cfg_default.rope_theta_explicit);
+    try std.testing.expectEqual(@as(u32, 64), cfg_default.rope_dim);
+    try std.testing.expectEqual(@as(f32, 1e-6), cfg_default.rms_norm_eps);
+
+    const explicit_theta_json =
+        \\{"draft_format":"qwen4_exp_mtp","num_hidden_layers":1,"hidden_size":2048,"vocab_size":248320,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"hc_count":4,"hc_lowrank":256,"moe_intermediate_size":512,"rope_theta":1000000.0}
+    ;
+    const cfg_explicit = try DraftConfig.fromJson(allocator, explicit_theta_json);
+    try std.testing.expectEqual(@as(f32, 1_000_000.0), cfg_explicit.rope_theta);
+    try std.testing.expect(cfg_explicit.rope_theta_explicit);
+
+    const rope_params_json =
+        \\{"draft_format":"qwen4_exp_mtp","num_hidden_layers":1,"hidden_size":2048,"vocab_size":248320,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"hc_count":4,"hc_lowrank":256,"moe_intermediate_size":512,"rope_parameters":{"rope_theta":5000000.0}}
+    ;
+    const cfg_rp = try DraftConfig.fromJson(allocator, rope_params_json);
+    try std.testing.expectEqual(@as(f32, 5_000_000.0), cfg_rp.rope_theta);
+    try std.testing.expect(cfg_rp.rope_theta_explicit);
+
+    // Non-Qwen4 standard MTP still defaults to 1e6 when omitted.
+    const std_mtp_json =
+        \\{"draft_format":"mtp","num_hidden_layers":1,"hidden_size":128,"vocab_size":512,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"intermediate_size":256}
+    ;
+    const cfg_std = try DraftConfig.fromJson(allocator, std_mtp_json);
+    try std.testing.expectEqual(@as(f32, 1_000_000.0), cfg_std.rope_theta);
+    try std.testing.expect(!cfg_std.rope_theta_explicit);
+}
+
+test "M9.17: qwen4_exp_mtp global GemmaRMSNorm(4*H) + per-stream fc_hidden + broadcast fc_embedding + depth >= 2 self-feed parity (GPU == SME2 == FP32 ref)" {
+    const allocator = std.testing.allocator;
+    const h: usize = 64;
+    const hc: usize = 4;
+    const hc_h: usize = hc * h;
+    const vocab: u32 = 256;
+
+    const tmp_dir = try graph.makeTestTempDir(allocator, "m917-q4mtp-math");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    var synth = try graph.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = h,
+        .vocab_size = vocab,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .gdn_kh = 2,
+        .gdn_vh = 2,
+        .gdn_kd = 32,
+        .gdn_vd = 32,
+        .moe_inter = 32,
+        .shared_inter = 32,
+        .num_experts = 4,
+        .top_k = 2,
+        .use_qwen4_hc = true,
+        .tmp_dir = tmp_dir,
+    });
+    defer synth.deinit(allocator);
+
+    var target = try graph.GraphModel.loadFromBytes(allocator, synth.amf_bytes, synth.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 16,
+        .enable_feature_taps = true,
+        .startup_canary = false,
+    });
+    defer target.deinit(allocator);
+
+    const dcfg: DraftConfig = .{
+        .format = .mtp,
+        .mtp_arch = .qwen4_exp,
+        .vocab_size = vocab,
+        .draft_vocab_size = vocab,
+        .hidden_size = h,
+        .target_hidden_size = h,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .v_head_dim = 64,
+        .rope_dim = 16,
+        .hc_count = hc,
+        .hc_lowrank = 16,
+        .q_output_gate_sigmoid = true,
+        .indexer_n_heads = 2,
+        .indexer_kv_heads = 1,
+        .indexer_head_dim = 32,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .moe_intermediate_size = 32,
+        .shared_expert_intermediate_size = 32,
+        .intermediate_size = 32,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+        .share_embed_tokens = true,
+        .share_lm_head = true,
+    };
+
+    // Zero sublayers (`o_proj = 0`, `down_proj = 0`) isolates the exact 4-stream pre_fc_norm + fc_hidden + fc_embedding
+    // and depth >= 2 pre-hc_mixer self-feed equation for bit-accurate FP32 analytical verification.
+    const mtp_bytes = try buildSyntheticQwen4MtpAmfImage(allocator, dcfg, 0x9170_0001, .{
+        .zero_sublayers = true,
+        .shared_gate_mode = .bf16_weight,
+        .pre_hid_stream_plus1_means = .{ 0.8246, 0.7977, 0.9868, 0.0415 },
+        .share_target_embed_lm = false,
+    });
+    defer allocator.free(mtp_bytes);
+
+    var dh_gpu = try DraftHead.loadFromBytesForGraph(allocator, &target, mtp_bytes, dcfg, .{
+        .placement = .gpu,
+        .max_seq_len = 32,
+        .max_tree_slots = 16,
+    });
+    defer dh_gpu.deinitForGraph(allocator, &target);
+
+    var dh_sme = try DraftHead.loadFromBytesForGraph(allocator, &target, mtp_bytes, dcfg, .{
+        .placement = .cpu_sme2,
+        .max_seq_len = 32,
+        .max_tree_slots = 16,
+    });
+    defer dh_sme.deinitForGraph(allocator, &target);
+
+    // Seed target `accepted_top_hc_host` with 2 tokens having strongly distinct per-stream magnitudes
+    // (stream 0 ~ 0.3, stream 1 ~ 1.2, stream 2 ~ 2.5, stream 3 ~ 5.0) so global RMS != per-stream RMS!
+    const stream_scales = [4]f32{ 0.3, 1.2, 2.5, 5.0 };
+    for (0..2) |r| {
+        for (0..hc) |s| {
+            for (0..h) |d| {
+                const phase = @as(f32, @floatFromInt(r * 37 + s * 19 + d + 1)) * 0.17;
+                target.accepted_top_hc_host[r * hc_h + s * h + d] = @floatCast(@sin(phase) * stream_scales[s]);
+            }
+        }
+    }
+
+    const sync_toks = [_]u32{ 13, 42 };
+    try dh_gpu.syncAcceptedForGraph(&target, &sync_toks, target.accepted_top_hc_bind, 0, 4);
+    try dh_sme.syncAcceptedForGraph(&target, &sync_toks, target.accepted_top_hc_bind, 0, 4);
+
+    // Build independent pure-FP32 upstream reference for depth 0 (row 1 -> root `hidden_pool_hc[0]`)
+    // AND depth 1 (feeding `hidden_pool_hc[0]` with token 77 -> slot 0 `hidden_pool_hc[1]`).
+    var parsed = try amf.Parsed.parseBytes(allocator, mtp_bytes);
+    defer parsed.deinit(allocator);
+    const emb_e = parsed.find("embed_tokens.weight").?;
+    const emb_raw = mtp_bytes[@intCast(emb_e.blob_offset)..][0..@intCast(emb_e.data_bytes)];
+    const pre_emb_e = parsed.find("pre_fc_norm_embedding.weight").?;
+    const pre_emb_raw = mtp_bytes[@intCast(pre_emb_e.blob_offset)..][0..@intCast(pre_emb_e.data_bytes)];
+    const fc_emb_e = parsed.find("fc_embedding.weight").?;
+    const fc_emb_raw = mtp_bytes[@intCast(fc_emb_e.blob_offset)..][0..@intCast(fc_emb_e.data_bytes)];
+    const fc_hid_e = parsed.find("fc_hidden.weight").?;
+    const fc_hid_raw = mtp_bytes[@intCast(fc_hid_e.blob_offset)..][0..@intCast(fc_hid_e.data_bytes)];
+
+    const evalStepRef = struct {
+        fn run(
+            h_in_f16: []const f16,
+            tok: u32,
+            emb_w: []const u8,
+            pre_emb_w: []const u8,
+            pre_hid_plus1: []const f32,
+            fc_emb_w: []const u8,
+            fc_hid_w: []const u8,
+            per_stream_broken: bool,
+            out_4h: []f32,
+        ) void {
+            // 1. emb_proj = fc_embedding(GemmaRMSNorm_H(emb))
+            var emb_f32: [h]f32 = undefined;
+            var sq_e: f64 = 0.0;
+            for (0..h) |d| {
+                const idx = @as(usize, tok) * h + d;
+                const v = quant.bf16ToF32(std.mem.readInt(u16, emb_w[idx * 2 ..][0..2], .little));
+                emb_f32[d] = v;
+                sq_e += @as(f64, v) * @as(f64, v);
+            }
+            const inv_rms_e: f32 = @floatCast(1.0 / @sqrt(sq_e / @as(f64, @floatFromInt(h)) + 1e-6));
+            var e_norm: [h]f32 = undefined;
+            for (0..h) |d| {
+                const w = quant.bf16ToF32(std.mem.readInt(u16, pre_emb_w[d * 2 ..][0..2], .little)) + 1.0;
+                e_norm[d] = emb_f32[d] * inv_rms_e * w;
+            }
+            var emb_proj: [h]f32 = undefined;
+            refBf16MatVec(fc_emb_w, &e_norm, h, h, &emb_proj);
+
+            // 2. h_norm = GlobalGemmaRMSNorm_{4H}(h_in) (or broken per-stream for negative contrast)
+            var h_norm: [hc_h]f32 = undefined;
+            if (!per_stream_broken) {
+                var sq_h: f64 = 0.0;
+                for (0..hc_h) |k| {
+                    const xf: f64 = @floatCast(h_in_f16[k]);
+                    sq_h += xf * xf;
+                }
+                const inv_rms_h: f32 = @floatCast(1.0 / @sqrt(sq_h / @as(f64, @floatFromInt(hc_h)) + 1e-6));
+                for (0..hc_h) |k| {
+                    h_norm[k] = @as(f32, @floatCast(h_in_f16[k])) * inv_rms_h * pre_hid_plus1[k];
+                }
+            } else {
+                for (0..hc) |s| {
+                    var sq_s: f64 = 0.0;
+                    for (0..h) |d| {
+                        const xf: f64 = @floatCast(h_in_f16[s * h + d]);
+                        sq_s += xf * xf;
+                    }
+                    const inv_rms_s: f32 = @floatCast(1.0 / @sqrt(sq_s / @as(f64, @floatFromInt(h)) + 1e-6));
+                    for (0..h) |d| {
+                        h_norm[s * h + d] = @as(f32, @floatCast(h_in_f16[s * h + d])) * inv_rms_s * pre_hid_plus1[s * h + d];
+                    }
+                }
+            }
+            // 3. Per-stream fc_hidden + broadcast emb_proj
+            for (0..hc) |s| {
+                var hid_s: [h]f32 = undefined;
+                refBf16MatVec(fc_hid_w, h_norm[s * h ..][0..h], h, h, &hid_s);
+                for (0..h) |d| {
+                    out_4h[s * h + d] = hid_s[d] + emb_proj[d];
+                }
+            }
+        }
+    }.run;
+
+    var ref_root: [hc_h]f32 = undefined;
+    var ref_root_broken_per_stream: [hc_h]f32 = undefined;
+    evalStepRef(
+        target.accepted_top_hc_host[hc_h .. 2 * hc_h],
+        sync_toks[1],
+        emb_raw,
+        pre_emb_raw,
+        dh_gpu.qwen4_pre_fc_norm_hid_full_f32,
+        fc_emb_raw,
+        fc_hid_raw,
+        false,
+        &ref_root,
+    );
+    evalStepRef(
+        target.accepted_top_hc_host[hc_h .. 2 * hc_h],
+        sync_toks[1],
+        emb_raw,
+        pre_emb_raw,
+        dh_gpu.qwen4_pre_fc_norm_hid_full_f32,
+        fc_emb_raw,
+        fc_hid_raw,
+        true,
+        &ref_root_broken_per_stream,
+    );
+
+    var gpu_root_f32: [hc_h]f32 = undefined;
+    var sme_root_f32: [hc_h]f32 = undefined;
+    for (0..hc_h) |k| {
+        gpu_root_f32[k] = @floatCast(dh_gpu.qwen4_hidden_pool_hc_host[k]);
+        sme_root_f32[k] = @floatCast(dh_sme.qwen4_hidden_pool_hc_host[k]);
+    }
+    const cos_gpu_ref = cosineSimF32Slices(&gpu_root_f32, &ref_root);
+    const cos_sme_ref = cosineSimF32Slices(&sme_root_f32, &ref_root);
+    const cos_gpu_broken = cosineSimF32Slices(&gpu_root_f32, &ref_root_broken_per_stream);
+    try std.testing.expect(cos_gpu_ref >= 0.9999);
+    try std.testing.expect(cos_sme_ref >= 0.9999);
+    // Global 4*H RMSNorm MUST differ noticeably from broken per-stream norm under asymmetric stream scales.
+    try std.testing.expect(cos_gpu_broken < 0.98);
+    // Streams 2 (scale 2.5, norm weight ~0.99) and 3 (scale 5.0, norm weight ~0.04) MUST be distinct (no 1-stream duplication).
+    try std.testing.expect(cosineSimF32Slices(gpu_root_f32[2 * h .. 3 * h], gpu_root_f32[3 * h .. 4 * h]) < 0.95);
+
+    // Depth 2 (`stepTreeBatch` with parent = 0 -> slots 0, 1) + Depth 3 (parents = 1, 2 -> slots 2, 3):
+    // verifies MTP feeds back its own pre-`hc_mixer` 4-stream state!
+    const d2_toks = [_]u32{ 77, 91 };
+    const d2_parents = [_]u32{ 0, 0 };
+    const d2_pos = [_]u32{ 2, 2 };
+    const d2_masks = [_]u64{ 0b01, 0b10 };
+    var c2_gpu: [2 * 4]moe.TopKCandidate = undefined;
+    var c2_sme: [2 * 4]moe.TopKCandidate = undefined;
+    try dh_gpu.stepTreeBatchForGraph(&target, &d2_toks, &d2_parents, &d2_pos, &d2_masks, 0, 4, &c2_gpu);
+    try dh_sme.stepTreeBatchForGraph(&target, &d2_toks, &d2_parents, &d2_pos, &d2_masks, 0, 4, &c2_sme);
+
+    var ref_d2_slot0: [hc_h]f32 = undefined;
+    evalStepRef(
+        dh_gpu.qwen4_hidden_pool_hc_host[0..hc_h],
+        d2_toks[0],
+        emb_raw,
+        pre_emb_raw,
+        dh_gpu.qwen4_pre_fc_norm_hid_full_f32,
+        fc_emb_raw,
+        fc_hid_raw,
+        false,
+        &ref_d2_slot0,
+    );
+    var gpu_d2_slot0: [hc_h]f32 = undefined;
+    var sme_d2_slot0: [hc_h]f32 = undefined;
+    for (0..hc_h) |k| {
+        gpu_d2_slot0[k] = @floatCast(dh_gpu.qwen4_hidden_pool_hc_host[hc_h + k]);
+        sme_d2_slot0[k] = @floatCast(dh_sme.qwen4_hidden_pool_hc_host[hc_h + k]);
+    }
+    try std.testing.expect(cosineSimF32Slices(&gpu_d2_slot0, &ref_d2_slot0) >= 0.9999);
+    try std.testing.expect(cosineSimF32Slices(&sme_d2_slot0, &ref_d2_slot0) >= 0.9999);
+
+    // Depth 3: parent_hidden_rows = { 1, 2 } (slots 0 and 1 from depth 2) -> slots 2, 3.
+    const d3_toks = [_]u32{ 103, 117 };
+    const d3_parents = [_]u32{ 1, 2 };
+    const d3_pos = [_]u32{ 3, 3 };
+    const d3_masks = [_]u64{ 0b0001, 0b0010, 0b0101, 0b1010 };
+    var c3_gpu: [2 * 4]moe.TopKCandidate = undefined;
+    var c3_sme: [2 * 4]moe.TopKCandidate = undefined;
+    try dh_gpu.stepTreeBatchForGraph(&target, &d3_toks, &d3_parents, &d3_pos, &d3_masks, 2, 4, &c3_gpu);
+    try dh_sme.stepTreeBatchForGraph(&target, &d3_toks, &d3_parents, &d3_pos, &d3_masks, 2, 4, &c3_sme);
+
+    var ref_d3_slot2: [hc_h]f32 = undefined;
+    evalStepRef(
+        dh_gpu.qwen4_hidden_pool_hc_host[hc_h .. 2 * hc_h],
+        d3_toks[0],
+        emb_raw,
+        pre_emb_raw,
+        dh_gpu.qwen4_pre_fc_norm_hid_full_f32,
+        fc_emb_raw,
+        fc_hid_raw,
+        false,
+        &ref_d3_slot2,
+    );
+    var gpu_d3_slot2: [hc_h]f32 = undefined;
+    var sme_d3_slot2: [hc_h]f32 = undefined;
+    for (0..hc_h) |k| {
+        gpu_d3_slot2[k] = @floatCast(dh_gpu.qwen4_hidden_pool_hc_host[3 * hc_h + k]);
+        sme_d3_slot2[k] = @floatCast(dh_sme.qwen4_hidden_pool_hc_host[3 * hc_h + k]);
+    }
+    try std.testing.expect(cosineSimF32Slices(&gpu_d3_slot2, &ref_d3_slot2) >= 0.9999);
+    try std.testing.expect(cosineSimF32Slices(&sme_d3_slot2, &ref_d3_slot2) >= 0.9999);
+    try std.testing.expectEqual(dh_gpu.rootCandidates()[0].token_id, dh_sme.rootCandidates()[0].token_id);
+    try std.testing.expectEqual(c2_gpu[0].token_id, c2_sme[0].token_id);
+    try std.testing.expectEqual(c3_gpu[0].token_id, c3_sme[0].token_id);
+    try std.testing.expectEqual(@as(u64, 3), dh_gpu.gpu_eh_proj_dispatches);
+    try std.testing.expectEqual(@as(u64, 0), dh_sme.gpu_eh_proj_dispatches);
+    try std.testing.expectEqual(@as(u64, 3), dh_sme.sme2_eval_count);
+}
+
+test "M9.17: qwen4_exp_mtp quantized Q4_AFFINE shared_expert_gate vs BF16 shared_expert_gate.weight load & forward parity" {
+    const allocator = std.testing.allocator;
+    const h: usize = 64;
+    const vocab: u32 = 256;
+
+    const tmp_dir = try graph.makeTestTempDir(allocator, "m917-q4-sgate");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    var synth = try graph.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = h,
+        .vocab_size = vocab,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .gdn_kh = 2,
+        .gdn_vh = 2,
+        .gdn_kd = 32,
+        .gdn_vd = 32,
+        .moe_inter = 32,
+        .shared_inter = 32,
+        .num_experts = 4,
+        .top_k = 2,
+        .use_qwen4_hc = true,
+        .tmp_dir = tmp_dir,
+    });
+    defer synth.deinit(allocator);
+
+    var target = try graph.GraphModel.loadFromBytes(allocator, synth.amf_bytes, synth.cfg, .{
+        .max_seq_len = 32,
+        .max_tree_nodes = 16,
+        .enable_feature_taps = true,
+        .startup_canary = false,
+    });
+    defer target.deinit(allocator);
+
+    const prompt = [_]u32{ 3, 9, 15, 21 };
+    _ = try target.prefillChunkWithOptions(&prompt, 0, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+
+    const dcfg: DraftConfig = .{
+        .format = .mtp,
+        .mtp_arch = .qwen4_exp,
+        .vocab_size = vocab,
+        .draft_vocab_size = vocab,
+        .hidden_size = h,
+        .target_hidden_size = h,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .v_head_dim = 64,
+        .rope_dim = 16,
+        .hc_count = 4,
+        .hc_lowrank = 16,
+        .q_output_gate_sigmoid = true,
+        .indexer_n_heads = 2,
+        .indexer_kv_heads = 1,
+        .indexer_head_dim = 32,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .moe_intermediate_size = 32,
+        .shared_expert_intermediate_size = 32,
+        .intermediate_size = 32,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+        .share_embed_tokens = true,
+        .share_lm_head = true,
+    };
+
+    // Run the ungated (`absent`) draft first to observe the exact `x_norm` entering `shared_expert_gate`,
+    // then construct `gate_w = -2.0 * x_norm` so `sigmoid(x_norm @ gate_w) ~= 0.0` (strongly distinct from `1.0`).
+    const img_absent = try buildSyntheticQwen4MtpAmfImage(allocator, dcfg, 0x9170_0002, .{
+        .shared_gate_mode = .absent,
+    });
+    defer allocator.free(img_absent);
+
+    var dh_absent = try DraftHead.loadFromBytesForGraph(allocator, &target, img_absent, dcfg, .{
+        .placement = .gpu,
+        .max_seq_len = 32,
+        .max_tree_slots = 16,
+    });
+    defer dh_absent.deinitForGraph(allocator, &target);
+    try std.testing.expect(dh_absent.layers[0].moe.?.shared_expert_gate_f32 == null);
+    try dh_absent.syncAcceptedForGraph(&target, &prompt, target.accepted_top_hc_bind, 0, 4);
+
+    var gate_w: [h]f32 = undefined;
+    const last_xn = dh_absent.x_norm_host[(prompt.len - 1) * h ..][0..h];
+    for (0..h) |d| {
+        gate_w[d] = -2.0 * @as(f32, @floatCast(last_xn[d]));
+    }
+
+    const img_bf16 = try buildSyntheticQwen4MtpAmfImage(allocator, dcfg, 0x9170_0002, .{
+        .shared_gate_mode = .bf16_weight,
+        .shared_gate_f32 = &gate_w,
+    });
+    defer allocator.free(img_bf16);
+
+    const img_q4 = try buildSyntheticQwen4MtpAmfImage(allocator, dcfg, 0x9170_0002, .{
+        .shared_gate_mode = .q4_affine,
+        .shared_gate_f32 = &gate_w,
+    });
+    defer allocator.free(img_q4);
+
+    var dh_bf16 = try DraftHead.loadFromBytesForGraph(allocator, &target, img_bf16, dcfg, .{
+        .placement = .gpu,
+        .max_seq_len = 32,
+        .max_tree_slots = 16,
+    });
+    defer dh_bf16.deinitForGraph(allocator, &target);
+
+    var dh_q4 = try DraftHead.loadFromBytesForGraph(allocator, &target, img_q4, dcfg, .{
+        .placement = .gpu,
+        .max_seq_len = 32,
+        .max_tree_slots = 16,
+    });
+    defer dh_q4.deinitForGraph(allocator, &target);
+
+    const gw_bf16 = dh_bf16.layers[0].moe.?.shared_expert_gate_f32 orelse return error.TestUnexpectedResult;
+    const gw_q4 = dh_q4.layers[0].moe.?.shared_expert_gate_f32 orelse return error.TestUnexpectedResult;
+    try std.testing.expect(cosineSimF32Slices(gw_bf16, gw_q4) >= 0.995);
+
+    try dh_bf16.syncAcceptedForGraph(&target, &prompt, target.accepted_top_hc_bind, 0, 4);
+    try dh_q4.syncAcceptedForGraph(&target, &prompt, target.accepted_top_hc_bind, 0, 4);
+
+    const hc_h = 4 * h;
+    const cos_bf16_q4 = cosineSimF16Slices(
+        dh_bf16.qwen4_hidden_pool_hc_host[0..hc_h],
+        dh_q4.qwen4_hidden_pool_hc_host[0..hc_h],
+    );
+    try std.testing.expect(cos_bf16_q4 >= 0.999);
+    try std.testing.expectEqual(dh_bf16.rootCandidates()[0].token_id, dh_q4.rootCandidates()[0].token_id);
+
+    // Verify Q4 gate actually applies `sigmoid(x @ w_gate) ~= 0` (not silently stuck at `s_gate = 1.0`).
+    var diff_q4_bf16: f32 = 0.0;
+    var diff_absent_bf16: f32 = 0.0;
+    for (0..hc_h) |k| {
+        const b: f32 = @floatCast(dh_bf16.qwen4_hidden_pool_hc_host[k]);
+        const q: f32 = @floatCast(dh_q4.qwen4_hidden_pool_hc_host[k]);
+        const a: f32 = @floatCast(dh_absent.qwen4_hidden_pool_hc_host[k]);
+        diff_q4_bf16 += @abs(q - b);
+        diff_absent_bf16 += @abs(a - b);
+    }
+    try std.testing.expect(diff_absent_bf16 > 1e-2);
+    try std.testing.expect(diff_q4_bf16 < diff_absent_bf16 * 0.1);
 }

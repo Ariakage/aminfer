@@ -1132,6 +1132,7 @@ pub const GraphModel = struct {
     dense_up_host: []f16,
     dense_act_host: []f16,
     accepted_top_host: []f16,
+    accepted_top_hc_host: []f16 = &.{},
     accepted_aux_host: []f16,
 
     token_ids_bind: metal.BufferBinding,
@@ -1182,6 +1183,7 @@ pub const GraphModel = struct {
     hidden_capture_host: []f16 = &.{},
     hidden_capture_valid: []bool = &.{},
     accepted_top_bind: metal.BufferBinding,
+    accepted_top_hc_bind: metal.BufferBinding = undefined,
     accepted_aux_bind: metal.BufferBinding,
     aux_tree_base_off: u64,
 

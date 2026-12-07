@@ -320,6 +320,8 @@ pub const SynthQwen4BenchSpec = struct {
     ple_rows: u64 = 64,
     use_q4_experts: bool = false,
     mixed_q3_q4_q6_experts: bool = false,
+    use_qwen4_hc: bool = false,
+    hc_lowrank: u32 = 16,
     include_steplora: bool = false,
     core_start_layer: ?u32 = null,
     tmp_dir: ?[]const u8 = null,
@@ -416,6 +418,9 @@ pub fn buildSynthQwen4Bundle(
         .ple_embed_dim = h,
         .ple_ngram_order = 2,
         .ple_num_shards = ple_num_shards,
+        .is_qwen4_exp = spec.use_qwen4_hc,
+        .rmsnorm_unit_offset = spec.use_qwen4_hc,
+        .rope_theta = if (spec.use_qwen4_hc) 10_000_000.0 else 1_000_000.0,
     };
 
     var blobs: std.ArrayListUnmanaged(TestTensorBlob) = .empty;
@@ -480,12 +485,23 @@ pub fn buildSynthQwen4Bundle(
         const ln_po = try std.fmt.bufPrint(&nbuf, "layers.{d}.post_attention_layernorm.weight", .{l});
         try addBlob(allocator, &blobs, &owned_names, ln_po, .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, h, 1.0), 0, 0);
 
-        const gr_r = try std.fmt.bufPrint(&nbuf, "layers.{d}.gr.read_gate.weight", .{l});
-        try addBlob(allocator, &blobs, &owned_names, gr_r, .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sbase + 1, 4 * h, 0.1), 0, 0);
-        const gr_w = try std.fmt.bufPrint(&nbuf, "layers.{d}.gr.write_gate.weight", .{l});
-        try addBlob(allocator, &blobs, &owned_names, gr_w, .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sbase + 2, 4 * h, 0.1), 0, 0);
-        const gr_d = try std.fmt.bufPrint(&nbuf, "layers.{d}.gr.decay_gate.weight", .{l});
-        try addBlob(allocator, &blobs, &owned_names, gr_d, .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sbase + 3, 4 * h, 0.1), 0, 0);
+        if (spec.use_qwen4_hc) {
+            const hc_lr = spec.hc_lowrank;
+            inline for (.{ "attn_hc", "mlp_hc" }, 0..) |sub, si| {
+                const s0 = sbase + si * 4;
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.hc_norm.weight", .{ l, sub }), .norm, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, s0 + 0, 4 * h, 0.2), 0, 0);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_dn", .{ l, sub }), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ hc_lr, 4 * h, 0, 0 }, 2, try fillDeterministicBf16(allocator, s0 + 1, hc_lr * 4 * h, 0.08), 0, 0);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_up", .{ l, sub }), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4 * h, hc_lr, 0, 0 }, 2, try fillDeterministicBf16(allocator, s0 + 2, 4 * h * hc_lr, 0.08), 0, 0);
+                try addBlob(allocator, &blobs, &owned_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.blk_inj", .{ l, sub }), .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4, 4 * h, 0, 0 }, 2, try fillDeterministicBf16(allocator, s0 + 3, 4 * 4 * h, 0.08), 0, 0);
+            }
+        } else {
+            const gr_r = try std.fmt.bufPrint(&nbuf, "layers.{d}.gr.read_gate.weight", .{l});
+            try addBlob(allocator, &blobs, &owned_names, gr_r, .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sbase + 1, 4 * h, 0.1), 0, 0);
+            const gr_w = try std.fmt.bufPrint(&nbuf, "layers.{d}.gr.write_gate.weight", .{l});
+            try addBlob(allocator, &blobs, &owned_names, gr_w, .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sbase + 2, 4 * h, 0.1), 0, 0);
+            const gr_d = try std.fmt.bufPrint(&nbuf, "layers.{d}.gr.decay_gate.weight", .{l});
+            try addBlob(allocator, &blobs, &owned_names, gr_d, .dense, .bf16, @intCast(l), amf.NO_EXPERT, .{ 4, h, 0, 0 }, 2, try fillDeterministicBf16(allocator, sbase + 3, 4 * h, 0.1), 0, 0);
+        }
 
         if (layer_attns[l] == .gated_deltanet) {
             const qk = gdn_kh * gdn_kd;
@@ -553,7 +569,14 @@ pub fn buildSynthQwen4Bundle(
         }
     }
 
-    try addBlob(allocator, &blobs, &owned_names, "norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, h, 1.0), 0, 0);
+    if (spec.use_qwen4_hc) {
+        const hc_lr = spec.hc_lowrank;
+        try addBlob(allocator, &blobs, &owned_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ 4 * h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, 991, 4 * h, 0.2), 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, "hc_mixer.in_mix_dn", .dense, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ hc_lr, 4 * h, 0, 0 }, 2, try fillDeterministicBf16(allocator, 992, hc_lr * 4 * h, 0.08), 0, 0);
+        try addBlob(allocator, &blobs, &owned_names, "hc_mixer.in_mix_up", .dense, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ 4 * h, hc_lr, 0, 0 }, 2, try fillDeterministicBf16(allocator, 993, 4 * h * hc_lr, 0.08), 0, 0);
+    } else {
+        try addBlob(allocator, &blobs, &owned_names, "norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillConstantBf16(allocator, h, 1.0), 0, 0);
+    }
     try addBlob(allocator, &blobs, &owned_names, "lm_head", .lm_head, .f16, amf.NO_LAYER, amf.NO_EXPERT, .{ vocab, h, 0, 0 }, 2, try fillDeterministicF16(allocator, 999, vocab * h, 0.12), 0, 0);
 
     if (spec.include_steplora and max_loops > 0) {

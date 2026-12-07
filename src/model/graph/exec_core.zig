@@ -377,6 +377,7 @@ pub fn resetKvCache(self: *GraphModel) void {
         }
     }
     if (self.last_four_stream_hidden_host.len > 0) @memset(self.last_four_stream_hidden_host, 0.0);
+    if (self.accepted_top_hc_host.len > 0) @memset(self.accepted_top_hc_host, @as(f16, 0.0));
     self.ds_mhc_pre_mix_parity = false;
     if (self.ple_rt) |prt| {
         prt.scratch.resetStep();
@@ -5649,6 +5650,16 @@ pub fn encodeCommitFeatureTaps(
         .count = count,
         .row_elems = h,
     }, barrier_before);
+    if (self.has_qwen4_hc and self.accepted_top_hc_host.len > 0) {
+        std.debug.assert(!self.qwen4_hc_scratch.pending_post);
+        try self.moe_pipes.encodeGatherRows(frame, .{
+            .src = self.qwen4_hc_scratch.activeStreamBind(),
+            .indices = self.token_ids_bind,
+            .dst = self.accepted_top_hc_bind,
+            .count = count,
+            .row_elems = 4 * h,
+        }, false);
+    }
     try self.moe_pipes.encodeGatherRows(frame, .{
         .src = .{ .buffer = self.scratch_buf, .offset = self.aux_tree_base_off },
         .indices = self.token_ids_bind,

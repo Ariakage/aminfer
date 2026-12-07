@@ -554,6 +554,17 @@ pub fn prefillWideChunk(
                 .src_stride = h,
                 .dst_stride = h,
             }, true);
+            if (self.has_qwen4_hc and self.accepted_top_hc_host.len > 0) {
+                std.debug.assert(!self.wp_qwen4_hc_scratch.pending_post);
+                try self.moe_pipes.encodeCopyStrided(&frame, .{
+                    .src = self.wp_qwen4_hc_scratch.activeStreamBind(),
+                    .dst = self.accepted_top_hc_bind,
+                    .num_rows = m,
+                    .copy_cols = 4 * h,
+                    .src_stride = 4 * h,
+                    .dst_stride = 4 * h,
+                }, false);
+            }
         }
     }
 

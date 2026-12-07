@@ -1024,6 +1024,13 @@ pub const TargetModel = union(enum) {
         };
     }
 
+    pub fn acceptedTopHcBind(self: TargetModel) ?metal.BufferBinding {
+        return switch (self) {
+            .qwen3 => null,
+            .graph => |g| if (g.has_qwen4_hc and g.accepted_top_hc_host.len > 0) g.accepted_top_hc_bind else null,
+        };
+    }
+
     pub fn resetState(self: TargetModel) void {
         switch (self) {
             .qwen3 => |m| m.seq_len = 0,
@@ -2438,7 +2445,11 @@ pub const SpecEngine = struct {
     fn targetFeatureBinding(self: *const SpecEngine, dh: *const draft_mod.DraftHead) metal.BufferBinding {
         return switch (dh.config.format) {
             .eagle3 => self.target.acceptedAuxBind(),
-            .eagle2, .mtp => self.target.acceptedTopBind(),
+            .eagle2 => self.target.acceptedTopBind(),
+            .mtp => if (dh.config.isQwen4ExpMtp())
+                (self.target.acceptedTopHcBind() orelse self.target.acceptedTopBind())
+            else
+                self.target.acceptedTopBind(),
             .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2 => unreachable,
         };
     }
@@ -2946,8 +2957,13 @@ pub const SpecEngine = struct {
             // slicing across `dh.max_tree_slots` when target ran a wide (`> 64`) prefill chunk.
             if (self.draft_head) |dh| {
                 const feat_base = self.targetFeatureBinding(dh);
-                const feat_row_bytes: u64 = @as(u64, self.target.hiddenSize()) *
-                    (if (dh.config.format == .eagle3) @as(u64, 3) else @as(u64, 1)) * @sizeOf(f16);
+                const feat_mult: u64 = if (dh.config.format == .eagle3)
+                    3
+                else if (dh.config.isQwen4ExpMtp() and self.target.acceptedTopHcBind() != null)
+                    @as(u64, dh.config.hc_count)
+                else
+                    1;
+                const feat_row_bytes: u64 = @as(u64, self.target.hiddenSize()) * feat_mult * @sizeOf(f16);
                 const dh_cap: usize = @min(@as(usize, dh.max_tree_slots), MAX_TREE_NODES);
                 var sub: usize = 0;
                 while (sub < take) {
@@ -9889,4 +9905,139 @@ test "M9.14 D7 quantized-router (Q4_AFFINE gs=64) prediction and cold-expert-awa
     _ = try eng.pruneTreeInPlace(&tree, 0.0, 2);
     try std.testing.expectEqual(@as(u16, 2), tree.count);
     try std.testing.expectEqual(@as(u32, 1), tree.nodes[1].token_id);
+}
+
+test "M9.17: SpecEngine qwen4_exp + qwen4_exp_mtp end-to-end 4-stream prefill slicing and multi-round lossless greedy decode" {
+    const allocator = std.testing.allocator;
+    const h: u32 = 64;
+    const vocab: u32 = 256;
+
+    const tmp_dir = try graph.makeTestTempDir(allocator, "m917-spec-e2e");
+    defer {
+        graph.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    var synth = try graph.buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = h,
+        .vocab_size = vocab,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .gdn_kh = 2,
+        .gdn_vh = 2,
+        .gdn_kd = 32,
+        .gdn_vd = 32,
+        .moe_inter = 32,
+        .shared_inter = 32,
+        .num_experts = 4,
+        .top_k = 2,
+        .use_qwen4_hc = true,
+        .tmp_dir = tmp_dir,
+    });
+    defer synth.deinit(allocator);
+
+    var target_spec = try graph.GraphModel.loadFromBytes(allocator, synth.amf_bytes, synth.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = true,
+        .enable_g18_fusion = true,
+        .startup_canary = false,
+    });
+    defer target_spec.deinit(allocator);
+
+    var target_ref = try graph.GraphModel.loadFromBytes(allocator, synth.amf_bytes, synth.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = true,
+        .enable_g18_fusion = false,
+        .startup_canary = false,
+    });
+    defer target_ref.deinit(allocator);
+
+    const dcfg: draft_mod.DraftConfig = .{
+        .format = .mtp,
+        .mtp_arch = .qwen4_exp,
+        .vocab_size = vocab,
+        .draft_vocab_size = vocab,
+        .hidden_size = h,
+        .target_hidden_size = h,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .v_head_dim = 64,
+        .rope_dim = 16,
+        .hc_count = 4,
+        .hc_lowrank = 16,
+        .q_output_gate_sigmoid = true,
+        .indexer_n_heads = 2,
+        .indexer_kv_heads = 1,
+        .indexer_head_dim = 32,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .moe_intermediate_size = 32,
+        .shared_expert_intermediate_size = 32,
+        .intermediate_size = 32,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 10_000_000.0,
+        .share_embed_tokens = true,
+        .share_lm_head = true,
+    };
+
+    const mtp_bytes = try draft_mod.buildSyntheticQwen4MtpAmfImage(allocator, dcfg, 0x9170_0003, .{
+        .shared_gate_mode = .q4_affine,
+    });
+    defer allocator.free(mtp_bytes);
+
+    // Use `max_tree_slots = 8` with prompt length `20` so `SpecEngine.prefill` exercises multi-slice
+    // `sub_feat.offset = feat_base.offset + sub * (4 * H * 2)` across `accepted_top_hc_bind`!
+    var dh = try draft_mod.DraftHead.loadFromBytesForGraph(allocator, &target_spec, mtp_bytes, dcfg, .{
+        .placement = .gpu,
+        .max_seq_len = 64,
+        .max_tree_slots = 8,
+    });
+    defer dh.deinitForGraph(allocator, &target_spec);
+
+    var eng = try SpecEngine.initWithGraph(allocator, &target_spec, &dh, .{
+        .mode = .mtp,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 3,
+        .top_k_per_node = 2,
+        .temperature = 0.0,
+    });
+    defer eng.deinit(allocator);
+
+    // Verify `targetFeatureBinding` routes directly to `accepted_top_hc_bind`.
+    const tfb = eng.targetFeatureBinding(&dh);
+    try std.testing.expectEqual(target_spec.accepted_top_hc_bind.buffer.handle, tfb.buffer.handle);
+    try std.testing.expectEqual(target_spec.accepted_top_hc_bind.offset, tfb.offset);
+
+    const prompt = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61, 65, 69, 73, 77 };
+    const n_gen: usize = 8;
+    var spec_out: [n_gen]u32 = undefined;
+    spec_out[0] = try eng.prefill(&prompt, null);
+    try std.testing.expectEqual(@as(u32, prompt.len), dh.seq_len);
+    var produced: usize = 1;
+    var rounds: usize = 0;
+    while (produced < n_gen) {
+        const rs = try eng.stepRound(null, spec_out[produced..n_gen]);
+        try std.testing.expect(rs.emitted_count >= 1);
+        produced += rs.emitted_count;
+        rounds += 1;
+    }
+    try std.testing.expectEqual(n_gen, produced);
+    try std.testing.expect(rounds >= 1);
+    try std.testing.expect(dh.seq_len >= prompt.len + n_gen - 1);
+
+    // Reference greedy decode on standalone target (`enable_g18_fusion = false`).
+    var ref_out: [n_gen]u32 = undefined;
+    ref_out[0] = try target_ref.prefillChunk(&prompt, 0, true);
+    var pos: u32 = @intCast(prompt.len);
+    for (1..n_gen) |i| {
+        ref_out[i] = try target_ref.stepDecode(ref_out[i - 1], pos);
+        pos += 1;
+    }
+    try std.testing.expectEqualSlices(u32, &ref_out, spec_out[0..n_gen]);
 }
