@@ -11,6 +11,13 @@ import time
 from collections.abc import Sequence
 
 from aminfer_tools import APPLE_PAGE_SIZE
+from aminfer_tools.agx_check import (
+    DEFAULT_ARCH,
+    DEFAULT_MAX_SPILL_BYTES,
+    AgxCheckError,
+    format_report_table,
+    run_agx_register_check,
+)
 from aminfer_tools.amf import (
     AFFINE_GROUP_SIZES,
     DTYPE_MODES,
@@ -2111,6 +2118,47 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional path to write structured pass/fail report JSON atomically",
     )
+
+    agx_check = sub.add_parser(
+        "check-agx-registers",
+        help="Check Metal kernel GPR/spill limits via offline xcrun metal-tt (M9.18, G32)",
+    )
+    agx_check.add_argument(
+        "--arch",
+        action="append",
+        default=None,
+        help=(
+            f"Target Apple GPU arch (default: {DEFAULT_ARCH}; "
+            "repeatable or comma-separated, e.g. applegpu_g16g,applegpu_g13g)"
+        ),
+    )
+    agx_check.add_argument(
+        "--kernel",
+        default=None,
+        help="Optional case-insensitive substring filter on kernel label or Metal symbol",
+    )
+    agx_check.add_argument(
+        "--max-spill",
+        type=int,
+        default=DEFAULT_MAX_SPILL_BYTES,
+        help=f"Maximum allowed stack_spill_bytes per kernel (default: {DEFAULT_MAX_SPILL_BYTES})",
+    )
+    agx_check.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Exit 0 even if stack spills or GPR limits are exceeded (toolchain/parse errors still fail closed)",
+    )
+    agx_check.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON summary instead of a formatted table",
+    )
+    agx_check.add_argument(
+        "--repo-root",
+        type=pathlib.Path,
+        default=None,
+        help="Repository root containing build.zig and src/kernels (defaults to cwd auto-detection)",
+    )
     return parser
 
 
@@ -2864,6 +2912,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         print(json.dumps(guard_report.to_dict(), indent=2))
         return guard_report.exit_code
+
+    if args.command == "check-agx-registers":
+        try:
+            agx_report = run_agx_register_check(
+                arches=args.arch,
+                kernel_filter=args.kernel,
+                max_spill=args.max_spill,
+                report_only=bool(args.report_only),
+                repo_root=args.repo_root,
+            )
+        except (AgxCheckError, FileNotFoundError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(agx_report.to_dict(), indent=2))
+        else:
+            print(format_report_table(agx_report))
+        return agx_report.exit_code
 
     if args.command == "export-coreml":
         started = time.monotonic()

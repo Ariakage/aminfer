@@ -95,6 +95,11 @@ tools-test:
 cold-regression-guard *args:
     uv run --project tools aminfer-tools cold-regression-guard "$@"
 
+# Check offline Metal AGX kernel register and stack-spill gates via `xcrun metal-tt` (M9.18, G32).
+[positional-arguments]
+check-agx *args:
+    uv run --project tools aminfer-tools check-agx-registers "$@"
+
 # Refresh the local ikat repository index to match HEAD.
 ikat-sync:
     npx -y ikat-cli@0.2.0 sync
