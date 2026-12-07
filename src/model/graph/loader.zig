@@ -2625,6 +2625,7 @@ pub fn loadInternal(
         acc_top_hc_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(acc_top_hc_raw.ptr) };
     }
     const acc_aux_raw = try scratch_arena.allocAligned(feat_cap * 3 * h * 2, 64);
+    @memset(acc_aux_raw, 0);
     const layer_sched_hdr_raw = try scratch_arena.allocAligned(@as(usize, config.num_hidden_layers) * 64, 64);
     @memset(layer_sched_hdr_raw, 0);
     // `--dump-router-trace` (`qwen4`/non-`M82`): per-layer 64 B capture slots,
@@ -5141,6 +5142,7 @@ pub fn loadInternal(
         .wired_budget_bytes = wired_budget.limit_bytes,
         .total_wired_bytes = total_wired_bytes,
         .enable_feature_taps = options.enable_feature_taps,
+        .enable_aux_taps = options.enable_aux_taps,
         .aux_layer_ids = aux_ids,
         .device = device,
         .library = library,

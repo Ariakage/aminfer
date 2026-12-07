@@ -418,6 +418,7 @@ pub fn buildSynthQwen4Bundle(
         .ple_embed_dim = h,
         .ple_ngram_order = 2,
         .ple_num_shards = ple_num_shards,
+        .hc_lowrank = if (spec.use_qwen4_hc) spec.hc_lowrank else 0,
         .is_qwen4_exp = spec.use_qwen4_hc,
         .rmsnorm_unit_offset = spec.use_qwen4_hc,
         .rope_theta = if (spec.use_qwen4_hc) 10_000_000.0 else 1_000_000.0,
@@ -2308,4 +2309,564 @@ pub fn buildSynthInkling2LoopG30Bundle(
 
     const amf_bytes = try buildTestAmf(allocator, "test-inkling2-loop-g30", blobs.items);
     return .{ .cfg = cfg, .amf_bytes = amf_bytes };
+}
+
+/// Specification for a synthetic 2-stage `DMTP` (`M9.20`) test bundle combining:
+/// 1. A 4-layer `qwen4_exp` 4-stream HC target (`model.amf`, `target_layer_ids = [0, 1, 2, 3]`),
+/// 2. A matching 1-layer `qwen4_exp_mtp` Stage 1 draft (`mtp.amf` + `mtp_config.json`), and
+/// 3. A matching `DFlash2-HC` Stage 2 draft (`dmtp.amf` + `dmtp_config.json`, aligned with
+///    `#927 §4` compacted tensor names `<= 43 B`, BF16 or `q4_affine g=64`, optional Q4 codebooks).
+pub const SynthDmtpSpec = struct {
+    hidden_size: u32 = 64,
+    vocab_size: u32 = 128,
+    num_attention_heads: u32 = 2,
+    num_key_value_heads: u32 = 1,
+    head_dim: u32 = 64,
+    gdn_kh: u32 = 2,
+    gdn_vh: u32 = 2,
+    gdn_kd: u32 = 32,
+    gdn_vd: u32 = 32,
+    moe_inter: u32 = 64,
+    shared_inter: u32 = 64,
+    num_experts: u32 = 4,
+    top_k: u32 = 2,
+    hc_lowrank: u32 = 64,
+    dmtp_num_layers: u32 = 2,
+    dmtp_intermediate_size: u32 = 64,
+    dmtp_num_attention_heads: u32 = 2,
+    dmtp_num_key_value_heads: u32 = 1,
+    dmtp_head_dim: u32 = 64,
+    dmtp_block_size: u32 = 8,
+    dmtp_mask_token_id: u32 = 120,
+    dmtp_conv_kernel_size: u32 = 2,
+    dmtp_conv_group_size: u32 = 16,
+    dmtp_selector_rank: u32 = 64,
+    dmtp_selector_top_k: u32 = 16,
+    dmtp_t1_residual_rank: u32 = 64,
+    dmtp_sliding_window: u32 = 2049,
+    dmtp_clip_mlp_output: f32 = 1000.0,
+    /// When `true`, quantize all `dmtp.amf` 2D linears + `blk_inj` to `q4_affine g=64`
+    /// (preserving `canFuseQwen4Hc` guard `blk_inj_dtype == in_mix_dn_dtype`), keeping
+    /// 1D norms and `base_kernel` in `bf16`.
+    use_q4_dmtp: bool = false,
+    /// When `true` (together with `use_q4_dmtp = true`), also quantize
+    /// `candidate_selector.{predecessor,successor}_codebook` to `q4_affine g=64`.
+    use_q4_codebooks: bool = false,
+    use_q4_target_experts: bool = false,
+    seed: u64 = 0x9200_0001,
+    tmp_dir: ?[]const u8 = null,
+};
+
+pub const SynthDmtpBundle = struct {
+    target: SynthQwen4Bundle,
+    mtp_amf_bytes: []u8,
+    mtp_config_json: []u8,
+    dmtp_amf_bytes: []u8,
+    dmtp_config_json: []u8,
+    mtp_amf_path: ?[:0]u8,
+    mtp_config_path: ?[:0]u8,
+    dmtp_amf_path: ?[:0]u8,
+    dmtp_config_path: ?[:0]u8,
+    target_layer_ids: [4]u16,
+
+    pub fn deinit(self: *SynthDmtpBundle, allocator: std.mem.Allocator) void {
+        self.target.deinit(allocator);
+        allocator.free(self.mtp_amf_bytes);
+        allocator.free(self.mtp_config_json);
+        allocator.free(self.dmtp_amf_bytes);
+        allocator.free(self.dmtp_config_json);
+        if (self.mtp_amf_path) |p| allocator.free(p);
+        if (self.mtp_config_path) |p| allocator.free(p);
+        if (self.dmtp_amf_path) |p| allocator.free(p);
+        if (self.dmtp_config_path) |p| allocator.free(p);
+    }
+};
+
+fn fillDeterministicOffsetBf16(
+    allocator: std.mem.Allocator,
+    seed: u64,
+    count: usize,
+    center: f32,
+    amp: f32,
+) ![]u8 {
+    const out = try allocator.alloc(u8, count * 2);
+    var s = seed ^ 0x9e3779b97f4a7c15;
+    for (0..count) |i| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        const u = @as(f32, @floatFromInt((s >> 33) & 0x7FFF)) / 32767.0;
+        const val = center + (u * 2.0 - 1.0) * amp;
+        const bits: u16 = @truncate(@as(u32, @bitCast(val)) >> 16);
+        std.mem.writeInt(u16, out[i * 2 ..][0..2], bits, .little);
+    }
+    return out;
+}
+
+fn fillDeterministicConvBaseKernelBf16(
+    allocator: std.mem.Allocator,
+    seed: u64,
+    conv_k: u32,
+    h: u32,
+) ![]u8 {
+    const count: usize = 2 * @as(usize, conv_k) * @as(usize, h);
+    const out = try allocator.alloc(u8, count * 2);
+    var s = seed ^ 0x517C_C1B7_2722_0A95;
+    var idx: usize = 0;
+    for (0..2) |_| {
+        for (0..conv_k) |tap| {
+            const center: f32 = if (tap == 0) 1.0 else 0.0;
+            const amp: f32 = if (tap == 0) 0.02 else 0.05;
+            for (0..h) |_| {
+                s = s *% 6364136223846793005 +% 1442695040888963407;
+                const u = @as(f32, @floatFromInt((s >> 33) & 0x7FFF)) / 32767.0;
+                const val = center + (u * 2.0 - 1.0) * amp;
+                const bits: u16 = @truncate(@as(u32, @bitCast(val)) >> 16);
+                std.mem.writeInt(u16, out[idx * 2 ..][0..2], bits, .little);
+                idx += 1;
+            }
+        }
+    }
+    return out;
+}
+
+pub fn buildSynthDmtpBundle(
+    allocator: std.mem.Allocator,
+    spec: SynthDmtpSpec,
+) !SynthDmtpBundle {
+    const h: u32 = spec.hidden_size;
+    const vocab: u32 = spec.vocab_size;
+    const hc: u32 = 4;
+    const hc_h: u32 = hc * h;
+    const hc_lr: u32 = spec.hc_lowrank;
+    const taps: u32 = 4;
+    const target_layer_ids = [4]u16{ 0, 1, 2, 3 };
+
+    if (spec.dmtp_num_layers == 0 or spec.dmtp_block_size < 4) return error.InvalidConfig;
+    if (spec.dmtp_conv_kernel_size == 0 or spec.dmtp_conv_group_size == 0 or (h % spec.dmtp_conv_group_size) != 0) {
+        return error.InvalidConfig;
+    }
+    if (spec.dmtp_mask_token_id + spec.dmtp_block_size > vocab) return error.InvalidConfig;
+    if (spec.use_q4_dmtp) {
+        const dmtp_q_dim: u32 = spec.dmtp_num_attention_heads * spec.dmtp_head_dim;
+        if ((h % 64) != 0 or (hc_h % 64) != 0 or (hc_lr % 64) != 0 or
+            (dmtp_q_dim % 64) != 0 or (spec.dmtp_intermediate_size % 64) != 0 or
+            (spec.dmtp_t1_residual_rank % 64) != 0)
+        {
+            return error.InvalidConfig;
+        }
+        if (spec.use_q4_codebooks and (spec.dmtp_selector_rank % 64) != 0) {
+            return error.InvalidConfig;
+        }
+    }
+
+    // 1. Target `qwen4_exp` 4L HC model (`L0..L2` GDN + `L3` QSA).
+    var target = try buildSynthQwen4Bundle(allocator, .{
+        .hidden_size = h,
+        .vocab_size = vocab,
+        .num_attention_heads = spec.num_attention_heads,
+        .num_key_value_heads = spec.num_key_value_heads,
+        .head_dim = spec.head_dim,
+        .gdn_kh = spec.gdn_kh,
+        .gdn_vh = spec.gdn_vh,
+        .gdn_kd = spec.gdn_kd,
+        .gdn_vd = spec.gdn_vd,
+        .moe_inter = spec.moe_inter,
+        .shared_inter = spec.shared_inter,
+        .num_experts = spec.num_experts,
+        .top_k = spec.top_k,
+        .use_q4_experts = spec.use_q4_target_experts,
+        .use_qwen4_hc = true,
+        .hc_lowrank = hc_lr,
+        .tmp_dir = spec.tmp_dir,
+    });
+    errdefer target.deinit(allocator);
+
+    const addBlob = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            dt: amf.DType,
+            layer: u16,
+            expert_id: u16,
+            shape: [4]u32,
+            ndim: u8,
+            data: []u8,
+            data_bytes_ov: u64,
+            params_off: u64,
+            params_len: u64,
+        ) !void {
+            std.debug.assert(nm.len <= 47);
+            try names.ensureUnusedCapacity(alloc, 1);
+            try list.ensureUnusedCapacity(alloc, 1);
+            const dup = try alloc.dupe(u8, nm);
+            names.appendAssumeCapacity(dup);
+            list.appendAssumeCapacity(.{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layout = .row_major,
+                .layer = layer,
+                .expert = expert_id,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = data,
+                .data_bytes_override = data_bytes_ov,
+                .params_offset = params_off,
+                .params_bytes = params_len,
+            });
+        }
+    }.call;
+
+    const addLinear = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            list: *std.ArrayListUnmanaged(TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf.TensorKind,
+            layer: u16,
+            expert_id: u16,
+            n: u32,
+            k: u32,
+            use_q4: bool,
+            amp: f32,
+            seed_val: u64,
+        ) !void {
+            if (use_q4) {
+                const q = try fillDeterministicQ4(alloc, seed_val, n, k, amp);
+                errdefer alloc.free(q.bytes);
+                try addBlob(alloc, list, names, nm, kind, .q4_affine, layer, expert_id, .{ n, k, 0, 0 }, 2, q.bytes, q.data_bytes, q.params_offset, q.params_bytes);
+            } else {
+                const b = try fillDeterministicBf16(alloc, seed_val, @as(usize, n) * k, amp);
+                errdefer alloc.free(b);
+                try addBlob(alloc, list, names, nm, kind, .bf16, layer, expert_id, .{ n, k, 0, 0 }, 2, b, 0, 0, 0);
+            }
+        }
+    }.call;
+
+    // 2. Stage 1 `qwen4_exp_mtp` (1L native MTP, shared `embed_tokens` + `lm_head`).
+    const mtp_rope_dim: u32 = @max(@as(u32, 2), (spec.head_dim / 4) & ~@as(u32, 1));
+    const idx_nh: u32 = 2;
+    const idx_kvh: u32 = 1;
+    const idx_hd: u32 = 32;
+    const mtp_config_json = try std.fmt.allocPrint(
+        allocator,
+        \\{{"draft_kind":"qwen4_exp_mtp","mtp_arch":"qwen4_exp","model_type":"qwen4_exp_mtp","vocab_size":{d},"draft_vocab_size":{d},"hidden_size":{d},"target_hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"v_head_dim":{d},"partial_rotary_factor":0.25,"rope_dim":{d},"hc_count":4,"hc_lowrank":{d},"output_gate_type":"sigmoid","indexer_n_heads":{d},"indexer_kv_heads":{d},"indexer_head_dim":{d},"num_experts":{d},"num_experts_per_tok":{d},"moe_intermediate_size":{d},"shared_expert_intermediate_size":{d},"intermediate_size":{d},"rms_norm_eps":1e-6,"rope_theta":10000000.0,"share_embed_tokens":true,"share_lm_head":true}}
+    ,
+        .{
+            vocab,
+            vocab,
+            h,
+            h,
+            spec.num_attention_heads,
+            spec.num_key_value_heads,
+            spec.head_dim,
+            spec.head_dim,
+            mtp_rope_dim,
+            hc_lr,
+            idx_nh,
+            idx_kvh,
+            idx_hd,
+            spec.num_experts,
+            spec.top_k,
+            spec.moe_inter,
+            spec.shared_inter,
+            spec.moe_inter,
+        },
+    );
+    errdefer allocator.free(mtp_config_json);
+
+    var mtp_blobs: std.ArrayListUnmanaged(TestTensorBlob) = .empty;
+    var mtp_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (mtp_blobs.items) |b| allocator.free(b.bytes);
+        mtp_blobs.deinit(allocator);
+        for (mtp_names.items) |n| allocator.free(n);
+        mtp_names.deinit(allocator);
+    }
+
+    var mtp_seed: u64 = spec.seed +% 0x1000;
+    const mtp_q_dim: u32 = spec.num_attention_heads * spec.head_dim;
+    const mtp_kv_dim: u32 = spec.num_key_value_heads * spec.head_dim;
+    const inv_h: f32 = 0.4 / @sqrt(@as(f32, @floatFromInt(h)));
+    const inv_hc_h: f32 = 0.4 / @sqrt(@as(f32, @floatFromInt(hc_h)));
+    const inv_lr: f32 = 0.4 / @sqrt(@as(f32, @floatFromInt(hc_lr)));
+
+    try addBlob(allocator, &mtp_blobs, &mtp_names, "pre_fc_norm_embedding.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, mtp_seed, h, 0.12), 0, 0, 0);
+    mtp_seed += 1;
+    try addBlob(allocator, &mtp_blobs, &mtp_names, "pre_fc_norm_hidden.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, mtp_seed, hc_h, 0.12), 0, 0, 0);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "fc_embedding.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, h, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "fc_hidden.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, h, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addBlob(allocator, &mtp_blobs, &mtp_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, mtp_seed, hc_h, 0.10), 0, 0, 0);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "hc_mixer.in_mix_dn.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, hc_lr, hc_h, false, inv_hc_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "hc_mixer.in_mix_up.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, hc_h, hc_lr, false, inv_lr, mtp_seed);
+    mtp_seed += 1;
+
+    var nbuf: [96]u8 = undefined;
+    inline for (.{ "attn_hc", "mlp_hc" }) |tag| {
+        try addBlob(allocator, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.{s}.hc_norm.weight", .{tag}), .norm, .bf16, 0, amf.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, mtp_seed, hc_h, 0.10), 0, 0, 0);
+        mtp_seed += 1;
+        try addLinear(allocator, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.{s}.in_mix_dn.weight", .{tag}), .dense, 0, amf.NO_EXPERT, hc_lr, hc_h, false, inv_hc_h, mtp_seed);
+        mtp_seed += 1;
+        try addLinear(allocator, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.{s}.in_mix_up.weight", .{tag}), .dense, 0, amf.NO_EXPERT, hc_h, hc_lr, false, inv_lr, mtp_seed);
+        mtp_seed += 1;
+        try addLinear(allocator, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.{s}.blk_inj.weight", .{tag}), .dense, 0, amf.NO_EXPERT, hc, hc_h, false, inv_hc_h, mtp_seed);
+        mtp_seed += 1;
+    }
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.attn.idx.qk_proj.weight", .dense, 0, amf.NO_EXPERT, (idx_nh + idx_kvh) * idx_hd, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addBlob(allocator, &mtp_blobs, &mtp_names, "layers.0.attn.idx.q_norm.weight", .norm, .bf16, 0, amf.NO_EXPERT, .{ idx_hd, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, mtp_seed, idx_hd, 0.10), 0, 0, 0);
+    mtp_seed += 1;
+    try addBlob(allocator, &mtp_blobs, &mtp_names, "layers.0.attn.idx.k_norm.weight", .norm, .bf16, 0, amf.NO_EXPERT, .{ idx_hd, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, mtp_seed, idx_hd, 0.10), 0, 0, 0);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.self_attn.q_proj.weight", .dense, 0, amf.NO_EXPERT, mtp_q_dim, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.self_attn.q_gate_proj.weight", .dense, 0, amf.NO_EXPERT, mtp_q_dim, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.self_attn.k_proj.weight", .dense, 0, amf.NO_EXPERT, mtp_kv_dim, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.self_attn.v_proj.weight", .dense, 0, amf.NO_EXPERT, mtp_kv_dim, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.self_attn.o_proj.weight", .dense, 0, amf.NO_EXPERT, h, mtp_q_dim, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addBlob(allocator, &mtp_blobs, &mtp_names, "layers.0.self_attn.q_norm.weight", .norm, .bf16, 0, amf.NO_EXPERT, .{ spec.head_dim, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, mtp_seed, spec.head_dim, 0.10), 0, 0, 0);
+    mtp_seed += 1;
+    try addBlob(allocator, &mtp_blobs, &mtp_names, "layers.0.self_attn.k_norm.weight", .norm, .bf16, 0, amf.NO_EXPERT, .{ spec.head_dim, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, mtp_seed, spec.head_dim, 0.10), 0, 0, 0);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.mlp.gate.weight", .router, 0, amf.NO_EXPERT, spec.num_experts, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    for (0..spec.num_experts) |e_idx| {
+        try addLinear(allocator, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.mlp.experts.{d}.gate_proj.weight", .{e_idx}), .hot_expert, 0, @intCast(e_idx), spec.moe_inter, h, false, inv_h, mtp_seed);
+        mtp_seed += 1;
+        try addLinear(allocator, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.mlp.experts.{d}.up_proj.weight", .{e_idx}), .hot_expert, 0, @intCast(e_idx), spec.moe_inter, h, false, inv_h, mtp_seed);
+        mtp_seed += 1;
+        try addLinear(allocator, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.mlp.experts.{d}.down_proj.weight", .{e_idx}), .hot_expert, 0, @intCast(e_idx), h, spec.moe_inter, false, inv_h, mtp_seed);
+        mtp_seed += 1;
+    }
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.mlp.shared_expert.gate_proj.weight", .shared_expert, 0, amf.NO_EXPERT, spec.shared_inter, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.mlp.shared_expert.up_proj.weight", .shared_expert, 0, amf.NO_EXPERT, spec.shared_inter, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.mlp.shared_expert.down_proj.weight", .shared_expert, 0, amf.NO_EXPERT, h, spec.shared_inter, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addLinear(allocator, &mtp_blobs, &mtp_names, "layers.0.mlp.shared_expert_gate.weight", .shared_expert, 0, amf.NO_EXPERT, 1, h, false, inv_h, mtp_seed);
+    mtp_seed += 1;
+    try addBlob(allocator, &mtp_blobs, &mtp_names, amf.META_CONFIG_JSON, .metadata, .u32, amf.NO_LAYER, amf.NO_EXPERT, .{ @intCast(mtp_config_json.len), 0, 0, 0 }, 1, try allocator.dupe(u8, mtp_config_json), 0, 0, 0);
+
+    const mtp_amf_bytes = try buildTestAmf(allocator, "test-qwen4-exp-mtp", mtp_blobs.items);
+    errdefer allocator.free(mtp_amf_bytes);
+
+    // 3. Stage 2 `DFlash2-HC` (`dmtp.amf` + `dmtp_config.json`, `#927 §4` schema & tensor names).
+    const dmtp_rope_dim: u32 = @max(@as(u32, 2), (spec.dmtp_head_dim / 4) & ~@as(u32, 1));
+    const half_rope: u32 = dmtp_rope_dim / 2;
+    const ms0: u32 = (half_rope + 2) / 3;
+    const ms1: u32 = (half_rope + 1) / 3;
+    const ms2: u32 = half_rope - ms0 - ms1;
+
+    var layer_types_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer layer_types_buf.deinit(allocator);
+    try layer_types_buf.append(allocator, '[');
+    for (0..spec.dmtp_num_layers) |l| {
+        if (l > 0) try layer_types_buf.append(allocator, ',');
+        if (l + 1 < spec.dmtp_num_layers) {
+            try layer_types_buf.appendSlice(allocator, "\"sliding_attention\"");
+        } else {
+            try layer_types_buf.appendSlice(allocator, "\"full_attention\"");
+        }
+    }
+    try layer_types_buf.append(allocator, ']');
+
+    const dflash_prop_count: u32 = spec.dmtp_block_size - 2;
+    var scored_slots_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer scored_slots_buf.deinit(allocator);
+    try scored_slots_buf.append(allocator, '[');
+    for (0..dflash_prop_count) |si| {
+        if (si > 0) try scored_slots_buf.append(allocator, ',');
+        var sb: [16]u8 = undefined;
+        try scored_slots_buf.appendSlice(allocator, try std.fmt.bufPrint(&sb, "{d}", .{si + 1}));
+    }
+    try scored_slots_buf.append(allocator, ']');
+
+    const dmtp_config_json = try std.fmt.allocPrint(
+        allocator,
+        \\{{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","draft_kind":"dflash2","dflare_format":"dflash2","dflash_version":2,"hidden_size":{d},"intermediate_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"v_head_dim":{d},"vocab_size":{d},"block_size":{d},"mask_token_id":{d},"mask_mode":"consecutive","target_layer_ids":[0,1,2,3],"target_hidden_source":"post_next_hc_mix","layer_types":{s},"sliding_window":{d},"swa_window_size":{d},"is_causal":false,"attention_causal":false,"rope_theta":10000000.0,"partial_rotary_factor":0.25,"rope_dim":{d},"mrope_section":[{d},{d},{d}],"mrope_interleaved":true,"rms_norm_eps":1e-6,"use_gemma_norm":true,"rmsnorm_unit_offset":true,"use_hc":true,"hc_count":4,"hc_lowrank":{d},"hc_per_branch_norm":true,"use_final_hc_mixer":true,"has_final_layernorm":false,"use_attn_output_gate":true,"clip_mlp_output":{d:.1},"conv_kernel_size":{d},"conv_group_size":{d},"conv_layout":"attn_conv","conv_base_kernel_identity_folded":true,"selector_rank":{d},"selector_top_k":{d},"output_multiplier":1.0,"has_embed_tokens":false,"mtp":true,"mtp_prefix":true,"mtp_t1_residual":true,"mtp_t1_residual_type":"frozen_t1_lowrank_rmsnorm","mtp_t1_residual_rank":{d},"mtp_t1_residual_eps":1e-6,"mtp_t1_residual_norm_zero_centered_gamma":false,"mtp_t1_input_slot":1,"scored_query_slots":{s},"mtp_proposal_token_count":1,"dflash_proposal_token_count":{d},"total_proposal_token_count":{d}}}
+    ,
+        .{
+            h,
+            spec.dmtp_intermediate_size,
+            spec.dmtp_num_layers,
+            spec.dmtp_num_attention_heads,
+            spec.dmtp_num_key_value_heads,
+            spec.dmtp_head_dim,
+            spec.dmtp_head_dim,
+            vocab,
+            spec.dmtp_block_size,
+            spec.dmtp_mask_token_id,
+            layer_types_buf.items,
+            spec.dmtp_sliding_window,
+            spec.dmtp_sliding_window -| 1,
+            dmtp_rope_dim,
+            ms0,
+            ms1,
+            ms2,
+            hc_lr,
+            spec.dmtp_clip_mlp_output,
+            spec.dmtp_conv_kernel_size,
+            spec.dmtp_conv_group_size,
+            spec.dmtp_selector_rank,
+            spec.dmtp_selector_top_k,
+            spec.dmtp_t1_residual_rank,
+            scored_slots_buf.items,
+            dflash_prop_count,
+            spec.dmtp_block_size,
+        },
+    );
+    errdefer allocator.free(dmtp_config_json);
+
+    var dmtp_blobs: std.ArrayListUnmanaged(TestTensorBlob) = .empty;
+    var dmtp_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (dmtp_blobs.items) |b| allocator.free(b.bytes);
+        dmtp_blobs.deinit(allocator);
+        for (dmtp_names.items) |n| allocator.free(n);
+        dmtp_names.deinit(allocator);
+    }
+
+    var dmtp_seed: u64 = spec.seed +% 0x5000;
+    const use_q4 = spec.use_q4_dmtp;
+    const use_q4_cb = spec.use_q4_dmtp and spec.use_q4_codebooks;
+    const dmtp_q_dim: u32 = spec.dmtp_num_attention_heads * spec.dmtp_head_dim;
+    const dmtp_kv_dim: u32 = spec.dmtp_num_key_value_heads * spec.dmtp_head_dim;
+    const dmtp_inter: u32 = spec.dmtp_intermediate_size;
+    const conv_k: u32 = spec.dmtp_conv_kernel_size;
+    const conv_groups: u32 = h / spec.dmtp_conv_group_size;
+    const conv_proj_rows: u32 = 2 * conv_k * conv_groups;
+
+    // Context projector (`fc.weight` + GemmaRMSNorm `hidden_norm.weight`).
+    try addLinear(allocator, &dmtp_blobs, &dmtp_names, "fc.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, h, taps * h, use_q4, 0.08, dmtp_seed);
+    dmtp_seed += 1;
+    try addBlob(allocator, &dmtp_blobs, &dmtp_names, "hidden_norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, dmtp_seed, h, 0.10), 0, 0, 0);
+    dmtp_seed += 1;
+
+    // Terminal `hc_mixer`.
+    try addBlob(allocator, &dmtp_blobs, &dmtp_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, dmtp_seed, hc_h, 0.10), 0, 0, 0);
+    dmtp_seed += 1;
+    try addLinear(allocator, &dmtp_blobs, &dmtp_names, "hc_mixer.in_mix_dn.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, hc_lr, hc_h, use_q4, 0.08, dmtp_seed);
+    dmtp_seed += 1;
+    try addLinear(allocator, &dmtp_blobs, &dmtp_names, "hc_mixer.in_mix_up.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, hc_h, hc_lr, use_q4, 0.08, dmtp_seed);
+    dmtp_seed += 1;
+
+    // `mtp_prefix_conditioner` (standard RMSNorm `w` ~ 1.0, linear `down_proj` + `proj`, NO SiLU).
+    try addBlob(allocator, &dmtp_blobs, &dmtp_names, "mtp_prefix_conditioner.norm.weight", .norm, .bf16, amf.NO_LAYER, amf.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillDeterministicOffsetBf16(allocator, dmtp_seed, h, 1.0, 0.08), 0, 0, 0);
+    dmtp_seed += 1;
+    try addLinear(allocator, &dmtp_blobs, &dmtp_names, "mtp_prefix_conditioner.down_proj.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, spec.dmtp_t1_residual_rank, h, use_q4, 0.08, dmtp_seed);
+    dmtp_seed += 1;
+    try addLinear(allocator, &dmtp_blobs, &dmtp_names, "mtp_prefix_conditioner.proj.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, h, spec.dmtp_t1_residual_rank, use_q4, 0.08, dmtp_seed);
+    dmtp_seed += 1;
+
+    // `candidate_selector` (`hidden_projection.weight`, `predecessor_codebook`, `successor_codebook`).
+    try addLinear(allocator, &dmtp_blobs, &dmtp_names, "candidate_selector.hidden_projection.weight", .dense, amf.NO_LAYER, amf.NO_EXPERT, spec.dmtp_selector_rank, h, use_q4, 0.08, dmtp_seed);
+    dmtp_seed += 1;
+    try addLinear(allocator, &dmtp_blobs, &dmtp_names, "candidate_selector.predecessor_codebook", .dense, amf.NO_LAYER, amf.NO_EXPERT, vocab, spec.dmtp_selector_rank, use_q4_cb, 0.08, dmtp_seed);
+    dmtp_seed += 1;
+    try addLinear(allocator, &dmtp_blobs, &dmtp_names, "candidate_selector.successor_codebook", .dense, amf.NO_LAYER, amf.NO_EXPERT, vocab, spec.dmtp_selector_rank, use_q4_cb, 0.08, dmtp_seed);
+    dmtp_seed += 1;
+
+    // Per-layer `DFlash2-HC` backbone (`22` tensors/layer, exact `#927 §4` names).
+    for (0..spec.dmtp_num_layers) |l| {
+        const lu16: u16 = @intCast(l);
+        inline for (.{ "attn_hc", "mlp_hc" }) |tag| {
+            try addBlob(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.hc_norm.weight", .{ l, tag }), .norm, .bf16, lu16, amf.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, dmtp_seed, hc_h, 0.10), 0, 0, 0);
+            dmtp_seed += 1;
+            try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_dn.weight", .{ l, tag }), .dense, lu16, amf.NO_EXPERT, hc_lr, hc_h, use_q4, 0.08, dmtp_seed);
+            dmtp_seed += 1;
+            try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_up.weight", .{ l, tag }), .dense, lu16, amf.NO_EXPERT, hc_h, hc_lr, use_q4, 0.08, dmtp_seed);
+            dmtp_seed += 1;
+            // Match `in_mix_dn` dtype so fused `Qwen4HcStage1` (`canFuseQwen4Hc`) triggers!
+            try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.blk_inj.weight", .{ l, tag }), .dense, lu16, amf.NO_EXPERT, hc, hc_h, use_q4, 0.08, dmtp_seed);
+            dmtp_seed += 1;
+        }
+        try addBlob(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn_conv.base_kernel", .{l}), .dense, .bf16, lu16, amf.NO_EXPERT, .{ 2, conv_k, h, 0 }, 3, try fillDeterministicConvBaseKernelBf16(allocator, dmtp_seed, conv_k, h), 0, 0, 0);
+        dmtp_seed += 1;
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn_conv.kernel_projection.weight", .{l}), .dense, lu16, amf.NO_EXPERT, conv_proj_rows, h, use_q4, 0.06, dmtp_seed);
+        dmtp_seed += 1;
+        try addBlob(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp_conv.base_kernel", .{l}), .dense, .bf16, lu16, amf.NO_EXPERT, .{ 2, conv_k, h, 0 }, 3, try fillDeterministicConvBaseKernelBf16(allocator, dmtp_seed, conv_k, h), 0, 0, 0);
+        dmtp_seed += 1;
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp_conv.kernel_projection.weight", .{l}), .dense, lu16, amf.NO_EXPERT, conv_proj_rows, h, use_q4, 0.06, dmtp_seed);
+        dmtp_seed += 1;
+
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_proj.weight", .{l}), .dense, lu16, amf.NO_EXPERT, dmtp_q_dim, h, use_q4, 0.08, dmtp_seed);
+        dmtp_seed += 1;
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_proj.weight", .{l}), .dense, lu16, amf.NO_EXPERT, dmtp_kv_dim, h, use_q4, 0.08, dmtp_seed);
+        dmtp_seed += 1;
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.v_proj.weight", .{l}), .dense, lu16, amf.NO_EXPERT, dmtp_kv_dim, h, use_q4, 0.08, dmtp_seed);
+        dmtp_seed += 1;
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.o_proj.weight", .{l}), .dense, lu16, amf.NO_EXPERT, h, dmtp_q_dim, use_q4, 0.08, dmtp_seed);
+        dmtp_seed += 1;
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.output_gate_proj.weight", .{l}), .dense, lu16, amf.NO_EXPERT, dmtp_q_dim, h, use_q4, 0.08, dmtp_seed);
+        dmtp_seed += 1;
+        try addBlob(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_norm.weight", .{l}), .norm, .bf16, lu16, amf.NO_EXPERT, .{ spec.dmtp_head_dim, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, dmtp_seed, spec.dmtp_head_dim, 0.10), 0, 0, 0);
+        dmtp_seed += 1;
+        try addBlob(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_norm.weight", .{l}), .norm, .bf16, lu16, amf.NO_EXPERT, .{ spec.dmtp_head_dim, 0, 0, 0 }, 1, try fillDeterministicBf16(allocator, dmtp_seed, spec.dmtp_head_dim, 0.10), 0, 0, 0);
+        dmtp_seed += 1;
+
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate_proj.weight", .{l}), .dense, lu16, amf.NO_EXPERT, dmtp_inter, h, use_q4, 0.08, dmtp_seed);
+        dmtp_seed += 1;
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.up_proj.weight", .{l}), .dense, lu16, amf.NO_EXPERT, dmtp_inter, h, use_q4, 0.08, dmtp_seed);
+        dmtp_seed += 1;
+        try addLinear(allocator, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.down_proj.weight", .{l}), .dense, lu16, amf.NO_EXPERT, h, dmtp_inter, use_q4, 0.08, dmtp_seed);
+        dmtp_seed += 1;
+    }
+
+    try addBlob(allocator, &dmtp_blobs, &dmtp_names, amf.META_CONFIG_JSON, .metadata, .u32, amf.NO_LAYER, amf.NO_EXPERT, .{ @intCast(dmtp_config_json.len), 0, 0, 0 }, 1, try allocator.dupe(u8, dmtp_config_json), 0, 0, 0);
+
+    const dmtp_amf_bytes = try buildTestAmf(allocator, "test-qwen4-exp-dmtp", dmtp_blobs.items);
+    errdefer allocator.free(dmtp_amf_bytes);
+
+    var mtp_amf_path: ?[:0]u8 = null;
+    errdefer if (mtp_amf_path) |p| allocator.free(p);
+    var mtp_config_path: ?[:0]u8 = null;
+    errdefer if (mtp_config_path) |p| allocator.free(p);
+    var dmtp_amf_path: ?[:0]u8 = null;
+    errdefer if (dmtp_amf_path) |p| allocator.free(p);
+    var dmtp_config_path: ?[:0]u8 = null;
+    errdefer if (dmtp_config_path) |p| allocator.free(p);
+
+    if (spec.tmp_dir) |td| {
+        const mp = try std.fmt.allocPrintSentinel(allocator, "{s}/mtp.amf", .{td}, 0);
+        mtp_amf_path = mp;
+        try writeBytesFile(mp, mtp_amf_bytes);
+
+        const mc = try std.fmt.allocPrintSentinel(allocator, "{s}/mtp_config.json", .{td}, 0);
+        mtp_config_path = mc;
+        try writeBytesFile(mc, mtp_config_json);
+
+        const dp = try std.fmt.allocPrintSentinel(allocator, "{s}/dmtp.amf", .{td}, 0);
+        dmtp_amf_path = dp;
+        try writeBytesFile(dp, dmtp_amf_bytes);
+
+        const dc = try std.fmt.allocPrintSentinel(allocator, "{s}/dmtp_config.json", .{td}, 0);
+        dmtp_config_path = dc;
+        try writeBytesFile(dc, dmtp_config_json);
+    }
+
+    return .{
+        .target = target,
+        .mtp_amf_bytes = mtp_amf_bytes,
+        .mtp_config_json = mtp_config_json,
+        .dmtp_amf_bytes = dmtp_amf_bytes,
+        .dmtp_config_json = dmtp_config_json,
+        .mtp_amf_path = mtp_amf_path,
+        .mtp_config_path = mtp_config_path,
+        .dmtp_amf_path = dmtp_amf_path,
+        .dmtp_config_path = dmtp_config_path,
+        .target_layer_ids = target_layer_ids,
+    };
 }

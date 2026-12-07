@@ -68,6 +68,11 @@ pub const GraphLoadOptions = struct {
     timeout_ms: u64 = 30_000,
     wired_budget_override: ?budget_mod.Budget = null,
     enable_feature_taps: bool = false,
+    /// Capture EAGLE-3 3-layer `aux_layer_ids` hidden taps when `enable_feature_taps == true`
+    /// (default `true` for EAGLE-3 parity). Set `false` for `MTP` / `DMTP` (`M9.20`) to skip
+    /// 3 redundant `hc_mixer` dispatches and preserve `G18` deferred `HcPost` fusion on those
+    /// boundaries while keeping `accepted_top_hc_bind` and `dflare_taps` / `dflare_ctx_hist`.
+    enable_aux_taps: bool = true,
     aux_layer_ids: ?[3]u32 = null,
     /// Optional explicit PLE shard `.amf` paths (`C10`, `F_NOCACHE`).
     ple_paths: []const [:0]const u8 = &.{},
@@ -1075,6 +1080,7 @@ pub const GraphModel = struct {
     wired_budget_bytes: u64,
     total_wired_bytes: u64,
     enable_feature_taps: bool,
+    enable_aux_taps: bool = true,
     aux_layer_ids: [3]u32,
 
     // Hardware handles (public for `DraftHead` & `SpecEngine` interop)

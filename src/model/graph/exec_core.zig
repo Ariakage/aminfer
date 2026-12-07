@@ -2433,6 +2433,38 @@ pub fn runForwardInternalEx(
             const f = try self.ensureFrame(&frame_opt);
             try self.flushPendingQwen4HcPost(f, false, m, true);
         }
+        // Capture terminal Qwen4 HC DFlash2 tap (`tap_l == layers.len - 1`) right after
+        // the single post-loop `hc_mixer` runs once (avoiding duplicate `hc_mixer` dispatch).
+        if (phase_end == self.layers.len and (!did_early_exit or core_end < phase_end) and
+            self.dflare_tap_count > 0 and self.dflare_taps_gpu_off > 0)
+        {
+            const last_l: u32 = @intCast(self.layers.len - 1);
+            const tap_slot_bytes: u64 = @as(u64, self.max_tree_nodes) * h * @sizeOf(f16);
+            for (self.dflare_target_layers[0..self.dflare_tap_count], 0..) |tap_l, slot| {
+                if (tap_l != last_l) continue;
+                const f = try self.ensureFrame(&frame_opt);
+                try self.moe_pipes.encodeCopyStrided(f, .{
+                    .src = self.x_bind,
+                    .dst = .{ .buffer = self.scratch_buf, .offset = self.dflare_taps_gpu_off + @as(u64, @intCast(slot)) * tap_slot_bytes },
+                    .num_rows = m,
+                    .copy_cols = h,
+                    .src_stride = h,
+                    .dst_stride = h,
+                }, true);
+                if (commit_state_on_final and self.hasDFlareCtxHistory()) {
+                    try self.hybrid_pipes.encodeG26CaptureTapRing(f, .{
+                        .src = self.x_bind,
+                        .ring = .{ .buffer = self.scratch_buf, .offset = self.dflare_ctx_hist_off },
+                        .num_rows = m,
+                        .hidden_size = h,
+                        .base_pos = base_pos,
+                        .ring_cap = self.dflare_ctx_hist_cap,
+                        .num_taps = @intCast(self.dflare_tap_count),
+                        .tap_idx = @intCast(slot),
+                    }, true);
+                }
+            }
+        }
     } else if (self.gr_arena) |*gr| {
         const f = try self.ensureFrame(&frame_opt);
         try self.hybrid_pipes.encodeGrCollapse(f, .{
@@ -2894,7 +2926,7 @@ pub fn execLayerEx(
     }
 
     // Capture EAGLE-3 aux taps on final loop pass if enabled.
-    if (self.enable_feature_taps and is_final_pass) {
+    if (self.enable_feature_taps and self.enable_aux_taps and is_final_pass) {
         for (self.aux_layer_ids, 0..) |tap_l, slot| {
             if (tap_l == @as(u32, @intCast(l))) {
                 const f = try self.ensureFrame(frame_opt);
@@ -2930,22 +2962,15 @@ pub fn execLayerEx(
     }
 
     // Capture pure-GraphModel `DFlash` target hidden taps (`verifyTree` staging + direct ring commit).
-    if (is_final_pass and self.dflare_tap_count > 0 and self.dflare_taps_gpu_off > 0) {
+    // For Qwen4 HC (`post_next_hc_mix`), `tap_l + 1 < layers.len` is captured at pre-attention of
+    // `layers[tap_l + 1].attn_hc`, and `tap_l == layers.len - 1` is captured right after the
+    // single post-loop `hc_mixer` in `runForwardInternal`.
+    if (!self.has_qwen4_hc and is_final_pass and self.dflare_tap_count > 0 and self.dflare_taps_gpu_off > 0) {
         const tap_slot_bytes: u64 = @as(u64, self.max_tree_nodes) * h * @sizeOf(f16);
         for (self.dflare_target_layers[0..self.dflare_tap_count], 0..) |tap_l, slot| {
             if (tap_l == @as(u32, @intCast(l))) {
-                // Qwen4 HC taps with `tap_l + 1 < layers.len` are captured at pre-attention of
-                // layer `tap_l + 1` (`layers[tap_l + 1].attn_hc`); keep post-layer `qwen4_hc_mixer`
-                // fallback ONLY when `tap_l == layers.len - 1` (synthetic small-layer tests).
-                if (self.has_qwen4_hc and @as(usize, tap_l) + 1 < self.layers.len) continue;
                 const f = try self.ensureFrame(frame_opt);
-                if (self.has_qwen4_hc) {
-                    if (self.qwen4_hc_mixer) |mixer| {
-                        try self.encodeQwen4HcPre(f, mixer, false, m, self.x_bind, true);
-                    } else {
-                        try self.flushPendingQwen4HcPost(f, false, m, true);
-                    }
-                } else if (self.gr_arena) |*gr| {
+                if (self.gr_arena) |*gr| {
                     try self.hybrid_pipes.encodeGrCollapse(f, .{
                         .stream = gr.binding(self.scratch_buf),
                         .out = self.x_bind,
@@ -5660,13 +5685,15 @@ pub fn encodeCommitFeatureTaps(
             .row_elems = 4 * h,
         }, false);
     }
-    try self.moe_pipes.encodeGatherRows(frame, .{
-        .src = .{ .buffer = self.scratch_buf, .offset = self.aux_tree_base_off },
-        .indices = self.token_ids_bind,
-        .dst = self.accepted_aux_bind,
-        .count = count,
-        .row_elems = 3 * h,
-    }, false);
+    if (self.enable_aux_taps) {
+        try self.moe_pipes.encodeGatherRows(frame, .{
+            .src = .{ .buffer = self.scratch_buf, .offset = self.aux_tree_base_off },
+            .indices = self.token_ids_bind,
+            .dst = self.accepted_aux_bind,
+            .count = count,
+            .row_elems = 3 * h,
+        }, false);
+    }
 }
 
 pub fn ensureFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) metal.Error!*metal.Compute.Frame {

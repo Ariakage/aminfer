@@ -336,7 +336,7 @@ pub fn prefillWideChunk(
     else
         active_end_layer;
     const last_l: usize = active_end_layer - 1;
-    const aux_needs_last = self.enable_feature_taps and
+    const aux_needs_last = self.enable_feature_taps and self.enable_aux_taps and
         (self.aux_layer_ids[0] == last_l or self.aux_layer_ids[1] == last_l or self.aux_layer_ids[2] == last_l);
     const allow_tail_prune = (!is_ced) and self.enable_prompt_tail_pruning and !self.compute_all_logits and
         !preserve_all_top_hidden and !aux_needs_last and !self.hasDFlareCtxHistory() and
@@ -513,6 +513,40 @@ pub fn prefillWideChunk(
                 try self.encodeQwen4HcPre(&frame, mixer, true, m, self.wp_x_bind, true);
             } else {
                 try self.flushPendingQwen4HcPost(&frame, true, m, true);
+            }
+            // Capture terminal Qwen4 HC DFlash2 tap (`tap_l == layers.len - 1`) right after
+            // the single post-loop `hc_mixer` runs once (avoiding duplicate `hc_mixer` dispatch).
+            if (!is_ced and self.dflare_tap_count > 0 and (self.hasDFlareCtxHistory() or self.dflare_taps_gpu_off > 0)) {
+                const terminal_l: u32 = @intCast(self.layers.len - 1);
+                const tap_slot_bytes: u64 = @as(u64, self.max_tree_nodes) * h * @sizeOf(f16);
+                for (self.dflare_target_layers[0..self.dflare_tap_count], 0..) |tap_l, slot| {
+                    if (tap_l != terminal_l) continue;
+                    if (self.hasDFlareCtxHistory()) {
+                        try self.hybrid_pipes.encodeG26CaptureTapRing(&frame, .{
+                            .src = self.wp_x_bind,
+                            .ring = .{ .buffer = self.scratch_buf, .offset = self.dflare_ctx_hist_off },
+                            .num_rows = m,
+                            .hidden_size = h,
+                            .base_pos = base_pos,
+                            .ring_cap = self.dflare_ctx_hist_cap,
+                            .num_taps = @intCast(self.dflare_tap_count),
+                            .tap_idx = @intCast(slot),
+                        }, true);
+                    } else if (self.dflare_taps_gpu_off > 0) {
+                        const last_src: metal.BufferBinding = .{
+                            .buffer = self.wp_x_bind.buffer,
+                            .offset = self.wp_x_bind.offset + @as(u64, m - 1) * h * @sizeOf(f16),
+                        };
+                        try self.moe_pipes.encodeCopyStrided(&frame, .{
+                            .src = last_src,
+                            .dst = .{ .buffer = self.scratch_buf, .offset = self.dflare_taps_gpu_off + @as(u64, @intCast(slot)) * tap_slot_bytes },
+                            .num_rows = 1,
+                            .copy_cols = h,
+                            .src_stride = h,
+                            .dst_stride = h,
+                        }, true);
+                    }
+                }
             }
         } else if (self.wp_gr_arena) |*gr| {
             if (prune_final_last_to_m1) {
@@ -2640,7 +2674,7 @@ pub fn execLayerWide(
     }
 
     // Capture EAGLE-3 aux taps on final loop pass if enabled.
-    if (self.enable_feature_taps and is_final_pass and !tail_m1_last) {
+    if (self.enable_feature_taps and self.enable_aux_taps and is_final_pass and !tail_m1_last) {
         for (self.aux_layer_ids, 0..) |tap_l, slot| {
             if (tap_l == @as(u32, @intCast(l))) {
                 if (self.has_qwen4_hc) {
@@ -2675,21 +2709,14 @@ pub fn execLayerWide(
     }
 
     // Capture pure-GraphModel `DFlash` target hidden taps into circular GPU ring (or last-token staging).
-    if (is_final_pass and !tail_m1_last and self.dflare_tap_count > 0 and (self.hasDFlareCtxHistory() or self.dflare_taps_gpu_off > 0)) {
+    // For Qwen4 HC (`post_next_hc_mix`), `tap_l + 1 < layers.len` is captured at pre-attention of
+    // `layers[tap_l + 1].attn_hc`, and `tap_l == layers.len - 1` is captured right after the
+    // single post-loop `hc_mixer` in `prefillWideChunk`.
+    if (!self.has_qwen4_hc and is_final_pass and !tail_m1_last and self.dflare_tap_count > 0 and (self.hasDFlareCtxHistory() or self.dflare_taps_gpu_off > 0)) {
         const tap_slot_bytes: u64 = @as(u64, self.max_tree_nodes) * h * @sizeOf(f16);
         for (self.dflare_target_layers[0..self.dflare_tap_count], 0..) |tap_l, slot| {
             if (tap_l == @as(u32, @intCast(l))) {
-                // Qwen4 HC taps with `tap_l + 1 < layers.len` are captured at pre-attention of
-                // layer `tap_l + 1` (`layers[tap_l + 1].attn_hc`); keep post-layer `qwen4_hc_mixer`
-                // fallback ONLY when `tap_l == layers.len - 1` (synthetic small-layer tests).
-                if (self.has_qwen4_hc and @as(usize, tap_l) + 1 < self.layers.len) continue;
-                if (self.has_qwen4_hc) {
-                    if (self.qwen4_hc_mixer) |mixer| {
-                        try self.encodeQwen4HcPre(frame, mixer, true, m, self.wp_x_bind, true);
-                    } else {
-                        try self.flushPendingQwen4HcPost(frame, true, m, true);
-                    }
-                } else if (self.wp_gr_arena) |*gr| {
+                if (self.wp_gr_arena) |*gr| {
                     try self.hybrid_pipes.encodeGrCollapse(frame, .{
                         .stream = gr.binding(self.scratch_buf),
                         .out = self.wp_x_bind,

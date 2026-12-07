@@ -58,6 +58,8 @@ const m94CosineSimF16 = synth_fixtures_mod.m94CosineSimF16;
 const m94ExpectAllFiniteF16 = synth_fixtures_mod.m94ExpectAllFiniteF16;
 const cosineSimilarityF16 = synth_fixtures_mod.cosineSimilarityF16;
 const buildSynthInkling2LoopG30Bundle = synth_fixtures_mod.buildSynthInkling2LoopG30Bundle;
+const SynthDmtpSpec = synth_fixtures_mod.SynthDmtpSpec;
+const buildSynthDmtpBundle = synth_fixtures_mod.buildSynthDmtpBundle;
 test "M9.1 G26: synthetic mimo_v2 (dense L0 + sigmoid+bias MoE L1..L4, 192/128 SWA 8KV + global 4KV, 5-tap DFlash) prefill/decode/verifyTree parity" {
     const allocator = std.testing.allocator;
     const mimo_cfg_json =
@@ -5264,4 +5266,373 @@ test "M9.17: Qwen4 pre-hc_mixer 4-stream accepted_top_hc capture across wide pre
     var sv_f32: [4 * 64]f32 = undefined;
     for (0..hc_h) |d| sv_f32[d] = @floatCast(single_f[d]);
     try std.testing.expect(m915CosineSimF32(sv_f32[0..hc_h], hs4_sv[0..hc_h]) >= 0.999999);
+}
+
+test "M9.20 DMTP: dual tap capture (accepted_top_hc + dflare_ctx_hist incl terminal nl-1) G18 ON == OFF parity and enable_aux_taps=false zero-aux-tap guarantee" {
+    const allocator = std.testing.allocator;
+    const tmp_dir = try makeTestTempDir(allocator, "m920_dmtp_taps");
+    defer {
+        removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+    var bundle = try buildSynthM915Qwen4Bundle(allocator, tmp_dir, "q4_m920", true);
+    defer bundle.deinit(allocator);
+
+    const ple_paths = [_][:0]const u8{bundle.ple_path};
+    const tap_layers = [_]u16{ 0, 1, 2, 3 }; // includes terminal `layers.len - 1 == 3`
+    const h: usize = bundle.cfg.hidden_size;
+    const hc_h: usize = 4 * h;
+    const vocab: usize = bundle.cfg.vocab_size;
+
+    // Default `GraphLoadOptions.enable_aux_taps` must remain `true` so zero EAGLE-3 behavior changes.
+    const default_opts: model_types_mod.GraphLoadOptions = .{};
+    try std.testing.expect(default_opts.enable_aux_taps);
+
+    // 1) DMTP config with G18 ON (`enable_feature_taps=true, enable_aux_taps=false, enable_dflare_taps=true`).
+    var m_fused = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &tap_layers,
+        .dflare_ctx_hist_cap = 64,
+        .enable_feature_taps = true,
+        .enable_aux_taps = false,
+        .aux_layer_ids = .{ 1, 2, 3 }, // includes terminal layer too — all must be skipped!
+        .enable_g18_fusion = true,
+        .startup_canary = false,
+    });
+    defer m_fused.deinit(allocator);
+
+    // 2) DMTP config with G18 OFF (`--no-g18-fusion`).
+    var m_ref = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &tap_layers,
+        .dflare_ctx_hist_cap = 64,
+        .enable_feature_taps = true,
+        .enable_aux_taps = false,
+        .aux_layer_ids = .{ 1, 2, 3 },
+        .enable_g18_fusion = false,
+        .startup_canary = false,
+    });
+    defer m_ref.deinit(allocator);
+
+    // 3) Control model with `enable_aux_taps = true` (G18 OFF) to prove aux taps ARE populated when enabled
+    //    and that `enable_aux_taps = false` yields bit-identical `dflare_ctx_hist` & `accepted_top_hc` vs `true`.
+    var m_aux_on = try GraphModel.loadFromFile(allocator, bundle.amf_path, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .ple_paths = &ple_paths,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &tap_layers,
+        .dflare_ctx_hist_cap = 64,
+        .enable_feature_taps = true,
+        .enable_aux_taps = true,
+        .aux_layer_ids = .{ 1, 2, 2 },
+        .enable_g18_fusion = false,
+        .startup_canary = false,
+    });
+    defer m_aux_on.deinit(allocator);
+
+    try std.testing.expect(m_fused.has_qwen4_hc and !m_fused.enable_aux_taps);
+    try std.testing.expect(m_ref.has_qwen4_hc and !m_ref.enable_aux_taps);
+    try std.testing.expect(m_aux_on.has_qwen4_hc and m_aux_on.enable_aux_taps);
+
+    // Fill `accepted_aux_host` and `aux_tree` with a sentinel so ANY GPU aux tap write is detected immediately.
+    const aux_sentinel: f16 = @floatCast(3.25);
+    const aux_tree_elems: usize = @as(usize, m_fused.max_tree_nodes) * 3 * h;
+    const fused_aux_tree: []f16 = @alignCast(std.mem.bytesAsSlice(f16, m_fused.scratch_arena.bytes()[@intCast(m_fused.aux_tree_base_off)..][0 .. aux_tree_elems * @sizeOf(f16)]));
+    const ref_aux_tree: []f16 = @alignCast(std.mem.bytesAsSlice(f16, m_ref.scratch_arena.bytes()[@intCast(m_ref.aux_tree_base_off)..][0 .. aux_tree_elems * @sizeOf(f16)]));
+    @memset(m_fused.accepted_aux_host, aux_sentinel);
+    @memset(m_ref.accepted_aux_host, aux_sentinel);
+    @memset(fused_aux_tree, aux_sentinel);
+    @memset(ref_aux_tree, aux_sentinel);
+    @memset(m_aux_on.accepted_aux_host, aux_sentinel);
+
+    const expectAuxUntouched = struct {
+        fn check(slice: []const f16, expected: f16) !void {
+            const exp_bits: u16 = @bitCast(expected);
+            for (slice) |v| {
+                try std.testing.expectEqual(exp_bits, @as(u16, @bitCast(v)));
+            }
+        }
+    }.check;
+
+    const ringSlice = struct {
+        fn get(m: *const GraphModel, pos: u32, slot: usize) []const f16 {
+            const hh: usize = m.config.hidden_size;
+            const taps_n: usize = m.dflare_tap_count;
+            const total_elems: usize = @as(usize, m.dflare_ctx_hist_cap) * taps_n * hh;
+            const ring_bytes = m.scratch_arena.bytes()[@intCast(m.dflare_ctx_hist_off)..][0 .. total_elems * @sizeOf(f16)];
+            const ring_f16: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, ring_bytes));
+            const ring_pos: usize = @intCast(pos % m.dflare_ctx_hist_cap);
+            return ring_f16[(ring_pos * taps_n + slot) * hh ..][0..hh];
+        }
+    }.get;
+
+    // --- Stage A: Wide prefill M = 16 (`ami_qwen4_hc_post_norm` in-place G18 path) ---
+    const prompt16 = [_]u32{ 1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 37, 40, 43, 46 };
+    const t16_f = try m_fused.prefillChunkWithOptions(&prompt16, 0, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    const t16_r = try m_ref.prefillChunkWithOptions(&prompt16, 0, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    const t16_a = try m_aux_on.prefillChunkWithOptions(&prompt16, 0, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    try std.testing.expectEqual(t16_r, t16_f);
+    try std.testing.expectEqual(t16_r, t16_a);
+    try std.testing.expect(!m_fused.wp_qwen4_hc_scratch.pending_post);
+    try std.testing.expectEqual(@as(u32, prompt16.len), m_fused.dflare_ctx_hist_len);
+    try std.testing.expectEqual(@as(u32, prompt16.len), m_ref.dflare_ctx_hist_len);
+
+    // Zero EAGLE-3 aux writes when `enable_aux_taps == false`; non-sentinel writes when `true`.
+    try expectAuxUntouched(m_fused.accepted_aux_host, aux_sentinel);
+    try expectAuxUntouched(m_ref.accepted_aux_host, aux_sentinel);
+    try expectAuxUntouched(fused_aux_tree, aux_sentinel);
+    try expectAuxUntouched(ref_aux_tree, aux_sentinel);
+    var aux_on_changed: usize = 0;
+    for (m_aux_on.accepted_aux_host[0 .. prompt16.len * 3 * h]) |v| {
+        if (@as(u16, @bitCast(v)) != @as(u16, @bitCast(aux_sentinel))) aux_on_changed += 1;
+    }
+    try std.testing.expect(aux_on_changed > 0);
+
+    for (0..prompt16.len) |r| {
+        const pos: u32 = @intCast(r);
+        // `accepted_top_hc` G18 ON vs OFF parity + bit-identical `enable_aux_taps=false` vs `true` (G18 OFF).
+        try std.testing.expect(m915CosineSimF16(m_fused.accepted_top_hc_host[r * hc_h ..][0..hc_h], m_ref.accepted_top_hc_host[r * hc_h ..][0..hc_h]) >= 0.999999);
+        try std.testing.expectEqualSlices(f16, m_ref.accepted_top_hc_host[r * hc_h ..][0..hc_h], m_aux_on.accepted_top_hc_host[r * hc_h ..][0..hc_h]);
+        // All 4 `dflare_ctx_hist` slots `{0, 1, 2, 3}` (incl. terminal `3 == layers.len - 1`).
+        for (0..tap_layers.len) |slot| {
+            const rf = ringSlice(&m_fused, pos, slot);
+            const rr = ringSlice(&m_ref, pos, slot);
+            const ra = ringSlice(&m_aux_on, pos, slot);
+            try m94ExpectAllFiniteF16(rf);
+            try std.testing.expect(m915CosineSimF16(rf, rr) >= 0.999999);
+            try std.testing.expectEqualSlices(f16, rr, ra);
+        }
+        // Terminal tap `slot = 3` (`tap_l == layers.len - 1`) MUST be bit-identical to post-`hc_mixer` `accepted_top_host`!
+        try std.testing.expectEqualSlices(f16, m_fused.accepted_top_host[r * h ..][0..h], ringSlice(&m_fused, pos, 3));
+        try std.testing.expectEqualSlices(f16, m_ref.accepted_top_host[r * h ..][0..h], ringSlice(&m_ref, pos, 3));
+    }
+
+    // --- Stage B: Wide prefill M = 5 (ping-pong `Stage1_batch + Stage2_batch` G18 path) ---
+    const prompt5 = [_]u32{ 5, 11, 17, 23, 29 };
+    const t5_f = try m_fused.prefillChunkWithOptions(&prompt5, 16, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    const t5_r = try m_ref.prefillChunkWithOptions(&prompt5, 16, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    const t5_a = try m_aux_on.prefillChunkWithOptions(&prompt5, 16, .{ .compute_logits = true, .preserve_all_top_hidden = true });
+    try std.testing.expectEqual(t5_r, t5_f);
+    try std.testing.expectEqual(t5_r, t5_a);
+    try std.testing.expect(!m_fused.wp_qwen4_hc_scratch.pending_post);
+    try std.testing.expectEqual(@as(u1, 1), m_fused.wp_qwen4_hc_scratch.stream_parity);
+    try std.testing.expectEqual(@as(u1, 0), m_ref.wp_qwen4_hc_scratch.stream_parity);
+
+    for (0..prompt5.len) |r| {
+        const pos: u32 = 16 + @as(u32, @intCast(r));
+        try std.testing.expect(m915CosineSimF16(m_fused.accepted_top_hc_host[r * hc_h ..][0..hc_h], m_ref.accepted_top_hc_host[r * hc_h ..][0..hc_h]) >= 0.999999);
+        try std.testing.expectEqualSlices(f16, m_ref.accepted_top_hc_host[r * hc_h ..][0..hc_h], m_aux_on.accepted_top_hc_host[r * hc_h ..][0..hc_h]);
+        for (0..tap_layers.len) |slot| {
+            const rf = ringSlice(&m_fused, pos, slot);
+            const rr = ringSlice(&m_ref, pos, slot);
+            const ra = ringSlice(&m_aux_on, pos, slot);
+            try std.testing.expect(m915CosineSimF16(rf, rr) >= 0.999999);
+            try std.testing.expectEqualSlices(f16, rr, ra);
+        }
+        try std.testing.expectEqualSlices(f16, m_fused.accepted_top_host[r * h ..][0..h], ringSlice(&m_fused, pos, 3));
+    }
+
+    // --- Stage C: Branching `verifyTree(M = 8)` + `commitTreeKv` on `{0, 5, 6}` ---
+    const base_pos: u32 = 21;
+    const v_u32: u32 = @intCast(vocab);
+    const tree_toks = [_]u32{
+        t5_r,
+        (t5_r + 3) % v_u32,
+        (t5_r + 7) % v_u32,
+        (t5_r + 11) % v_u32,
+        (t5_r + 17) % v_u32,
+        (t5_r + 23) % v_u32,
+        (t5_r + 29) % v_u32,
+        (t5_r + 31) % v_u32,
+    };
+    const tree_pos = [_]u32{ base_pos, base_pos + 1, base_pos + 2, base_pos + 3, base_pos + 4, base_pos + 1, base_pos + 2, base_pos + 2 };
+    const tree_masks = [_]u64{ 0b00000001, 0b00000011, 0b00000111, 0b00001111, 0b00011111, 0b00100001, 0b01100001, 0b10000011 };
+    const vr_f = try m_fused.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    const vr_r = try m_ref.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    const vr_a = try m_aux_on.verifyTree(&tree_toks, &tree_pos, &tree_masks, base_pos);
+    try std.testing.expectEqualSlices(u32, vr_r.argmax_tokens, vr_f.argmax_tokens);
+    try std.testing.expectEqualSlices(u32, vr_r.argmax_tokens, vr_a.argmax_tokens);
+    try std.testing.expect(!m_fused.qwen4_hc_scratch.pending_post);
+    try std.testing.expectEqual(@as(u1, 1), m_fused.qwen4_hc_scratch.stream_parity);
+    try std.testing.expectEqual(@as(u1, 0), m_ref.qwen4_hc_scratch.stream_parity);
+
+    const acc_nodes = [_]u16{ 0, 5, 6 };
+    try m_fused.commitTreeKv(base_pos, &acc_nodes);
+    try m_ref.commitTreeKv(base_pos, &acc_nodes);
+    try m_aux_on.commitTreeKv(base_pos, &acc_nodes);
+    try std.testing.expectEqual(base_pos + 3, m_fused.dflare_ctx_hist_len);
+    try std.testing.expectEqual(base_pos + 3, m_ref.dflare_ctx_hist_len);
+
+    for (0..acc_nodes.len) |i| {
+        const pos: u32 = base_pos + @as(u32, @intCast(i));
+        try std.testing.expect(m915CosineSimF16(m_fused.accepted_top_hc_host[i * hc_h ..][0..hc_h], m_ref.accepted_top_hc_host[i * hc_h ..][0..hc_h]) >= 0.999999);
+        try std.testing.expectEqualSlices(f16, m_ref.accepted_top_hc_host[i * hc_h ..][0..hc_h], m_aux_on.accepted_top_hc_host[i * hc_h ..][0..hc_h]);
+        for (0..tap_layers.len) |slot| {
+            const rf = ringSlice(&m_fused, pos, slot);
+            const rr = ringSlice(&m_ref, pos, slot);
+            const ra = ringSlice(&m_aux_on, pos, slot);
+            try std.testing.expect(m915CosineSimF16(rf, rr) >= 0.999999);
+            try std.testing.expectEqualSlices(f16, rr, ra);
+        }
+        try std.testing.expectEqualSlices(f16, m_fused.accepted_top_host[i * h ..][0..h], ringSlice(&m_fused, pos, 3));
+        try std.testing.expectEqualSlices(f16, m_ref.accepted_top_host[i * h ..][0..h], ringSlice(&m_ref, pos, 3));
+    }
+
+    // --- Stage D: `verifySingleAndCommit` + `stepDecode` dual-tap parity & zero aux writes ---
+    const next_tok = vr_r.argmax_tokens[6];
+    const sv_f = try m_fused.verifySingleAndCommit(next_tok, base_pos + 3);
+    const sv_r = try m_ref.verifySingleAndCommit(next_tok, base_pos + 3);
+    const sv_a = try m_aux_on.verifySingleAndCommit(next_tok, base_pos + 3);
+    try std.testing.expectEqual(sv_r.argmax_tokens[0], sv_f.argmax_tokens[0]);
+    try std.testing.expectEqual(sv_r.argmax_tokens[0], sv_a.argmax_tokens[0]);
+    try std.testing.expect(!m_fused.qwen4_hc_scratch.pending_post);
+    try std.testing.expect(m915CosineSimF16(m_fused.accepted_top_hc_host[0..hc_h], m_ref.accepted_top_hc_host[0..hc_h]) >= 0.999999);
+    try std.testing.expectEqualSlices(f16, m_ref.accepted_top_hc_host[0..hc_h], m_aux_on.accepted_top_hc_host[0..hc_h]);
+    try std.testing.expectEqualSlices(f16, m_fused.accepted_top_host[0..h], ringSlice(&m_fused, base_pos + 3, 3));
+    for (0..tap_layers.len) |slot| {
+        try std.testing.expect(m915CosineSimF16(ringSlice(&m_fused, base_pos + 3, slot), ringSlice(&m_ref, base_pos + 3, slot)) >= 0.999999);
+        try std.testing.expectEqualSlices(f16, ringSlice(&m_ref, base_pos + 3, slot), ringSlice(&m_aux_on, base_pos + 3, slot));
+    }
+
+    const dec_tok = sv_r.argmax_tokens[0];
+    const df = try m_fused.stepDecode(dec_tok, base_pos + 4);
+    const dr = try m_ref.stepDecode(dec_tok, base_pos + 4);
+    const da = try m_aux_on.stepDecode(dec_tok, base_pos + 4);
+    try std.testing.expectEqual(dr, df);
+    try std.testing.expectEqual(dr, da);
+    try std.testing.expect(!m_fused.qwen4_hc_scratch.pending_post);
+    try std.testing.expect(m915CosineSimF16(m_fused.accepted_top_hc_host[0..hc_h], m_ref.accepted_top_hc_host[0..hc_h]) >= 0.999999);
+    try std.testing.expectEqualSlices(f16, m_ref.accepted_top_hc_host[0..hc_h], m_aux_on.accepted_top_hc_host[0..hc_h]);
+    try std.testing.expectEqualSlices(f16, m_fused.accepted_top_host[0..h], ringSlice(&m_fused, base_pos + 4, 3));
+    for (0..tap_layers.len) |slot| {
+        try std.testing.expect(m915CosineSimF16(ringSlice(&m_fused, base_pos + 4, slot), ringSlice(&m_ref, base_pos + 4, slot)) >= 0.999999);
+        try std.testing.expectEqualSlices(f16, ringSlice(&m_ref, base_pos + 4, slot), ringSlice(&m_aux_on, base_pos + 4, slot));
+    }
+
+    // Confirm zero EAGLE-3 aux writes occurred across ALL stages (prefill M=16/M=5, verifyTree/commitTreeKv, verifySingleAndCommit, stepDecode).
+    try expectAuxUntouched(m_fused.accepted_aux_host, aux_sentinel);
+    try expectAuxUntouched(m_ref.accepted_aux_host, aux_sentinel);
+    try expectAuxUntouched(fused_aux_tree, aux_sentinel);
+    try expectAuxUntouched(ref_aux_tree, aux_sentinel);
+}
+
+test "M9.20 DMTP: buildSynthDmtpBundle produces valid target + qwen4_exp_mtp + DFlash2-HC (BF16, Q4-linear, Q4-all) AMF bundles and JSON configs" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct {
+        use_q4_dmtp: bool,
+        use_q4_cb: bool,
+        tag: []const u8,
+    }{
+        .{ .use_q4_dmtp = false, .use_q4_cb = false, .tag = "m920_synth_bf16" },
+        .{ .use_q4_dmtp = true, .use_q4_cb = false, .tag = "m920_synth_q4lin" },
+        .{ .use_q4_dmtp = true, .use_q4_cb = true, .tag = "m920_synth_q4all" },
+    };
+
+    for (cases) |tc| {
+        const tmp_dir = try makeTestTempDir(allocator, tc.tag);
+        defer {
+            removeTestDir(allocator, tmp_dir);
+            allocator.free(tmp_dir);
+        }
+
+        var b = try buildSynthDmtpBundle(allocator, .{
+            .use_q4_dmtp = tc.use_q4_dmtp,
+            .use_q4_codebooks = tc.use_q4_cb,
+            .tmp_dir = tmp_dir,
+        });
+        defer b.deinit(allocator);
+
+        // Verify on-disk sibling files exist when `tmp_dir` is set.
+        try std.testing.expect(b.target.amf_file_path != null);
+        try std.testing.expect(b.mtp_amf_path != null);
+        try std.testing.expect(b.mtp_config_path != null);
+        try std.testing.expect(b.dmtp_amf_path != null);
+        try std.testing.expect(b.dmtp_config_path != null);
+
+        // Verify valid JSON configs.
+        var mtp_json = try std.json.parseFromSlice(std.json.Value, allocator, b.mtp_config_json, .{});
+        defer mtp_json.deinit();
+        try std.testing.expectEqualStrings("qwen4_exp", mtp_json.value.object.get("mtp_arch").?.string);
+
+        var dmtp_json = try std.json.parseFromSlice(std.json.Value, allocator, b.dmtp_config_json, .{});
+        defer dmtp_json.deinit();
+        try std.testing.expectEqualStrings("post_next_hc_mix", dmtp_json.value.object.get("target_hidden_source").?.string);
+        try std.testing.expectEqualStrings("consecutive", dmtp_json.value.object.get("mask_mode").?.string);
+        try std.testing.expect(dmtp_json.value.object.get("use_hc").?.bool);
+        try std.testing.expect(dmtp_json.value.object.get("mtp_t1_residual").?.bool);
+        try std.testing.expect(!dmtp_json.value.object.get("mtp_t1_residual_norm_zero_centered_gamma").?.bool);
+
+        // Verify `mtp.amf` parses cleanly and contains required `qwen4_exp_mtp` tensors + `__meta.config_json`.
+        var mtp_parsed = try amf.Parsed.parseBytes(allocator, b.mtp_amf_bytes);
+        defer mtp_parsed.deinit(allocator);
+        try std.testing.expect(mtp_parsed.find("pre_fc_norm_hidden.weight") != null);
+        try std.testing.expect(mtp_parsed.find("layers.0.attn_hc.in_mix_dn.weight") != null);
+        try std.testing.expect(mtp_parsed.find("layers.0.attn_hc.blk_inj.weight") != null);
+        try std.testing.expect(mtp_parsed.find("layers.0.self_attn.q_gate_proj.weight") != null);
+        try std.testing.expect(mtp_parsed.find("hc_mixer.in_mix_dn.weight") != null);
+        try std.testing.expect(mtp_parsed.find(amf.META_CONFIG_JSON) != null);
+
+        // Verify `dmtp.amf` parses cleanly and enforces exact `#927 §4` tensor names & `canFuseQwen4Hc` dtype parity.
+        var dmtp_parsed = try amf.Parsed.parseBytes(allocator, b.dmtp_amf_bytes);
+        defer dmtp_parsed.deinit(allocator);
+        const expected_lin_dt: amf.DType = if (tc.use_q4_dmtp) .q4_affine else .bf16;
+        const expected_cb_dt: amf.DType = if (tc.use_q4_cb) .q4_affine else .bf16;
+
+        const fc_e = dmtp_parsed.find("fc.weight") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(expected_lin_dt, try fc_e.dataType());
+        try std.testing.expect(dmtp_parsed.find("hidden_norm.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("hc_mixer.hc_norm.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("hc_mixer.in_mix_dn.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("hc_mixer.in_mix_up.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("mtp_prefix_conditioner.norm.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("mtp_prefix_conditioner.down_proj.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("mtp_prefix_conditioner.proj.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("candidate_selector.hidden_projection.weight") != null);
+        const pred_cb = dmtp_parsed.find("candidate_selector.predecessor_codebook") orelse return error.TestUnexpectedResult;
+        const succ_cb = dmtp_parsed.find("candidate_selector.successor_codebook") orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(expected_cb_dt, try pred_cb.dataType());
+        try std.testing.expectEqual(expected_cb_dt, try succ_cb.dataType());
+        try std.testing.expect(dmtp_parsed.find("layers.0.attn_conv.base_kernel") != null);
+        try std.testing.expect(dmtp_parsed.find("layers.0.attn_conv.kernel_projection.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("layers.0.mlp_conv.base_kernel") != null);
+        try std.testing.expect(dmtp_parsed.find("layers.0.mlp_conv.kernel_projection.weight") != null);
+        try std.testing.expect(dmtp_parsed.find("layers.0.self_attn.output_gate_proj.weight") != null);
+        const dn_e = dmtp_parsed.find("layers.0.attn_hc.in_mix_dn.weight") orelse return error.TestUnexpectedResult;
+        const inj_e = dmtp_parsed.find("layers.0.attn_hc.blk_inj.weight") orelse return error.TestUnexpectedResult;
+        // Critical `canFuseQwen4Hc` guard: `blk_inj` dtype MUST equal `in_mix_dn` dtype!
+        try std.testing.expectEqual(try dn_e.dataType(), try inj_e.dataType());
+        try std.testing.expectEqual(expected_lin_dt, try inj_e.dataType());
+        try std.testing.expect(dmtp_parsed.find(amf.META_CONFIG_JSON) != null);
+
+        // Verify target loads cleanly in DMTP dual-tap mode (`enable_feature_taps=true, enable_aux_taps=false, enable_dflare_taps=true`).
+        if (!tc.use_q4_dmtp) {
+            var gm = try GraphModel.loadFromBytes(allocator, b.target.amf_bytes, b.target.cfg, .{
+                .max_seq_len = 64,
+                .max_tree_nodes = 16,
+                .gpu_prefill_mode = .wide,
+                .enable_feature_taps = true,
+                .enable_aux_taps = false,
+                .enable_dflare_taps = true,
+                .dflare_target_layers = &b.target_layer_ids,
+                .dflare_ctx_hist_cap = 64,
+                .enable_g18_fusion = true,
+                .startup_canary = false,
+            });
+            defer gm.deinit(allocator);
+            const tok0 = try gm.prefillChunk(&.{ 1, 2, 3, 4 }, 0, true);
+            try std.testing.expect(tok0 < b.target.cfg.vocab_size);
+            try std.testing.expect(!gm.wp_qwen4_hc_scratch.pending_post);
+            try std.testing.expectEqual(@as(u32, 4), gm.dflare_ctx_hist_len);
+        }
+    }
 }
