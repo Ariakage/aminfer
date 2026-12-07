@@ -102,7 +102,7 @@ quality evidence.
 
 ## 4.1 V1 results (2026-12-05)
 
-`tools/refcheck/gen_hash_vectors.py` regenerated the vocab layout independently
+`tools/refcheck/refcheck/gen_hash_vectors.py` regenerated the vocab layout independently
 and matched the checkpoint I64 tensors bit-exactly, then froze 13
 `(token_window -> 16 row ids)` vectors (short history, EOS at shift 1/2,
 consecutive/leading/all-EOS, repeated tokens, large ids, 64-token random
@@ -121,7 +121,7 @@ this domain, and `torch.remainder` (positive operands) matches unsigned `%`.
 
 ## 4.2 V2 results (2026-12-05)
 
-`tools/refcheck/fp8_error_propagation.py` (memory-mapped real checkpoint,
+`tools/refcheck/refcheck/fp8_error_propagation.py` (memory-mapped real checkpoint,
 converter-verbatim re-quantization, faithful fp32 replica of the HF
 `Qwen4ExpTextPLELayer` forward incl. GroupRMSNorm `(1+w)` scaling, signed-sqrt
 gate, dilated depthwise causal conv). Full report:
