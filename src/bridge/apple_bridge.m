@@ -25,11 +25,13 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
 #include <mach/mach_time.h>
 #include <mach/processor_info.h>
+#include <mach/task_info.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -38,6 +40,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <netinet/in.h>
@@ -5753,6 +5756,49 @@ ami_status ami_telemetry_sample_cpu(ami_telemetry_cpu_sample *out_sample) {
         out_sample->loadavg_1m = avg[0];
         out_sample->loadavg_5m = avg[1];
         out_sample->loadavg_15m = avg[2];
+    }
+
+    return AMI_OK;
+}
+
+ami_status ami_task_vm_snapshot_capture(ami_task_vm_snapshot *out_snap) {
+    if (out_snap == NULL) {
+        return AMI_ERR_INVALID_ARGUMENT;
+    }
+    memset(out_snap, 0, sizeof(*out_snap));
+
+    task_vm_info_data_t info;
+    memset(&info, 0, sizeof(info));
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    kern_return_t kr = task_info(
+        mach_task_self(),
+        TASK_VM_INFO,
+        (task_info_t)&info,
+        &count);
+    if (kr != KERN_SUCCESS || count < TASK_VM_INFO_REV6_COUNT) {
+        return AMI_ERR_TELEMETRY;
+    }
+
+    out_snap->resident_size_bytes = (uint64_t)info.resident_size;
+    out_snap->phys_footprint_bytes = (uint64_t)info.phys_footprint;
+    out_snap->internal_bytes = (uint64_t)info.internal;
+    out_snap->external_bytes = (uint64_t)info.external;
+    out_snap->compressed_bytes = (uint64_t)info.compressed;
+    out_snap->compressed_peak_bytes = (uint64_t)info.compressed_peak;
+    out_snap->compressed_lifetime_bytes = (uint64_t)info.compressed_lifetime;
+    out_snap->ledger_swapins_bytes =
+        (info.ledger_swapins > 0) ? (uint64_t)info.ledger_swapins : 0u;
+    out_snap->decompressions =
+        (info.decompressions > 0) ? (uint32_t)info.decompressions : 0u;
+    out_snap->page_size_bytes =
+        (info.page_size > 0) ? (uint32_t)info.page_size : AMI_PAGE_SIZE;
+    out_snap->available = 1u;
+
+    struct rusage_info_v6 ru;
+    memset(&ru, 0, sizeof(ru));
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&ru) == 0) {
+        out_snap->wired_size_bytes = ru.ri_wired_size;
+        out_snap->rusage_available = 1u;
     }
 
     return AMI_OK;

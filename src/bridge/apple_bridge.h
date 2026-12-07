@@ -786,6 +786,35 @@ ami_status ami_telemetry_sample_gpu(ami_telemetry_gpu_sample *out_sample);
  */
 ami_status ami_telemetry_sample_nvme(ami_telemetry_nvme_sample *out_sample);
 
+/*
+ * Per-process Mach `TASK_VM_INFO` + `proc_pid_rusage(RUSAGE_INFO_V6)` snapshot
+ * (`Spike S9`, `C33`). Read in C against macOS SDK headers so `#pragma pack(push, 4)`
+ * fields such as `ledger_swapins` and Mach revision counts stay ABI-safe across
+ * macOS 26/27+ updates.
+ */
+typedef struct ami_task_vm_snapshot {
+    uint64_t resident_size_bytes;
+    uint64_t phys_footprint_bytes;
+    uint64_t internal_bytes;
+    uint64_t external_bytes;
+    uint64_t compressed_bytes;
+    uint64_t compressed_peak_bytes;
+    uint64_t compressed_lifetime_bytes;
+    uint64_t ledger_swapins_bytes;
+    uint64_t wired_size_bytes;
+    uint32_t decompressions;
+    uint32_t page_size_bytes;
+    uint32_t available;        /* 1 when TASK_VM_INFO captured cleanly, 0 otherwise */
+    uint32_t rusage_available; /* 1 when proc_pid_rusage succeeded, 0 otherwise */
+} ami_task_vm_snapshot;
+
+/*
+ * Captures current-process Mach `TASK_VM_INFO` (`count >= TASK_VM_INFO_REV6_COUNT`)
+ * and `proc_pid_rusage(getpid(), RUSAGE_INFO_V6)` (`ri_wired_size`). Zeroes
+ * `*out_snap` on entry and leaves `available == 0` on failure.
+ */
+ami_status ami_task_vm_snapshot_capture(ami_task_vm_snapshot *out_snap);
+
 /* --------------------------------------------------------------------------
  * ADR-0030 item 4: macmon-class rootless power / frequency / temperature
  * telemetry (IOReport AppleCLPC energy counters + PMP power histograms,

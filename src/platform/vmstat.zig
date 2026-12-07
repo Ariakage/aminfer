@@ -1,9 +1,12 @@
-//! Native macOS VM, swap, malloc heap, and monotonic clock probe.
-//! Reads Mach `host_statistics64(HOST_VM_INFO64)`, `sysctlbyname("vm.swapusage")`,
+//! Native macOS VM, swap, per-process task_vm_info/rusage, malloc heap, and monotonic clock probe.
+//! Reads Mach `host_statistics64(HOST_VM_INFO64)`, `task_info(TASK_VM_INFO)`,
+//! `proc_pid_rusage(RUSAGE_INFO_V6)`, `sysctlbyname("vm.swapusage")`,
 //! `malloc_zone_statistics(null, ...)`, and `clock_gettime(CLOCK_UPTIME_RAW)`
 //! without spawning subprocesses or allocating on the heap.
 
+const builtin = @import("builtin");
 const std = @import("std");
+const c = @import("apple_bridge");
 const page = @import("../mem/page.zig");
 
 const HOST_VM_INFO64: c_int = 4;
@@ -91,6 +94,87 @@ pub const Error = error{
 pub const SwapError = error{
     /// System swapout counter increased during the measured window.
     SwapOccurred,
+    /// Current process lifetime compressed bytes increased during the measured window.
+    ProcessCompressed,
+    /// Current process ledger swap-in bytes increased during the measured window.
+    ProcessSwapped,
+};
+
+/// Tiered Spike S9 swap-gate policy (`C33`):
+/// - `.host_strict` (Tier 2): fail-closed host-wide `vm_statistics64.swapouts` check
+///   for CLI inference and real-checkpoint large-model benchmarks.
+/// - `.process_tiered` (Tier 1): per-process Mach `TASK_VM_INFO` (`ledger_swapins`
+///   and `compressed_lifetime`) check for `zig build test` synthetic gates, immune
+///   to unrelated desktop app swapouts while failing closed if `task_vm` is unavailable.
+pub const SwapPolicy = enum {
+    host_strict,
+    process_tiered,
+};
+
+/// Default benchmark swap policy: `.process_tiered` under `zig build test` and
+/// `.host_strict` in CLI binaries (`aminfer bench-*`, `aminfer serve`, etc.).
+pub inline fn defaultBenchPolicy() SwapPolicy {
+    return if (builtin.is_test) .process_tiered else .host_strict;
+}
+
+/// Current-process Mach `TASK_VM_INFO` + `proc_pid_rusage(RUSAGE_INFO_V6)` snapshot.
+pub const TaskVmSnapshot = struct {
+    resident_size_bytes: u64 = 0,
+    phys_footprint_bytes: u64 = 0,
+    internal_bytes: u64 = 0,
+    external_bytes: u64 = 0,
+    compressed_bytes: u64 = 0,
+    compressed_peak_bytes: u64 = 0,
+    compressed_lifetime_bytes: u64 = 0,
+    ledger_swapins_bytes: u64 = 0,
+    wired_size_bytes: u64 = 0,
+    decompressions: u64 = 0,
+    page_size_bytes: u64 = 0,
+    available: bool = false,
+    rusage_available: bool = false,
+
+    pub fn capture() Error!TaskVmSnapshot {
+        var raw: c.ami_task_vm_snapshot = std.mem.zeroes(c.ami_task_vm_snapshot);
+        if (c.ami_task_vm_snapshot_capture(&raw) != c.AMI_OK or raw.available == 0) {
+            return error.HostStatsFailed;
+        }
+        return .{
+            .resident_size_bytes = raw.resident_size_bytes,
+            .phys_footprint_bytes = raw.phys_footprint_bytes,
+            .internal_bytes = raw.internal_bytes,
+            .external_bytes = raw.external_bytes,
+            .compressed_bytes = raw.compressed_bytes,
+            .compressed_peak_bytes = raw.compressed_peak_bytes,
+            .compressed_lifetime_bytes = raw.compressed_lifetime_bytes,
+            .ledger_swapins_bytes = raw.ledger_swapins_bytes,
+            .wired_size_bytes = raw.wired_size_bytes,
+            .decompressions = raw.decompressions,
+            .page_size_bytes = raw.page_size_bytes,
+            .available = raw.available != 0,
+            .rusage_available = raw.rusage_available != 0,
+        };
+    }
+
+    pub fn compressedLifetimeDelta(before: TaskVmSnapshot, after: TaskVmSnapshot) u64 {
+        return after.compressed_lifetime_bytes -| before.compressed_lifetime_bytes;
+    }
+
+    pub fn ledgerSwapinsDelta(before: TaskVmSnapshot, after: TaskVmSnapshot) u64 {
+        return after.ledger_swapins_bytes -| before.ledger_swapins_bytes;
+    }
+
+    pub fn decompressionsDelta(before: TaskVmSnapshot, after: TaskVmSnapshot) u64 {
+        return after.decompressions -| before.decompressions;
+    }
+
+    pub fn wiredBytesDelta(before: TaskVmSnapshot, after: TaskVmSnapshot) u64 {
+        return after.wired_size_bytes -| before.wired_size_bytes;
+    }
+
+    pub fn wiredPages(self: TaskVmSnapshot) u64 {
+        const ps: u64 = if (self.page_size_bytes > 0) self.page_size_bytes else page.APPLE_PAGE_SIZE;
+        return self.wired_size_bytes / ps;
+    }
 };
 
 pub const HeapStats = struct {
@@ -130,6 +214,8 @@ pub const Snapshot = struct {
     compressor_pages: u64 = 0,
     wire_pages: u64 = 0,
     active_pages: u64 = 0,
+    /// Per-process Mach `TASK_VM_INFO` + `proc_pid_rusage(RUSAGE_INFO_V6)` snapshot.
+    task_vm: TaskVmSnapshot = .{},
 
     pub fn capture() Error!Snapshot {
         const host = std.c.mach_host_self();
@@ -155,6 +241,8 @@ pub const Snapshot = struct {
 
         var mstats: MallocStatistics = std.mem.zeroes(MallocStatistics);
         malloc_zone_statistics(null, &mstats);
+
+        const task_vm = try TaskVmSnapshot.capture();
 
         const kernel_page_size: u64 = if (vm_kernel_page_size > 0)
             @intCast(vm_kernel_page_size)
@@ -183,6 +271,7 @@ pub const Snapshot = struct {
             .compressor_pages = vm.compressor_page_count,
             .wire_pages = vm.wire_count,
             .active_pages = vm.active_count,
+            .task_vm = task_vm,
         };
     }
 
@@ -244,6 +333,51 @@ fn signedDiff(after: u64, before: u64) i64 {
 /// `before` and `after`.
 pub fn checkNoSwap(before: Snapshot, after: Snapshot) SwapError!void {
     if (after.swapouts > before.swapouts) return error.SwapOccurred;
+}
+
+/// Per-process zero-compression / zero-swap gate (`Spike S9` Tier 1).
+/// Falls back fail-closed to host-wide `checkNoSwap` if either snapshot lacks
+/// live Mach `TASK_VM_INFO` counters.
+pub fn checkProcessNoSwap(before: Snapshot, after: Snapshot) SwapError!void {
+    if (!before.task_vm.available or !after.task_vm.available) {
+        return checkNoSwap(before, after);
+    }
+    if (after.task_vm.ledger_swapins_bytes > before.task_vm.ledger_swapins_bytes) {
+        return error.ProcessSwapped;
+    }
+    if (after.task_vm.compressed_lifetime_bytes > before.task_vm.compressed_lifetime_bytes) {
+        return error.ProcessCompressed;
+    }
+}
+
+/// Dispatches `checkNoSwap` (`.host_strict`) or `checkProcessNoSwap` (`.process_tiered`).
+pub fn checkSwap(before: Snapshot, after: Snapshot, policy: SwapPolicy) SwapError!void {
+    return switch (policy) {
+        .host_strict => checkNoSwap(before, after),
+        .process_tiered => checkProcessNoSwap(before, after),
+    };
+}
+
+/// Returns `true` iff `checkSwap(before, after, policy)` passes with no swap/compression fault.
+pub fn swapGatePassed(before: Snapshot, after: Snapshot, policy: SwapPolicy) bool {
+    return if (checkSwap(before, after, policy)) true else |_| false;
+}
+
+/// Returns per-process wired page growth between `before` and `after` using
+/// kernel `proc_pid_rusage(RUSAGE_INFO_V6).ri_wired_size` when available on
+/// both snapshots, falling back fail-closed to host-wide `wire_pages` delta
+/// when `rusage_available` is false on either snapshot.
+pub fn processWiredPageDelta(before: Snapshot, after: Snapshot) u64 {
+    if (before.task_vm.rusage_available and after.task_vm.rusage_available) {
+        const ps: u64 = if (after.task_vm.page_size_bytes > 0)
+            after.task_vm.page_size_bytes
+        else if (after.page_size > 0)
+            after.page_size
+        else
+            page.APPLE_PAGE_SIZE;
+        return TaskVmSnapshot.wiredBytesDelta(before.task_vm, after.task_vm) / ps;
+    }
+    return after.wire_pages -| before.wire_pages;
 }
 
 /// Computes signed malloc-zone deltas from `before` to `after`.
@@ -434,4 +568,138 @@ test "idleZeroSwapBytes excludes external file-backed and internal anonymous pag
 
     const live = try Snapshot.capture();
     try std.testing.expect(live.idleZeroSwapBytes() <= live.liveZeroSwapReclaimableBytes());
+}
+
+test "Snapshot.capture populates live task_vm_info and proc_pid_rusage counters" {
+    try std.testing.expectEqual(@as(c.ami_status, c.AMI_ERR_INVALID_ARGUMENT), c.ami_task_vm_snapshot_capture(null));
+
+    const snap = try Snapshot.capture();
+    try std.testing.expect(snap.task_vm.available);
+    try std.testing.expect(snap.task_vm.rusage_available);
+    try std.testing.expectEqual(@as(u64, page.APPLE_PAGE_SIZE), snap.task_vm.page_size_bytes);
+    try std.testing.expect(snap.task_vm.resident_size_bytes > 0);
+    try std.testing.expect(snap.task_vm.phys_footprint_bytes > 0);
+    try std.testing.expectEqual(
+        snap.task_vm.wired_size_bytes / snap.task_vm.page_size_bytes,
+        snap.task_vm.wiredPages(),
+    );
+}
+
+test "defaultBenchPolicy resolves to process_tiered inside zig build test" {
+    try std.testing.expectEqual(SwapPolicy.process_tiered, defaultBenchPolicy());
+}
+
+test "tiered Spike S9 swap checks distinguish host swapouts from per-process compression and swapins" {
+    const base = Snapshot{
+        .swapouts = 100,
+        .pageouts = 50,
+        .swap_total_bytes = 4 * 1024 * 1024 * 1024,
+        .swap_used_bytes = 0,
+        .swap_avail_bytes = 4 * 1024 * 1024 * 1024,
+        .heap = .{
+            .blocks_in_use = 10,
+            .size_in_use = 1024,
+            .max_size_in_use = 2048,
+            .size_allocated = 4096,
+        },
+        .task_vm = .{
+            .resident_size_bytes = 64 * 1024 * 1024,
+            .phys_footprint_bytes = 32 * 1024 * 1024,
+            .compressed_lifetime_bytes = 4 * page.APPLE_PAGE_SIZE,
+            .ledger_swapins_bytes = 0,
+            .wired_size_bytes = 16 * page.APPLE_PAGE_SIZE,
+            .decompressions = 2,
+            .page_size_bytes = page.APPLE_PAGE_SIZE,
+            .available = true,
+            .rusage_available = true,
+        },
+    };
+
+    // Host swapouts increase (simulating active desktop), while process task_vm deltas stay 0:
+    // Tier 2 strict (`checkNoSwap` / `.host_strict`) must still fail with `error.SwapOccurred`,
+    // while Tier 1 (`checkProcessNoSwap` / `.process_tiered`) passes.
+    var host_swapped = base;
+    host_swapped.swapouts = 105;
+    try std.testing.expectError(error.SwapOccurred, checkNoSwap(base, host_swapped));
+    try std.testing.expectError(error.SwapOccurred, checkSwap(base, host_swapped, .host_strict));
+    try std.testing.expect(!swapGatePassed(base, host_swapped, .host_strict));
+    try checkProcessNoSwap(base, host_swapped);
+    try checkSwap(base, host_swapped, .process_tiered);
+    try std.testing.expect(swapGatePassed(base, host_swapped, .process_tiered));
+
+    // Process compression growth triggers `error.ProcessCompressed`.
+    var proc_compressed = base;
+    proc_compressed.task_vm.compressed_lifetime_bytes += page.APPLE_PAGE_SIZE;
+    proc_compressed.task_vm.decompressions += 1;
+    try std.testing.expectError(error.ProcessCompressed, checkProcessNoSwap(base, proc_compressed));
+    try std.testing.expectError(error.ProcessCompressed, checkSwap(base, proc_compressed, .process_tiered));
+    try std.testing.expect(!swapGatePassed(base, proc_compressed, .process_tiered));
+    try std.testing.expectEqual(
+        @as(u64, page.APPLE_PAGE_SIZE),
+        TaskVmSnapshot.compressedLifetimeDelta(base.task_vm, proc_compressed.task_vm),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 1),
+        TaskVmSnapshot.decompressionsDelta(base.task_vm, proc_compressed.task_vm),
+    );
+
+    // Process swap-in growth triggers `error.ProcessSwapped` (taking precedence if both grew).
+    var proc_swapped = proc_compressed;
+    proc_swapped.task_vm.ledger_swapins_bytes += 2 * page.APPLE_PAGE_SIZE;
+    try std.testing.expectError(error.ProcessSwapped, checkProcessNoSwap(base, proc_swapped));
+    try std.testing.expectError(error.ProcessSwapped, checkSwap(base, proc_swapped, .process_tiered));
+    try std.testing.expect(!swapGatePassed(base, proc_swapped, .process_tiered));
+    try std.testing.expectEqual(
+        @as(u64, 2 * page.APPLE_PAGE_SIZE),
+        TaskVmSnapshot.ledgerSwapinsDelta(base.task_vm, proc_swapped.task_vm),
+    );
+}
+
+test "checkProcessNoSwap and processWiredPageDelta fall back fail-closed when unavailable" {
+    const unavailable_base = Snapshot{
+        .swapouts = 10,
+        .pageouts = 0,
+        .swap_total_bytes = 0,
+        .swap_used_bytes = 0,
+        .swap_avail_bytes = 0,
+        .heap = .{
+            .blocks_in_use = 0,
+            .size_in_use = 0,
+            .max_size_in_use = 0,
+            .size_allocated = 0,
+        },
+        .wire_pages = 500,
+    };
+    try checkProcessNoSwap(unavailable_base, unavailable_base);
+    try std.testing.expect(swapGatePassed(unavailable_base, unavailable_base, .process_tiered));
+
+    var unavailable_swapped = unavailable_base;
+    unavailable_swapped.swapouts = 11;
+    unavailable_swapped.wire_pages = 525;
+    try std.testing.expectError(error.SwapOccurred, checkProcessNoSwap(unavailable_base, unavailable_swapped));
+    try std.testing.expect(!swapGatePassed(unavailable_base, unavailable_swapped, .process_tiered));
+    try std.testing.expectEqual(@as(u64, 25), processWiredPageDelta(unavailable_base, unavailable_swapped));
+
+    // When `rusage_available` is true on both snapshots, host `wire_pages` noise is ignored
+    // and exact per-process `wired_size_bytes` delta is reported in 16 KiB pages.
+    var rusage_before = unavailable_base;
+    rusage_before.task_vm = .{
+        .wired_size_bytes = 10 * page.APPLE_PAGE_SIZE,
+        .page_size_bytes = 0, // exercises 16 KiB fallback
+        .available = true,
+        .rusage_available = true,
+    };
+    try std.testing.expectEqual(@as(u64, 10), rusage_before.task_vm.wiredPages());
+
+    var rusage_after = rusage_before;
+    rusage_after.wire_pages = 50_000; // simulated unrelated desktop app wiring
+    rusage_after.task_vm.wired_size_bytes = 13 * page.APPLE_PAGE_SIZE;
+    rusage_after.task_vm.page_size_bytes = page.APPLE_PAGE_SIZE;
+    try std.testing.expectEqual(
+        @as(u64, 3 * page.APPLE_PAGE_SIZE),
+        TaskVmSnapshot.wiredBytesDelta(rusage_before.task_vm, rusage_after.task_vm),
+    );
+    try std.testing.expectEqual(@as(u64, 3), processWiredPageDelta(rusage_before, rusage_after));
+    // Saturating delta never underflows when wired memory shrinks.
+    try std.testing.expectEqual(@as(u64, 0), processWiredPageDelta(rusage_after, rusage_before));
 }
