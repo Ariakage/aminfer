@@ -648,13 +648,23 @@ test "live rootless M4 CPU, GPU IOAccelerator, ThermalState, and NVMe probes suc
     try std.testing.expect(snap.nvme.bytes_read_total > 0);
     try std.testing.expect(snap.nvme.ops_read_total > 0);
 
-    // 5. Verify resetDeltas (`r` keybinding) zeroes baseline deltas cleanly.
+    // 5. Verify resetDeltas (`r` keybinding) rebases cumulative baselines cleanly
+    // without assuming zero host-wide desktop swapouts between two live syscalls.
+    const before_reset_swapouts = snap.mem.swapouts_total;
+    sampler.baseline_swapouts = 0;
+    sampler.has_baseline = false;
     try sampler.resetDeltas();
+    try std.testing.expect(sampler.has_baseline);
+    try std.testing.expect(sampler.baseline_swapouts >= before_reset_swapouts);
     const after_reset = try sampler.sample();
-    try std.testing.expectEqual(@as(u64, 0), after_reset.mem.swapouts_delta);
+    try std.testing.expectEqual(
+        after_reset.mem.swapouts_total -| sampler.baseline_swapouts,
+        after_reset.mem.swapouts_delta,
+    );
 
     // 6. Run 16 consecutive steady-state samples and verify bounded C heap usage
-    // (confirming Mach processor_info vm_deallocate + CFRelease + @autoreleasepool leak 0 pages).
+    // (confirming Mach processor_info vm_deallocate + CFRelease + @autoreleasepool leak 0 pages)
+    // plus zero per-process swap/compression (`Spike S9` Tier 1).
     const vm_before = try vmstat.Snapshot.capture();
     for (0..16) |_| {
         _ = try sampler.sample();
@@ -662,6 +672,7 @@ test "live rootless M4 CPU, GPU IOAccelerator, ThermalState, and NVMe probes suc
     const vm_after = try vmstat.Snapshot.capture();
     const heap_delta = vmstat.heapDelta(vm_before, vm_after);
     try std.testing.expect(heap_delta.size_in_use < 256 * 1024);
+    try vmstat.checkProcessNoSwap(vm_before, vm_after);
 }
 
 test "computeCpuDelta accurately computes P-core and E-core utilization percentages" {
