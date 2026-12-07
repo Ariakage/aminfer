@@ -243,3 +243,17 @@ original claim in this ADR — that quantizing QSA QKV and `shared_expert` from
   [benchmarks/results.md](../benchmarks/results.md#adversarial-audit-corrections--revised-engineering-verdict-2026-12-06)
   (4-stream `Qwen4 HC` `HcPre`/`HcPost` at `560` dispatches/tok and 30-layer
   GDN `q/k/v/g` at `90` dispatches/tok).
+
+## Addendum (2026-12-08, `M9.19` / `W34`): User-confirmed dual-profile policy & official `1207` MTP adoption
+
+Following completion of all three `M9.19` (`W34`) empirical acceptance gates on `24 GB` M4
+([benchmarks/results.md](../benchmarks/results.md#m919-w34-official-qwen4-35b-a3b-1207-mtp-weight-update-e45bb952--3-bit-mixed-3bit--uniform-3bit-vs-max-4bit-empirical-evaluation-2026-12-08)),
+the user formally confirmed three production policy decisions on 2026-12-08:
+
+1. **`uniform-3bit` (`--min-bits 3 --uniform-moe-bits 3 --max-bits 3`, `3.507 bpw`) — Rejected (No-Go)**:
+   quantizing the `8.0%` non-MoE trunk (`606` tensors) from `q4_affine` to `q3_affine` saves only `0.33 GiB` while inflating `128`-PLE `W24` `KL` by `2.54x` (`0.1959 -> 0.4975` nats, `top1 93.1% -> 81.9%`), degrading speculative `AL`, and dropping `M9.9` executable coding accuracy to `5/10` (introducing a Python logic bug). Experimental artifact removed.
+2. **Dual-profile coexistence (`max-4bit` default + optional `mixed-3bit` high-throughput profile) — Adopted**:
+   - **`max-4bit`** (`4.507 bpw`, `18.40 GiB`, `96/256` hot / `10.55 GiB` NVMe sidecar) remains the **quality-first default** (`8/10` executable coding, `8.60 GiB` wired).
+   - **`mixed-3bit`** (`--min-bits 3 --uniform-moe-bits 3 --max-bits 4 --target-bits 3.588`, `3.587 bpw`, `14.65 GiB`, `30,720` routed MoE `q3_affine` + `606` non-MoE trunk `q4_affine`, `q2 = 0`, `max_moe_scheme_buckets = 1`, `160/256` hot / `4.92 GiB` NVMe sidecar) is formally adopted as an **optional `24 GB` M4 high-throughput speed profile** (`+89.5%..+142.5%` pure `decode` `14.76–18.38 tok/s`, `+49%..+154%` speculative decode, `-40%..-80%` NVMe reads, `W24` `mean_kl = 0.1959` nats / `93.1%` top-1 `gate_passed = true`, `6/10` executable coding, `0` Metal validation errors, `swapouts_delta = 0`).
+3. **Official `Qwen/Qwen4-35B-A3B` `1207` MTP (`e45bb952`) — Formally adopted**:
+   replaces `1204` MTP as the production draft head (`+14%..+21%` AL and `+16%..+34%` tok/s at `D7 ON` & `depth >= 2`, `3/3` HF LFS SHA256 verified via `1.60 GiB` Range-graft), with `mtp.amf` (`1207 Q4`, `462.69 MiB`) as default and `mtp-1207-mixed3.amf` (`366.69 MiB`, `-96 MiB` wired at identical AL) as the low-RAM companion option.
