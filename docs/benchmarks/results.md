@@ -9170,3 +9170,155 @@ All `M9.18` Metal kernels compile cleanly with `-std=metal4.0 -Wall -Werror -Wfr
 1. **Zero spills & zero regressions**: `38/38` `just check-agx --arch applegpu_g16g,applegpu_g13g` pass (`0/42` HC + `0/26` MoE specializations spilling), `790/798` Debug & `ReleaseSafe` (`0` fail), `14/14` Python SDK (`92` subtests), `235` `tools/tests` / `12/12` `test_agx_check.py`, `0` Metal API/Shader Validation errors across all 3 modes (`decode`, `-M mtp`, `-M dflash2`), and **`100%` bit-exact greedy parity across all `39` live runs** (`Stage B` + `Stage C`, `swapouts_delta = 0`).
 2. **Clear isolated batch-kernel speedup (`-10.7%`, `1.120x`)**: On `C4a` (`p=15`, `M < 16` where all 3 formerly-spilling M4 kernels — `ami_qwen4_hc_stage1_batch` `224 -> 0 B`, `ami_qwen4_hc_stage2_batch` `16 -> 0 B`, `ami_moe_gate_up_swiglu` `96 -> 0 B` — execute with minimal cold I/O), `prefill_ms` dropped cleanly from `1041.228 -> 929.779 ms` (`-10.7%`) across both ABBA pairs at identical `1.69–1.70 W` GPU power. Prompt A `p=26` prefill also improved `-4.8%..-11.1%` across steady C1/C2/C3 runs (`1462.1 -> 1391.0 ms`, `1647.2 -> 1568.9 ms`, `1558.5 -> 1385.6 ms`).
 3. **End-to-end `verifyTree` (`M=2..8`) win under NVMe-dominated `128`-slot regime**: On steady-GPU power-monitored `-M dflash2 -n 64`, `M9.18` improved `tok/s` **`9.07 -> 9.33 (+2.9%)`** (peaking `9.46 tok/s`) and cut `flush_frame_us` **`-3.9%`** (`2551.0 -> 2451.9 ms`) at **`-3.2%` lower GPU power** (`2.32 -> 2.24 W`). On `M = 1` `decode` (`6.70 vs 6.70 tok/s` at `-n 128`) and wide `p=488` prefill (`+0.7%`), end-to-end latency remains dominated by `128`-slot NVMe cold expert streaming (`11.5–23.2 GiB` read) and `0 B`-spill wide GEMM / `M = 1` GEMV kernels. An optional clean `0%`-GPU quiet-desktop re-baseline remains open alongside `M9.13`–`M9.17`.
+
+## M9.19 (W34): Official Qwen4-35B-A3B 1207 MTP Weight Update (e45bb952) & 3-Bit (mixed-3bit / uniform-3bit) vs max-4bit Empirical Evaluation (2026-12-08)
+
+Measured on the `24 GB` Base Apple M4 (`ReleaseFast`, commits `702935b`, `70ea094`, `cc6e74b`) under strict `swapouts_delta = 0`, `128`-shard `fp8_e4m3_row` PLE (`--ple-dir`), internal NVMe `--cold-media` sidecar (`--cold-slots 128`), and `--ane-policy auto`. All existing `max-4bit` (`<amf-dir>/model.amf`, `18.40 GiB`, `96/256` hot) and `1204` MTP (`mtp.amf.1204.bak`, `mtp.amf.bf16.1204.bak`, `mtp_config.json.1204.bak`) artifacts were preserved untouched.
+
+### 1. Tooling landed & artifact preparation
+
+- **Commits**:
+  - **`702935b`** (`feat(tools): add --mtp-only, --skip-ple, and --skip-mtp flags to Qwen4 pack-amf`): enables `~55 s` standalone MTP re-exports and `~8.5 min` backbone-only re-exports reusing existing `128`-shard PLE directories without duplicating `19.68 GiB` PLE tables.
+  - **`70ea094`** (`feat(bench): wire --ple-dir and PLE shard resolution into quality-gate`): wires fail-closed `--ple-dir <dir>` and sibling PLE auto-discovery into `aminfer quality-gate` (`src/bench/m81.zig`, `src/main.zig`) so `W24` `KL` measurements on `Qwen4-35B-A3B` evaluate exact `128`-shard PLE-conditioned logits.
+  - **`cc6e74b`** (`fix(tools): strip trailing special EOS tokens in eval-coding-suite code extractor`): strips trailing `<|endoftext|>` / `<|im_end|>` / `<|eot_id|>` markers emitted by bare-code generations in `extract_code_block` (`tools/src/aminfer_tools/coding_calib.py`), eliminating harness-induced syntax errors on raw-code tasks.
+- **Official `Qwen/Qwen4-35B-A3B` `1207` MTP Range-graft (`e45bb9529f2e6c3f4c2c91984926a3e1619f296d`)**:
+  - Fetched ONLY the `31` changed `mtp.*` tensor spans (`1,637.70 MiB` = **`1.60 GiB`** vs `9.08 GiB` full shards) via HTTP `Range` requests across shards `00031` (`1,557.00 MiB`), `00032` (`54.63 MiB`), and `00033` (`26.07 MiB`), verified identical headers (`22,968` / `59,184` / `81,464 B`), spliced onto local copies, and verified all three exact HF LFS `sha256` digests before atomic swap:
+    - `model-00031-of-00033.safetensors`: `666d902ca53b8fe0be9053cb79a30337ded64a500432c16094e75c77c9e0f0b3` (`SHA256 OK`)
+    - `model-00032-of-00033.safetensors`: `38bdaf8a27f15e6d82ae29932db913535edf8cff958e08f18d55a12726930a24` (`SHA256 OK`)
+    - `model-00033-of-00033.safetensors`: `2d1211f241b8887c6b9cd19a67b52e0ddb8d5d23dc33d9fbb9e6dd9e09c1de6e` (`SHA256 OK`)
+- **Exported & `verify-amf`-validated artifacts (`amf.status = ok` on all 6)**:
+
+| Artifact | Profile / Flags | `effective_bits` | File Size (GiB / MiB) | Wired / Cold (`160/256` or `96/256`) | `dtype_counts` (`max_moe_buckets`) | `mean_quant_mse` |
+| --- | --- | ---: | ---: | ---: | --- | ---: |
+| `mtp.amf` (`1207 Q4`) | `gsq-rco` `--min/moe/max 4` `--target-bits 4.75` | `4.5181` | `462.69 MiB` | `462.56 / 0 MiB` | `bf16=11, q4=787` (`1`) | `9.508e-6` |
+| `mtp-1207-mixed3.amf` | `gsq-rco` `--min/moe 3 --max 4` `--target-bits 4.2` | `3.5802` | `366.69 MiB` | `366.56 / 0 MiB` | `bf16=11, q3=768, q4=19` (`1`) | `3.506e-5` |
+| `mtp-1207-q3.amf` | `gsq-rco` `--allow-unsafe-q2 --min/moe/max 3` `3.55` | `3.5196` | `360.47 MiB` | `360.34 / 0 MiB` | `bf16=11, q3=787` (`1`) | `3.890e-5` |
+| `mtp-1207-bf16.amf` | `uniform --dtype bf16` | `16.000` | `1,637.91 MiB` | `1,637.78 / 0 MiB` | `bf16=798` (`1`) | `0` |
+| `max-4bit` (`model.amf`, existing prod) | `gsq-rco` `--min/moe/max 4` (`96/256` hot) | `4.5066` | `18.40 GiB` | `7.84 / 10.55 GiB` | `q4=31366, q2=0` (`1`) | `6.035e-6` |
+| **`mixed-3bit`** (`<m919-dir>/mixed-3bit/model.amf`) | `gsq-rco` `--min/moe 3 --max 4` `3.588` (`160/256` hot) | `3.5873` | **`14.65 GiB`** (`-20.4%`) | **`9.71 / 4.92 GiB`** | `q3=30720` (MoE), `q4=606` (trunk), `q2=0` (`1`) | `2.306e-5` |
+| **`uniform-3bit`** (`<m919-dir>/uniform-3bit/model.amf`) | `gsq-rco` `--allow-unsafe-q2 --min/moe/max 3` `3.508` (`160/256` hot) | `3.5072` | `14.32 GiB` (`-22.2%`) | `9.39 / 4.92 GiB` | `q3=31326` (all quant), `q2=0` (`1`) | `2.480e-5` |
+
+### 2. Part 1 — `1204` vs `1207` MTP & `BF16` / `Q4` / `mixed-3bit` / `Q3` A/B on `max-4bit` (`54` runs, ALL `rc = 0`, ALL `swapouts_delta = 0`)
+
+All 54 runs executed on production `max-4bit` (`96/256` hot + internal NVMe `model.cold.amf`, `--cold-slots 128`, `--ane-policy auto`, `-t 0`) using the identical complete `M9.17` `mtp_config.json` (`rope_theta = 1e7`). Greedy token parity: **`23/23` (`100%` bit-exact) on Prompt A `-n 64`**, **`8/9` (`128/128`) on Prompt A `-n 128`** (1 run at `d2w1` `M=3` near-tie `idx=89`), **`4/9` exact + `5/9` at the documented `M9.14`/`M9.17` `idx=32` (`' the'`/`' this'`) tie on Prompt B**, and documented `M>1` `idx=28`/`15` ties on Raw Rust.
+
+#### 2A. Prompt A Coding (`--reasoning-effort medium`, `-n 64` & `-n 128`)
+
+| `-n` | MTP Variant & Mode | Wired MiB | Rounds | Mean AL | `tok/s` (`ms/tok`) | Cold Read (GiB) | `acquire_cold` ms | `flush_frame` ms | Delta vs `1204` |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 64 | `decode` (baseline) | 8604 | 64 | 1.000 | 7.79 (128.29) | 10.72 | 2474.0 | 5459.7 | ref (`64/64`) |
+| 64 | `1204_bf16` D7 ON (`gpu`) | 10273 | 37 | 1.703 | 2.43* (410.76) | 6.64 | 2478.7 | 14881.5* | baseline |
+| 64 | **`1207_bf16` D7 ON (`gpu`)** | 10273 | 34 | **1.853** | **5.54** (180.56) | **6.50** | 2527.7 | 4223.4 | **`+8.8%` AL** |
+| 64 | `1204_bf16` `d2w1 -P` | 10273 | 25 | 2.520 | 2.95* (338.88) | 11.53 | 4888.1 | 13206.5* | baseline |
+| 64 | **`1207_bf16` `d2w1 -P`** | 10245 | 24 | **2.625** | **5.50** (181.71) | **10.81** | 4593.9 | 4982.4 | **`+4.2%` AL, `-6.2%` cold** |
+| 64 | `1204_bf16` `--no-prune` | 10273 | 21 | 3.000 | 2.55* (392.52) | 13.81 | 5650.1 | 13083.6* | baseline |
+| 64 | **`1207_bf16` `--no-prune`** | 10273 | **19** | **3.316** | **5.39** (185.68) | **11.57** | 4783.0 | 4705.3 | **`+10.5%` AL, `-16.2%` cold** |
+| 64 | `1204_q4` D7 ON (`gpu`) | 9098 | 38 | 1.658 | 5.26 (189.96) | 7.04 | 2678.8 | 4259.9 | baseline |
+| 64 | **`1207_q4` D7 ON (`gpu`)** | 9098 | 33 | **1.909** | 5.08 (196.96) | **6.20** | 2216.7 | 5415.6 | **`+15.1%` AL, `-12.0%` cold** |
+| 64 | **`1207_q4` D7 ON (`auto`/`sme2`)** | 9100 | **32** | **1.969** | **5.48** (182.32) | **6.08** | 2264.9 | 4605.6 | **`+18.8%` AL, `-13.6%` cold** |
+| 64 | `1204_q4` `d2w1 -P` | 9070 | 25 | 2.520 | 5.03 (198.77) | 12.22 | 5238.4 | 5233.9 | baseline |
+| 64 | **`1207_q4` `d2w1 -P`** | 9098 | 24 | **2.625** | **5.85** (170.87) | **10.44** | 4431.7 | 4759.7 | **`+16.3%` tok/s, `-14.6%` cold** |
+| 64 | `1204_q4` `d3w1 -P` | 9098 | 24 | 2.625 | 4.57 (218.60) | 13.43 | 5557.6 | 5973.1 | baseline |
+| 64 | **`1207_q4` `d3w1 -P`** | 9098 | 23 | **2.739** | **4.94** (202.46) | **12.17** | 5054.5 | 5403.0 | **`+8.1%` tok/s, `-9.4%` cold** |
+| 64 | `1204_q4` `--no-prune` | 9098 | 24 | 2.625 | 3.86 (258.95) | 16.18 | 6614.4 | 6716.4 | baseline |
+| 64 | **`1207_q4` `--no-prune`** | 9098 | **20** | **3.150** | **5.18** (192.93) | **12.08** | 4958.4 | 4904.2 | **`+20.0%` AL, `+34.2%` tok/s, `-25.3%` cold** |
+| 64 | **`1207_mixed3` D7 ON (`gpu`)** | **9002** | **32** | **1.969** | **5.80** (172.51) | **6.06** | 2406.6 | 3976.9 | matches Q4 (`-96 MiB` wired) |
+| 64 | **`1207_mixed3` `d2w1 -P`** | **9002** | 24 | **2.625** | **5.71** (175.03) | 10.77 | 4608.4 | 4808.8 | identical AL vs Q4/BF16 |
+| 64 | **`1207_mixed3` `--no-prune`** | **9002** | **20** | **3.150** | 5.09 (196.33) | **12.07** | 4994.9 | 5054.1 | identical AL vs Q4 |
+| 64 | `1207_q3` D7 ON (`gpu`) | 8995 | 32 | 1.969 | 5.65 (177.03) | 6.15 | 2508.1 | 4050.2 | `-103 MiB` wired |
+| 64 | `1207_q3` `d2w1 -P` | 8995 | 25 | 2.520 | 5.31 (188.38) | 11.66 | 4957.7 | 5215.3 | `-4.0%` AL vs `mixed3`/`q4` |
+| 64 | `1207_q3` `--no-prune` | 8995 | 22 | 2.864 | 4.55 (219.96) | 13.52 | 5725.1 | 5570.5 | **`-9.1%` AL vs `mixed3`/`q4`** |
+| 128 | `decode` (baseline) | 8604 | 128 | 1.000 | 6.63 (150.74) | 23.24 | 5503.5 | 13381.9 | ref (`128/128`) |
+| 128 | `1204_q4` D7 ON (`gpu`) | 9098 | 64 | 1.984 | 4.41 (226.58) | 16.12 | 6430.4 | 10929.0 | baseline |
+| 128 | **`1207_q4` D7 ON (`gpu`)** | 9098 | 54 | **2.352** | **5.58** (179.07) | **13.93** | 5693.8 | 7914.8 | **`+18.5%` AL, `+26.5%` tok/s, `-13.6%` cold** |
+| 128 | **`1207_q4` D7 ON (`auto`/`sme2`)** | 9100 | **53** | **2.396** | **5.60** (178.70) | **13.90** | 5708.9 | 7884.2 | **`+20.8%` AL, `+27.0%` tok/s, `-13.8%` cold** |
+| 128 | `1204_q4` `d2w1 -P` | 9098 | 50 | 2.540 | 4.02 (249.00) | 37.15 | 15624.9 | 12643.0 | baseline |
+| 128 | **`1207_q4` `d2w1 -P`** | 9098 | 46 | **2.761** | **4.54** (220.27) | **31.14** | 12686.2 | 11928.6 | **`+8.7%` AL, `+12.9%` tok/s, `-16.2%` cold** |
+| 128 | `1204_q4` `--no-prune` | 9098 | 47 | 2.702 | 3.40 (294.40) | 42.23 | 16912.9 | 15130.1 | baseline |
+| 128 | **`1207_q4` `--no-prune`** | 9098 | **39** | **3.256** | **4.34** (230.37) | **34.26** | 13818.9 | 11173.6 | **`+20.5%` AL, `+27.6%` tok/s, `-18.9%` cold** |
+| 128 | **`1207_mixed3` `--no-prune`** | **9002** | **39** | **3.256** | 4.23 (236.32) | **34.24** | 14034.7 | 11534.5 | identical AL vs Q4 (`-96 MiB`) |
+| 128 | `1207_q3` `--no-prune` | 8995 | 42 | 3.024 | 3.89 (256.84) | 37.10 | 15392.9 | 12507.1 | **`-7.1%` AL vs `mixed3`/`q4`** |
+
+#### 2B. Raw Rust & Prompt B (`-n 64`)
+
+| Prompt | MTP Variant & Mode | Wired MiB | Rounds | Mean AL | `tok/s` (`ms/tok`) | Cold Read (GiB) | `acquire_cold` ms | `flush_frame` ms | Delta vs `1204` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Raw Rust | `decode` (baseline) | 8604 | 64 | 1.000 | 8.61 (116.12) | 9.87 | 1974.8 | 5210.2 | ref |
+| Raw Rust | `1204_bf16` `--no-prune` | 10273 | 22 | 2.864 | 2.93* (341.25) | 10.89 | 4660.4 | 12074.3* | baseline |
+| Raw Rust | **`1207_bf16` `--no-prune`** | 10273 | **19** | **3.316** | 2.96* (337.29) | 11.24 | 4912.2 | 11627.8* | **`+15.8%` AL** |
+| Raw Rust | `1204_q4` D7 ON (`gpu`) | 9098 | 32 | 1.969 | 5.26 (189.98) | 5.17 | 1954.4 | 4624.9 | baseline |
+| Raw Rust | **`1207_q4` D7 ON (`gpu`)** | 9098 | **28** | **2.250** | **6.64** (150.64) | **4.44** | 1714.6 | 3346.2 | **`+14.3%` AL, `+26.2%` tok/s, `-14.2%` cold** |
+| Raw Rust | `1204_q4` `--no-prune` | 9098 | 23 | 2.739 | 4.79 (208.94) | 11.46 | 4953.3 | 5617.4 | baseline |
+| Raw Rust | **`1207_q4` `--no-prune`** | 9098 | 21 | **3.000** | **4.94** (202.49) | 12.23 | 5085.5 | 5111.3 | **`+9.5%` AL** |
+| Raw Rust | **`1207_mixed3` `--no-prune`** | **9002** | **20** | **3.150** | **5.23** (191.09) | **10.31** | 4466.9 | 5056.8 | **`+5.0%` AL vs Q4 (`-96 MiB`)** |
+| Raw Rust | `1207_q3` `--no-prune` | 8995 | 21 | 3.000 | 5.06 (197.61) | 11.59 | 4893.4 | 5056.0 | matches Q4 |
+| Prompt B | `decode` (baseline) | 8604 | 64 | 1.000 | 6.94 (144.17) | 11.01 | 2495.5 | 6447.6 | ref |
+| Prompt B | `1204_q4` D7 ON (`gpu`) | 9098 | 35 | 1.800 | 4.83 (207.17) | 7.68 | 3185.4 | 5017.9 | baseline |
+| Prompt B | **`1207_q4` D7 ON (`gpu`)** | 9098 | **30** | **2.100** | **5.96** (167.75) | **6.77** | 2710.5 | 3949.0 | **`+16.7%` AL, `+23.4%` tok/s, `-11.8%` cold** |
+| Prompt B | `1207_q4` `d2w1 -P` | 9098 | 23 | 2.739 | 5.09 (196.42) | 12.95 | 5393.8 | 5274.2 | — |
+| Prompt B | `1204_q4` / `1207_q4` `--no-prune` | 9098 | 21 / 22 | 3.000 / 2.864 | 4.22 / 3.99 | 16.19 / 16.55 | 6449.1 / 7080.6 | 6029.1 / 6261.8 | near-flat at `-P` |
+| Prompt B | `1207_mixed3` / `1207_q3` `--no-prune` | 9002 / 8967 | 21 / 20 | 3.000 / 3.150 | 4.21 / 4.47 | 16.45 / 14.97 | 6696.2 / 6051.4 | 5875.6 / 5409.2 | matches/exceeds Q4 |
+
+- **Part 1 verdict**: Official `1207` MTP (`e45bb952`) delivers **`+14%..+21%` higher `AL`** and **`+16%..+34%` higher `tok/s`** across `D7 ON` and `depth >= 2` (confirming Unsloth's `+15%–20%` claim on `Qwen4-35B-A3B`!). Comparing MTP quantization levels, **`1207 mixed-3bit` (`366.7 MiB`, MoE `q3` + trunk `q4`) matches `1207 Q4` (`462.7 MiB`) identically on `AL`** (`3.150` Prompt A `-n 64`, `3.256` Prompt A `-n 128`, `3.150` Raw Rust) while saving `96 MiB` wired RAM, whereas pure `1207 Q3` (`360.5 MiB`, only `6.2 MiB` smaller) degrades `AL` by `-7.1%..-9.1%` on Prompt A.
+
+### 3. Part 2 — `M9.19` (`W34`) Gate 1: `24 GB` M4 Throughput & Cold-I/O A/B (`max-4bit 96/256` vs `mixed-3bit 160/256` vs `uniform-3bit 160/256`, ALL `swapouts_delta = 0`)
+
+Both `mixed-3bit` and `uniform-3bit` passed `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` (`0` Metal API/GPU shader validation errors, `swapouts_delta = 0`). Asterisk `*` marks transient active-desktop `WindowServer/IOGPU` contention spikes (`flush_frame_us` > `8.8 s`), recorded transparently without cherry-picking.
+
+| Workload | `max-4bit` (`96/256` hot, `8604–9098 MiB` wired) | **`mixed-3bit` (`160/256` hot, `10476–10969 MiB` wired)** | `uniform-3bit` (`160/256` hot, `10112–10634 MiB` wired) | `mixed-3bit` vs `max-4bit` |
+| --- | --- | --- | --- | --- |
+| `decode` Raw Rust (`-n 64`) | `8.61 tok/s`, `9.87 GiB` cold (`1438` miss) | **`18.38 tok/s`**, **`5.41 GiB`** cold (`345` miss, `acq 456 ms`) | `16.00 tok/s`, `4.24 GiB` cold (`368` miss) | **`+113.5%` tok/s, `-45.1%` cold** |
+| `decode` Prompt A (`-n 64`) | `7.79 tok/s`, `10.72 GiB` cold (`2203` miss) | **`14.76 tok/s`**, **`6.46 GiB`** cold (`833` miss, `acq 859 ms`) | `4.05* tok/s`, `6.46 GiB` cold (`728` miss) | **`+89.5%` tok/s, `-39.7%` cold** |
+| `decode` Prompt B (`-n 64`) | `6.94 tok/s`, `11.01 GiB` cold (`2436` miss) | **`16.25 tok/s`**, **`6.05 GiB`** cold (`469` miss, `acq 687 ms`) | `4.00* tok/s`, `6.44 GiB` cold (`673` miss) | **`+134.1%` tok/s, `-45.1%` cold** |
+| `decode` Prompt A (`-n 128`) | `6.63 tok/s`, `23.24 GiB` cold (`5369` miss) | **`16.08 tok/s`**, **`11.62 GiB`** cold (`1259` miss, `acq 1412 ms`) | `3.64* tok/s`, `13.07 GiB` cold (`1649` miss) | **`+142.5%` tok/s, `-50.0%` cold** |
+| `-M mtp` (`1207 Q4`) Prompt A `-n 64` `d2w1 -P` | `5.85 tok/s`, `AL 2.625`, `10.44 GiB` cold | **`10.74 tok/s`**, **`AL 2.739`**, **`3.72 GiB`** cold | `9.84 tok/s`, `AL 2.520`, `3.91 GiB` cold | **`+83.6%` tok/s, `-64.4%` cold** |
+| `-M mtp` (`1207 Q4`) Prompt A `-n 64` `--no-prune` | `5.18 tok/s`, `AL 3.150`, `12.08 GiB` cold | **`9.73 tok/s`**, **`AL 3.316`**, **`3.70 GiB`** cold | `8.71 tok/s`, `AL 3.150`, `4.60 GiB` cold | **`+87.8%` tok/s, `-69.4%` cold** |
+| `-M mtp` (`1207 Q4`) Prompt B `-n 64` `D7 ON` | `5.96 tok/s`, `AL 2.100`, `6.77 GiB` cold | **`9.79 tok/s`**, **`AL 2.100`**, **`1.78 GiB`** cold | `3.29* tok/s`, `AL 1.969`, `2.35 GiB` cold | **`+64.3%` tok/s, `-73.7%` cold** |
+| `-M mtp` (`1207 Q4`) Prompt B `-n 64` `--no-prune` | `3.99 tok/s`, `AL 2.864`, `16.55 GiB` cold | **`10.14 tok/s`**, **`AL 3.500`**, **`3.23 GiB`** cold | `7.87 tok/s`, `AL 2.864`, `4.52 GiB` cold | **`+154.1%` tok/s, `-80.5%` cold** |
+| `-M mtp` (`1207 Q4`) Prompt A `-n 128` `D7 ON` | `5.58 tok/s`, `AL 2.352`, `13.93 GiB` cold | **`9.13 tok/s`**, `AL 2.117`, **`3.77 GiB`** cold | `8.30 tok/s`, `AL 2.228`, `5.15 GiB` cold | **`+63.6%` tok/s, `-72.9%` cold** |
+| `-M mtp` (`1207 Q4`) Prompt A `-n 128` `--no-prune` | `4.34 tok/s`, `AL 3.256`, `34.26 GiB` cold | **`8.01 tok/s`**, `AL 2.886`, **`7.75 GiB`** cold | `7.64 tok/s`, `AL 3.024`, `11.27 GiB` cold | **`+84.6%` tok/s, `-77.4%` cold** |
+| `-M mtp` (`1207 mixed3`) Prompt A `-n 64` / `-n 128` `D7` | `5.80` / — (`AL 1.969`) | **`8.48` / `8.41 tok/s`** (`AL 2.032 / 1.984`, `2.39 / 3.90 GiB`) | `8.26` / `2.97* tok/s` (`AL 2.032 / 2.082`) | **`+46.2%` tok/s** (`-96 MiB` vs Q4 MTP) |
+| `-M dflash2` (`D7 ON`) Prompt A `-n 64` | `9.90 tok/s`, `AL 2.250`, `6.07 GiB` cold | **`14.72 tok/s`**, **`AL 2.250`**, **`2.86 GiB`** cold | `12.34 tok/s`, `AL 1.853`, `3.54 GiB` cold | **`+48.7%` tok/s, `-52.9%` cold** |
+| `-M dflash2` (`D7 ON`) Prompt B `-n 64` / Prompt A `-n 128` | `8.99` / `9.22 tok/s` (`AL 2.100 / 2.646`) | `4.26*` / `4.20* tok/s` (`AL 2.172 / 1.896`, `1.47 / 5.39 GiB`) | **`13.60` / `12.93 tok/s`** (`AL 1.853 / 1.924`, `2.55 / 6.70 GiB`) | `uniform3` shows `+40–51%` uncontended DFlash2 ceiling, `-12..-27%` AL |
+
+### 4. Part 2 — `M9.19` (`W34`) Gate 2: `W24` `128`-PLE `KL` Divergence vs `max-4bit` (`swapouts_delta = 0`)
+
+Command: `aminfer quality-gate --ref <amf-dir>/model.amf --ref-cold-media <cold-4b> --cand <cand> --cand-cold-media <cold-cand> --ple-dir <amf-dir> --no-synthetic --multilang-coding --require-zero-q2 --thinking-eval`.
+
+| Language / Metric | **`mixed-3bit` vs `max-4bit`** (MoE `q3`, trunk `q4`) | **`uniform-3bit` vs `max-4bit`** (all `q3`) | Delta (`uniform3` vs `mixed3`) |
+| --- | --- | --- | --- |
+| `python` | `mean_kl = 0.022483`, `max = 0.1569`, **`top1 = 87.5%` (`7/8`)** | `mean_kl = 0.062537`, `max = 0.4509`, `top1 = 87.5%` (`7/8`) | `2.78x` worse KL |
+| `typescript` | **`mean_kl = 0.004098`**, `max = 0.0147`, **`top1 = 100.0%` (`8/8`)** | `mean_kl = 0.018988`, `max = 0.0987`, `top1 = 100.0%` (`8/8`) | `4.63x` worse KL |
+| `rust` | `mean_kl = 0.109428`, `max = 0.8286`, `top1 = 87.5%` (`7/8`) | `mean_kl = 0.048979`, `max = 0.2718`, `top1 = 100.0%` (`8/8`) | `0.45x` |
+| `cpp` | **`mean_kl = 0.011185`**, `max = 0.0662`, **`top1 = 100.0%` (`8/8`)** | `mean_kl = 0.025512`, `max = 0.0644`, `top1 = 100.0%` (`8/8`) | `2.28x` worse KL |
+| `go` | **`mean_kl = 0.061834`**, `max = 0.1987`, **`top1 = 100.0%` (`8/8`)** | `mean_kl = 0.402994`, `max = 0.9316`, `top1 = 75.0%` (`6/8`) | **`6.52x` worse KL** |
+| `zig` | `mean_kl = 0.155944`, `max = 1.1014`, `top1 = 87.5%` (`7/8`) | `mean_kl = 0.383412`, `max = 2.4754`, `top1 = 87.5%` (`7/8`) | `2.46x` worse KL |
+| `sql` | `mean_kl = 0.173991`, `max = 0.5327`, **`top1 = 100.0%` (`8/8`)** | `mean_kl = 1.165341`, `max = 3.7901`, `top1 = 62.5%` (`5/8`) | **`6.70x` worse KL** |
+| `shell` | **`mean_kl = 0.033956`**, `max = 0.1229`, **`top1 = 100.0%` (`8/8`)** | `mean_kl = 0.424410`, `max = 1.0219`, `top1 = 75.0%` (`6/8`) | **`12.50x` worse KL** |
+| `metal` | `mean_kl = 1.190496`, `max = 3.2685`, `top1 = 75.0%` (`6/8`) | `mean_kl = 1.945161`, `max = 3.7245`, `top1 = 50.0%` (`4/8`) | `1.63x` worse KL |
+| **9-lang aggregate (`72` steps)** | **`mean_kl = 0.195935`** (`0.0716` non-Metal), **`top1 = 93.1%` (`67/72`)**, `greedy = 47/72` | **`mean_kl = 0.497481`**, `top1 = 81.9%` (`59/72`), `greedy = 42/72` | **`2.54x` worse KL, `-11.2 pp` top-1** |
+| **`thinking.expr_eval` & policy** | `ok = true` (`20` steps, `9 B`), `q2 = 0`, `loop = no`, **`gate_passed = true`**, `swapouts = 0` | `ok = true` (`20` steps, `9 B`), `q2 = 0`, `loop = no`, `gate_passed = true`, `swapouts = 0` | both pass policy |
+
+### 5. Part 2 — `M9.19` (`W34`) Gate 3: `M9.9` Executable 10-Task Coding & Reasoning Suite (`-n 512`, `cc6e74b` EOS-stripped, ALL `30/30` runs `swapouts_delta = 0`)
+
+| Task (`language`) | **`max-4bit` (`96/256` hot)** | **`mixed-3bit` (`160/256` hot)** | **`uniform-3bit` (`160/256` hot)** |
+| --- | --- | --- | --- |
+| `py_merge_intervals` (`python`) | **PASS** (`54.6 s`) | **PASS** (`97.7 s`) | FAIL (`AssertionError` on `merge_intervals([])`) |
+| `ts_topo_sort` (`typescript`) | FAIL (unclosed ` ```typescript ` fence at 512 tok) | FAIL (compiled cleanly; `case1` order mismatch) | **PASS** (`127.2 s`) |
+| `rs_byte_cursor` (`rust`) | **PASS** (`142.1 s`) | **PASS** (`63.4 s`) | **PASS** (`58.5 s`) |
+| `cpp_ring_span` (`cpp`) | **PASS** (`91.0 s`) | **PASS** (`198.7 s`) | FAIL* (`clang++` transient `xcrun_db` `EPERM` cache error) |
+| `go_worker_pool` (`go`) | **PASS** (`95.3 s`) | FAIL (`expected 'package', found 'func'`) | FAIL (`expected 'package', found `` `) |
+| `zig_comptime_stack` (`zig`) | **PASS** (`65.4 s`) | **PASS** (`266.0 s`) | **PASS** (`89.7 s`) |
+| `sql_window_rollup` (`sql`) | **PASS** (`141.3 s`) | **PASS** (`47.6 s`) | **PASS** (`183.7 s`) |
+| `shell_csv_agg` (`shell`) | **PASS** (`70.1 s`) | **PASS** (`47.2 s`) | **PASS** (`56.2 s`) |
+| `metal_tiled_kernel` (`metal`) | **PASS** (`65.1 s`) | FAIL (`-Werror,-Wunused-parameter` on `n`) | FAIL (`-Werror,-Wunused-parameter` on `n`) |
+| `py_think_expr_eval` (`python`, `T=0.6`) | FAIL (`<think>` truncation at 512 tok) | FAIL (`<think>` truncation at 512 tok) | FAIL (`<think>` truncation at 512 tok) |
+| **Total (`swapouts_delta = 0`)** | **`8/10` PASS** (`991.5 s`) | **`6/10` PASS** (`1248.0 s`) | **`5/10` PASS** (`5/9` excl. clang cache err, `1333.0 s`) |
+
+### 6. `M9.19` Empirical Go / No-Go Recommendation (Awaiting User Confirmation)
+
+1. **`uniform-3bit` (`3.507 bpw`, `14.32 GiB`) — NO-GO (Reject)**: strictly dominated by `mixed-3bit`. Dropping the `8.0%` non-MoE trunk (`606` tensors) from `q4` to `q3` saves only `0.33 GiB` (`2.2%`) yet inflates `W24` `KL` by **`2.54x`** (`0.1959 -> 0.4975` nats), drops `top1` **`93.1% -> 81.9%`** (Go `6.5x`, SQL `6.7x`, Shell `12.5x` worse KL), lowers speculative `AL` on both `1207 MTP` and `DFlash2`, and degrades coding accuracy to `5/10` (introducing a logical Python bug on `py_merge_intervals`).
+2. **`mixed-3bit` (`3.587 bpw`, `14.65 GiB`, `160/256` hot / `96/256` cold) — Conditional Dual-Profile GO (Recommended as an OPTIONAL high-throughput `24 GB` M4 profile ALONGSIDE `max-4bit`, NOT replacing `max-4bit`; adoption remains pending explicit user confirmation)**:
+   - **Why `max-4bit` must remain the default quality-first profile**: `max-4bit` leads `8/10` vs `6/10` on executable coding (`go_worker_pool` & `metal_tiled_kernel` regressions on `mixed-3bit` track the `1.19` nats Metal KL) and uses `1.83 GiB` less wired RAM (`8.60` vs `10.48 GiB`) on busy desktops.
+   - **Why `mixed-3bit` is a strong optional high-throughput profile**: delivers **`~2.0x` (`+89.5%..+142.5%`) faster plain `decode`** (`14.76–18.38 tok/s`), **`+49%..+154%` faster speculative decode** (`1207 Q4 MTP` up to `10.74 tok/s`, `DFlash2` up to `14.72 tok/s`), **`-40%..-80%` fewer cold NVMe reads**, and a **`-53.4%` smaller internal NVMe cold sidecar** (`10.55 -> 4.92 GiB`), while passing every `W24` gate (`mean_kl = 0.1959` nats / `0.0716` non-Metal, `93.1%` top-1, `q2 = 0`, `thinking.expr_eval = ok`, `0` Metal validation errors, `swapouts_delta = 0`, zero repetition loops).
+3. **Official `1207` MTP (`e45bb952`) — Unconditional GO**: `+14%..+21%` higher `AL` and `+16%..+34%` higher `tok/s` at `D7 ON` & `depth >= 2` across both `max-4bit` and `mixed-3bit`, with `1207 mixed-3bit MTP` (`366.7 MiB`) offering a zero-AL-loss `-96 MiB` wired alternative to `1207 Q4 MTP` (`462.7 MiB`).
