@@ -5,7 +5,7 @@ not built, and what is planned. Other documents link here instead of restating
 status ([ADR-0007](decisions/0007-docs-single-source-of-truth.md)). Progress
 and milestones live in [process.md](process.md).
 
-Last updated: 2026-12-07.
+Last updated: 2026-12-08.
 
 ## Status vocabulary
 
@@ -17,7 +17,7 @@ Last updated: 2026-12-07.
 | **Undecided** | Open question; the options are listed in the referenced document. |
 | **Future** | Long-term plan; at most an interface is reserved. |
 
-Milestones (M0–M9.20, including M2.5, M4.5, M6.5, M6.8, M6.9, M7.5, M7.8, M8.1, M8.15, M8.2, M8.25, M8.3 and M9.1–M9.20) are defined in [process.md](process.md#milestones).
+Milestones (M0–M9.22, including M2.5, M4.5, M6.5, M6.8, M6.9, M7.5, M7.8, M8.1, M8.15, M8.2, M8.25, M8.3, M9.13.1, M9.18.1, and M9.1–M9.22) are defined in [process.md](process.md#milestones).
 
 ## Foundation
 
@@ -33,6 +33,7 @@ Milestones (M0–M9.20, including M2.5, M4.5, M6.5, M6.8, M6.9, M7.5, M7.8, M8.1
 | F8 | `justfile` shortcuts (`sysctl`, `uv`, `powermetrics`) | Implemented | M0 | [system-tuning.md](guides/system-tuning.md) |
 | F9 | Platform probe: sysctl facts (page size, memory, core counts, wire limits) | Implemented | M0 | [hardware.md](architecture/hardware.md) |
 | F10 | Responsibility-aligned sub-module decomposition of oversized core Zig files (`src/model/graph.zig` `83` lines + `11` sub-modules `1,949–5,281` lines = `33,418` lines total; `src/server/http_sse.zig` `161` lines + `7` sub-modules `1,519–4,212` lines = `19,984` lines total; `src/model/qwen3.zig` `81` lines + `5` sub-modules `2,760–3,942` lines + `504`-line `src/model/batch_slot_common.zig` = `17,635` lines total; `0` files `> 5,500` lines) behind behavior-preserving re-export facades, plus shared `batch_slot_common.zig` slot-lifecycle / `PrefixCache` CoW / recurrent-snapshot / LoRA handle-pinning helpers across `Qwen3BatchRuntime` and `GraphBatchRuntime` (`0` ABI, CLI, wire-protocol, numerical, or hot-path allocation changes; review `A1`; `7e7a109`, `6ec64bf`, `15c1b35`, `02feb21`) | Implemented | M9.10 | [ADR-0028](decisions/0028-m99-multilang-quant-calibration-and-m910-modularization.md), [ADR-0001](decisions/0001-language-and-toolchain-boundaries.md), [2026-11-28-deep-code-review.md](reviews/2026-11-28-deep-code-review.md#a1--maintainability), [process.md](process.md#milestones) |
+| F11 | Linux GitHub Actions CI (`zig fmt --check`, `aarch64-macos` `-fno-emit-bin` cross-typecheck, self-contained `tools/` Python tests with `AMINFER_REQUIRE_BIN=1` guard), portable `docs/benchmarks/raw/**/*.py` scripts, tracked `tools/refcheck/uv.lock`, and multi-run median benchmark methodology (`M3`, `L5`, `M4`) | Confirmed | M9.21 | [2026-12-07-deep-code-review.md](reviews/2026-12-07-deep-code-review.md#5-confirmed-disposition--milestone-schedule-2026-12-08), [process.md](process.md#milestones) |
 
 ## Memory and residency
 
@@ -47,7 +48,7 @@ Milestones (M0–M9.20, including M2.5, M4.5, M6.5, M6.8, M6.9, M7.5, M7.8, M8.1
 | R7 | MLA + CSA2 (`Full` / `Reindex` / `Reuse`) cross-layer KV sharing, FP4 KV (`E2M1` + `E4M3` scale, 890 B/tok) and SWA bounded replay | Implemented | M7 | [ADR-0015](decisions/0015-tiered-frontier-model-roadmap.md), [model-roadmap.md](architecture/model-roadmap.md), [results.md](benchmarks/results.md#m7-ultra-and-cluster-scale-out-deepseek41-ced-mlacsa2-fp4-mega-mhc-engram-dspark-and-loopback-tcp-cluster) |
 | R8 | Shared prefix `KvTile` (copy-on-write tail tiles) and snapshot-cloned `GDN` recurrent-state cache across concurrent requests | Implemented | M6.5 | [ADR-0019](decisions/0019-recurrent-depth-and-post-m5-accelerators.md), [memory.md](architecture/memory.md), [runtime-pipeline.md](architecture/runtime-pipeline.md), [results.md](benchmarks/results.md#m65-continuous-batching-long-context-kv-tiering-shared-prefix-cache-and-zero-copy-multimodal-ingress) |
 | R9 | Live `HOST_VM_INFO64` non-anonymous RAM admission (`free + speculative + purgeable + external`, soft cache auto-sizing + opt-in `--strict-live-ram`) and single-request wide-prefill / `verifyTree` activation scratch aliasing (never unloading `lm_head` weights) | Implemented | M6.8 | [ADR-0020](decisions/0020-wide-gpu-prefill-tail-pruning-qos-and-live-ram-guards.md), [ADR-0012](decisions/0012-wired-memory-budget-headroom.md), [memory.md](architecture/memory.md), [results.md](benchmarks/results.md#m68-wide-chunk-gpu-prefill-prompt_tail-pruning-serving-qos-live-ram-admission-and-metallib-canary) |
-| R10 | Opt-in NVMe persistent prefix KV/GDN cache (`--disk-prefix-cache <dir>`): async 16 KiB-aligned `F_NOCACHE` spill/reload of compressed `R5` `q8` / `R7` `FP4` KV tiles and `GDN` snapshots keyed by model CRC, prefix hash, and full token-slice verification | Implemented | M7.5 | [ADR-0022](decisions/0022-native-c-python-sdk-and-full-protocol-parity.md), [ADR-0006](decisions/0006-amf-cold-experts-direct-io.md), [memory.md](architecture/memory.md), [runtime-pipeline.md](architecture/runtime-pipeline.md), [results.md](benchmarks/results.md#m75-native-cpython-sdk-full-httpsse-protocol-parity-rootless-tui-monitor-and-local-ergonomics) |
+| R10 | Opt-in NVMe persistent prefix KV/GDN cache (`--disk-prefix-cache <dir>`): async 16 KiB-aligned `F_NOCACHE` spill/reload of compressed `R5` `q8` / `R7` `FP4` KV tiles and `GDN` snapshots keyed by model CRC, prefix hash, and full token-slice verification | Implemented (library + `bench-m75` only; not wired into `serve`/`chat` — fail-closed CLI guard scheduled in `M9.18.1`, full `Qwen3`/`Graph` runtime wiring + `L1`–`L3`/`M5` hardening scheduled in `M9.22`) | M7.5 (library/bench), M9.18.1 (guard), M9.22 (runtime wiring) | [ADR-0022](decisions/0022-native-c-python-sdk-and-full-protocol-parity.md), [ADR-0006](decisions/0006-amf-cold-experts-direct-io.md), [memory.md](architecture/memory.md), [runtime-pipeline.md](architecture/runtime-pipeline.md), [results.md](benchmarks/results.md#m75-native-cpython-sdk-full-httpsse-protocol-parity-rootless-tui-monitor-and-local-ergonomics), [2026-12-07-deep-code-review.md](reviews/2026-12-07-deep-code-review.md#h2--high-r10---disk-prefix-cache-is-not-wired-into-runtime-execution-while-docsstatusmd-marks-it-implemented) |
 
 ## Model, weights and format
 

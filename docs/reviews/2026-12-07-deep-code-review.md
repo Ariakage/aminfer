@@ -661,6 +661,35 @@ All 6 positive checks in the original report were verified accurate against
 
 ---
 
+## 5. Confirmed Disposition & Milestone Schedule (2026-12-08)
+
+User-confirmed remediation disposition and milestone sequencing following the live M4 audit above:
+
+### Explicitly Declined / Rejected Review Suggestions
+
+- **`L4` (`kv_attention.metal:557, 1381` guard removal) — REJECTED**: Proven false positive on Apple M4 (`034492f` intentionally guards `p.num_splits > 1u && n_tok == 8u` for bit-exact `T = 0` speculative parity; removing it introduces `3/4096` fp16 bit diffs). Keep the guard intact and add a 1-line invariant comment in `M9.18.1`.
+- **`S2` (`scale_bias` interleaving into `qweight`) — REJECTED**: `ami_dequant_gemv` already coalesces `32 lanes × 4 B = 128 B` and hits `98.74 GB/s` (`82.3%` of M4's `120 GB/s` bus, `35` GPRs, `0 B` spill); interleaving would break zero-copy MLX/HF `.amf` layout compatibility.
+- **`S1` (`precise::sincos` replacement) — REJECTED**: M4 Metal 4 default `cos`/`sin` is `0.000e+00` bit-identical to `precise::cos`/`precise::sin` across all `j = 0..63` up to `1M` rad. Instead, `M9.18.1` replaces `dflare_gpu.metal`'s `2.1×`-worse `1.0f / pow(...)` with `exp(-log(theta) * ...)` and adds `M2` long-position `f64`-reference tests (`4095`, `32767`, `131071`).
+- **`M5` (direct `pread` into `kv_dst` before CRC) — REJECTED**: Writing caller `kv_dst` before CRC-32 validation worsens `L1` active-KV corruption risk; `64 KiB` chunking also intentionally preserves cold-expert read preemption (`C3`–`C5`). Re-evaluate `write_chunk_bytes` and multi-MiB throughput only after safe staging-buffer wiring in `M9.22`.
+
+### Confirmed Milestone Schedule (Execution Order: `M9.18.1` -> `M9.19` -> `M9.20` -> `M9.21` -> `M9.22`)
+
+1. **`M9.18.1` (High-Priority Safety, Correctness & Hygiene Hotfix — `Confirmed`)**:
+   - `H1`: Fix `init` error-path double-free + `pthread_{mutex,cond}_destroy` in `DiskPrefixCache`, `SmeDispatcher`, and `EcorePreadPool` + `.worker_qos = .unspecified` leak-free regression test.
+   - `M1`: Strict fail-closed `rope_type`/`type` validation in both `src/model/qwen3/config_loader.zig` and `src/model/graph/config.zig` + unit tests.
+   - `H2` (immediate truthfulness guard): Keep `docs/status.md:50` downgraded to library+bench-only and fail-closed on `--disk-prefix-cache` across `serve`/`chat` (both `qwen3` and `graph` paths) until `M9.22` wires runtime execution.
+   - `M2` + `S1`: Add `pos = 4095, 32767, 131071` `f64`-reference RoPE tests in `src/gpu/attention.zig` and replace `1.0f / pow(...)` in `src/kernels/dflare_gpu.metal` with `exp(-log(rope_theta) * ...)`.
+   - `S3`: Add defensive `(l_val > 0.0f)` `exp2` guards in `ami_gqa_decode_attn_split` (`kv_attention.metal:570, 595, 685, 714`) matching `tree_verify`.
+   - `L4` comment + `L6` (`THIRD_PARTY_NOTICES.md` with GGML MIT notice + `build.zig.zon`) + `L7` (fix stale refs in `docs/process.md` and `docs/architecture/ple-fp8-risk-and-validation.md`).
+2. **`M9.21` (Linux CI & Benchmark Reproducibility — `Confirmed`, capability `F11`)**:
+   - `M3` + `L5`: Add `ubuntu-latest` GitHub Actions workflow (`zig fmt --check`, `aarch64-macos` `-fno-emit-bin` cross-typecheck, self-contained `tools/` tests) and `AMINFER_REQUIRE_BIN=1` skip guards in `tools/tests` and `python/tests` (`main` branch protection enabled separately on GitHub).
+   - `M4`: Replace hardcoded local paths in `docs/benchmarks/raw/**/*.py` with CLI/env resolution, unignore/commit `tools/refcheck/uv.lock`, and document multi-run median/[min,max] methodology in `docs/benchmarks/results.md`.
+3. **`M9.22` (`R10` Persistent Disk Prefix Cache Runtime Wiring & Storage Hardening — `Confirmed`, capability `R10`)**:
+   - `H2` Option (b): Wire `DiskPrefixCache` into `Qwen3BatchRuntime` and `GraphBatchRuntime` (`insertFullBlock` spill-on-eviction, `matchAndPin` reload-on-miss, `RetiredKvQ8Pool` `68 B / 64 dims` sizing alignment, restart TTFT/`reloads_hit > 0` end-to-end test).
+   - `L1` + `L2` + `L3` + `M5`: Staging-buffer reload before KV/GDN commit (`kv_dst` & `gdn_dst` CRC safety), PID-qualified `.tmp.{pid}.{seq}` + `O_EXCL` + orphan `.tmp.*` cleanup + `max_dir_bytes` LRU cap, explicit best-effort vs `F_FULLFSYNC` durability policy, and multi-MiB spill/reload sweep.
+
+---
+
 ## Appendix A: Live Apple M4 verification outputs
 
 All probes below were executed on 2026-12-08 against clean commit `c56c1f3c` on
