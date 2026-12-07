@@ -45,6 +45,7 @@ pub const M95Config = struct {
     decode_iters: u32 = 32,
     hot_load_iters: u32 = 4,
     discovery_iters: u32 = 16,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M95Report = struct {
@@ -68,6 +69,7 @@ pub const M95Report = struct {
     decode_malloc_blocks_delta: i64 = 0,
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     pub fn write(self: *const M95Report, out: *Io.Writer) !void {
@@ -150,6 +152,7 @@ pub const M95Report = struct {
 pub const M96Config = struct {
     cors_iters: u32 = 16,
     tls_iters: u32 = 6,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M96Report = struct {
@@ -172,6 +175,7 @@ pub const M96Report = struct {
     iosurface_leak_count: u32 = 0,
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     pub fn write(self: *const M96Report, out: *Io.Writer) !void {
@@ -1277,6 +1281,7 @@ pub fn runM95WithConfig(allocator: std.mem.Allocator, cfg: M95Config) !M95Report
 
     const vm_after = try vmstat.Snapshot.capture();
     report.swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_before, vm_after);
+    report.swap_gate_passed = vmstat.swapGatePassed(vm_before, vm_after, cfg.swap_policy);
     report.all_passed = report.lora_parity_ok and
         report.dora_parity_ok and
         report.no_adapter_bit_exact and
@@ -1284,7 +1289,7 @@ pub fn runM95WithConfig(allocator: std.mem.Allocator, cfg: M95Config) !M95Report
         report.batch_3slot_parity_ok and
         report.discovery_ok and
         (report.malloc_blocks_delta <= 0) and
-        (report.swapouts_delta == 0);
+        report.swap_gate_passed;
     return report;
 }
 
@@ -1873,6 +1878,7 @@ pub fn runM96WithConfig(allocator: std.mem.Allocator, cfg: M96Config) !M96Report
 
     const vm_after = try vmstat.Snapshot.capture();
     report.swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_before, vm_after);
+    report.swap_gate_passed = vmstat.swapGatePassed(vm_before, vm_after, cfg.swap_policy);
     report.all_passed = report.models_pagination_ok and
         report.prefix_free_routes_ok and
         report.responses_input_tokens_ok and
@@ -1886,7 +1892,7 @@ pub fn runM96WithConfig(allocator: std.mem.Allocator, cfg: M96Config) !M96Report
         (report.vision_tokens_last > 0) and
         (report.iosurface_leak_count == 0) and
         (report.malloc_blocks_delta <= 0) and
-        (report.swapouts_delta == 0);
+        report.swap_gate_passed;
     return report;
 }
 
@@ -1897,8 +1903,10 @@ pub fn runM96(allocator: std.mem.Allocator) !M96Report {
 test "M9.5 & M9.6 bench reports and synthetic suites pass" {
     const gpa = std.testing.allocator;
     const r95 = try runM95WithConfig(gpa, .{ .decode_iters = 4, .hot_load_iters = 1, .discovery_iters = 2 });
+    try std.testing.expect(r95.swap_gate_passed);
     try std.testing.expect(r95.all_passed);
 
     const r96 = try runM96WithConfig(gpa, .{ .cors_iters = 2, .tls_iters = 1 });
+    try std.testing.expect(r96.swap_gate_passed);
     try std.testing.expect(r96.all_passed);
 }

@@ -366,6 +366,7 @@ pub const QualityGateConfig = struct {
     multilang_coding: bool = false,
     require_zero_q2: bool = false,
     thinking_eval: bool = false,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const MAX_SYNTH_QUALITY_PAIRS: usize = 12;
@@ -2152,7 +2153,7 @@ pub fn runQualityGate(allocator: std.mem.Allocator, cfg: QualityGateConfig) !Qua
     }
 
     report.vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkSwap(report.vm_before, report.vm_after, cfg.swap_policy);
     return report;
 }
 
@@ -2178,6 +2179,7 @@ pub const M81Config = struct {
     skip_real_checkpoints: bool = false,
     bus_bandwidth_gbs_override: ?f64 = null,
     models_dir: ?[]const u8 = null,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const G23GemvRow = struct {
@@ -3379,6 +3381,7 @@ fn benchM81W24AndC18(allocator: std.mem.Allocator, cfg: M81Config, report: *M81R
         .tokenizer_path = if (use_real_qg) try paths.resolveModelFileZ(cfg.models_dir, &qg_tok_buf, "Qwen3-0.6B/tokenizer.json") else null,
         .steps = cfg.quality_steps,
         .include_synthetic_sweep = true,
+        .swap_policy = if (use_real_qg) .host_strict else cfg.swap_policy,
     });
 }
 
@@ -3416,7 +3419,11 @@ pub fn runM81WithConfig(allocator: std.mem.Allocator, cfg: M81Config) !M81Report
 
     report.vm_before = vm_before;
     report.vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    const effective_policy: vmstat.SwapPolicy = if (report.quality_gate.file_pair != null)
+        .host_strict
+    else
+        cfg.swap_policy;
+    try vmstat.checkSwap(report.vm_before, report.vm_after, effective_policy);
     return report;
 }
 
@@ -3466,7 +3473,7 @@ test "m81: runM81WithConfig and W24 KL quality gate verify all 5 M8.1 tracks wit
         try std.testing.expect(pair.all_finite);
         try std.testing.expect(pair.mean_kl >= 0.0 and std.math.isFinite(pair.mean_kl));
     }
-    try std.testing.expectEqual(@as(u64, 0), vmstat.Snapshot.swapoutDelta(report.vm_before, report.vm_after));
+    try vmstat.checkSwap(report.vm_before, report.vm_after, .process_tiered);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();

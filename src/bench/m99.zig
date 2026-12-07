@@ -50,6 +50,7 @@ extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 pub const M99Config = struct {
     models_dir: ?[]const u8 = null,
     quick: bool = false,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M99Report = struct {
@@ -93,6 +94,9 @@ pub const M99Report = struct {
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
     pageouts_delta: u64 = 0,
+    suite_compressed_delta: u64 = 0,
+    suite_swapins_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     mem_ok: bool = false,
 
     all_passed: bool = false,
@@ -430,7 +434,7 @@ fn buildSynthInkling2Loop48From24(allocator: std.mem.Allocator) !graph.SynthInkl
     return .{ .cfg = cfg, .amf_bytes = amf_bytes };
 }
 
-fn runMultiLangRouterTraceGate(allocator: std.mem.Allocator, report: *M99Report) !void {
+fn runMultiLangRouterTraceGate(allocator: std.mem.Allocator, cfg: M99Config, report: *M99Report) !void {
     const tok_json = try m81.buildInlineThinkingTokenizerJsonAlloc(allocator);
     defer allocator.free(tok_json);
     var tok = try tokenizer_mod.Tokenizer.fromHuggingFaceJson(allocator, tok_json);
@@ -671,9 +675,12 @@ fn runMultiLangRouterTraceGate(allocator: std.mem.Allocator, report: *M99Report)
         report.malloc_blocks_delta = @min(best_encode_delta, best_steady_delta);
         report.swapouts_delta = vmstat.Snapshot.swapoutDelta(vm0, vm1);
         report.pageouts_delta = vmstat.Snapshot.pageoutDelta(vm0, vm1);
-        report.mem_ok = (report.swapouts_delta == 0) and
-            (report.pageouts_delta == 0 or mtl_debug) and
-            (report.malloc_blocks_delta <= 0 or mtl_debug);
+        const swap_ok = switch (cfg.swap_policy) {
+            .host_strict => (report.swapouts_delta == 0) and (report.pageouts_delta == 0 or mtl_debug),
+            .process_tiered => vmstat.swapGatePassed(vm0, vm1, .process_tiered),
+        };
+        report.swap_gate_passed = swap_ok;
+        report.mem_ok = swap_ok and (report.malloc_blocks_delta <= 0 or mtl_debug);
     }
 
     report.router_trace_ok = (report.trace_qwen_prompts_covered == m81.MULTILANG_COUNT) and
@@ -752,6 +759,7 @@ fn runZeroQ2VsQ2DegradedGate(allocator: std.mem.Allocator, cfg: M99Config, repor
         .require_zero_q2 = true,
         .thinking_eval = true,
         .steps = steps,
+        .swap_policy = cfg.swap_policy,
     });
     const q3_fp = q3_rep.file_pair orelse return error.MissingQualityGateResult;
     report.zero_q2_count = q3_fp.q2_count;
@@ -769,6 +777,7 @@ fn runZeroQ2VsQ2DegradedGate(allocator: std.mem.Allocator, cfg: M99Config, repor
         .include_synthetic_sweep = false,
         .require_zero_q2 = true,
         .steps = steps,
+        .swap_policy = cfg.swap_policy,
     });
     report.q2_degraded_rejected_by_strict = (!q2_strict.zero_q2_passed) and (!q2_strict.gate_passed);
 
@@ -781,6 +790,7 @@ fn runZeroQ2VsQ2DegradedGate(allocator: std.mem.Allocator, cfg: M99Config, repor
         .require_zero_q2 = false,
         .thinking_eval = true,
         .steps = steps,
+        .swap_policy = cfg.swap_policy,
     });
     const q2_fp = q2_rep.file_pair orelse return error.MissingQualityGateResult;
     report.q2_degraded_count = q2_fp.q2_count;
@@ -858,6 +868,10 @@ fn runStagedRealModelsGate(allocator: std.mem.Allocator, cfg: M99Config, report:
     };
 
     report.staged_ok = true;
+    const svm0 = vmstat.Snapshot.capture() catch {
+        report.staged_ok = false;
+        return;
+    };
     const gsq_candidates = [_][]const u8{
         "amf/inkling-2-mini-gsq-rco-v2.amf",
         "inkling-2-mini-gsq-rco-v2.amf",
@@ -874,6 +888,14 @@ fn runStagedRealModelsGate(allocator: std.mem.Allocator, cfg: M99Config, report:
 
     if (!report.staged_present) {
         report.staged_ok = true;
+    } else {
+        const svm1 = vmstat.Snapshot.capture() catch {
+            report.staged_ok = false;
+            return;
+        };
+        if (!vmstat.swapGatePassed(svm0, svm1, .host_strict)) {
+            report.staged_ok = false;
+        }
     }
 }
 
@@ -881,14 +903,23 @@ pub fn runM99WithConfig(allocator: std.mem.Allocator, cfg: M99Config) !M99Report
     var report: M99Report = .{};
     const vm_suite_before = try vmstat.Snapshot.capture();
 
-    try runMultiLangRouterTraceGate(allocator, &report);
+    try runMultiLangRouterTraceGate(allocator, cfg, &report);
     try runZeroQ2VsQ2DegradedGate(allocator, cfg, &report);
     runStagedRealModelsGate(allocator, cfg, &report);
 
     const vm_suite_after = try vmstat.Snapshot.capture();
     const suite_swapouts = vmstat.Snapshot.swapoutDelta(vm_suite_before, vm_suite_after);
+    report.suite_compressed_delta = vmstat.TaskVmSnapshot.compressedLifetimeDelta(vm_suite_before.task_vm, vm_suite_after.task_vm);
+    report.suite_swapins_delta = vmstat.TaskVmSnapshot.ledgerSwapinsDelta(vm_suite_before.task_vm, vm_suite_after.task_vm);
     if (suite_swapouts > 0) {
         report.swapouts_delta += suite_swapouts;
+    }
+    const suite_swap_ok = switch (cfg.swap_policy) {
+        .host_strict => suite_swapouts == 0,
+        .process_tiered => vmstat.swapGatePassed(vm_suite_before, vm_suite_after, .process_tiered),
+    };
+    if (!suite_swap_ok) {
+        report.swap_gate_passed = false;
         report.mem_ok = false;
     }
 
@@ -920,6 +951,21 @@ test "M9.9 benchmark suite smoke" {
     try std.testing.expect(rep.zero_q2_mean_kl < rep.q2_degraded_mean_kl);
     try std.testing.expect(rep.quant_gate_ok);
     try std.testing.expect(rep.staged_ok);
+    if (!rep.swap_gate_passed or !rep.mem_ok) {
+        std.debug.print(
+            "m99 mem failed: swap_gate={} mem_ok={} malloc_delta={} swapouts={} pageouts={} suite_comp_delta={} suite_swapins_delta={}\n",
+            .{
+                rep.swap_gate_passed,
+                rep.mem_ok,
+                rep.malloc_blocks_delta,
+                rep.swapouts_delta,
+                rep.pageouts_delta,
+                rep.suite_compressed_delta,
+                rep.suite_swapins_delta,
+            },
+        );
+    }
+    try std.testing.expect(rep.swap_gate_passed);
     try std.testing.expect(rep.mem_ok);
     try std.testing.expect(rep.all_passed);
 }

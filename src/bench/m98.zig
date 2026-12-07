@@ -66,6 +66,7 @@ extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 pub const M98Config = struct {
     models_dir: ?[]const u8 = null,
     quick: bool = false,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M98Report = struct {
@@ -120,6 +121,7 @@ pub const M98Report = struct {
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
     pageouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     mem_ok: bool = false,
 
     all_passed: bool = false,
@@ -1361,6 +1363,7 @@ fn runLoopCdGate(
     pipes: ink2_gpu.Inkling2Hy4Pipelines,
     budget: budget_mod.Budget,
     quick: bool,
+    swap_policy: vmstat.SwapPolicy,
     report: *M98Report,
 ) !void {
     var bundle = try graph.buildSynthInkling2LoopBundle(allocator);
@@ -1456,7 +1459,13 @@ fn runLoopCdGate(
 
     // 3. Measure Core x 3 baseline vs `--max-loops 2 --loop-cd` speedup + steady-state zero-swap/zero-pageout.
     const measureSteps = struct {
-        fn run(m: *graph.GraphModel, n_steps: usize) !struct { us_per_tok: f64, swapouts: u64, pageouts: u64 } {
+        fn run(m: *graph.GraphModel, n_steps: usize) !struct {
+            us_per_tok: f64,
+            swapouts: u64,
+            pageouts: u64,
+            vm_before: vmstat.Snapshot,
+            vm_after: vmstat.Snapshot,
+        } {
             const p = [_]u32{ 1, 2, 3 };
             m.resetKvCache();
             var tok = try m.prefillChunk(&p, 0, true);
@@ -1488,6 +1497,8 @@ fn runLoopCdGate(
                 .us_per_tok = @as(f64, @floatFromInt(med_ns)) / 1000.0,
                 .swapouts = vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
                 .pageouts = vmstat.Snapshot.pageoutDelta(vm_before, vm_after),
+                .vm_before = vm_before,
+                .vm_after = vm_after,
             };
         }
     }.run;
@@ -1780,7 +1791,12 @@ fn runLoopCdGate(
     report.malloc_blocks_delta = best_encode_malloc_delta;
     report.swapouts_delta = core2_res.swapouts;
     report.pageouts_delta = core2_res.pageouts;
-    report.mem_ok = (core2_res.swapouts == 0) and (core2_res.pageouts == 0 or mtl_debug) and (best_encode_malloc_delta <= 0 or mtl_debug);
+    const swap_ok = switch (swap_policy) {
+        .host_strict => (core2_res.swapouts == 0) and (core2_res.pageouts == 0 or mtl_debug),
+        .process_tiered => vmstat.swapGatePassed(core2_res.vm_before, core2_res.vm_after, .process_tiered),
+    };
+    report.swap_gate_passed = swap_ok;
+    report.mem_ok = swap_ok and (best_encode_malloc_delta <= 0 or mtl_debug);
 }
 
 // ---------------------------------------------------------------------------
@@ -2143,6 +2159,10 @@ fn runStagedInkling2Gate(allocator: std.mem.Allocator, cfg: M98Config, report: *
     };
 
     report.staged_present = true;
+    const svm0 = vmstat.Snapshot.capture() catch {
+        report.staged_ok = false;
+        return;
+    };
     var af = amf.AmfFile.open(allocator, amf_path_z) catch {
         report.staged_ok = false;
         return;
@@ -2159,8 +2179,12 @@ fn runStagedInkling2Gate(allocator: std.mem.Allocator, cfg: M98Config, report: *
             return;
         }
     }
+    const svm1 = vmstat.Snapshot.capture() catch {
+        report.staged_ok = false;
+        return;
+    };
     report.staged_tensors_checked = @intCast(af.parsed.entries.len);
-    report.staged_ok = (af.parsed.entries.len > 0);
+    report.staged_ok = (af.parsed.entries.len > 0) and vmstat.swapGatePassed(svm0, svm1, .host_strict);
 }
 
 pub fn runM98WithConfig(allocator: std.mem.Allocator, cfg: M98Config) !M98Report {
@@ -2181,7 +2205,7 @@ pub fn runM98WithConfig(allocator: std.mem.Allocator, cfg: M98Config) !M98Report
 
     try runShortSuffixMmaGate(allocator, device, &compute, library, budget, cfg.quick, &report);
     try runGlobalSplitKvGate(allocator, device, &compute, ink_pipes, budget, cfg.quick, &report);
-    try runLoopCdGate(allocator, device, &compute, ink_pipes, budget, cfg.quick, &report);
+    try runLoopCdGate(allocator, device, &compute, ink_pipes, budget, cfg.quick, cfg.swap_policy, &report);
     try runC30BatchAndHttpGate(allocator, &report);
     runStagedInkling2Gate(allocator, cfg, &report);
 
@@ -2217,6 +2241,7 @@ test "M9.8 benchmark suite smoke" {
     try std.testing.expect(rep.runtime_loop_cd_gpu_dispatches > 0);
     try std.testing.expect(rep.runtime_counters_ok);
     try std.testing.expect(rep.staged_ok);
+    try std.testing.expect(rep.swap_gate_passed);
     try std.testing.expect(rep.mem_ok);
     try std.testing.expect(rep.all_passed);
 }

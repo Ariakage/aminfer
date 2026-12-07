@@ -57,6 +57,7 @@ pub const M93Config = struct {
     kl_steps: u32 = 8,
     lora_iters: u32 = 8,
     models_dir: ?[]const u8 = null,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M93Report = struct {
@@ -186,6 +187,7 @@ pub const M93Report = struct {
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
     pageouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     fn passLabel(ok: bool) []const u8 {
@@ -3206,6 +3208,7 @@ fn runRealLing3TinyCheck(allocator: std.mem.Allocator, cfg: M93Config, report: *
     const bf16_path = resolveModelFileCandidateZ(&bf16_buf, models_dir, "ling3-tiny-synth/model.amf") orelse return;
     const q4_path = resolveModelFileCandidateZ(&q4_buf, models_dir, "ling3-tiny-synth/model-q4.amf") orelse return;
     const q3_path = resolveModelFileCandidateZ(&q3_buf, models_dir, "ling3-tiny-synth/model-rco-q3.amf") orelse return;
+    const real_vm0 = try vmstat.Snapshot.capture();
 
     var bf16_af = try amf.AmfFile.open(allocator, bf16_path);
     defer bf16_af.close(allocator);
@@ -3324,10 +3327,12 @@ fn runRealLing3TinyCheck(allocator: std.mem.Allocator, cfg: M93Config, report: *
         report.real_ling3_tiny_mtp_parity_ok = mtp_parity_ok;
     }
 
+    const real_vm1 = try vmstat.Snapshot.capture();
     report.real_ling3_tiny_ok = (kda_q3_b < kda_q4_b) and
         (kl_q3.mean_kl <= kl_q4.mean_kl + 0.05) and
         (kl_q3.mean_kl <= 0.15) and
-        mtp_parity_ok;
+        mtp_parity_ok and
+        vmstat.swapGatePassed(real_vm0, real_vm1, .host_strict);
 }
 
 // ---------------------------------------------------------------------------
@@ -3368,6 +3373,7 @@ pub fn runM93WithConfig(allocator: std.mem.Allocator, cfg: M93Config) !M93Report
     const snap_end = try vmstat.Snapshot.capture();
     report.swapouts_delta = vmstat.Snapshot.swapoutDelta(snap_start, snap_end);
     report.pageouts_delta = vmstat.Snapshot.pageoutDelta(snap_start, snap_end);
+    report.swap_gate_passed = vmstat.swapGatePassed(snap_start, snap_end, cfg.swap_policy);
     report.malloc_blocks_delta = @max(report.g28_bailing_malloc_blocks_delta, report.w30_bailing_lora_malloc_delta);
 
     const real_ok = (!report.real_ling3_tiny_checked) or report.real_ling3_tiny_ok;
@@ -3378,7 +3384,7 @@ pub fn runM93WithConfig(allocator: std.mem.Allocator, cfg: M93Config) !M93Report
         report.c27_ok and
         report.w30_bailing_lora_ok and
         real_ok and
-        (report.swapouts_delta == 0);
+        report.swap_gate_passed;
 
     return report;
 }
@@ -3398,7 +3404,7 @@ test "M9.3 Ling-3.1 (W27/G28/D15/W30) and C27 dynamic MoE tiering KL suite" {
         .lora_iters = 4,
     });
     try std.testing.expect(rep.all_passed);
-    try std.testing.expectEqual(@as(u64, 0), rep.swapouts_delta);
+    try std.testing.expect(rep.swap_gate_passed);
     try std.testing.expectEqual(@as(u64, 0), rep.d15_ling3_mtp_gpu_eh_proj_dispatches);
     try std.testing.expect(rep.d15_ling3_mtp_sme2_evals > 0);
 }

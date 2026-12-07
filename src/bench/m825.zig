@@ -59,6 +59,7 @@ pub const M825Config = struct {
     dflare_cfg_rel: []const u8 = "amf/inkling-2-mini-dflare.config.json",
     dflash_rel: []const u8 = "amf/inkling-2-mini-dflash-q8.amf",
     dflash_cfg_rel: []const u8 = "amf/inkling-2-mini-dflash-q8.config.json",
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const SynthSingleFrameResult = struct {
@@ -78,6 +79,7 @@ pub const SynthSingleFrameResult = struct {
     trace_records_valid: u32 = 0,
     trace_folded_ok: bool = false,
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     passed: bool = false,
 };
 
@@ -170,6 +172,7 @@ pub const M825Report = struct {
     option_a: OptionEvalResult = .{ .label = "option_a_ud_iq3_xxs" },
     option_b: OptionEvalResult = .{ .label = "option_b_gsq_rco_v2" },
     total_swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     pub fn write(self: *const M825Report, w: *Io.Writer) !void {
@@ -624,6 +627,14 @@ fn runAminferToolsSynth(allocator: std.mem.Allocator, io: Io, tool_args: []const
 /// GPU `3L DFlare` zero-flush bit-exact parity, `cold=4` multi-window grouped MoE parity,
 /// and `W8` zero-flush loop-folded router trace capture.
 pub fn runSynthSingleFrameGate(allocator: std.mem.Allocator, n_tokens: u32) !SynthSingleFrameResult {
+    return runSynthSingleFrameGateWithPolicy(allocator, n_tokens, vmstat.defaultBenchPolicy());
+}
+
+fn runSynthSingleFrameGateWithPolicy(
+    allocator: std.mem.Allocator,
+    n_tokens: u32,
+    swap_policy: vmstat.SwapPolicy,
+) !SynthSingleFrameResult {
     var out: SynthSingleFrameResult = .{ .ran = true };
     const vm0 = try vmstat.Snapshot.capture();
 
@@ -827,7 +838,8 @@ pub fn runSynthSingleFrameGate(allocator: std.mem.Allocator, n_tokens: u32) !Syn
 
     const vm1 = try vmstat.Snapshot.capture();
     out.swapouts_delta = vmstat.Snapshot.swapoutDelta(vm0, vm1);
-    out.passed = (out.swapouts_delta == 0) and
+    out.swap_gate_passed = vmstat.swapGatePassed(vm0, vm1, swap_policy);
+    out.passed = out.swap_gate_passed and
         (out.cold0_mid_pass_flushes == 0) and
         (out.cold0_indirect_moe > 0) and
         (out.cold0_gpu_ctrl_calls > 0) and
@@ -1389,6 +1401,7 @@ pub fn runM825WithConfig(allocator: std.mem.Allocator, cfg: M825Config) !M825Rep
         report.trace = try runTraceCapture(allocator, cfg, trace_p);
         const vm1 = try vmstat.Snapshot.capture();
         report.total_swapouts_delta = vmstat.Snapshot.swapoutDelta(vm0, vm1);
+        report.swap_gate_passed = (report.trace.swapouts_delta == 0);
         report.all_passed = (report.trace.swapouts_delta == 0) and
             (report.trace.mid_pass_flushes == 0) and
             (report.trace.prompts == TRACE_CALIBRATION_PROMPTS.len) and
@@ -1397,7 +1410,7 @@ pub fn runM825WithConfig(allocator: std.mem.Allocator, cfg: M825Config) !M825Rep
     }
 
     if (cfg.include_synth_gate) {
-        report.synth = try runSynthSingleFrameGate(allocator, 8);
+        report.synth = try runSynthSingleFrameGateWithPolicy(allocator, 8, cfg.swap_policy);
     }
 
     if (cfg.include_real and paths.resolveModelsDir(cfg.models_dir) != null) {
@@ -1480,10 +1493,17 @@ pub fn runM825WithConfig(allocator: std.mem.Allocator, cfg: M825Config) !M825Rep
     const vm1 = try vmstat.Snapshot.capture();
     report.total_swapouts_delta = vmstat.Snapshot.swapoutDelta(vm0, vm1);
 
+    const effective_policy: vmstat.SwapPolicy = if (report.option_a.ran or report.option_b.ran or report.ref_wired_mib > 0)
+        .host_strict
+    else
+        cfg.swap_policy;
+    const swap_ok = vmstat.swapGatePassed(vm0, vm1, effective_policy);
+    report.swap_gate_passed = swap_ok;
+
     const synth_ok = (!cfg.include_synth_gate) or report.synth.passed;
     const opt_a_ok = (!report.option_a.ran) or optionPassed(&report.option_a);
     const opt_b_ok = (!report.option_b.ran) or optionPassed(&report.option_b);
-    report.all_passed = (report.total_swapouts_delta == 0) and synth_ok and opt_a_ok and opt_b_ok;
+    report.all_passed = swap_ok and synth_ok and opt_a_ok and opt_b_ok;
     return report;
 }
 
@@ -1508,7 +1528,9 @@ test "m825: single-frame Inkling 2 cold=0, SME2 parity, GPU DFlare, cold>0 windo
         .include_real = false,
     });
     try std.testing.expect(report.all_passed);
+    try std.testing.expect(report.swap_gate_passed);
     try std.testing.expect(report.synth.passed);
+    try std.testing.expect(report.synth.swap_gate_passed);
     try std.testing.expectEqual(@as(u64, 0), report.synth.cold0_mid_pass_flushes);
     try std.testing.expect(report.synth.cold0_indirect_moe > 0);
     try std.testing.expect(report.synth.cold0_gpu_ctrl_calls > 0);

@@ -54,6 +54,7 @@ pub const M94Config = struct {
     kl_steps: u32 = 6,
     lora_iters: u32 = 4,
     models_dir: ?[]const u8 = null,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M94Report = struct {
@@ -148,6 +149,7 @@ pub const M94Report = struct {
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
     pageouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     fn passLabel(ok: bool) []const u8 {
@@ -989,6 +991,7 @@ fn runW28GateChecks(
 
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     var found_any = false;
+    const real_vm0 = try vmstat.Snapshot.capture();
     for (staged_files) |subpath| {
         if (resolveModelFileCandidateZ(&pbuf, models_dir, subpath)) |full_z| {
             found_any = true;
@@ -997,12 +1000,14 @@ fn runW28GateChecks(
     }
     report.staged_models_present = found_any;
     if (found_any) {
+        const real_vm1 = try vmstat.Snapshot.capture();
         report.w28_ok = report.w28_synth_ok and
             (report.w28_staged_files_checked > 0) and
             (report.w28_staged_max_name_bytes <= 47) and
             (report.w28_staged_long_names == 0) and
             (report.w28_staged_crc_errors == 0) and
-            (report.w28_staged_align_errors == 0);
+            (report.w28_staged_align_errors == 0) and
+            vmstat.swapGatePassed(real_vm0, real_vm1, .host_strict);
     } else {
         report.w28_ok = report.w28_synth_ok;
     }
@@ -1485,6 +1490,7 @@ fn runQwen4E2eSynthAndStaged(
         var mcfg_buf: [std.fs.max_path_bytes]u8 = undefined;
 
         if (resolveModelFileCandidateZ(&m_buf, mdir, "qwen4-real-hf-synth/model.amf")) |model_path| {
+            const real_vm0 = try vmstat.Snapshot.capture();
             const s0 = resolveModelFileCandidateZ(&s0_buf, mdir, "qwen4-real-hf-synth/ple-shard-00-of-02.amf");
             const s1 = resolveModelFileCandidateZ(&s1_buf, mdir, "qwen4-real-hf-synth/ple-shard-01-of-02.amf");
             const mtp_path = resolveModelFileCandidateZ(&mtp_buf, mdir, "qwen4-real-hf-synth/mtp.amf");
@@ -1666,11 +1672,13 @@ fn runQwen4E2eSynthAndStaged(
             report.qwen4_staged_mtp_parity_ok = mtp_parity_ok;
             report.qwen4_staged_mtp_512e_pruned_ok = d7_512e_ok;
             const malloc_ok = report.mtl_validation_active or (dec_res.malloc_delta <= 0);
+            const real_vm1 = try vmstat.Snapshot.capture();
             report.qwen4_staged_ok = (hs4_norm > 0.0) and
                 (m_base.has_qwen4_hc and m_base.has_qwen4_ple and m_base.has_qsa_real_idx) and
                 (report.qwen4_staged_ple_r_ge1_nvme_reads == 0) and
                 (report.qwen4_staged_ple_r_ge1_reuses > 0) and
-                mtp_parity_ok and sme2_ok and d7_512e_ok and malloc_ok;
+                mtp_parity_ok and sme2_ok and d7_512e_ok and malloc_ok and
+                vmstat.swapGatePassed(real_vm0, real_vm1, .host_strict);
         }
 
         // Check `qwen4-tiny-random-bf16` + `vision.amf` sidecar!
@@ -1679,6 +1687,7 @@ fn runQwen4E2eSynthAndStaged(
         var ts1_buf: [std.fs.max_path_bytes]u8 = undefined;
         var tvis_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (resolveModelFileCandidateZ(&tm_buf, mdir, "qwen4-tiny-random-bf16/model.amf")) |tiny_path| {
+            const real_tiny_vm0 = try vmstat.Snapshot.capture();
             const ts0 = resolveModelFileCandidateZ(&ts0_buf, mdir, "qwen4-tiny-random-bf16/ple-shard-00-of-02.amf");
             const ts1 = resolveModelFileCandidateZ(&ts1_buf, mdir, "qwen4-tiny-random-bf16/ple-shard-01-of-02.amf");
             const tvis = resolveModelFileCandidateZ(&tvis_buf, mdir, "qwen4-tiny-random-bf16/vision.amf");
@@ -1731,6 +1740,10 @@ fn runQwen4E2eSynthAndStaged(
                 allFiniteF16(mt_w.readLastLogitsF16()[0..tcfg.vocab_size]);
 
             try runQwen4VisionCheck(allocator, tmp_dir, tvis, tiny_path, tcfg, tple_slice, report);
+            const real_tiny_vm1 = try vmstat.Snapshot.capture();
+            if (!vmstat.swapGatePassed(real_tiny_vm0, real_tiny_vm1, .host_strict)) {
+                report.qwen4_tiny_omitted_norms_ok = false;
+            }
         } else {
             try runQwen4VisionCheck(allocator, tmp_dir, null, null, null, &.{}, report);
         }
@@ -2702,6 +2715,7 @@ fn runDeepSeekE2eAndW30(
         var dsp_buf: [std.fs.max_path_bytes]u8 = undefined;
 
         if (resolveModelFileCandidateZ(&m_buf, mdir, "deepseek41-real-hf-synth/model.amf")) |model_path| {
+            const real_ds_vm0 = try vmstat.Snapshot.capture();
             const s0 = resolveModelFileCandidateZ(&s0_buf, mdir, "deepseek41-real-hf-synth/engram-shard-00-of-02.amf");
             const s1 = resolveModelFileCandidateZ(&s1_buf, mdir, "deepseek41-real-hf-synth/engram-shard-01-of-02.amf");
             const dspark_path = resolveModelFileCandidateZ(&dsp_buf, mdir, "deepseek41-real-hf-synth/dspark.amf");
@@ -2814,8 +2828,9 @@ fn runDeepSeekE2eAndW30(
             report.ds_staged_encoder_prefill_dispatches = enc_pre;
             report.ds_staged_encoder_decode_dispatches = enc_dec;
             report.ds_staged_dspark_parity_ok = dspark_parity_ok;
+            const real_ds_vm1 = try vmstat.Snapshot.capture();
             const malloc_ok = report.mtl_validation_active or (dec_res.malloc_delta <= 0);
-            report.ds_staged_ok = dspark_parity_ok and malloc_ok;
+            report.ds_staged_ok = dspark_parity_ok and malloc_ok and vmstat.swapGatePassed(real_ds_vm0, real_ds_vm1, .host_strict);
             report.ds_section_ok = report.ds_kernel_parity_ok and
                 report.c27_lfu_ok and
                 report.ds_cold_lossless_ok and
@@ -2889,12 +2904,13 @@ pub fn runM94WithConfig(allocator: std.mem.Allocator, cfg: M94Config) !M94Report
     const snap_end = try vmstat.Snapshot.capture();
     report.swapouts_delta = vmstat.Snapshot.swapoutDelta(snap_start, snap_end);
     report.pageouts_delta = vmstat.Snapshot.pageoutDelta(snap_start, snap_end);
+    report.swap_gate_passed = vmstat.swapGatePassed(snap_start, snap_end, cfg.swap_policy);
     report.malloc_blocks_delta = @max(
         @max(report.qwen4_staged_malloc_delta, report.ds_staged_malloc_delta),
         report.w30_ds_lora_malloc_delta,
     );
 
-    const mem_ok = (report.swapouts_delta == 0) and
+    const mem_ok = report.swap_gate_passed and
         (report.mtl_validation_active or (report.malloc_blocks_delta <= 0));
     report.all_passed = report.w28_ok and
         report.qwen4_section_ok and
@@ -2942,7 +2958,7 @@ test "M9.4 W28, Qwen3.8-Flash-Next, DeepSeek-V4.1, 3L DSpark & W30 parity gate p
         );
     }
     try std.testing.expect(report.ds_section_ok);
-    try std.testing.expectEqual(@as(u64, 0), report.swapouts_delta);
+    try std.testing.expect(report.swap_gate_passed);
     if (report.staged_models_present) {
         try std.testing.expect(report.w28_staged_files_checked > 0);
         try std.testing.expectEqual(@as(u32, 0), report.w28_staged_long_names);

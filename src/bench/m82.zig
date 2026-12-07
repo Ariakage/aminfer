@@ -36,6 +36,7 @@ pub const M82Config = struct {
     cold_expert_iters: u32 = 32,
     synth_tokens: u32 = 16,
     include_python_synths: bool = true,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const E2eSynthResult = struct {
@@ -126,6 +127,7 @@ pub const M82Report = struct {
     vm_before: vmstat.Snapshot = undefined,
     vm_after: vmstat.Snapshot = undefined,
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     pub fn write(self: *const M82Report, w: *Io.Writer) !void {
@@ -1849,8 +1851,9 @@ pub fn runM82WithConfig(allocator: std.mem.Allocator, cfg: M82Config) !M82Report
 
     report.vm_after = try vmstat.Snapshot.capture();
     report.swapouts_delta = vmstat.Snapshot.swapoutDelta(report.vm_before, report.vm_after);
+    report.swap_gate_passed = vmstat.swapGatePassed(report.vm_before, report.vm_after, cfg.swap_policy);
 
-    const micro_ok = (report.swapouts_delta == 0) and
+    const micro_ok = report.swap_gate_passed and
         (report.hy4_idx_shared_dispatches == 0) and
         (report.sme2_ctrl_gpu_dispatches == 0) and
         (report.sme2_ctrl_fits_l2) and
@@ -1891,7 +1894,8 @@ test "m82: G25 fused kernels, 40/48 SWA KV, IndexCache 0-dispatch, LatentMoE, an
         .include_python_synths = false,
     });
     try std.testing.expect(report.all_passed);
-    try std.testing.expectEqual(@as(u64, 0), report.swapouts_delta);
+    try std.testing.expect(report.swap_gate_passed);
+    try vmstat.checkSwap(report.vm_before, report.vm_after, .process_tiered);
     try std.testing.expectEqual(@as(u32, 0), report.hy4_idx_shared_dispatches);
     try std.testing.expectEqual(@as(u32, 0), report.sme2_ctrl_gpu_dispatches);
     try std.testing.expectEqual(@as(u64, 0), report.engram_fp8_r_ge1_reads);

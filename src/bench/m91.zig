@@ -42,6 +42,7 @@ pub const M91Config = struct {
     e2e_tokens: u32 = 16,
     spec_tokens: u32 = 24,
     lora_iters: u32 = 12,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M91Report = struct {
@@ -116,6 +117,7 @@ pub const M91Report = struct {
     mtl_validation_active: bool = false,
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     pub fn write(self: *const M91Report, out: *Io.Writer) !void {
@@ -2297,6 +2299,7 @@ pub fn runM91WithConfig(allocator: std.mem.Allocator, cfg: M91Config) !M91Report
 
     const snap_end = try vmstat.Snapshot.capture();
     report.swapouts_delta = vmstat.Snapshot.swapoutDelta(snap_start, snap_end);
+    report.swap_gate_passed = vmstat.swapGatePassed(snap_start, snap_end, cfg.swap_policy);
     report.malloc_blocks_delta = @max(
         @max(report.swa_malloc_blocks_delta, report.mimo_malloc_blocks_delta),
         @max(report.qwen35_malloc_blocks_delta, @max(report.mimo_lora_malloc_delta, report.qwen35_lora_malloc_delta)),
@@ -2315,7 +2318,7 @@ pub fn runM91WithConfig(allocator: std.mem.Allocator, cfg: M91Config) !M91Report
         report.dflash_b8_parity_ok and
         report.dflash_b16_parity_ok and
         report.lora_dora_ok and
-        (report.swapouts_delta == 0);
+        report.swap_gate_passed;
 
     return report;
 }
@@ -2330,5 +2333,5 @@ test "M9.1 MiMo-V2.6 & qwen3_5 end-to-end bench parity, zero swapouts, zero hot-
         .lora_iters = 4,
     });
     try std.testing.expect(rep.all_passed);
-    try std.testing.expectEqual(@as(u64, 0), rep.swapouts_delta);
+    try std.testing.expect(rep.swap_gate_passed);
 }

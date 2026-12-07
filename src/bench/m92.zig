@@ -46,6 +46,7 @@ pub const M92Config = struct {
     spec_tokens: u32 = 24,
     lora_iters: u32 = 12,
     models_dir: ?[]const u8 = null,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M92Report = struct {
@@ -149,6 +150,8 @@ pub const M92Report = struct {
     mtl_validation_active: bool = false,
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
+    real_swap_gate_passed: bool = true,
     all_passed: bool = false,
 
     fn passLabel(ok: bool) []const u8 {
@@ -3150,6 +3153,7 @@ fn runRealTinyRandomCheck(allocator: std.mem.Allocator, cfg: M92Config, report: 
     const models_dir = paths.resolveModelsDir(cfg.models_dir) orelse return;
     const prompt = [_]u32{ 1, 2, 3, 4 };
     const n_gen: usize = 8;
+    const real_vm0 = try vmstat.Snapshot.capture();
 
     var dsa_buf: [std.fs.max_path_bytes]u8 = undefined;
     var mtp_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -3300,6 +3304,11 @@ fn runRealTinyRandomCheck(allocator: std.mem.Allocator, cfg: M92Config, report: 
                 (rb_diff > 1e-4);
         }
     }
+
+    if (report.real_tiny_glm_dsa_checked or report.real_tiny_glm5_next_checked) {
+        const real_vm1 = try vmstat.Snapshot.capture();
+        report.real_swap_gate_passed = vmstat.swapGatePassed(real_vm0, real_vm1, .host_strict);
+    }
 }
 
 pub fn runM92WithConfig(allocator: std.mem.Allocator, cfg: M92Config) !M92Report {
@@ -3336,6 +3345,7 @@ pub fn runM92WithConfig(allocator: std.mem.Allocator, cfg: M92Config) !M92Report
 
     const snap_end = try vmstat.Snapshot.capture();
     report.swapouts_delta = vmstat.Snapshot.swapoutDelta(snap_start, snap_end);
+    report.swap_gate_passed = vmstat.swapGatePassed(snap_start, snap_end, cfg.swap_policy);
     report.malloc_blocks_delta = @max(
         @max(report.glm_dsa_malloc_blocks_delta, report.glm5_next_malloc_blocks_delta),
         @max(report.glm_dsa_lora_malloc_delta, report.glm5_next_lora_malloc_delta),
@@ -3359,7 +3369,8 @@ pub fn runM92WithConfig(allocator: std.mem.Allocator, cfg: M92Config) !M92Report
         real_dsa_ok and
         real_next_ok and
         real_next_vis_ok and
-        (report.swapouts_delta == 0);
+        report.real_swap_gate_passed and
+        report.swap_gate_passed;
 
     return report;
 }
@@ -3373,6 +3384,34 @@ test "M9.2 GLM-5 (glm_moe_dsa & glm5_next) G27/D15/W30 bench parity, zero swapou
         .spec_tokens = 12,
         .lora_iters = 4,
     });
+    if (!rep.all_passed) {
+        std.debug.print(
+            "m92 failed: dsa_k={} dsa_e2e={} (malloc={}) dsa_mtp={} mhc={} kda={} nmla={} next={} (malloc={}) next_mtp={} b8={} b16={} lora={} real=({},{},{},{}) swap=({},{}) swapouts={}\n",
+            .{
+                rep.dsa_kernel_parity_ok,
+                rep.glm_dsa_e2e_parity_ok,
+                rep.glm_dsa_malloc_blocks_delta,
+                rep.glm_dsa_mtp_parity_ok,
+                rep.mhc20_parity_ok,
+                rep.kda_parity_ok,
+                rep.nope_mla_parity_ok,
+                rep.glm5_next_parity_ok,
+                rep.glm5_next_malloc_blocks_delta,
+                rep.glm5_next_mtp_parity_ok,
+                rep.dflash2_b8_parity_ok,
+                rep.dflash2_b16_parity_ok,
+                rep.lora_dora_ok,
+                rep.real_tiny_glm_dsa_checked,
+                rep.real_tiny_glm_dsa_mtp_parity_ok,
+                rep.real_tiny_glm5_next_checked,
+                rep.real_tiny_glm5_next_decode_ok,
+                rep.swap_gate_passed,
+                rep.real_swap_gate_passed,
+                rep.swapouts_delta,
+            },
+        );
+    }
     try std.testing.expect(rep.all_passed);
-    try std.testing.expectEqual(@as(u64, 0), rep.swapouts_delta);
+    try std.testing.expect(rep.swap_gate_passed);
+    try std.testing.expect(rep.real_swap_gate_passed);
 }

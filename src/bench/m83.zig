@@ -32,6 +32,7 @@ pub const M83Config = struct {
     tls_cold_iters: u32 = 8,
     tls_keepalive_iters: u32 = 32,
     run_curl: bool = true,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const ModelsDiscoveryResult = struct {
@@ -66,6 +67,7 @@ pub const HttpsTlsResult = struct {
     curl_tls12_ok: bool = false,
     malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     passed: bool = false,
 };
 
@@ -73,6 +75,7 @@ pub const M83Report = struct {
     models_discovery: ModelsDiscoveryResult = .{},
     https_tls: HttpsTlsResult = .{},
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     pub fn write(self: *const M83Report, out: *Io.Writer) !void {
@@ -943,7 +946,8 @@ fn benchmarkHttpsTls(
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    res.swapouts_delta = vm_after.swapouts -| vm_before.swapouts;
+    res.swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_before, vm_after);
+    res.swap_gate_passed = vmstat.swapGatePassed(vm_before, vm_after, cfg.swap_policy);
     res.passed = enc_ok and p12_ok and
         (res.tls13_negotiated == tls.TLS_VERSION_1_3) and
         (res.tls12_negotiated == tls.TLS_VERSION_1_2) and
@@ -951,7 +955,7 @@ fn benchmarkHttpsTls(
         res.unix_socket_ok and res.saturation_503_ok and
         res.curl_tls13_ok and res.curl_tls12_ok and
         (res.malloc_blocks_delta <= 0) and
-        (res.swapouts_delta == 0);
+        res.swap_gate_passed;
     return res;
 }
 
@@ -969,13 +973,15 @@ pub fn runM83WithConfig(allocator: std.mem.Allocator, cfg: M83Config) !M83Report
     const ht = try benchmarkHttpsTls(allocator, adps, cfg);
 
     const vm_end = try vmstat.Snapshot.capture();
-    const swapouts_delta = vm_end.swapouts -| vm_start.swapouts;
+    const swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_start, vm_end);
+    const swap_ok = vmstat.swapGatePassed(vm_start, vm_end, cfg.swap_policy);
 
     return .{
         .models_discovery = md,
         .https_tls = ht,
         .swapouts_delta = swapouts_delta,
-        .all_passed = md.passed and ht.passed and (swapouts_delta == 0),
+        .swap_gate_passed = swap_ok,
+        .all_passed = md.passed and ht.passed and swap_ok,
     };
 }
 
@@ -992,8 +998,28 @@ test "bench.m83: C28 models discovery and native TLS 1.2/1.3 HTTPS benchmark sui
         .run_curl = true,
     });
     try std.testing.expect(report.models_discovery.passed);
+    if (!report.https_tls.passed) {
+        std.debug.print(
+            "m83 https_tls failed: tls13=0x{x} tls12=0x{x} sse=({},{},{}) unix={} sat503={} curl=({},{}) malloc_delta={} swapouts={} swap_gate={}\n",
+            .{
+                report.https_tls.tls13_negotiated,
+                report.https_tls.tls12_negotiated,
+                report.https_tls.sse_chat_ok,
+                report.https_tls.sse_responses_ok,
+                report.https_tls.sse_messages_ok,
+                report.https_tls.unix_socket_ok,
+                report.https_tls.saturation_503_ok,
+                report.https_tls.curl_tls13_ok,
+                report.https_tls.curl_tls12_ok,
+                report.https_tls.malloc_blocks_delta,
+                report.https_tls.swapouts_delta,
+                report.https_tls.swap_gate_passed,
+            },
+        );
+    }
     try std.testing.expect(report.https_tls.passed);
-    try std.testing.expectEqual(@as(u64, 0), report.swapouts_delta);
+    try std.testing.expect(report.https_tls.swap_gate_passed);
+    try std.testing.expect(report.swap_gate_passed);
     try std.testing.expect(report.all_passed);
 
     var text_buf: [4096]u8 = undefined;

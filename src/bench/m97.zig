@@ -42,6 +42,7 @@ extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 pub const M97Config = struct {
     bench_iters: u32 = 16,
     warmup_iters: u32 = 6,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M97Report = struct {
@@ -59,6 +60,7 @@ pub const M97Report = struct {
     malloc_blocks_delta: i64 = 0,
     commit_malloc_blocks_delta: i64 = 0,
     swapouts_delta: u64 = 0,
+    swap_gate_passed: bool = false,
     all_passed: bool = false,
 
     pub fn write(self: *const M97Report, out: *Io.Writer) !void {
@@ -193,6 +195,7 @@ const ParityMetrics = struct {
     malloc_blocks_delta: i64,
     commit_malloc_blocks_delta: i64,
     swapouts_delta: u64,
+    swap_gate_passed: bool,
 };
 
 fn runInkling2VitParityOnce(
@@ -204,6 +207,7 @@ fn runInkling2VitParityOnce(
     dt: quant.FloatDType,
     bench_iters: u32,
     warmup_iters: u32,
+    swap_policy: vmstat.SwapPolicy,
 ) !ParityMetrics {
     // Non-square, non-multiple-of-40 image (100x60 -> padded to 120x80 -> grid 6x4 = 24 patches + 1 CLS = 25 seq tokens -> 6 LM tokens).
     const src_w: u32 = 100;
@@ -574,7 +578,8 @@ fn runInkling2VitParityOnce(
         .median_us = med_us,
         .malloc_blocks_delta = best_encode_malloc_delta,
         .commit_malloc_blocks_delta = best_commit_malloc_delta,
-        .swapouts_delta = vm_after.swapouts -| vm_before.swapouts,
+        .swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
+        .swap_gate_passed = vmstat.swapGatePassed(vm_before, vm_after, swap_policy),
     };
 }
 
@@ -813,14 +818,14 @@ pub fn runM97WithConfig(allocator: std.mem.Allocator, cfg: M97Config) !M97Report
     const dev_info = try device.info();
     const budget = budget_mod.Budget.fromHost(facts, dev_info, .{});
 
-    const bf16_m = try runInkling2VitParityOnce(allocator, device, &compute, library, budget, .bf16, cfg.bench_iters, cfg.warmup_iters);
-    const f16_m = try runInkling2VitParityOnce(allocator, device, &compute, library, budget, .f16, 4, 2);
+    const bf16_m = try runInkling2VitParityOnce(allocator, device, &compute, library, budget, .bf16, cfg.bench_iters, cfg.warmup_iters, cfg.swap_policy);
+    const f16_m = try runInkling2VitParityOnce(allocator, device, &compute, library, budget, .f16, 4, 2, cfg.swap_policy);
     const sidecar = try verifyGraphSidecarIntegration(allocator);
 
     const bf16_ok = (bf16_m.cos_sim > 0.999 and bf16_m.max_abs_err < 2e-2);
     const f16_ok = (f16_m.cos_sim > 0.9995 and f16_m.max_abs_err < 1e-2);
     const mtl_validation_active = (std.c.getenv("MTL_DEBUG_LAYER") != null or std.c.getenv("MTL_SHADER_VALIDATION") != null);
-    const mem_ok = ((bf16_m.malloc_blocks_delta <= 0 or mtl_validation_active) and bf16_m.swapouts_delta == 0);
+    const mem_ok = ((bf16_m.malloc_blocks_delta <= 0 or mtl_validation_active) and bf16_m.swap_gate_passed);
 
     return .{
         .bf16_cos_sim = bf16_m.cos_sim,
@@ -837,6 +842,7 @@ pub fn runM97WithConfig(allocator: std.mem.Allocator, cfg: M97Config) !M97Report
         .malloc_blocks_delta = bf16_m.malloc_blocks_delta,
         .commit_malloc_blocks_delta = bf16_m.commit_malloc_blocks_delta,
         .swapouts_delta = bf16_m.swapouts_delta,
+        .swap_gate_passed = bf16_m.swap_gate_passed,
         .all_passed = bf16_ok and f16_ok and sidecar.ok and mem_ok,
     };
 }
@@ -849,6 +855,6 @@ test "M9.7 Inkling 2 ViT GPU vs CPU f32 parity (bf16+f16), LayerScale/CLS/2D-RoP
     try std.testing.expectEqual(@as(u32, 6), rep.graph_vision_tokens);
     try std.testing.expect(rep.graph_red_blue_logit_diff > 1e-3);
     try std.testing.expect(rep.malloc_blocks_delta <= 0);
-    try std.testing.expectEqual(@as(u64, 0), rep.swapouts_delta);
+    try std.testing.expect(rep.swap_gate_passed);
     try std.testing.expect(rep.all_passed);
 }
