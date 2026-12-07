@@ -103,9 +103,11 @@ pub const SwapError = error{
 /// Tiered Spike S9 swap-gate policy (`C33`):
 /// - `.host_strict` (Tier 2): fail-closed host-wide `vm_statistics64.swapouts` check
 ///   for CLI inference and real-checkpoint large-model benchmarks.
-/// - `.process_tiered` (Tier 1): per-process Mach `TASK_VM_INFO` (`ledger_swapins`
-///   and `compressed_lifetime`) check for `zig build test` synthetic gates, immune
-///   to unrelated desktop app swapouts while failing closed if `task_vm` is unavailable.
+/// - `.process_tiered` (Tier 1): per-process Mach `TASK_VM_INFO` (`ledger_swapins_bytes`)
+///   check for `zig build test` synthetic gates, immune to unrelated desktop app swapouts
+///   and background XNU unwired-page compression while failing closed if `task_vm` is
+///   unavailable (`compressed_lifetime_bytes` and `decompressions` stay telemetry; use
+///   `checkProcessNoCompress` when strict zero-compression gating is desired).
 pub const SwapPolicy = enum {
     host_strict,
     process_tiered,
@@ -335,15 +337,34 @@ pub fn checkNoSwap(before: Snapshot, after: Snapshot) SwapError!void {
     if (after.swapouts > before.swapouts) return error.SwapOccurred;
 }
 
-/// Per-process zero-compression / zero-swap gate (`Spike S9` Tier 1).
+/// Per-process zero-swap gate (`Spike S9` Tier 1).
 /// Falls back fail-closed to host-wide `checkNoSwap` if either snapshot lacks
 /// live Mach `TASK_VM_INFO` counters.
+///
+/// Gates fail-closed on per-process `ledger_swapins_bytes` growth while keeping
+/// `compressed_lifetime_bytes` (`TaskVmSnapshot.compressedLifetimeDelta`) and
+/// `decompressions` (`TaskVmSnapshot.decompressionsDelta`) as telemetry, since
+/// XNU's global `vm_pageout_scan` opportunistically compresses cold unwired
+/// anonymous pages from earlier tests inside a long-lived test binary even when
+/// `mlock`-wired tensors and host swapouts are untouched.
 pub fn checkProcessNoSwap(before: Snapshot, after: Snapshot) SwapError!void {
     if (!before.task_vm.available or !after.task_vm.available) {
         return checkNoSwap(before, after);
     }
     if (after.task_vm.ledger_swapins_bytes > before.task_vm.ledger_swapins_bytes) {
         return error.ProcessSwapped;
+    }
+}
+
+/// Strict per-process zero-swap and zero-compression gate.
+/// Falls back fail-closed to host-wide `checkNoSwap` if either snapshot lacks
+/// live Mach `TASK_VM_INFO` counters, and rejects both `ledger_swapins_bytes`
+/// growth (`error.ProcessSwapped`) and `compressed_lifetime_bytes` growth
+/// (`error.ProcessCompressed`).
+pub fn checkProcessNoCompress(before: Snapshot, after: Snapshot) SwapError!void {
+    try checkProcessNoSwap(before, after);
+    if (!before.task_vm.available or !after.task_vm.available) {
+        return;
     }
     if (after.task_vm.compressed_lifetime_bytes > before.task_vm.compressed_lifetime_bytes) {
         return error.ProcessCompressed;
@@ -358,7 +379,7 @@ pub fn checkSwap(before: Snapshot, after: Snapshot, policy: SwapPolicy) SwapErro
     };
 }
 
-/// Returns `true` iff `checkSwap(before, after, policy)` passes with no swap/compression fault.
+/// Returns `true` iff `checkSwap(before, after, policy)` passes with no swap fault.
 pub fn swapGatePassed(before: Snapshot, after: Snapshot, policy: SwapPolicy) bool {
     return if (checkSwap(before, after, policy)) true else |_| false;
 }
@@ -617,23 +638,28 @@ test "tiered Spike S9 swap checks distinguish host swapouts from per-process com
 
     // Host swapouts increase (simulating active desktop), while process task_vm deltas stay 0:
     // Tier 2 strict (`checkNoSwap` / `.host_strict`) must still fail with `error.SwapOccurred`,
-    // while Tier 1 (`checkProcessNoSwap` / `.process_tiered`) passes.
+    // while Tier 1 (`checkProcessNoSwap` / `.process_tiered`) and `checkProcessNoCompress` pass.
     var host_swapped = base;
     host_swapped.swapouts = 105;
     try std.testing.expectError(error.SwapOccurred, checkNoSwap(base, host_swapped));
     try std.testing.expectError(error.SwapOccurred, checkSwap(base, host_swapped, .host_strict));
     try std.testing.expect(!swapGatePassed(base, host_swapped, .host_strict));
     try checkProcessNoSwap(base, host_swapped);
+    try checkProcessNoCompress(base, host_swapped);
     try checkSwap(base, host_swapped, .process_tiered);
     try std.testing.expect(swapGatePassed(base, host_swapped, .process_tiered));
 
-    // Process compression growth triggers `error.ProcessCompressed`.
-    var proc_compressed = base;
+    // Background XNU unwired cold-page compression (`compressed_lifetime_bytes` growth with
+    // `ledger_swapins_bytes` delta == 0, even alongside host swapouts):
+    // Tier 1 `checkProcessNoSwap` / `.process_tiered` PASSES while keeping telemetry deltas intact,
+    // whereas explicit strict `checkProcessNoCompress` FAILS with `error.ProcessCompressed`.
+    var proc_compressed = host_swapped;
     proc_compressed.task_vm.compressed_lifetime_bytes += page.APPLE_PAGE_SIZE;
     proc_compressed.task_vm.decompressions += 1;
-    try std.testing.expectError(error.ProcessCompressed, checkProcessNoSwap(base, proc_compressed));
-    try std.testing.expectError(error.ProcessCompressed, checkSwap(base, proc_compressed, .process_tiered));
-    try std.testing.expect(!swapGatePassed(base, proc_compressed, .process_tiered));
+    try checkProcessNoSwap(base, proc_compressed);
+    try checkSwap(base, proc_compressed, .process_tiered);
+    try std.testing.expect(swapGatePassed(base, proc_compressed, .process_tiered));
+    try std.testing.expectError(error.ProcessCompressed, checkProcessNoCompress(base, proc_compressed));
     try std.testing.expectEqual(
         @as(u64, page.APPLE_PAGE_SIZE),
         TaskVmSnapshot.compressedLifetimeDelta(base.task_vm, proc_compressed.task_vm),
@@ -643,10 +669,12 @@ test "tiered Spike S9 swap checks distinguish host swapouts from per-process com
         TaskVmSnapshot.decompressionsDelta(base.task_vm, proc_compressed.task_vm),
     );
 
-    // Process swap-in growth triggers `error.ProcessSwapped` (taking precedence if both grew).
+    // Process swap-in growth triggers `error.ProcessSwapped` on both Tier 1 `checkProcessNoSwap`
+    // and strict `checkProcessNoCompress` (taking precedence over compression if both grew).
     var proc_swapped = proc_compressed;
     proc_swapped.task_vm.ledger_swapins_bytes += 2 * page.APPLE_PAGE_SIZE;
     try std.testing.expectError(error.ProcessSwapped, checkProcessNoSwap(base, proc_swapped));
+    try std.testing.expectError(error.ProcessSwapped, checkProcessNoCompress(base, proc_swapped));
     try std.testing.expectError(error.ProcessSwapped, checkSwap(base, proc_swapped, .process_tiered));
     try std.testing.expect(!swapGatePassed(base, proc_swapped, .process_tiered));
     try std.testing.expectEqual(
@@ -671,12 +699,14 @@ test "checkProcessNoSwap and processWiredPageDelta fall back fail-closed when un
         .wire_pages = 500,
     };
     try checkProcessNoSwap(unavailable_base, unavailable_base);
+    try checkProcessNoCompress(unavailable_base, unavailable_base);
     try std.testing.expect(swapGatePassed(unavailable_base, unavailable_base, .process_tiered));
 
     var unavailable_swapped = unavailable_base;
     unavailable_swapped.swapouts = 11;
     unavailable_swapped.wire_pages = 525;
     try std.testing.expectError(error.SwapOccurred, checkProcessNoSwap(unavailable_base, unavailable_swapped));
+    try std.testing.expectError(error.SwapOccurred, checkProcessNoCompress(unavailable_base, unavailable_swapped));
     try std.testing.expect(!swapGatePassed(unavailable_base, unavailable_swapped, .process_tiered));
     try std.testing.expectEqual(@as(u64, 25), processWiredPageDelta(unavailable_base, unavailable_swapped));
 

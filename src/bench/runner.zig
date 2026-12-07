@@ -16039,7 +16039,18 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
             verify_crcs: u32,
             startup_canary: u32,
             reserved: u32,
+            cold_media_path: ?[*:0]const u8,
         };
+        comptime {
+            // `src/sdk/c_api.zig` lives in `sdk_mod` (which imports `aminfer` and `aminfer_sdk_c`),
+            // so `runner.zig` mirrors `EngineOptions` / `ami_sdk_engine_options` and locks its layout.
+            if (@sizeOf(CEngineOptions) != 96) {
+                @compileError("CEngineOptions must match 96-byte sdk/c_api.zig EngineOptions C ABI");
+            }
+            if (@offsetOf(CEngineOptions, "cold_media_path") != 88) {
+                @compileError("CEngineOptions.cold_media_path offset must match EngineOptions (88)");
+            }
+        }
         const InitOptsFn = *const fn (*CEngineOptions) callconv(.c) void;
         const CreateFn = *const fn (*const CEngineOptions, *?*anyopaque) callconv(.c) i32;
         const DestroyFn = *const fn (?*anyopaque) callconv(.c) void;
@@ -16053,11 +16064,22 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
             const createEng: CreateFn = @ptrCast(@alignCast(create_sym.?));
             const destroyEng: DestroyFn = @ptrCast(@alignCast(destroy_sym.?));
 
-            var eopts: CEngineOptions = std.mem.zeroes(CEngineOptions);
-            initOpts(&eopts);
+            // Guard pad prevents silent stack OOB if `libaminfer.dylib` ever grows `EngineOptions`.
+            const CEngineOptionsSlot = extern struct {
+                opts: CEngineOptions,
+                abi_guard_pad: [160]u8,
+            };
+            var eopts_slot: CEngineOptionsSlot = std.mem.zeroes(CEngineOptionsSlot);
+            const eopts = &eopts_slot.opts;
+            initOpts(eopts);
+            if (eopts.struct_size != @sizeOf(CEngineOptions)) return error.SdkEngineAbiMismatch;
+            for (eopts_slot.abi_guard_pad) |b| {
+                if (b != 0) return error.SdkEngineAbiMismatch;
+            }
             eopts.amf_path = sf_path.ptr;
             eopts.config_json_path = null;
             eopts.tokenizer_json_path = null;
+            eopts.cold_media_path = null;
             eopts.max_seq_len = 128;
             eopts.startup_canary = 0;
 
@@ -16065,7 +16087,7 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
             // singleton pages are settled before measuring per-cycle wired delta.
             {
                 var warm_ptr: ?*anyopaque = null;
-                const wrc = createEng(&eopts, &warm_ptr);
+                const wrc = createEng(eopts, &warm_ptr);
                 if (wrc != 0 or warm_ptr == null) return error.SdkEngineCreateFailed;
                 destroyEng(warm_ptr);
             }
@@ -16073,7 +16095,7 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
             c17_t0 = try vmstat.nowNs();
             for (0..sdk_cycles) |_| {
                 var eng_ptr: ?*anyopaque = null;
-                const rc = createEng(&eopts, &eng_ptr);
+                const rc = createEng(eopts, &eng_ptr);
                 if (rc != 0 or eng_ptr == null) return error.SdkEngineCreateFailed;
                 destroyEng(eng_ptr);
             }
