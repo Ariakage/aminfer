@@ -381,9 +381,11 @@ pub fn encodeQwen4HcPre(
     const up_amf = sub.in_mix_up.effectiveAmfDType();
     const bi_amf: ?amf.DType = if (sub.blk_inj) |bi| bi.effectiveAmfDType() else null;
     const bi_gs: u16 = if (sub.blk_inj) |bi| bi.group_size else 64;
+    const norm_align: usize = if (norm_w_dtype == .f32) 16 else 8;
     const can_fuse_small = self.enable_g18_fusion and
         !self.act_quant_policy.isEnabled() and
         m < 16 and
+        (sub.hc_norm.binding.offset % norm_align) == 0 and
         hybrid.canFuseQwen4Hc(.{
             .hidden_size = h,
             .lowrank_dim = sub.in_mix_dn.n,

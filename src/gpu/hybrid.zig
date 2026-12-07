@@ -2824,10 +2824,10 @@ pub const HybridPipelines = struct {
     qwen4_hc_scale_silu: metal.Pipeline,
     qwen4_hc_mix_reduce: metal.Pipeline,
     qwen4_hc_inject: metal.Pipeline,
-    // M9.15 (`G31`): Fused 4-stream Qwen4 HC kernels.
+    // M9.15 (`G31`) / M9.18 (`G32`): Fused 4-stream Qwen4 HC kernels.
     qwen4_hc_init_streams: metal.Pipeline,
-    qwen4_hc_stage1_gemv: HcLinearSet,
-    qwen4_hc_stage1_batch: HcLinearSet,
+    qwen4_hc_stage1_gemv: HcStage1Set,
+    qwen4_hc_stage1_batch: HcStage1Set,
     qwen4_hc_stage2_gemv: HcLinearSet,
     qwen4_hc_stage2_batch: HcLinearSet,
     qwen4_hc_post_norm: metal.Pipeline,
@@ -2848,7 +2848,8 @@ pub const HybridPipelines = struct {
 
     /// Homogeneous 5-format (`f16`, `bf16`, `q4_affine g=64`, `q3_affine g=64`,
     /// `q2_affine g=64`) pipeline set specialized on `Q4HC_Q_BITS` (8),
-    /// `Q4HC_GROUP_SIZE` (9), and `Q4HC_DENSE_W_BF16` (10) in `hybrid_ops.metal`.
+    /// `Q4HC_GROUP_SIZE` (9), `Q4HC_DENSE_W_BF16` (10), and optionally
+    /// `Q4HC_NORM_W_DTYPE` (11) in `hybrid_ops.metal`.
     pub const HcLinearSet = struct {
         f16: metal.Pipeline,
         bf16: metal.Pipeline,
@@ -2857,39 +2858,60 @@ pub const HybridPipelines = struct {
         q2: metal.Pipeline,
 
         pub fn init(device: metal.Device, library: metal.Library, fn_name: [:0]const u8) metal.Error!HcLinearSet {
-            const p_f16 = try metal.Pipeline.initSpecialized(device, library, fn_name, &.{
-                .{ .index = 8, .value = .{ .u32 = 0 } },
+            return initSpecialized(device, library, fn_name, null);
+        }
+
+        pub fn initWithNormDType(
+            device: metal.Device,
+            library: metal.Library,
+            fn_name: [:0]const u8,
+            norm_w_dtype: ScalarDType,
+        ) metal.Error!HcLinearSet {
+            return initSpecialized(device, library, fn_name, norm_w_dtype);
+        }
+
+        fn initOne(
+            device: metal.Device,
+            library: metal.Library,
+            fn_name: [:0]const u8,
+            q_bits: u32,
+            dense_bf16: bool,
+            norm_w_dtype: ?ScalarDType,
+        ) metal.Error!metal.Pipeline {
+            if (norm_w_dtype) |ndt| {
+                return metal.Pipeline.initSpecialized(device, library, fn_name, &.{
+                    .{ .index = 8, .value = .{ .u32 = q_bits } },
+                    .{ .index = 9, .value = .{ .u32 = 64 } },
+                    .{ .index = 10, .value = .{ .bool = dense_bf16 } },
+                    .{ .index = 11, .value = .{ .u32 = @backingInt(ndt) } },
+                });
+            }
+            return metal.Pipeline.initSpecialized(device, library, fn_name, &.{
+                .{ .index = 8, .value = .{ .u32 = q_bits } },
                 .{ .index = 9, .value = .{ .u32 = 64 } },
-                .{ .index = 10, .value = .{ .bool = false } },
+                .{ .index = 10, .value = .{ .bool = dense_bf16 } },
             });
+        }
+
+        fn initSpecialized(
+            device: metal.Device,
+            library: metal.Library,
+            fn_name: [:0]const u8,
+            norm_w_dtype: ?ScalarDType,
+        ) metal.Error!HcLinearSet {
+            const p_f16 = try initOne(device, library, fn_name, 0, false, norm_w_dtype);
             errdefer p_f16.close();
 
-            const p_bf16 = try metal.Pipeline.initSpecialized(device, library, fn_name, &.{
-                .{ .index = 8, .value = .{ .u32 = 0 } },
-                .{ .index = 9, .value = .{ .u32 = 64 } },
-                .{ .index = 10, .value = .{ .bool = true } },
-            });
+            const p_bf16 = try initOne(device, library, fn_name, 0, true, norm_w_dtype);
             errdefer p_bf16.close();
 
-            const p_q4 = try metal.Pipeline.initSpecialized(device, library, fn_name, &.{
-                .{ .index = 8, .value = .{ .u32 = 4 } },
-                .{ .index = 9, .value = .{ .u32 = 64 } },
-                .{ .index = 10, .value = .{ .bool = false } },
-            });
+            const p_q4 = try initOne(device, library, fn_name, 4, false, norm_w_dtype);
             errdefer p_q4.close();
 
-            const p_q3 = try metal.Pipeline.initSpecialized(device, library, fn_name, &.{
-                .{ .index = 8, .value = .{ .u32 = 3 } },
-                .{ .index = 9, .value = .{ .u32 = 64 } },
-                .{ .index = 10, .value = .{ .bool = false } },
-            });
+            const p_q3 = try initOne(device, library, fn_name, 3, false, norm_w_dtype);
             errdefer p_q3.close();
 
-            const p_q2 = try metal.Pipeline.initSpecialized(device, library, fn_name, &.{
-                .{ .index = 8, .value = .{ .u32 = 2 } },
-                .{ .index = 9, .value = .{ .u32 = 64 } },
-                .{ .index = 10, .value = .{ .bool = false } },
-            });
+            const p_q2 = try initOne(device, library, fn_name, 2, false, norm_w_dtype);
             errdefer p_q2.close();
 
             return .{
@@ -2921,6 +2943,51 @@ pub const HybridPipelines = struct {
         }
 
         pub fn close(self: HcLinearSet) void {
+            self.deinit();
+        }
+    };
+
+    /// Stage 1 pipeline set specializing both weight format (fc 8/9/10) and
+    /// `Q4HC_NORM_W_DTYPE` (fc 11: `0 = f16`, `1 = bf16`, `2 = f32`) so
+    /// `q4hc_load_norm_wt4`/`q4hc_load_norm_wt8` emit vectorized loads with
+    /// zero runtime dtype branching (`M9.18` / `G32`).
+    pub const HcStage1Set = struct {
+        f16_norm: HcLinearSet,
+        bf16_norm: HcLinearSet,
+        f32_norm: HcLinearSet,
+
+        pub fn init(device: metal.Device, library: metal.Library, fn_name: [:0]const u8) metal.Error!HcStage1Set {
+            const f16_norm = try HcLinearSet.initWithNormDType(device, library, fn_name, .f16);
+            errdefer f16_norm.deinit();
+
+            const bf16_norm = try HcLinearSet.initWithNormDType(device, library, fn_name, .bf16);
+            errdefer bf16_norm.deinit();
+
+            const f32_norm = try HcLinearSet.initWithNormDType(device, library, fn_name, .f32);
+            errdefer f32_norm.deinit();
+
+            return .{
+                .f16_norm = f16_norm,
+                .bf16_norm = bf16_norm,
+                .f32_norm = f32_norm,
+            };
+        }
+
+        pub fn select(self: HcStage1Set, weight_dtype: amf.DType, norm_w_dtype: ScalarDType) ?metal.Pipeline {
+            return switch (norm_w_dtype) {
+                .f16 => self.f16_norm.select(weight_dtype),
+                .bf16 => self.bf16_norm.select(weight_dtype),
+                .f32 => self.f32_norm.select(weight_dtype),
+            };
+        }
+
+        pub fn deinit(self: HcStage1Set) void {
+            self.f32_norm.deinit();
+            self.bf16_norm.deinit();
+            self.f16_norm.deinit();
+        }
+
+        pub fn close(self: HcStage1Set) void {
             self.deinit();
         }
     };
@@ -3421,9 +3488,9 @@ pub const HybridPipelines = struct {
         errdefer qwen4_hc_inject.close();
         const qwen4_hc_init_streams = try metal.Pipeline.init(device, library, "ami_qwen4_hc_init_streams");
         errdefer qwen4_hc_init_streams.close();
-        const qwen4_hc_stage1_gemv = try HcLinearSet.init(device, library, "ami_qwen4_hc_stage1_gemv");
+        const qwen4_hc_stage1_gemv = try HcStage1Set.init(device, library, "ami_qwen4_hc_stage1_gemv");
         errdefer qwen4_hc_stage1_gemv.deinit();
-        const qwen4_hc_stage1_batch = try HcLinearSet.init(device, library, "ami_qwen4_hc_stage1_batch");
+        const qwen4_hc_stage1_batch = try HcStage1Set.init(device, library, "ami_qwen4_hc_stage1_batch");
         errdefer qwen4_hc_stage1_batch.deinit();
         const qwen4_hc_stage2_gemv = try HcLinearSet.init(device, library, "ami_qwen4_hc_stage2_gemv");
         errdefer qwen4_hc_stage2_gemv.deinit();
@@ -6813,6 +6880,9 @@ pub const HybridPipelines = struct {
         } else {
             if ((args.hidden_size % 4) != 0) return error.InvalidConfig;
         }
+        // Vectorized norm-weight loads (`ushort4`/`half4` = 8 B, `float4` = 16 B).
+        const norm_align: usize = if (args.norm_w_dtype == .f32) 16 else 8;
+        if ((args.hc_norm_w.offset % norm_align) != 0) return error.InvalidConfig;
 
         const any_post = (args.sub_out != null) or (args.prev_inj != null) or (args.stream_out != null);
         const has_post = (args.sub_out != null) and (args.prev_inj != null) and (args.stream_out != null);
@@ -6877,7 +6947,7 @@ pub const HybridPipelines = struct {
 
         const groups_x: u64 = tgs_dn_u64 + (if (has_inj) @as(u64, 1) else 0);
         if (args.m == 1) {
-            const pipe = self.qwen4_hc_stage1_gemv.select(args.weight_dtype) orelse return error.InvalidConfig;
+            const pipe = self.qwen4_hc_stage1_gemv.select(args.weight_dtype, args.norm_w_dtype) orelse return error.InvalidConfig;
             try frame.encodeThreadgroups(
                 pipe,
                 &buffers,
@@ -6887,8 +6957,8 @@ pub const HybridPipelines = struct {
                 insert_barrier_before,
             );
         } else {
-            const pipe = self.qwen4_hc_stage1_batch.select(args.weight_dtype) orelse return error.InvalidConfig;
-            const groups_y: u64 = (@as(u64, args.m) + 7) / 8;
+            const pipe = self.qwen4_hc_stage1_batch.select(args.weight_dtype, args.norm_w_dtype) orelse return error.InvalidConfig;
+            const groups_y: u64 = (@as(u64, args.m) + 3) / 4;
             try frame.encodeThreadgroups(
                 pipe,
                 &buffers,
@@ -16967,6 +17037,34 @@ test "M9.15 Qwen4 HC fusion guard and fail-closed validation" {
         .lowrank_dim = 64,
         .weight_dtype = .q3_affine,
     }, false));
+
+    // Unaligned `hc_norm_w` offset for vectorized `ushort4`/`half4` (8 B) or `float4` (16 B) must fail closed.
+    const unaligned_2: metal.BufferBinding = .{ .buffer = buf, .offset = 2 };
+    const aligned_8_not_16: metal.BufferBinding = .{ .buffer = buf, .offset = 8 };
+    try std.testing.expectError(error.InvalidConfig, pipes.encodeQwen4HcStage1(&frame, .{
+        .stream_in = b0,
+        .hc_norm_w = unaligned_2,
+        .w_dn = b2,
+        .h_normed_out = b3,
+        .lowrank_u_out = b3,
+        .m = 1,
+        .hidden_size = 64,
+        .lowrank_dim = 64,
+        .weight_dtype = .f16,
+        .norm_w_dtype = .bf16,
+    }, false));
+    try std.testing.expectError(error.InvalidConfig, pipes.encodeQwen4HcStage1(&frame, .{
+        .stream_in = b0,
+        .hc_norm_w = aligned_8_not_16,
+        .w_dn = b2,
+        .h_normed_out = b3,
+        .lowrank_u_out = b3,
+        .m = 1,
+        .hidden_size = 64,
+        .lowrank_dim = 64,
+        .weight_dtype = .f16,
+        .norm_w_dtype = .f32,
+    }, false));
 }
 
 test "M9.15 Qwen4 HC fused kernels GPU parity across all 5 weight formats and M regimes" {
@@ -17196,8 +17294,8 @@ test "M9.15 Qwen4 HC fused kernels GPU parity across all 5 weight formats and M 
         // `f16` norm weights, and `unit_offset = false`).
         .{ .dtype = .bf16, .h = 20, .r = 20, .seed = 7, .norm_w_dtype = .f16, .unit_offset = false },
     };
-    // `1` -> gemv, `5` -> non-multiple tile tails, `8` -> exact stage1 tile,
-    // `11` -> multi-tile `tg_pos.y > 0` in both stage1 (8+3) and stage2 (4+4+3).
+    // `1` -> gemv, `5` -> non-multiple tile tails, `8` -> exact 2x tile_m=4,
+    // `11` -> multi-tile `tg_pos.y > 0` in both stage1 (4+4+3) and stage2 (4+4+3).
     const ms = [_]u32{ 1, 5, 8, 11 };
 
     for (cases) |tc| {
@@ -17218,12 +17316,24 @@ test "M9.15 Qwen4 HC fused kernels GPU parity across all 5 weight formats and M 
                     const total_hc = 4 * h;
 
                     // Shared weights.
-                    const nw_raw = try arena.allocAligned(@as(usize, total_hc) * 2, 64);
-                    const nw_s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, nw_raw));
-                    for (0..total_hc) |i| {
-                        const base_w: f32 = if (tc.unit_offset) 0.0 else 1.0;
-                        const wv: f32 = base_w + @sin(@as(f32, @floatFromInt(i + tc.seed * 11)) * 0.09) * 0.25;
-                        nw_s[i] = if (tc.norm_w_dtype == .bf16) quant.f32ToBf16(wv) else @bitCast(@as(f16, @floatCast(wv)));
+                    const nw_elem_bytes: usize = if (tc.norm_w_dtype == .f32) 4 else 2;
+                    const nw_raw = try arena.allocAligned(@as(usize, total_hc) * nw_elem_bytes, 64);
+                    switch (tc.norm_w_dtype) {
+                        .f32 => {
+                            const nw_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, nw_raw));
+                            for (0..total_hc) |i| {
+                                const base_w: f32 = if (tc.unit_offset) 0.0 else 1.0;
+                                nw_f32[i] = base_w + @sin(@as(f32, @floatFromInt(i + tc.seed * 11)) * 0.09) * 0.25;
+                            }
+                        },
+                        .bf16, .f16 => {
+                            const nw_s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, nw_raw));
+                            for (0..total_hc) |i| {
+                                const base_w: f32 = if (tc.unit_offset) 0.0 else 1.0;
+                                const wv: f32 = base_w + @sin(@as(f32, @floatFromInt(i + tc.seed * 11)) * 0.09) * 0.25;
+                                nw_s[i] = if (tc.norm_w_dtype == .bf16) quant.f32ToBf16(wv) else @bitCast(@as(f16, @floatCast(wv)));
+                            }
+                        },
                     }
                     const w_dn = try Helpers.allocAndFillMatrix(&arena, buf, tc.dtype, r, total_hc, tc.seed + 10);
                     const w_up = try Helpers.allocAndFillMatrix(&arena, buf, tc.dtype, total_hc, r, tc.seed + 20);
@@ -17528,5 +17638,387 @@ test "M9.15 Qwen4 HC fused kernels GPU parity across all 5 weight formats and M 
         );
         try std.testing.expect(hn_stats.cos_sim >= 0.999999);
         try std.testing.expectEqual(@as(f32, 0.0), hn_stats.max_abs);
+    }
+}
+
+test "M9.18 Qwen4 HC specialized norm_w_dtype (bf16/f16/f32) GPU parity across M=1 and M=2..16" {
+    const dequant = @import("dequant.zig");
+
+    const device = try metal.Device.open();
+    defer device.close();
+    const lib = try metal.Library.openEmbedded(device);
+    defer lib.close();
+    var compute = try metal.Compute.init(device);
+    defer compute.close();
+
+    const pipes = try HybridPipelines.init(device, lib);
+    defer pipes.close();
+    const dq_pipes = try dequant.DequantPipelines.init(device, lib);
+    defer dq_pipes.close();
+
+    const arena_cap: usize = 128 * page.APPLE_PAGE_SIZE; // 2 MiB wired scratch
+    const budget = budget_mod.Budget.compute(.{
+        .memory_bytes = arena_cap + 8 * page.APPLE_PAGE_SIZE,
+        .user_wire_limit = arena_cap,
+        .global_user_wire_limit = arena_cap,
+        .gpu_working_set_bytes = arena_cap,
+        .configured_cap = null,
+        .headroom_bytes = page.APPLE_PAGE_SIZE,
+    });
+    var arena = try arena_mod.WiredArena.init(arena_cap, budget);
+    defer arena.deinit();
+    const buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer buf.close();
+    try compute.makeResident(&.{buf});
+    defer compute.removeResident(&.{buf}) catch unreachable;
+
+    const Helpers = struct {
+        fn bind(b: metal.Buffer, a: *const arena_mod.WiredArena, ptr: [*]const u8) metal.BufferBinding {
+            return .{ .buffer = b, .offset = a.offsetOf(ptr) };
+        }
+        const MatrixAlloc = struct {
+            w_bind: metal.BufferBinding,
+            sb_bind: ?metal.BufferBinding,
+        };
+        fn allocAndFillMatrix(
+            a: *arena_mod.WiredArena,
+            b: metal.Buffer,
+            dtype: amf.DType,
+            n: u32,
+            k: u32,
+            seed: u32,
+        ) !MatrixAlloc {
+            switch (dtype) {
+                .f16, .bf16 => {
+                    const fdt: quant.FloatDType = if (dtype == .bf16) .bf16 else .f16;
+                    const raw = try a.allocAligned(@as(usize, n) * k * 2, 64);
+                    const s: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw));
+                    for (0..n) |r_i| {
+                        for (0..k) |c_i| {
+                            const idx = r_i * k + c_i;
+                            const phase = @as(f32, @floatFromInt((idx + seed * 31) % 997)) * 0.073;
+                            const val: f32 = @sin(phase) * 0.09 + @cos(phase * 1.7) * 0.04;
+                            s[idx] = quant.f32ToFloatBits(fdt, val);
+                        }
+                    }
+                    return .{ .w_bind = bind(b, a, raw.ptr), .sb_bind = null };
+                },
+                .q4_affine => return try fillQuantMatrix(.q4, a, b, n, k, seed),
+                .q3_affine => return try fillQuantMatrix(.q3, a, b, n, k, seed),
+                .q2_affine => return try fillQuantMatrix(.q2, a, b, n, k, seed),
+                else => unreachable,
+            }
+        }
+        fn fillQuantMatrix(
+            comptime bits: quant.QuantBits,
+            a: *arena_mod.WiredArena,
+            b: metal.Buffer,
+            n: u32,
+            k: u32,
+            seed: u32,
+        ) !MatrixAlloc {
+            const Ops = quant.QuantOps(.{ .bits = bits, .group_size = 64 });
+            const w_bytes = try Ops.packedWeightBytes(n, k);
+            const sb_bytes = try Ops.scaleBiasBytes(n, k);
+            const w_raw = try a.allocAligned(w_bytes, 64);
+            const sb_raw = try a.allocAligned(sb_bytes, 64);
+            const sb_slice: []quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, sb_raw));
+
+            const groups = try Ops.groupsPerRow(k);
+            const gb = Ops.groupWeightBytes();
+            const max_code: u32 = (@as(u32, 1) << @intCast(bits.bitWidth())) - 1;
+            const half_range: f32 = @as(f32, @floatFromInt(max_code)) * 0.5;
+
+            for (0..n) |r_i| {
+                for (0..groups) |g| {
+                    const g_idx = r_i * groups + g;
+                    const s_val: f32 = 0.015 + 0.008 * @sin(@as(f32, @floatFromInt(g_idx + seed * 13)) * 0.23);
+                    const b_val: f32 = -half_range * s_val + 0.004 * @cos(@as(f32, @floatFromInt(g_idx + seed * 7)) * 0.19);
+                    sb_slice[g_idx] = .{
+                        .scale = @floatCast(s_val),
+                        .bias = @floatCast(b_val),
+                    };
+                    var codes: [64]u8 = undefined;
+                    for (0..64) |j| {
+                        const h_val: u32 = @truncate((r_i * 131 + g * 53 + j * 17 + seed * 29) % (max_code + 1));
+                        codes[j] = @intCast(h_val);
+                    }
+                    const dst_ptr: *[gb]u8 = @ptrCast(w_raw[g_idx * gb ..][0..gb].ptr);
+                    Ops.packGroup(&codes, dst_ptr);
+                }
+            }
+            return .{
+                .w_bind = bind(b, a, w_raw.ptr),
+                .sb_bind = bind(b, a, sb_raw.ptr),
+            };
+        }
+        fn compareF16(ref: []const f16, got: []const f16) !struct { cos_sim: f64, max_abs: f32 } {
+            try std.testing.expectEqual(ref.len, got.len);
+            var dot: f64 = 0.0;
+            var na: f64 = 0.0;
+            var nb: f64 = 0.0;
+            var max_abs: f32 = 0.0;
+            for (ref, got) |a_h, b_h| {
+                const a: f32 = @floatCast(a_h);
+                const b: f32 = @floatCast(b_h);
+                try std.testing.expect(std.math.isFinite(a) and std.math.isFinite(b));
+                dot += @as(f64, a) * @as(f64, b);
+                na += @as(f64, a) * @as(f64, a);
+                nb += @as(f64, b) * @as(f64, b);
+                const d = @abs(a - b);
+                if (d > max_abs) max_abs = d;
+            }
+            const cos = if (na == 0.0 and nb == 0.0) 1.0 else dot / (@sqrt(na) * @sqrt(nb));
+            return .{ .cos_sim = cos, .max_abs = max_abs };
+        }
+        fn compareF32(ref: []const f32, got: []const f32) !struct { cos_sim: f64, max_abs: f32 } {
+            try std.testing.expectEqual(ref.len, got.len);
+            var dot: f64 = 0.0;
+            var na: f64 = 0.0;
+            var nb: f64 = 0.0;
+            var max_abs: f32 = 0.0;
+            for (ref, got) |a, b| {
+                try std.testing.expect(std.math.isFinite(a) and std.math.isFinite(b));
+                dot += @as(f64, a) * @as(f64, b);
+                na += @as(f64, a) * @as(f64, a);
+                nb += @as(f64, b) * @as(f64, b);
+                const d = @abs(a - b);
+                if (d > max_abs) max_abs = d;
+            }
+            const cos = if (na == 0.0 and nb == 0.0) 1.0 else dot / (@sqrt(na) * @sqrt(nb));
+            return .{ .cos_sim = cos, .max_abs = max_abs };
+        }
+    };
+
+    const weight_dtypes = [_]amf.DType{ .q4_affine, .q3_affine, .q2_affine, .bf16, .f16 };
+    const norm_dtypes = [_]ScalarDType{ .bf16, .f16, .f32 };
+    // Cover M=1 (gemv) plus tile_m=4 batch boundaries & tails across M=2..16.
+    const ms = [_]u32{ 1, 2, 4, 7, 13, 16 };
+    const h: u32 = 80; // 4*H = 320 -> 5 quant groups (non-multiple of 4)
+    const r: u32 = 64;
+    const total_hc: u32 = 4 * h;
+
+    for (weight_dtypes, 0..) |w_dtype, wi| {
+        for (norm_dtypes, 0..) |n_dtype, ni| {
+            for (ms) |m_val| {
+                arena.reset();
+                const seed: u32 = @intCast(100 + wi * 17 + ni * 5 + m_val);
+                const unit_offset = (ni != 2);
+
+                const nw_elem_bytes: usize = if (n_dtype == .f32) 4 else 2;
+                const nw_raw = try arena.allocAligned(@as(usize, total_hc) * nw_elem_bytes, 64);
+                switch (n_dtype) {
+                    .f32 => {
+                        const nw_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, nw_raw));
+                        for (0..total_hc) |i| {
+                            const base_w: f32 = if (unit_offset) 0.0 else 1.0;
+                            nw_f32[i] = base_w + @sin(@as(f32, @floatFromInt(i + seed)) * 0.11) * 0.3;
+                        }
+                    },
+                    .bf16, .f16 => {
+                        const nw_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, nw_raw));
+                        for (0..total_hc) |i| {
+                            const base_w: f32 = if (unit_offset) 0.0 else 1.0;
+                            const wv: f32 = base_w + @sin(@as(f32, @floatFromInt(i + seed)) * 0.11) * 0.3;
+                            nw_u16[i] = if (n_dtype == .bf16) quant.f32ToBf16(wv) else @bitCast(@as(f16, @floatCast(wv)));
+                        }
+                    },
+                }
+
+                const w_dn = try Helpers.allocAndFillMatrix(&arena, buf, w_dtype, r, total_hc, seed + 1);
+                const w_up = try Helpers.allocAndFillMatrix(&arena, buf, w_dtype, total_hc, r, seed + 2);
+                const w_inj = try Helpers.allocAndFillMatrix(&arena, buf, w_dtype, 4, total_hc, seed + 3);
+
+                const sin_f_raw = try arena.allocAligned(@as(usize, m_val) * total_hc * 2, 64);
+                const sin_u_raw = try arena.allocAligned(@as(usize, m_val) * total_hc * 2, 64);
+                const sub_raw = try arena.allocAligned(@as(usize, m_val) * h * 2, 64);
+                const pinj_raw = try arena.allocAligned(@as(usize, m_val) * 4 * 4, 64);
+                const sin_f: []f16 = @alignCast(std.mem.bytesAsSlice(f16, sin_f_raw));
+                const sin_u: []f16 = @alignCast(std.mem.bytesAsSlice(f16, sin_u_raw));
+                const sub_s: []f16 = @alignCast(std.mem.bytesAsSlice(f16, sub_raw));
+                const pinj_s: []f32 = @alignCast(std.mem.bytesAsSlice(f32, pinj_raw));
+                for (0..sin_f.len) |i| {
+                    const v: f16 = @floatCast(@sin(@as(f32, @floatFromInt(i + seed)) * 0.17) * 0.7);
+                    sin_f[i] = v;
+                    sin_u[i] = v;
+                }
+                for (0..sub_s.len) |i| {
+                    sub_s[i] = @floatCast(@cos(@as(f32, @floatFromInt(i + seed * 3)) * 0.23) * 0.4);
+                }
+                for (0..pinj_s.len) |i| {
+                    pinj_s[i] = 0.75 + 0.3 * @sin(@as(f32, @floatFromInt(i + seed)) * 0.31);
+                }
+
+                const u_normed_raw = try arena.allocAligned(@as(usize, m_val) * total_hc * 2, 64);
+                const u_lowrank_raw = try arena.allocAligned(@as(usize, m_val) * r * 2, 64);
+                const u_inj_raw_raw = try arena.allocAligned(@as(usize, m_val) * 4 * 2, 64);
+                const u_wmix_raw = try arena.allocAligned(@as(usize, m_val) * total_hc * 2, 64);
+                const u_mixed_raw = try arena.allocAligned(@as(usize, m_val) * h * 2, 64);
+                const u_inj_f32_raw = try arena.allocAligned(@as(usize, m_val) * 4 * 4, 64);
+                const f_stream_out_raw = try arena.allocAligned(@as(usize, m_val) * total_hc * 2, 64);
+                const f_normed_raw = try arena.allocAligned(@as(usize, m_val) * total_hc * 2, 64);
+                const f_lowrank_raw = try arena.allocAligned(@as(usize, m_val) * r * 2, 64);
+                const f_mixed_raw = try arena.allocAligned(@as(usize, m_val) * h * 2, 64);
+                const f_inj_f32_raw = try arena.allocAligned(@as(usize, m_val) * 4 * 4, 64);
+
+                @memset(u_normed_raw, 0);
+                @memset(u_lowrank_raw, 0);
+                @memset(u_inj_raw_raw, 0);
+                @memset(u_wmix_raw, 0);
+                @memset(u_mixed_raw, 0);
+                @memset(u_inj_f32_raw, 0);
+                @memset(f_stream_out_raw, 0);
+                @memset(f_normed_raw, 0);
+                @memset(f_lowrank_raw, 0);
+                @memset(f_mixed_raw, 0);
+                @memset(f_inj_f32_raw, 0);
+
+                const lin_mode: dequant.UnifiedLinearMode = if (m_val == 1) .gemv else .batched;
+
+                var frame = try compute.beginFrame(5000);
+                errdefer frame.abort();
+
+                // Unfused reference path.
+                try pipes.encodeQwen4HcInject(&frame, .{
+                    .h_streams = Helpers.bind(buf, &arena, sin_u_raw.ptr),
+                    .sub_out = Helpers.bind(buf, &arena, sub_raw.ptr),
+                    .inj = Helpers.bind(buf, &arena, pinj_raw.ptr),
+                    .m = m_val,
+                    .hc_count = 4,
+                    .hidden_size = h,
+                }, false);
+                try pipes.encodeQwen4HcNorm(&frame, .{
+                    .x = Helpers.bind(buf, &arena, sin_u_raw.ptr),
+                    .w = Helpers.bind(buf, &arena, nw_raw.ptr),
+                    .y = Helpers.bind(buf, &arena, u_normed_raw.ptr),
+                    .m = m_val,
+                    .num_groups = 4,
+                    .group_size = h,
+                    .w_dtype = n_dtype,
+                    .unit_offset = unit_offset,
+                    .rms_eps = 1e-6,
+                }, true);
+                try dq_pipes.encodeLinearUnified(&frame, .{
+                    .amf_dtype = w_dtype,
+                    .group_size = 64,
+                    .weight = w_dn.w_bind,
+                    .params = w_dn.sb_bind,
+                    .x = Helpers.bind(buf, &arena, u_normed_raw.ptr),
+                    .y = Helpers.bind(buf, &arena, u_lowrank_raw.ptr),
+                    .m = m_val,
+                    .n = r,
+                    .k = total_hc,
+                    .mode = lin_mode,
+                }, true);
+                try dq_pipes.encodeLinearUnified(&frame, .{
+                    .amf_dtype = w_dtype,
+                    .group_size = 64,
+                    .weight = w_inj.w_bind,
+                    .params = w_inj.sb_bind,
+                    .x = Helpers.bind(buf, &arena, u_normed_raw.ptr),
+                    .y = Helpers.bind(buf, &arena, u_inj_raw_raw.ptr),
+                    .m = m_val,
+                    .n = 4,
+                    .k = total_hc,
+                    .mode = lin_mode,
+                }, false);
+                try pipes.encodeQwen4HcScaleSilu(&frame, Helpers.bind(buf, &arena, u_lowrank_raw.ptr), m_val * r, 0.25, true);
+                try dq_pipes.encodeLinearUnified(&frame, .{
+                    .amf_dtype = w_dtype,
+                    .group_size = 64,
+                    .weight = w_up.w_bind,
+                    .params = w_up.sb_bind,
+                    .x = Helpers.bind(buf, &arena, u_lowrank_raw.ptr),
+                    .y = Helpers.bind(buf, &arena, u_wmix_raw.ptr),
+                    .m = m_val,
+                    .n = total_hc,
+                    .k = r,
+                    .mode = lin_mode,
+                }, true);
+                try pipes.encodeQwen4HcMixReduce(&frame, .{
+                    .h_normed = Helpers.bind(buf, &arena, u_normed_raw.ptr),
+                    .w_mix = Helpers.bind(buf, &arena, u_wmix_raw.ptr),
+                    .inj_raw = Helpers.bind(buf, &arena, u_inj_raw_raw.ptr),
+                    .mixed_out = Helpers.bind(buf, &arena, u_mixed_raw.ptr),
+                    .inj_out = Helpers.bind(buf, &arena, u_inj_f32_raw.ptr),
+                    .m = m_val,
+                    .hc_count = 4,
+                    .hidden_size = h,
+                }, true);
+
+                // Fused Stage 1 + Stage 2 path with specialized `norm_w_dtype`.
+                try pipes.encodeQwen4HcStage1(&frame, .{
+                    .stream_in = Helpers.bind(buf, &arena, sin_f_raw.ptr),
+                    .hc_norm_w = Helpers.bind(buf, &arena, nw_raw.ptr),
+                    .w_dn = w_dn.w_bind,
+                    .sb_dn = w_dn.sb_bind,
+                    .w_inj = w_inj.w_bind,
+                    .sb_inj = w_inj.sb_bind,
+                    .sub_out = Helpers.bind(buf, &arena, sub_raw.ptr),
+                    .prev_inj = Helpers.bind(buf, &arena, pinj_raw.ptr),
+                    .stream_out = Helpers.bind(buf, &arena, f_stream_out_raw.ptr),
+                    .h_normed_out = Helpers.bind(buf, &arena, f_normed_raw.ptr),
+                    .lowrank_u_out = Helpers.bind(buf, &arena, f_lowrank_raw.ptr),
+                    .inj_f32_out = Helpers.bind(buf, &arena, f_inj_f32_raw.ptr),
+                    .m = m_val,
+                    .hidden_size = h,
+                    .lowrank_dim = r,
+                    .weight_dtype = w_dtype,
+                    .group_size = 64,
+                    .norm_w_dtype = n_dtype,
+                    .unit_offset = unit_offset,
+                    .rms_eps = 1e-6,
+                }, true);
+                try pipes.encodeQwen4HcStage2(&frame, .{
+                    .lowrank_u = Helpers.bind(buf, &arena, f_lowrank_raw.ptr),
+                    .w_up = w_up.w_bind,
+                    .sb_up = w_up.sb_bind,
+                    .h_normed = Helpers.bind(buf, &arena, f_normed_raw.ptr),
+                    .mixed_out = Helpers.bind(buf, &arena, f_mixed_raw.ptr),
+                    .m = m_val,
+                    .hidden_size = h,
+                    .lowrank_dim = r,
+                    .weight_dtype = w_dtype,
+                    .group_size = 64,
+                }, true);
+
+                const sig = try frame.commit();
+                try compute.wait(sig, 5000);
+
+                const st_stats = try Helpers.compareF16(
+                    @alignCast(std.mem.bytesAsSlice(f16, sin_u_raw)),
+                    @alignCast(std.mem.bytesAsSlice(f16, f_stream_out_raw)),
+                );
+                try std.testing.expectEqual(@as(f32, 0.0), st_stats.max_abs);
+
+                const hn_stats = try Helpers.compareF16(
+                    @alignCast(std.mem.bytesAsSlice(f16, u_normed_raw)),
+                    @alignCast(std.mem.bytesAsSlice(f16, f_normed_raw)),
+                );
+                try std.testing.expect(hn_stats.cos_sim >= 0.999999);
+                try std.testing.expect(hn_stats.max_abs <= 2e-3);
+
+                const lr_stats = try Helpers.compareF16(
+                    @alignCast(std.mem.bytesAsSlice(f16, u_lowrank_raw)),
+                    @alignCast(std.mem.bytesAsSlice(f16, f_lowrank_raw)),
+                );
+                try std.testing.expect(lr_stats.cos_sim >= 0.999999);
+                try std.testing.expect(lr_stats.max_abs <= 5e-3);
+
+                const inj_stats = try Helpers.compareF32(
+                    @alignCast(std.mem.bytesAsSlice(f32, u_inj_f32_raw)),
+                    @alignCast(std.mem.bytesAsSlice(f32, f_inj_f32_raw)),
+                );
+                try std.testing.expect(inj_stats.cos_sim >= 0.999999);
+                try std.testing.expect(inj_stats.max_abs <= 5e-4);
+
+                const mix_stats = try Helpers.compareF16(
+                    @alignCast(std.mem.bytesAsSlice(f16, u_mixed_raw)),
+                    @alignCast(std.mem.bytesAsSlice(f16, f_mixed_raw)),
+                );
+                try std.testing.expect(mix_stats.cos_sim >= 0.999999);
+                try std.testing.expect(mix_stats.max_abs <= 5e-3);
+            }
+        }
     }
 }
