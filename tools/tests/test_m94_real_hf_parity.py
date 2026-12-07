@@ -1558,6 +1558,181 @@ class TestM911Qwen4MoeW32(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gsq_convert(sf_dir, pathlib.Path(tmp) / "bad4.amf", target_bits=5.6, quant_ceiling_bits=7)
 
+    def test_qwen4_pack_mtp_only_and_skip_ple_skip_mtp(self) -> None:
+        from aminfer_tools.amf import AmfReader, DType, TensorKind
+        from aminfer_tools.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_dir = pathlib.Path(tmp) / "sf"
+            sf_dir.mkdir()
+            h, hd, moe_i, n_exp, vocab = 256, 128, 128, 8, 256
+            cfg = {
+                "model_type": "qwen4_exp",
+                "architectures": ["Qwen4ExpForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen4_exp_text",
+                    "hidden_size": h,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 2,
+                    "head_dim": hd,
+                    "intermediate_size": moe_i,
+                    "moe_intermediate_size": moe_i,
+                    "shared_expert_intermediate_size": moe_i,
+                    "num_experts": n_exp,
+                    "num_experts_per_tok": 2,
+                    "vocab_size": vocab,
+                    "hc_count": 4,
+                    "hc_lowrank": 64,
+                    "norm_topk_prob": True,
+                    "rms_norm_eps": 1e-6,
+                    "layer_types": ["full_attention"],
+                    "rope_parameters": {"rope_theta": 10_000_000.0, "partial_rotary_factor": 0.25},
+                    "indexer_compress_ratio": 4,
+                    "indexer_budget": 2048,
+                },
+            }
+            tensors = {
+                "model.language_model.embed_tokens.weight": (
+                    "BF16",
+                    (vocab, h),
+                    _bf16_list([0.01 * ((i % 7) - 3) for i in range(vocab * h)]),
+                ),
+                "model.language_model.norm.weight": ("BF16", (h,), _bf16_list([0.0] * h)),
+                "lm_head.weight": (
+                    "BF16",
+                    (vocab, h),
+                    _bf16_list([0.01 * ((i % 5) - 2) for i in range(vocab * h)]),
+                ),
+                "model.language_model.layers.0.self_attn.q_proj.weight": (
+                    "BF16",
+                    (h, h),
+                    _bf16_list([0.02 * ((i % 9) - 4) for i in range(h * h)]),
+                ),
+                "model.language_model.layers.0.mlp.gate.weight": (
+                    "BF16",
+                    (n_exp, h),
+                    _bf16_list([0.01 * ((i % 5) - 2) for i in range(n_exp * h)]),
+                ),
+                "model.language_model.layers.0.mlp.experts.gate_up_proj": (
+                    "BF16",
+                    (n_exp, 2 * moe_i, h),
+                    _bf16_list([0.01 * ((i % 11) - 5) for i in range(n_exp * 2 * moe_i * h)]),
+                ),
+                "model.language_model.layers.0.mlp.experts.down_proj": (
+                    "BF16",
+                    (n_exp, h, moe_i),
+                    _bf16_list([0.01 * ((i % 13) - 6) for i in range(n_exp * h * moe_i)]),
+                ),
+                "model.language_model.per_layer_embeddings.0.weight": (
+                    "BF16",
+                    (64, 64),
+                    _bf16_list([0.01] * (64 * 64)),
+                ),
+                "mtp.fc_hidden.weight": (
+                    "BF16",
+                    (h, 4 * h),
+                    _bf16_list([0.01 * ((i % 7) - 3) for i in range(h * 4 * h)]),
+                ),
+                "mtp.layers.0.mlp.gate.weight": (
+                    "BF16",
+                    (n_exp, h),
+                    _bf16_list([0.01 * ((i % 5) - 2) for i in range(n_exp * h)]),
+                ),
+                "mtp.layers.0.mlp.experts.gate_up_proj": (
+                    "BF16",
+                    (n_exp, 2 * moe_i, h),
+                    _bf16_list([0.01 * ((i % 11) - 5) for i in range(n_exp * 2 * moe_i * h)]),
+                ),
+                "mtp.layers.0.mlp.experts.down_proj": (
+                    "BF16",
+                    (n_exp, h, moe_i),
+                    _bf16_list([0.01 * ((i % 13) - 6) for i in range(n_exp * h * moe_i)]),
+                ),
+                "mtp.layers.0.mlp.shared_expert_gate.weight": (
+                    "BF16",
+                    (1, h),
+                    _bf16_list([0.125] * h),
+                ),
+            }
+            _write_safetensors(sf_dir / "model.safetensors", tensors)
+            (sf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            # 1. `--mtp-only` emits ONLY the MTP bundle + `mtp_config.json` (no backbone, no PLE).
+            mtp_dir = pathlib.Path(tmp) / "mtp_only"
+            rc_mtp = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(sf_dir),
+                    "--output",
+                    str(mtp_dir / "mtp.amf"),
+                    "--mtp-only",
+                    "--quant-profile",
+                    "gsq-rco",
+                    "--target-bits",
+                    "5.5",
+                    "--min-bits",
+                    "3",
+                    "--uniform-moe-bits",
+                    "3",
+                    "--max-bits",
+                    "3",
+                    "--manifest",
+                    str(mtp_dir / "mtp_manifest.json"),
+                ]
+            )
+            self.assertEqual(rc_mtp, 0)
+            self.assertTrue((mtp_dir / "mtp.amf").is_file())
+            self.assertTrue((mtp_dir / "mtp_config.json").is_file())
+            self.assertTrue((mtp_dir / "mtp_manifest.json").is_file())
+            self.assertEqual(list(mtp_dir.glob("*ple*")), [])
+            _verify_amf_cli(self, mtp_dir / "mtp.amf")
+            with AmfReader(mtp_dir / "mtp.amf", verify_header_crc=True, verify_dir_crc=True) as mr:
+                self.assertIn("layers.0.mlp.shared_expert_gate.weight", mr.by_name)
+                self.assertEqual(mr.by_name["layers.0.mlp.shared_expert_gate.weight"].dtype, DType.BF16)
+                exp_dtypes = {
+                    m.dtype for m in mr.entries if m.kind in (TensorKind.HOT_EXPERT, TensorKind.COLD_EXPERT)
+                }
+                self.assertEqual(exp_dtypes, {DType.Q3_AFFINE})
+
+            # 2. `--skip-ple --skip-mtp` emits ONLY the backbone + config (reusing external PLE & MTP).
+            bb_dir = pathlib.Path(tmp) / "backbone_only"
+            rc_bb = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(sf_dir),
+                    "--output",
+                    str(bb_dir / "model.amf"),
+                    "--config-output",
+                    str(bb_dir / "config.json"),
+                    "--skip-ple",
+                    "--skip-mtp",
+                    "--quant-profile",
+                    "gsq-rco",
+                    "--target-bits",
+                    "5.5",
+                    "--min-bits",
+                    "3",
+                    "--uniform-moe-bits",
+                    "3",
+                    "--max-bits",
+                    "4",
+                ]
+            )
+            self.assertEqual(rc_bb, 0)
+            self.assertTrue((bb_dir / "model.amf").is_file())
+            self.assertTrue((bb_dir / "config.json").is_file())
+            self.assertEqual(list(bb_dir.glob("*ple*")), [])
+            self.assertEqual(list(bb_dir.glob("*mtp*")), [])
+            _verify_amf_cli(self, bb_dir / "model.amf")
+            with AmfReader(bb_dir / "model.amf", verify_header_crc=True, verify_dir_crc=True) as br:
+                exp_dtypes = {
+                    m.dtype for m in br.entries if m.kind in (TensorKind.HOT_EXPERT, TensorKind.COLD_EXPERT)
+                }
+                self.assertEqual(exp_dtypes, {DType.Q3_AFFINE})
+
     def test_ple_bf16_fp8_row_export_roundtrip(self) -> None:
         """M9.11 `BF16 -> FP8_E4M3_ROW` PLE export: dtype/layout/scales + round-trip error."""
         from aminfer_tools.amf import e4m3_byte_to_f32

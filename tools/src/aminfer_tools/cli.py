@@ -550,10 +550,25 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     pack.add_argument(
+        "--skip-ple",
+        action="store_true",
+        help="Skip packing SPARSE_TABLE PLE shards (reuse existing PLE directory via --ple-dir)",
+    )
+    pack.add_argument(
         "--mtp-output",
         type=pathlib.Path,
         default=None,
         help="Output .amf path for extracted 4B MTP draft head tensors (W10)",
+    )
+    pack.add_argument(
+        "--mtp-only",
+        action="store_true",
+        help="Extract and pack ONLY the standalone MTP draft head .amf + mtp_config.json (skip backbone/PLE/vision)",
+    )
+    pack.add_argument(
+        "--skip-mtp",
+        action="store_true",
+        help="Skip packing embedded mtp.* draft head tensors when re-exporting only the backbone",
     )
     pack.add_argument(
         "--loop-adapter-input",
@@ -2286,7 +2301,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.ple_output is not None
             or args.ple_shards != 1
             or args.ple_fp8_export
+            or args.skip_ple
             or args.mtp_output is not None
+            or args.mtp_only
+            or args.skip_mtp
             or args.mtp_config_output is not None
             or args.dflash2_input is not None
             or args.dflash2_output is not None
@@ -2380,7 +2398,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ple_output=args.ple_output,
                 ple_shards=args.ple_shards,
                 ple_fp8_export=bool(args.ple_fp8_export),
+                skip_ple=bool(args.skip_ple),
                 mtp_output=args.mtp_output,
+                mtp_only=bool(args.mtp_only),
+                skip_mtp=bool(args.skip_mtp),
                 mtp_config_output=args.mtp_config_output,
                 loop_adapter_input=args.loop_adapter_input,
                 config_output=args.config_output,
@@ -2405,6 +2426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dflash_block_size=args.dflash_block_size,
             )
             metas = rep_q4.metas
+            reported_output = rep_q4.amf_path
             stripped_vision = rep_q4.stripped_vision_tensors
             if rep_q4.vision_amf_path is not None:
                 extra_notes.append(f"vision_sidecar={len(rep_q4.vision_metas)}")
@@ -2551,8 +2573,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 extra_notes.append(f"vision_sidecar={stats_map['sidecar_vision_tensors']}")
             elif stats_map.get("included_vision_tensors", 0) > 0:
                 extra_notes.append(f"vision_tensors={stats_map['included_vision_tensors']}")
+            reported_output = args.output
         elapsed = time.monotonic() - started
-        total_bytes = args.output.stat().st_size
+        if is_standalone_dflash2 or (not use_qwen4_pipeline and _is_gguf_input(args.input)):
+            reported_output = args.output
+        total_bytes = reported_output.stat().st_size
         by_dtype: dict[str, int] = {}
         sme2_count = 0
         lut16_count = 0
@@ -2571,7 +2596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             extra_notes.append(f"stripped_vision_tensors={stripped_vision}")
         extra_str = (", " + ", ".join(extra_notes)) if extra_notes else ""
         print(
-            f"packed {len(metas)} tensors into {args.output} ({total_bytes} bytes) "
+            f"packed {len(metas)} tensors into {reported_output} ({total_bytes} bytes) "
             f"in {elapsed:.1f} s [{dtype_summary}{extra_str}]"
         )
         return 0

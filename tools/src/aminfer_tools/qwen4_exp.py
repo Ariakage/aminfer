@@ -2079,7 +2079,10 @@ def pack_qwen4_checkpoint(
     ple_output: pathlib.Path | None = None,
     ple_shards: int = 1,
     ple_fp8_export: bool = False,
+    skip_ple: bool = False,
     mtp_output: pathlib.Path | None = None,
+    mtp_only: bool = False,
+    skip_mtp: bool = False,
     loop_adapter_input: pathlib.Path | None = None,
     force_zero_r0_alpha: bool = False,
     config_output: pathlib.Path | None = None,
@@ -2123,6 +2126,8 @@ def pack_qwen4_checkpoint(
         raise ValueError(f"vision_block_dtype must be one of {VISION_BLOCK_DTYPES}, got {vision_block_dtype!r}")
     if ple_shards < 1:
         raise ValueError(f"ple_shards must be >= 1, got {ple_shards}")
+    if mtp_only and skip_mtp:
+        raise ValueError("mtp_only=True is incompatible with skip_mtp=True")
 
     effective_cold: set[tuple[int, int]] = set(cold_experts)
     if heat_profile is not None:
@@ -2245,10 +2250,13 @@ def pack_qwen4_checkpoint(
 
     out_path = pathlib.Path(output_path)
 
+    if mtp_only and not mtp_tensors:
+        raise ValueError("mtp_only=True requires mtp.* tensors in the input checkpoint")
+
     # Pack standalone vision sidecar when requested.
     vision_amf_path: pathlib.Path | None = None
     vision_metas: list[PackedTensorMeta] = []
-    if vision_mode == "sidecar" and vision_sidecar is not None and vision_tensors:
+    if not mtp_only and vision_mode == "sidecar" and vision_sidecar is not None and vision_tensors:
         vision_amf_path = pathlib.Path(vision_sidecar)
         vision_metas = pack_vision_tower_amf(
             input_path,
@@ -2264,15 +2272,15 @@ def pack_qwen4_checkpoint(
 
     # Load optional external loop adapter safetensors.
     external_adapter_tensors: dict[str, _ShardTensor] = {}
-    if loop_adapter_input is not None:
+    if not mtp_only and loop_adapter_input is not None:
         ad_resolved = resolve_checkpoint(pathlib.Path(loop_adapter_input))
         external_adapter_tensors = _collect_tensors(ad_resolved.shard_paths)
-    merged_adapter_tensors = {**embedded_adapter_tensors, **external_adapter_tensors}
+    merged_adapter_tensors = {} if mtp_only else {**embedded_adapter_tensors, **external_adapter_tensors}
 
     # Pack PLE shards when PLE tensors exist.
     ple_paths: list[pathlib.Path] = []
     ple_metas: list[list[PackedTensorMeta]] = []
-    if ple_tensors:
+    if not mtp_only and not skip_ple and ple_tensors:
         eff_ple_out = pathlib.Path(ple_output) if ple_output is not None else out_path.with_name(out_path.stem + "-ple.amf")
         ple_paths, ple_metas = pack_ple_shards_from_safetensors(
             ple_tensors,
@@ -2289,8 +2297,12 @@ def pack_qwen4_checkpoint(
     mtp_path: pathlib.Path | None = None
     mtp_cfg_out_path: pathlib.Path | None = None
     mtp_metas: list[PackedTensorMeta] = []
-    if mtp_tensors:
-        eff_mtp_out = pathlib.Path(mtp_output) if mtp_output is not None else out_path.with_name(out_path.stem + "-mtp.amf")
+    if mtp_tensors and not skip_mtp:
+        eff_mtp_out = (
+            pathlib.Path(mtp_output)
+            if mtp_output is not None
+            else (out_path if mtp_only else out_path.with_name(out_path.stem + "-mtp.amf"))
+        )
         remapped_mtp: dict[str, _ShardTensor] = {}
         for raw_name, st in mtp_tensors.items():
             clean = strip_mtp_prefix(raw_name)
@@ -2324,6 +2336,7 @@ def pack_qwen4_checkpoint(
                 sme2_pack="none",
                 lut16_sme2=False,
                 use_rco=use_rco,
+                manifest_path=(manifest_path if mtp_only else None),
                 workers=workers,
                 strip_vision=False,
                 enforce_backbone_floor=enforce_backbone_floor,
@@ -2367,14 +2380,15 @@ def pack_qwen4_checkpoint(
             finally:
                 readers_mtp.close()
         mtp_path = eff_mtp_out
-        if mtp_config_output is not None or config_output is not None or mtp_output is not None:
-            mtp_cfg_out_path = (
-                pathlib.Path(mtp_config_output)
-                if mtp_config_output is not None
-                else eff_mtp_out.with_name(
+        if mtp_only or mtp_config_output is not None or config_output is not None or mtp_output is not None:
+            if mtp_config_output is not None:
+                mtp_cfg_out_path = pathlib.Path(mtp_config_output)
+            elif mtp_only and config_output is not None:
+                mtp_cfg_out_path = pathlib.Path(config_output)
+            else:
+                mtp_cfg_out_path = eff_mtp_out.with_name(
                     "mtp_config.json" if eff_mtp_out.name == "mtp.amf" else f"{eff_mtp_out.stem}_config.json"
                 )
-            )
             eff_tc = eff_qwen4_cfg if eff_qwen4_cfg is not None else _effective_text_config(src_config)
             mtp_cfg_obj = build_qwen4_mtp_config_dict(
                 src_config,
@@ -2384,6 +2398,33 @@ def pack_qwen4_checkpoint(
             )
             mtp_cfg_out_path.parent.mkdir(parents=True, exist_ok=True)
             mtp_cfg_out_path.write_text(json.dumps(mtp_cfg_obj, indent=2) + "\n", encoding="utf-8")
+        if mtp_only:
+            axes, ls = infer_operator_axes_and_loop_schedule(
+                src_config,
+                (m.name for m in mtp_metas if m.kind != TensorKind.METADATA),
+                ple_shard_count=0,
+                loop_adapter_summary=None,
+            )
+            return Qwen4PackReport(
+                amf_path=mtp_path,
+                metas=mtp_metas,
+                stripped_vision_tensors=0,
+                ple_shard_paths=[],
+                ple_metas=[],
+                mtp_amf_path=mtp_path,
+                mtp_metas=mtp_metas,
+                loop_adapter_count=0,
+                config_path=mtp_cfg_out_path,
+                operator_axes=axes,
+                loop_schedule=ls,
+                vision_amf_path=None,
+                vision_metas=[],
+                included_vision_tensors=0,
+                mtp_config_path=mtp_cfg_out_path,
+                dflash2_amf_path=None,
+                dflash2_metas=[],
+                dflash2_config_path=None,
+            )
 
     # Pack companion DFlash2 draft model when requested.
     dflash2_path: pathlib.Path | None = None
