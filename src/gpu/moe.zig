@@ -10252,3 +10252,239 @@ test "M9.15 G31 two-stage MoE partitionTwoStageCpu and 0-ULP shared-expert split
     try std.testing.expect(MoePipelines.canSplitSharedExpertPreReduce(ok_args, false));
     try std.testing.expect(!MoePipelines.canSplitSharedExpertPreReduce(ok_args, true));
 }
+
+fn verifyCountUBitExactParity(
+    comptime spec: quant.QuantSpec,
+    device: metal.Device,
+    pipes: MoePipelines,
+    compute: *metal.Compute,
+    hidden_size: u32,
+    intermediate_size: u32,
+) !void {
+    const Ops = quant.QuantOps(spec);
+    const gpa = std.testing.allocator;
+    const num_experts: u32 = 4;
+    const top_k: u32 = 2;
+    const max_m: u32 = 13;
+
+    const gu_w_bytes = try Ops.packedWeightBytes(intermediate_size, hidden_size);
+    const gu_sb_off = amf.align64(gu_w_bytes);
+    const gu_sb_bytes = try Ops.scaleBiasBytes(intermediate_size, hidden_size);
+    const gu_blob_bytes = try page.alignUp(gu_sb_off + gu_sb_bytes);
+
+    const dn_w_bytes = try Ops.packedWeightBytes(hidden_size, intermediate_size);
+    const dn_sb_off = amf.align64(dn_w_bytes);
+    const dn_sb_bytes = try Ops.scaleBiasBytes(hidden_size, intermediate_size);
+    const dn_blob_bytes = try page.alignUp(dn_sb_off + dn_sb_bytes);
+
+    const per_expert_bytes = 2 * gu_blob_bytes + dn_blob_bytes;
+    const all_experts_bytes = @as(usize, num_experts) * per_expert_bytes;
+
+    const ws_spec: WorkspaceSpec = .{
+        .max_tokens = max_m,
+        .num_experts = num_experts,
+        .top_k = top_k,
+        .hidden_size = hidden_size,
+        .intermediate_size = intermediate_size,
+    };
+    const ws_bytes = try MoeWorkspace.requiredBytes(ws_spec);
+    const table_bytes = @as(usize, num_experts) * @sizeOf(ExpertWeights);
+    const x_bytes = @as(usize, max_m) * hidden_size * @sizeOf(f16);
+    const out_bytes = x_bytes;
+    const logits_bytes = @as(usize, max_m) * num_experts * @sizeOf(f32);
+
+    const total_need = all_experts_bytes + ws_bytes + table_bytes + x_bytes + 2 * out_bytes +
+        logits_bytes + 8 * page.APPLE_PAGE_SIZE;
+    var arena = try makeTestArena(total_need);
+    defer arena.deinit();
+
+    _ = try arena.allocPages(page.APPLE_PAGE_SIZE);
+    const table_raw = try arena.allocAligned(table_bytes, 64);
+    const expert_table: []ExpertWeights = @alignCast(std.mem.bytesAsSlice(ExpertWeights, table_raw));
+
+    for (0..num_experts) |e| {
+        const g_blob = try arena.allocPages(gu_blob_bytes);
+        const u_blob = try arena.allocPages(gu_blob_bytes);
+        const d_blob = try arena.allocPages(dn_blob_bytes);
+        @memset(g_blob, 0);
+        @memset(u_blob, 0);
+        @memset(d_blob, 0);
+
+        try fillSyntheticQuantMatrix(
+            spec,
+            g_blob[0..gu_w_bytes],
+            @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, g_blob[gu_sb_off .. gu_sb_off + gu_sb_bytes])),
+            intermediate_size,
+            hidden_size,
+            e * 7 + 1,
+        );
+        try fillSyntheticQuantMatrix(
+            spec,
+            u_blob[0..gu_w_bytes],
+            @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, u_blob[gu_sb_off .. gu_sb_off + gu_sb_bytes])),
+            intermediate_size,
+            hidden_size,
+            e * 7 + 2,
+        );
+        try fillSyntheticQuantMatrix(
+            spec,
+            d_blob[0..dn_w_bytes],
+            @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, d_blob[dn_sb_off .. dn_sb_off + dn_sb_bytes])),
+            hidden_size,
+            intermediate_size,
+            e * 7 + 3,
+        );
+
+        const g_off = arena.offsetOf(g_blob.ptr);
+        const u_off = arena.offsetOf(u_blob.ptr);
+        const d_off = arena.offsetOf(d_blob.ptr);
+        expert_table[e] = .{
+            .gate_qweight_offset = g_off,
+            .gate_sb_offset = g_off + gu_sb_off,
+            .up_qweight_offset = u_off,
+            .up_sb_offset = u_off + gu_sb_off,
+            .down_qweight_offset = d_off,
+            .down_sb_offset = d_off + dn_sb_off,
+        };
+    }
+
+    const ws = try MoeWorkspace.init(&arena, ws_spec);
+    const x_raw = try arena.allocAligned(x_bytes, 64);
+    const out_batch_raw = try arena.allocAligned(out_bytes, 64);
+    const out_single_raw = try arena.allocAligned(out_bytes, 64);
+    const logits_raw = try arena.allocAligned(logits_bytes, 64);
+
+    const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_raw));
+    const out_batch_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out_batch_raw));
+    const out_single_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, out_single_raw));
+    const logits_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, logits_raw));
+
+    for (x_f16, 0..) |*v, idx| {
+        const c: i32 = @as(i32, @intCast((idx * 19 + 5) % 31)) - 15;
+        v.* = @floatCast(@as(f32, @floatFromInt(c)) * 0.03125);
+    }
+    // Every token routes to expert 0 (forcing count_u == m on expert 0 across
+    // all tile boundaries 2..13) plus a rotating secondary expert 1..3.
+    for (0..max_m) |tok| {
+        const sec = 1 + (tok % 3);
+        for (0..num_experts) |e| {
+            logits_f32[tok * num_experts + e] = if (e == 0)
+                4.0 - 0.07 * @as(f32, @floatFromInt(tok))
+            else if (e == sec)
+                3.1 + 0.05 * @as(f32, @floatFromInt(tok))
+            else
+                -2.0 - 0.1 * @as(f32, @floatFromInt(e));
+        }
+    }
+
+    const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer gpu_buf.close();
+    try compute.makeResident(&.{gpu_buf});
+
+    // Reference 1: run each token individually (`m = 1` -> `count_u == 1` fast path).
+    for (0..max_m) |tok| {
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodeMoELayer(&frame, spec.bits, .{
+            .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) + tok * hidden_size * @sizeOf(f16) },
+            .router = .{ .logits = .{
+                .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) + tok * num_experts * @sizeOf(f32) },
+                .dtype = .f32,
+            } },
+            .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+            .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+            .workspace = &ws,
+            .workspace_buf = gpu_buf,
+            .residual = null,
+            .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_single_raw.ptr) + tok * hidden_size * @sizeOf(f16) },
+            .m = 1,
+            .num_experts = num_experts,
+            .top_k = top_k,
+            .hidden_size = hidden_size,
+            .intermediate_size = intermediate_size,
+            .norm_topk_prob = true,
+        }, false);
+        const sig = try frame.commit();
+        try compute.wait(sig, 5000);
+    }
+
+    // Reference 2: CPU fp32 reference for all 13 tokens.
+    const ref_out = try gpa.alloc(f32, @as(usize, max_m) * hidden_size);
+    defer gpa.free(ref_out);
+    var route_ref = try moeLayerRef(
+        spec,
+        gpa,
+        x_f16,
+        logits_f32,
+        arena.bytes(),
+        expert_table,
+        null,
+        ref_out,
+        max_m,
+        num_experts,
+        top_k,
+        hidden_size,
+        intermediate_size,
+        true,
+    );
+    defer route_ref.deinit(gpa);
+
+    // Check every multi-token count_u boundary: 2..9 and 13 (8 + 5).
+    for ([_]u32{ 2, 3, 4, 5, 6, 7, 8, 9, 13 }) |m| {
+        @memset(out_batch_u16[0 .. @as(usize, m) * hidden_size], 0);
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodeMoELayer(&frame, spec.bits, .{
+            .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+            .router = .{ .logits = .{
+                .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) },
+                .dtype = .f32,
+            } },
+            .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+            .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+            .workspace = &ws,
+            .workspace_buf = gpu_buf,
+            .residual = null,
+            .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_batch_raw.ptr) },
+            .m = m,
+            .num_experts = num_experts,
+            .top_k = top_k,
+            .hidden_size = hidden_size,
+            .intermediate_size = intermediate_size,
+            .norm_topk_prob = true,
+        }, false);
+        const sig = try frame.commit();
+        try compute.wait(sig, 5000);
+
+        const n_elems = @as(usize, m) * hidden_size;
+        // 0-ULP bit-exact parity: multi-token path matches count_u==1 path identically.
+        try std.testing.expectEqualSlices(u16, out_single_u16[0..n_elems], out_batch_u16[0..n_elems]);
+
+        // Also validate against CPU fp32 reference on the widest pass.
+        if (m == max_m) {
+            const out_f16: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, out_batch_raw));
+            for (ref_out, 0..) |expected, idx| {
+                const got: f32 = @floatCast(out_f16[idx]);
+                const tol: f32 = @max(0.02, @abs(expected) * 0.02);
+                try std.testing.expectApproxEqAbs(expected, got, tol);
+            }
+        }
+    }
+}
+
+test "M9.18 G32 ami_moe_gate_up_swiglu and ami_moe_down_proj Q4/Q3/Q2 count_u=1 vs multi-token 0-ULP bit-exact parity" {
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try MoePipelines.init(device, library);
+    defer pipes.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+
+    // Non-multiple-of-4 group count (`192 = 3 * 64`) validates `simd_broadcast`
+    // under partial `sub_group` divergence across every `count_u` in {2..9, 13}.
+    try verifyCountUBitExactParity(.{ .bits = .q4, .group_size = 64 }, device, pipes, &compute, 192, 192);
+    try verifyCountUBitExactParity(.{ .bits = .q3, .group_size = 64 }, device, pipes, &compute, 192, 192);
+    try verifyCountUBitExactParity(.{ .bits = .q2, .group_size = 64 }, device, pipes, &compute, 192, 192);
+}

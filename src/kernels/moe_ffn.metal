@@ -594,8 +594,10 @@ kernel void ami_moe_route_topk(const device uchar *logits_raw [[buffer(0)]],
 // Geometry: 4 simdgroups / threadgroup (128 threads), 2 output rows / simdgroup
 // (8 rows / threadgroup). tg_pos.y indexes active unique expert `u in 0..U-1`.
 // Each active expert reads gate_proj and up_proj weights ONCE across all tokens
-// assigned to it (count_u == 1 fast path matching M1 GEMV; count_u > 1
-// weight-stationary register batching up to 16 tokens per pass).
+// assigned to it (count_u == 1 fast path with clamped 2-row overlapped loads;
+// count_u > 1 unified weight-stationary 8-token register batching using
+// per-lane token-index broadcast and lane-parallel SwiGLU epilogue so all
+// Q4/Q3/Q2 specializations compile with 0 B stack spill on applegpu_g16g).
 // ---------------------------------------------------------------------------
 kernel void ami_moe_gate_up_swiglu(const device half *x [[buffer(0)]],
                                    const device uchar *weights_base [[buffer(1)]],
@@ -640,10 +642,15 @@ kernel void ami_moe_gate_up_swiglu(const device half *x [[buffer(0)]],
     if (count_u == 1u) {
         const uint tok = token_indices[s0];
         const device half *x_tok = x + ulong(tok) * p.hidden_size;
-        const bool full_rows = (row0 + ROWS_PER_SG <= p.intermediate_size);
+        const uint r0 = row0;
+        const uint r1 = min(row0 + 1u, p.intermediate_size - 1u);
+        const ulong r0_sb_base = ulong(r0) * p.num_groups;
+        const ulong r1_sb_base = ulong(r1) * p.num_groups;
+        const ulong r0_w_base = ulong(r0) * p.row_bytes;
+        const ulong r1_w_base = ulong(r1) * p.row_bytes;
 
-        float g_acc[ROWS_PER_SG] = {0.0f, 0.0f};
-        float u_acc[ROWS_PER_SG] = {0.0f, 0.0f};
+        float g0 = 0.0f, g1 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f;
 
         for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
             const uint g = g_base + sub_group;
@@ -655,201 +662,151 @@ kernel void ami_moe_gate_up_swiglu(const device half *x [[buffer(0)]],
             const float4 fx0 = float4(*(const device half4 *)(x_tok + k_off));
             const float4 fx1 = float4(*(const device half4 *)(x_tok + k_off + 4u));
 
-            for (uint r = 0u; r < ROWS_PER_SG; r++) {
-                const uint row = row0 + r;
-                if (full_rows || row < p.intermediate_size) {
-                    const ulong row_sb_off = ulong(row) * p.num_groups + g;
-                    const half2 gsb = gate_sb[row_sb_off];
-                    const half2 usb = up_sb[row_sb_off];
-                    float4 gw0, gw1, uw0, uw1;
-                    if (Q_BITS == 4u) {
-                        const ulong row_w_off = ulong(row) * p.row_bytes + g * 32u + lane_in_grp * 4u;
-                        dequant8_q4(*(const device uint32_t *)(gate_qw + row_w_off), float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q4(*(const device uint32_t *)(up_qw + row_w_off), float(usb.x), float(usb.y), uw0, uw1);
-                    } else if (Q_BITS == 3u) {
-                        const ulong row_w_off = ulong(row) * p.row_bytes + g * 24u + lane_in_grp * 3u;
-                        const device uchar *gwp = gate_qw + row_w_off;
-                        const device uchar *uwp = up_qw + row_w_off;
-                        dequant8_q3(gwp[0], gwp[1], gwp[2], float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q3(uwp[0], uwp[1], uwp[2], float(usb.x), float(usb.y), uw0, uw1);
-                    } else {
-                        const ulong row_w_off = ulong(row) * p.row_bytes + g * 16u + lane_in_grp * 2u;
-                        dequant8_q2(*(const device uint16_t *)(gate_qw + row_w_off), float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q2(*(const device uint16_t *)(up_qw + row_w_off), float(usb.x), float(usb.y), uw0, uw1);
-                    }
-                    g_acc[r] += dot(fx0, gw0) + dot(fx1, gw1);
-                    u_acc[r] += dot(fx0, uw0) + dot(fx1, uw1);
-                }
+            const half2 gsb0 = gate_sb[r0_sb_base + g];
+            const half2 usb0 = up_sb[r0_sb_base + g];
+            const half2 gsb1 = gate_sb[r1_sb_base + g];
+            const half2 usb1 = up_sb[r1_sb_base + g];
+            if (Q_BITS == 4u) {
+                const uint w_off = g * 32u + lane_in_grp * 4u;
+                const uint32_t gw_raw0 = *(const device uint32_t *)(gate_qw + r0_w_base + w_off);
+                const uint32_t uw_raw0 = *(const device uint32_t *)(up_qw + r0_w_base + w_off);
+                const uint32_t gw_raw1 = *(const device uint32_t *)(gate_qw + r1_w_base + w_off);
+                const uint32_t uw_raw1 = *(const device uint32_t *)(up_qw + r1_w_base + w_off);
+                float4 w0, w1;
+                dequant8_q4(gw_raw0, float(gsb0.x), float(gsb0.y), w0, w1);
+                g0 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q4(uw_raw0, float(usb0.x), float(usb0.y), w0, w1);
+                u0 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q4(gw_raw1, float(gsb1.x), float(gsb1.y), w0, w1);
+                g1 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q4(uw_raw1, float(usb1.x), float(usb1.y), w0, w1);
+                u1 += dot(fx0, w0) + dot(fx1, w1);
+            } else if (Q_BITS == 3u) {
+                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const device uchar *gp0 = gate_qw + r0_w_base + w_off;
+                const device uchar *up0 = up_qw + r0_w_base + w_off;
+                const device uchar *gp1 = gate_qw + r1_w_base + w_off;
+                const device uchar *up1 = up_qw + r1_w_base + w_off;
+                float4 w0, w1;
+                dequant8_q3(gp0[0], gp0[1], gp0[2], float(gsb0.x), float(gsb0.y), w0, w1);
+                g0 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q3(up0[0], up0[1], up0[2], float(usb0.x), float(usb0.y), w0, w1);
+                u0 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q3(gp1[0], gp1[1], gp1[2], float(gsb1.x), float(gsb1.y), w0, w1);
+                g1 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q3(up1[0], up1[1], up1[2], float(usb1.x), float(usb1.y), w0, w1);
+                u1 += dot(fx0, w0) + dot(fx1, w1);
+            } else {
+                const uint w_off = g * 16u + lane_in_grp * 2u;
+                const uint16_t gw_raw0 = *(const device uint16_t *)(gate_qw + r0_w_base + w_off);
+                const uint16_t uw_raw0 = *(const device uint16_t *)(up_qw + r0_w_base + w_off);
+                const uint16_t gw_raw1 = *(const device uint16_t *)(gate_qw + r1_w_base + w_off);
+                const uint16_t uw_raw1 = *(const device uint16_t *)(up_qw + r1_w_base + w_off);
+                float4 w0, w1;
+                dequant8_q2(gw_raw0, float(gsb0.x), float(gsb0.y), w0, w1);
+                g0 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q2(uw_raw0, float(usb0.x), float(usb0.y), w0, w1);
+                u0 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q2(gw_raw1, float(gsb1.x), float(gsb1.y), w0, w1);
+                g1 += dot(fx0, w0) + dot(fx1, w1);
+                dequant8_q2(uw_raw1, float(usb1.x), float(usb1.y), w0, w1);
+                u1 += dot(fx0, w0) + dot(fx1, w1);
             }
         }
 
         const ulong out_base = ulong(s0) * p.intermediate_size;
-        for (uint r = 0u; r < ROWS_PER_SG; r++) {
-            const float gt = simd_sum(g_acc[r]);
-            const float ut = simd_sum(u_acc[r]);
-            if (lane == 0u && (row0 + r) < p.intermediate_size) {
-                inter[out_base + row0 + r] = half(apply_swiglu(gt, ut, p.swiglu_limit));
+        const float gt0 = simd_sum(g0), ut0 = simd_sum(u0);
+        const float gt1 = simd_sum(g1), ut1 = simd_sum(u1);
+        if (lane == 0u) {
+            inter[out_base + r0] = half(apply_swiglu(gt0, ut0, p.swiglu_limit));
+            if (row0 + 1u < p.intermediate_size) {
+                inter[out_base + row0 + 1u] = half(apply_swiglu(gt1, ut1, p.swiglu_limit));
             }
         }
         return;
     }
 
-    // Multi-token deduplicated path: zero-spill scalar-register batching
-    // dequantizing each expert row ONCE across up to 8 tokens (with 4-token fast
-    // path), bit-for-bit identical in FP32 accumulation order to `count_u == 1u`.
-    for (uint t_base = 0u; t_base < count_u; ) {
-        const uint rem = count_u - t_base;
-        if (rem <= 4u) {
-            const uint t0 = token_indices[s0 + t_base + 0u];
-            const uint t1 = token_indices[s0 + t_base + min(1u, rem - 1u)];
-            const uint t2 = token_indices[s0 + t_base + min(2u, rem - 1u)];
-            const uint t3 = token_indices[s0 + t_base + min(3u, rem - 1u)];
-            const device half *x0 = x + ulong(t0) * p.hidden_size;
-            const device half *x1 = x + ulong(t1) * p.hidden_size;
-            const device half *x2 = x + ulong(t2) * p.hidden_size;
-            const device half *x3 = x + ulong(t3) * p.hidden_size;
+    // Multi-token deduplicated path: zero-spill weight-stationary 8-token
+    // batching (single x read per token, single weight read per 8 tokens),
+    // bit-for-bit identical in FP32 accumulation order to `count_u == 1u`.
+    // Lanes 0..t_cnt-1 hold one token index each in a single GPR (`lane_tok`)
+    // instead of 8 live 64-bit pointers (16 GPRs). Because `sub_group == 0`
+    // for lanes 0..7 and the outer loop enforces `g_base < p.num_groups`,
+    // lanes 0..7 are always active at every `simd_broadcast(lane_tok, k)`.
+    for (uint t_base = 0u; t_base < count_u; t_base += 8u) {
+        const uint t_cnt = min(8u, count_u - t_base);
+        const uint lane_tok = (lane < t_cnt) ? token_indices[s0 + t_base + lane] : 0u;
 
-            for (uint r = 0u; r < ROWS_PER_SG; r++) {
-                const uint row = row0 + r;
-                if (row >= p.intermediate_size) {
-                    break;
-                }
-                float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-                float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
-                const ulong row_w_base = ulong(row) * p.row_bytes;
-                const ulong row_sb_base = ulong(row) * p.num_groups;
-
-                for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
-                    const uint g = g_base + sub_group;
-                    if (g >= p.num_groups) {
-                        continue;
-                    }
-                    const half2 gsb = gate_sb[row_sb_base + g];
-                    const half2 usb = up_sb[row_sb_base + g];
-                    float4 gw0, gw1, uw0, uw1;
-                    if (Q_BITS == 4u) {
-                        const uint w_off = g * 32u + lane_in_grp * 4u;
-                        dequant8_q4(*(const device uint32_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q4(*(const device uint32_t *)(up_qw + row_w_base + w_off), float(usb.x), float(usb.y), uw0, uw1);
-                    } else if (Q_BITS == 3u) {
-                        const uint w_off = g * 24u + lane_in_grp * 3u;
-                        const device uchar *gwp = gate_qw + row_w_base + w_off;
-                        const device uchar *uwp = up_qw + row_w_base + w_off;
-                        dequant8_q3(gwp[0], gwp[1], gwp[2], float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q3(uwp[0], uwp[1], uwp[2], float(usb.x), float(usb.y), uw0, uw1);
-                    } else {
-                        const uint w_off = g * 16u + lane_in_grp * 2u;
-                        dequant8_q2(*(const device uint16_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q2(*(const device uint16_t *)(up_qw + row_w_base + w_off), float(usb.x), float(usb.y), uw0, uw1);
-                    }
-
-                    const uint k_off = g * Q_GROUP_SIZE + lane_in_grp * 8u;
-                    { const float4 a = float4(*(const device half4 *)(x0 + k_off)); const float4 b = float4(*(const device half4 *)(x0 + k_off + 4u)); g0 += dot(a, gw0) + dot(b, gw1); u0 += dot(a, uw0) + dot(b, uw1); }
-                    if (rem > 1u) { const float4 a = float4(*(const device half4 *)(x1 + k_off)); const float4 b = float4(*(const device half4 *)(x1 + k_off + 4u)); g1 += dot(a, gw0) + dot(b, gw1); u1 += dot(a, uw0) + dot(b, uw1); }
-                    if (rem > 2u) { const float4 a = float4(*(const device half4 *)(x2 + k_off)); const float4 b = float4(*(const device half4 *)(x2 + k_off + 4u)); g2 += dot(a, gw0) + dot(b, gw1); u2 += dot(a, uw0) + dot(b, uw1); }
-                    if (rem > 3u) { const float4 a = float4(*(const device half4 *)(x3 + k_off)); const float4 b = float4(*(const device half4 *)(x3 + k_off + 4u)); g3 += dot(a, gw0) + dot(b, gw1); u3 += dot(a, uw0) + dot(b, uw1); }
-                }
-
-                const float sg0 = simd_sum(g0), su0 = simd_sum(u0);
-                const float sg1 = simd_sum(g1), su1 = simd_sum(u1);
-                const float sg2 = simd_sum(g2), su2 = simd_sum(u2);
-                const float sg3 = simd_sum(g3), su3 = simd_sum(u3);
-                if (lane == 0u) {
-                    inter[ulong(s0 + t_base + 0u) * p.intermediate_size + row] = half(apply_swiglu(sg0, su0, p.swiglu_limit));
-                    if (rem > 1u) inter[ulong(s0 + t_base + 1u) * p.intermediate_size + row] = half(apply_swiglu(sg1, su1, p.swiglu_limit));
-                    if (rem > 2u) inter[ulong(s0 + t_base + 2u) * p.intermediate_size + row] = half(apply_swiglu(sg2, su2, p.swiglu_limit));
-                    if (rem > 3u) inter[ulong(s0 + t_base + 3u) * p.intermediate_size + row] = half(apply_swiglu(sg3, su3, p.swiglu_limit));
-                }
+        for (uint r = 0u; r < ROWS_PER_SG; r++) {
+            const uint row = row0 + r;
+            if (row >= p.intermediate_size) {
+                break;
             }
-            t_base += rem;
-        } else {
-            const uint t_cnt = min(8u, rem);
-            const device half *x0 = x + ulong(token_indices[s0 + t_base + 0u]) * p.hidden_size;
-            const device half *x1 = x + ulong(token_indices[s0 + t_base + 1u]) * p.hidden_size;
-            const device half *x2 = x + ulong(token_indices[s0 + t_base + 2u]) * p.hidden_size;
-            const device half *x3 = x + ulong(token_indices[s0 + t_base + 3u]) * p.hidden_size;
-            const device half *x4 = x + ulong(token_indices[s0 + t_base + 4u]) * p.hidden_size;
-            const device half *x5 = x + ulong(token_indices[s0 + t_base + min(5u, t_cnt - 1u)]) * p.hidden_size;
-            const device half *x6 = x + ulong(token_indices[s0 + t_base + min(6u, t_cnt - 1u)]) * p.hidden_size;
-            const device half *x7 = x + ulong(token_indices[s0 + t_base + min(7u, t_cnt - 1u)]) * p.hidden_size;
+            float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+            float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+            float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+            float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+            const ulong row_w_base = ulong(row) * p.row_bytes;
+            const ulong row_sb_base = ulong(row) * p.num_groups;
 
-            for (uint r = 0u; r < ROWS_PER_SG; r++) {
-                const uint row = row0 + r;
-                if (row >= p.intermediate_size) {
-                    break;
+            for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
+                const uint g = g_base + sub_group;
+                if (g >= p.num_groups) {
+                    continue;
                 }
-                float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-                float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
-                float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
-                float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
-                const ulong row_w_base = ulong(row) * p.row_bytes;
-                const ulong row_sb_base = ulong(row) * p.num_groups;
-
-                for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
-                    const uint g = g_base + sub_group;
-                    if (g >= p.num_groups) {
-                        continue;
-                    }
-                    const half2 gsb = gate_sb[row_sb_base + g];
-                    const half2 usb = up_sb[row_sb_base + g];
-                    float4 gw0, gw1, uw0, uw1;
-                    if (Q_BITS == 4u) {
-                        const uint w_off = g * 32u + lane_in_grp * 4u;
-                        dequant8_q4(*(const device uint32_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q4(*(const device uint32_t *)(up_qw + row_w_base + w_off), float(usb.x), float(usb.y), uw0, uw1);
-                    } else if (Q_BITS == 3u) {
-                        const uint w_off = g * 24u + lane_in_grp * 3u;
-                        const device uchar *gwp = gate_qw + row_w_base + w_off;
-                        const device uchar *uwp = up_qw + row_w_base + w_off;
-                        dequant8_q3(gwp[0], gwp[1], gwp[2], float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q3(uwp[0], uwp[1], uwp[2], float(usb.x), float(usb.y), uw0, uw1);
-                    } else {
-                        const uint w_off = g * 16u + lane_in_grp * 2u;
-                        dequant8_q2(*(const device uint16_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
-                        dequant8_q2(*(const device uint16_t *)(up_qw + row_w_base + w_off), float(usb.x), float(usb.y), uw0, uw1);
-                    }
-
-                    const uint k_off = g * Q_GROUP_SIZE + lane_in_grp * 8u;
-                    { const float4 a = float4(*(const device half4 *)(x0 + k_off)); const float4 b = float4(*(const device half4 *)(x0 + k_off + 4u)); g0 += dot(a, gw0) + dot(b, gw1); u0 += dot(a, uw0) + dot(b, uw1); }
-                    { const float4 a = float4(*(const device half4 *)(x1 + k_off)); const float4 b = float4(*(const device half4 *)(x1 + k_off + 4u)); g1 += dot(a, gw0) + dot(b, gw1); u1 += dot(a, uw0) + dot(b, uw1); }
-                    { const float4 a = float4(*(const device half4 *)(x2 + k_off)); const float4 b = float4(*(const device half4 *)(x2 + k_off + 4u)); g2 += dot(a, gw0) + dot(b, gw1); u2 += dot(a, uw0) + dot(b, uw1); }
-                    { const float4 a = float4(*(const device half4 *)(x3 + k_off)); const float4 b = float4(*(const device half4 *)(x3 + k_off + 4u)); g3 += dot(a, gw0) + dot(b, gw1); u3 += dot(a, uw0) + dot(b, uw1); }
-                    { const float4 a = float4(*(const device half4 *)(x4 + k_off)); const float4 b = float4(*(const device half4 *)(x4 + k_off + 4u)); g4 += dot(a, gw0) + dot(b, gw1); u4 += dot(a, uw0) + dot(b, uw1); }
-                    if (t_cnt > 5u) { const float4 a = float4(*(const device half4 *)(x5 + k_off)); const float4 b = float4(*(const device half4 *)(x5 + k_off + 4u)); g5 += dot(a, gw0) + dot(b, gw1); u5 += dot(a, uw0) + dot(b, uw1); }
-                    if (t_cnt > 6u) { const float4 a = float4(*(const device half4 *)(x6 + k_off)); const float4 b = float4(*(const device half4 *)(x6 + k_off + 4u)); g6 += dot(a, gw0) + dot(b, gw1); u6 += dot(a, uw0) + dot(b, uw1); }
-                    if (t_cnt > 7u) { const float4 a = float4(*(const device half4 *)(x7 + k_off)); const float4 b = float4(*(const device half4 *)(x7 + k_off + 4u)); g7 += dot(a, gw0) + dot(b, gw1); u7 += dot(a, uw0) + dot(b, uw1); }
+                const half2 gsb = gate_sb[row_sb_base + g];
+                const half2 usb = up_sb[row_sb_base + g];
+                float4 gw0, gw1, uw0, uw1;
+                if (Q_BITS == 4u) {
+                    const uint w_off = g * 32u + lane_in_grp * 4u;
+                    dequant8_q4(*(const device uint32_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
+                    dequant8_q4(*(const device uint32_t *)(up_qw + row_w_base + w_off), float(usb.x), float(usb.y), uw0, uw1);
+                } else if (Q_BITS == 3u) {
+                    const uint w_off = g * 24u + lane_in_grp * 3u;
+                    const device uchar *gwp = gate_qw + row_w_base + w_off;
+                    const device uchar *uwp = up_qw + row_w_base + w_off;
+                    dequant8_q3(gwp[0], gwp[1], gwp[2], float(gsb.x), float(gsb.y), gw0, gw1);
+                    dequant8_q3(uwp[0], uwp[1], uwp[2], float(usb.x), float(usb.y), uw0, uw1);
+                } else {
+                    const uint w_off = g * 16u + lane_in_grp * 2u;
+                    dequant8_q2(*(const device uint16_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
+                    dequant8_q2(*(const device uint16_t *)(up_qw + row_w_base + w_off), float(usb.x), float(usb.y), uw0, uw1);
                 }
 
-                const float sg0 = simd_sum(g0), su0 = simd_sum(u0);
-                const float sg1 = simd_sum(g1), su1 = simd_sum(u1);
-                const float sg2 = simd_sum(g2), su2 = simd_sum(u2);
-                const float sg3 = simd_sum(g3), su3 = simd_sum(u3);
-                const float sg4 = simd_sum(g4), su4 = simd_sum(u4);
-                const float sg5 = simd_sum(g5), su5 = simd_sum(u5);
-                const float sg6 = simd_sum(g6), su6 = simd_sum(u6);
-                const float sg7 = simd_sum(g7), su7 = simd_sum(u7);
-                if (lane == 0u) {
-                    inter[ulong(s0 + t_base + 0u) * p.intermediate_size + row] = half(apply_swiglu(sg0, su0, p.swiglu_limit));
-                    inter[ulong(s0 + t_base + 1u) * p.intermediate_size + row] = half(apply_swiglu(sg1, su1, p.swiglu_limit));
-                    inter[ulong(s0 + t_base + 2u) * p.intermediate_size + row] = half(apply_swiglu(sg2, su2, p.swiglu_limit));
-                    inter[ulong(s0 + t_base + 3u) * p.intermediate_size + row] = half(apply_swiglu(sg3, su3, p.swiglu_limit));
-                    inter[ulong(s0 + t_base + 4u) * p.intermediate_size + row] = half(apply_swiglu(sg4, su4, p.swiglu_limit));
-                    if (t_cnt > 5u) inter[ulong(s0 + t_base + 5u) * p.intermediate_size + row] = half(apply_swiglu(sg5, su5, p.swiglu_limit));
-                    if (t_cnt > 6u) inter[ulong(s0 + t_base + 6u) * p.intermediate_size + row] = half(apply_swiglu(sg6, su6, p.swiglu_limit));
-                    if (t_cnt > 7u) inter[ulong(s0 + t_base + 7u) * p.intermediate_size + row] = half(apply_swiglu(sg7, su7, p.swiglu_limit));
-                }
+                const uint k_off = g * Q_GROUP_SIZE + lane_in_grp * 8u;
+                { const device half *xp = x + ulong(simd_broadcast(lane_tok, 0u)) * p.hidden_size + k_off; const float4 a = float4(*(const device half4 *)xp); const float4 b = float4(*(const device half4 *)(xp + 4u)); g0 += dot(a, gw0) + dot(b, gw1); u0 += dot(a, uw0) + dot(b, uw1); }
+                if (t_cnt > 1u) { const device half *xp = x + ulong(simd_broadcast(lane_tok, 1u)) * p.hidden_size + k_off; const float4 a = float4(*(const device half4 *)xp); const float4 b = float4(*(const device half4 *)(xp + 4u)); g1 += dot(a, gw0) + dot(b, gw1); u1 += dot(a, uw0) + dot(b, uw1); }
+                if (t_cnt > 2u) { const device half *xp = x + ulong(simd_broadcast(lane_tok, 2u)) * p.hidden_size + k_off; const float4 a = float4(*(const device half4 *)xp); const float4 b = float4(*(const device half4 *)(xp + 4u)); g2 += dot(a, gw0) + dot(b, gw1); u2 += dot(a, uw0) + dot(b, uw1); }
+                if (t_cnt > 3u) { const device half *xp = x + ulong(simd_broadcast(lane_tok, 3u)) * p.hidden_size + k_off; const float4 a = float4(*(const device half4 *)xp); const float4 b = float4(*(const device half4 *)(xp + 4u)); g3 += dot(a, gw0) + dot(b, gw1); u3 += dot(a, uw0) + dot(b, uw1); }
+                if (t_cnt > 4u) { const device half *xp = x + ulong(simd_broadcast(lane_tok, 4u)) * p.hidden_size + k_off; const float4 a = float4(*(const device half4 *)xp); const float4 b = float4(*(const device half4 *)(xp + 4u)); g4 += dot(a, gw0) + dot(b, gw1); u4 += dot(a, uw0) + dot(b, uw1); }
+                if (t_cnt > 5u) { const device half *xp = x + ulong(simd_broadcast(lane_tok, 5u)) * p.hidden_size + k_off; const float4 a = float4(*(const device half4 *)xp); const float4 b = float4(*(const device half4 *)(xp + 4u)); g5 += dot(a, gw0) + dot(b, gw1); u5 += dot(a, uw0) + dot(b, uw1); }
+                if (t_cnt > 6u) { const device half *xp = x + ulong(simd_broadcast(lane_tok, 6u)) * p.hidden_size + k_off; const float4 a = float4(*(const device half4 *)xp); const float4 b = float4(*(const device half4 *)(xp + 4u)); g6 += dot(a, gw0) + dot(b, gw1); u6 += dot(a, uw0) + dot(b, uw1); }
+                if (t_cnt > 7u) { const device half *xp = x + ulong(simd_broadcast(lane_tok, 7u)) * p.hidden_size + k_off; const float4 a = float4(*(const device half4 *)xp); const float4 b = float4(*(const device half4 *)(xp + 4u)); g7 += dot(a, gw0) + dot(b, gw1); u7 += dot(a, uw0) + dot(b, uw1); }
             }
-            t_base += t_cnt;
+
+            float sg = simd_sum(g0), su = simd_sum(u0);
+            if (t_cnt > 1u) { const float vg = simd_sum(g1), vu = simd_sum(u1); if (lane == 1u) { sg = vg; su = vu; } }
+            if (t_cnt > 2u) { const float vg = simd_sum(g2), vu = simd_sum(u2); if (lane == 2u) { sg = vg; su = vu; } }
+            if (t_cnt > 3u) { const float vg = simd_sum(g3), vu = simd_sum(u3); if (lane == 3u) { sg = vg; su = vu; } }
+            if (t_cnt > 4u) { const float vg = simd_sum(g4), vu = simd_sum(u4); if (lane == 4u) { sg = vg; su = vu; } }
+            if (t_cnt > 5u) { const float vg = simd_sum(g5), vu = simd_sum(u5); if (lane == 5u) { sg = vg; su = vu; } }
+            if (t_cnt > 6u) { const float vg = simd_sum(g6), vu = simd_sum(u6); if (lane == 6u) { sg = vg; su = vu; } }
+            if (t_cnt > 7u) { const float vg = simd_sum(g7), vu = simd_sum(u7); if (lane == 7u) { sg = vg; su = vu; } }
+            if (lane < t_cnt) {
+                inter[ulong(s0 + t_base + lane) * p.intermediate_size + row] = half(apply_swiglu(sg, su, p.swiglu_limit));
+            }
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Kernel 4: Deduplicated MoE Fused 3-bit / 4-bit Down Projection * Weight
+// Kernel 4: Deduplicated MoE Fused 2-bit / 3-bit / 4-bit Down Projection * Weight
 //
 // Geometry: 4 simdgroups / threadgroup (128 threads), 4 output rows / simdgroup
 // (16 rows / threadgroup). Reads each active expert's down_proj weights ONCE
-// across all assigned tokens, scales by routing_weights[s], and writes fp32
+// across all assigned tokens (count_u == 1 clamped 4-row overlapped load burst;
+// count_u > 1 unified 8-token tile with hoisted lane-parallel slot metadata and
+// coalesced epilogue stores), scales by routing_weights[s], and writes fp32
 // partial outputs to down_out[(tok * top_k + k_idx) * hidden_size + row] with
 // zero atomics and zero write races.
 // ---------------------------------------------------------------------------
@@ -895,8 +852,20 @@ kernel void ami_moe_down_proj(const device half *inter [[buffer(0)]],
 
     if (count_u == 1u) {
         const device half *in_row = inter + ulong(s0) * p.intermediate_size;
-        const bool full_rows = (row0 + ROWS_PER_SG <= p.hidden_size);
-        float acc[ROWS_PER_SG] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const uint max_row = p.hidden_size - 1u;
+        const uint r0 = row0;
+        const uint r1 = min(row0 + 1u, max_row);
+        const uint r2 = min(row0 + 2u, max_row);
+        const uint r3 = min(row0 + 3u, max_row);
+        const ulong sb0_base = ulong(r0) * p.num_groups;
+        const ulong sb1_base = ulong(r1) * p.num_groups;
+        const ulong sb2_base = ulong(r2) * p.num_groups;
+        const ulong sb3_base = ulong(r3) * p.num_groups;
+        const ulong w0_base = ulong(r0) * p.row_bytes;
+        const ulong w1_base = ulong(r1) * p.row_bytes;
+        const ulong w2_base = ulong(r2) * p.row_bytes;
+        const ulong w3_base = ulong(r3) * p.row_bytes;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
         for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
             const uint g = g_base + sub_group;
@@ -908,24 +877,55 @@ kernel void ami_moe_down_proj(const device half *inter [[buffer(0)]],
             const float4 fx0 = float4(*(const device half4 *)(in_row + k_off));
             const float4 fx1 = float4(*(const device half4 *)(in_row + k_off + 4u));
 
-            for (uint r = 0u; r < ROWS_PER_SG; r++) {
-                const uint row = row0 + r;
-                if (full_rows || row < p.hidden_size) {
-                    const half2 sb = down_sb[ulong(row) * p.num_groups + g];
-                    float4 dw0, dw1;
-                    if (Q_BITS == 4u) {
-                        const ulong row_w_off = ulong(row) * p.row_bytes + g * 32u + lane_in_grp * 4u;
-                        dequant8_q4(*(const device uint32_t *)(down_qw + row_w_off), float(sb.x), float(sb.y), dw0, dw1);
-                    } else if (Q_BITS == 3u) {
-                        const ulong row_w_off = ulong(row) * p.row_bytes + g * 24u + lane_in_grp * 3u;
-                        const device uchar *wp = down_qw + row_w_off;
-                        dequant8_q3(wp[0], wp[1], wp[2], float(sb.x), float(sb.y), dw0, dw1);
-                    } else {
-                        const ulong row_w_off = ulong(row) * p.row_bytes + g * 16u + lane_in_grp * 2u;
-                        dequant8_q2(*(const device uint16_t *)(down_qw + row_w_off), float(sb.x), float(sb.y), dw0, dw1);
-                    }
-                    acc[r] += dot(fx0, dw0) + dot(fx1, dw1);
-                }
+            const half2 sb0 = down_sb[sb0_base + g];
+            const half2 sb1 = down_sb[sb1_base + g];
+            const half2 sb2 = down_sb[sb2_base + g];
+            const half2 sb3 = down_sb[sb3_base + g];
+            if (Q_BITS == 4u) {
+                const uint w_off = g * 32u + lane_in_grp * 4u;
+                const uint32_t raw0 = *(const device uint32_t *)(down_qw + w0_base + w_off);
+                const uint32_t raw1 = *(const device uint32_t *)(down_qw + w1_base + w_off);
+                const uint32_t raw2 = *(const device uint32_t *)(down_qw + w2_base + w_off);
+                const uint32_t raw3 = *(const device uint32_t *)(down_qw + w3_base + w_off);
+                float4 dw0, dw1;
+                dequant8_q4(raw0, float(sb0.x), float(sb0.y), dw0, dw1);
+                acc0 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q4(raw1, float(sb1.x), float(sb1.y), dw0, dw1);
+                acc1 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q4(raw2, float(sb2.x), float(sb2.y), dw0, dw1);
+                acc2 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q4(raw3, float(sb3.x), float(sb3.y), dw0, dw1);
+                acc3 += dot(fx0, dw0) + dot(fx1, dw1);
+            } else if (Q_BITS == 3u) {
+                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const device uchar *wp0 = down_qw + w0_base + w_off;
+                const device uchar *wp1 = down_qw + w1_base + w_off;
+                const device uchar *wp2 = down_qw + w2_base + w_off;
+                const device uchar *wp3 = down_qw + w3_base + w_off;
+                float4 dw0, dw1;
+                dequant8_q3(wp0[0], wp0[1], wp0[2], float(sb0.x), float(sb0.y), dw0, dw1);
+                acc0 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q3(wp1[0], wp1[1], wp1[2], float(sb1.x), float(sb1.y), dw0, dw1);
+                acc1 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q3(wp2[0], wp2[1], wp2[2], float(sb2.x), float(sb2.y), dw0, dw1);
+                acc2 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q3(wp3[0], wp3[1], wp3[2], float(sb3.x), float(sb3.y), dw0, dw1);
+                acc3 += dot(fx0, dw0) + dot(fx1, dw1);
+            } else {
+                const uint w_off = g * 16u + lane_in_grp * 2u;
+                const uint16_t raw0 = *(const device uint16_t *)(down_qw + w0_base + w_off);
+                const uint16_t raw1 = *(const device uint16_t *)(down_qw + w1_base + w_off);
+                const uint16_t raw2 = *(const device uint16_t *)(down_qw + w2_base + w_off);
+                const uint16_t raw3 = *(const device uint16_t *)(down_qw + w3_base + w_off);
+                float4 dw0, dw1;
+                dequant8_q2(raw0, float(sb0.x), float(sb0.y), dw0, dw1);
+                acc0 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q2(raw1, float(sb1.x), float(sb1.y), dw0, dw1);
+                acc1 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q2(raw2, float(sb2.x), float(sb2.y), dw0, dw1);
+                acc2 += dot(fx0, dw0) + dot(fx1, dw1);
+                dequant8_q2(raw3, float(sb3.x), float(sb3.y), dw0, dw1);
+                acc3 += dot(fx0, dw0) + dot(fx1, dw1);
             }
         }
 
@@ -934,135 +934,89 @@ kernel void ami_moe_down_proj(const device half *inter [[buffer(0)]],
         const float rw = routing_weights[s0];
         const ulong out_base = (ulong(tok) * p.top_k + k_idx) * p.hidden_size;
 
-        for (uint r = 0u; r < ROWS_PER_SG; r++) {
-            const float total = simd_sum(acc[r]);
-            if (lane == 0u && (row0 + r) < p.hidden_size) {
-                down_out[out_base + row0 + r] = total * rw;
-            }
+        const float t0 = simd_sum(acc0);
+        const float t1 = simd_sum(acc1);
+        const float t2 = simd_sum(acc2);
+        const float t3 = simd_sum(acc3);
+        if (lane == 0u) {
+            down_out[out_base + row0 + 0u] = t0 * rw;
+            if (row0 + 1u < p.hidden_size) down_out[out_base + row0 + 1u] = t1 * rw;
+            if (row0 + 2u < p.hidden_size) down_out[out_base + row0 + 2u] = t2 * rw;
+            if (row0 + 3u < p.hidden_size) down_out[out_base + row0 + 3u] = t3 * rw;
         }
         return;
     }
 
-    // Multi-token deduplicated path: zero-spill scalar-register batching
-    // dequantizing each down_proj row ONCE across up to 8 tokens (with 4-token
-    // fast path), bit-for-bit identical in FP32 accumulation order to `count_u == 1u`.
-    for (uint t_base = 0u; t_base < count_u; ) {
-        const uint rem = count_u - t_base;
-        if (rem <= 4u) {
-            const device half *i0 = inter + ulong(s0 + t_base + 0u) * p.intermediate_size;
-            const device half *i1 = inter + ulong(s0 + t_base + min(1u, rem - 1u)) * p.intermediate_size;
-            const device half *i2 = inter + ulong(s0 + t_base + min(2u, rem - 1u)) * p.intermediate_size;
-            const device half *i3 = inter + ulong(s0 + t_base + min(3u, rem - 1u)) * p.intermediate_size;
+    // Multi-token deduplicated path: zero-spill unified 8-token weight-stationary
+    // batching with hoisted lane-parallel slot metadata (`token_indices`,
+    // `slot_k_indices`, `routing_weights` read once per 8-token tile across
+    // lanes 0..t_cnt-1 instead of per-row on lane 0), bit-for-bit identical in
+    // FP32 accumulation order to `count_u == 1u`.
+    for (uint t_base = 0u; t_base < count_u; t_base += 8u) {
+        const uint t_cnt = min(8u, count_u - t_base);
+        const device half *i_base = inter + ulong(s0 + t_base) * p.intermediate_size;
+        const ulong i_stride = ulong(p.intermediate_size);
 
-            for (uint r = 0u; r < ROWS_PER_SG; r++) {
-                const uint row = row0 + r;
-                if (row >= p.hidden_size) {
-                    break;
-                }
-                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                const ulong row_w_base = ulong(row) * p.row_bytes;
-                const ulong row_sb_base = ulong(row) * p.num_groups;
+        ulong lane_out_base = 0ul;
+        float lane_rw = 0.0f;
+        if (lane < t_cnt) {
+            const uint s = s0 + t_base + lane;
+            lane_out_base = (ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size;
+            lane_rw = routing_weights[s];
+        }
 
-                for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
-                    const uint g = g_base + sub_group;
-                    if (g >= p.num_groups) {
-                        continue;
-                    }
-                    const half2 sb = down_sb[row_sb_base + g];
-                    float4 dw0, dw1;
-                    if (Q_BITS == 4u) {
-                        const uint w_off = g * 32u + lane_in_grp * 4u;
-                        dequant8_q4(*(const device uint32_t *)(down_qw + row_w_base + w_off), float(sb.x), float(sb.y), dw0, dw1);
-                    } else if (Q_BITS == 3u) {
-                        const uint w_off = g * 24u + lane_in_grp * 3u;
-                        const device uchar *wp = down_qw + row_w_base + w_off;
-                        dequant8_q3(wp[0], wp[1], wp[2], float(sb.x), float(sb.y), dw0, dw1);
-                    } else {
-                        const uint w_off = g * 16u + lane_in_grp * 2u;
-                        dequant8_q2(*(const device uint16_t *)(down_qw + row_w_base + w_off), float(sb.x), float(sb.y), dw0, dw1);
-                    }
-
-                    const uint k_off = g * Q_GROUP_SIZE + lane_in_grp * 8u;
-                    a0 += dot(float4(*(const device half4 *)(i0 + k_off)), dw0) + dot(float4(*(const device half4 *)(i0 + k_off + 4u)), dw1);
-                    if (rem > 1u) a1 += dot(float4(*(const device half4 *)(i1 + k_off)), dw0) + dot(float4(*(const device half4 *)(i1 + k_off + 4u)), dw1);
-                    if (rem > 2u) a2 += dot(float4(*(const device half4 *)(i2 + k_off)), dw0) + dot(float4(*(const device half4 *)(i2 + k_off + 4u)), dw1);
-                    if (rem > 3u) a3 += dot(float4(*(const device half4 *)(i3 + k_off)), dw0) + dot(float4(*(const device half4 *)(i3 + k_off + 4u)), dw1);
-                }
-
-                const float sa0 = simd_sum(a0), sa1 = simd_sum(a1), sa2 = simd_sum(a2), sa3 = simd_sum(a3);
-                if (lane == 0u) {
-                    { const uint s = s0 + t_base + 0u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa0 * routing_weights[s]; }
-                    if (rem > 1u) { const uint s = s0 + t_base + 1u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa1 * routing_weights[s]; }
-                    if (rem > 2u) { const uint s = s0 + t_base + 2u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa2 * routing_weights[s]; }
-                    if (rem > 3u) { const uint s = s0 + t_base + 3u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa3 * routing_weights[s]; }
-                }
+        for (uint r = 0u; r < ROWS_PER_SG; r++) {
+            const uint row = row0 + r;
+            if (row >= p.hidden_size) {
+                break;
             }
-            t_base += rem;
-        } else {
-            const uint t_cnt = min(8u, rem);
-            const device half *i0 = inter + ulong(s0 + t_base + 0u) * p.intermediate_size;
-            const device half *i1 = inter + ulong(s0 + t_base + 1u) * p.intermediate_size;
-            const device half *i2 = inter + ulong(s0 + t_base + 2u) * p.intermediate_size;
-            const device half *i3 = inter + ulong(s0 + t_base + 3u) * p.intermediate_size;
-            const device half *i4 = inter + ulong(s0 + t_base + 4u) * p.intermediate_size;
-            const device half *i5 = inter + ulong(s0 + t_base + min(5u, t_cnt - 1u)) * p.intermediate_size;
-            const device half *i6 = inter + ulong(s0 + t_base + min(6u, t_cnt - 1u)) * p.intermediate_size;
-            const device half *i7 = inter + ulong(s0 + t_base + min(7u, t_cnt - 1u)) * p.intermediate_size;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            const ulong row_w_base = ulong(row) * p.row_bytes;
+            const ulong row_sb_base = ulong(row) * p.num_groups;
 
-            for (uint r = 0u; r < ROWS_PER_SG; r++) {
-                const uint row = row0 + r;
-                if (row >= p.hidden_size) {
-                    break;
+            for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
+                const uint g = g_base + sub_group;
+                if (g >= p.num_groups) {
+                    continue;
                 }
-                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-                const ulong row_w_base = ulong(row) * p.row_bytes;
-                const ulong row_sb_base = ulong(row) * p.num_groups;
-
-                for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
-                    const uint g = g_base + sub_group;
-                    if (g >= p.num_groups) {
-                        continue;
-                    }
-                    const half2 sb = down_sb[row_sb_base + g];
-                    float4 dw0, dw1;
-                    if (Q_BITS == 4u) {
-                        const uint w_off = g * 32u + lane_in_grp * 4u;
-                        dequant8_q4(*(const device uint32_t *)(down_qw + row_w_base + w_off), float(sb.x), float(sb.y), dw0, dw1);
-                    } else if (Q_BITS == 3u) {
-                        const uint w_off = g * 24u + lane_in_grp * 3u;
-                        const device uchar *wp = down_qw + row_w_base + w_off;
-                        dequant8_q3(wp[0], wp[1], wp[2], float(sb.x), float(sb.y), dw0, dw1);
-                    } else {
-                        const uint w_off = g * 16u + lane_in_grp * 2u;
-                        dequant8_q2(*(const device uint16_t *)(down_qw + row_w_base + w_off), float(sb.x), float(sb.y), dw0, dw1);
-                    }
-
-                    const uint k_off = g * Q_GROUP_SIZE + lane_in_grp * 8u;
-                    a0 += dot(float4(*(const device half4 *)(i0 + k_off)), dw0) + dot(float4(*(const device half4 *)(i0 + k_off + 4u)), dw1);
-                    a1 += dot(float4(*(const device half4 *)(i1 + k_off)), dw0) + dot(float4(*(const device half4 *)(i1 + k_off + 4u)), dw1);
-                    a2 += dot(float4(*(const device half4 *)(i2 + k_off)), dw0) + dot(float4(*(const device half4 *)(i2 + k_off + 4u)), dw1);
-                    a3 += dot(float4(*(const device half4 *)(i3 + k_off)), dw0) + dot(float4(*(const device half4 *)(i3 + k_off + 4u)), dw1);
-                    a4 += dot(float4(*(const device half4 *)(i4 + k_off)), dw0) + dot(float4(*(const device half4 *)(i4 + k_off + 4u)), dw1);
-                    if (t_cnt > 5u) a5 += dot(float4(*(const device half4 *)(i5 + k_off)), dw0) + dot(float4(*(const device half4 *)(i5 + k_off + 4u)), dw1);
-                    if (t_cnt > 6u) a6 += dot(float4(*(const device half4 *)(i6 + k_off)), dw0) + dot(float4(*(const device half4 *)(i6 + k_off + 4u)), dw1);
-                    if (t_cnt > 7u) a7 += dot(float4(*(const device half4 *)(i7 + k_off)), dw0) + dot(float4(*(const device half4 *)(i7 + k_off + 4u)), dw1);
+                const half2 sb = down_sb[row_sb_base + g];
+                float4 dw0, dw1;
+                if (Q_BITS == 4u) {
+                    const uint w_off = g * 32u + lane_in_grp * 4u;
+                    dequant8_q4(*(const device uint32_t *)(down_qw + row_w_base + w_off), float(sb.x), float(sb.y), dw0, dw1);
+                } else if (Q_BITS == 3u) {
+                    const uint w_off = g * 24u + lane_in_grp * 3u;
+                    const device uchar *wp = down_qw + row_w_base + w_off;
+                    dequant8_q3(wp[0], wp[1], wp[2], float(sb.x), float(sb.y), dw0, dw1);
+                } else {
+                    const uint w_off = g * 16u + lane_in_grp * 2u;
+                    dequant8_q2(*(const device uint16_t *)(down_qw + row_w_base + w_off), float(sb.x), float(sb.y), dw0, dw1);
                 }
 
-                const float sa0 = simd_sum(a0), sa1 = simd_sum(a1), sa2 = simd_sum(a2), sa3 = simd_sum(a3);
-                const float sa4 = simd_sum(a4), sa5 = simd_sum(a5), sa6 = simd_sum(a6), sa7 = simd_sum(a7);
-                if (lane == 0u) {
-                    { const uint s = s0 + t_base + 0u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa0 * routing_weights[s]; }
-                    { const uint s = s0 + t_base + 1u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa1 * routing_weights[s]; }
-                    { const uint s = s0 + t_base + 2u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa2 * routing_weights[s]; }
-                    { const uint s = s0 + t_base + 3u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa3 * routing_weights[s]; }
-                    { const uint s = s0 + t_base + 4u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa4 * routing_weights[s]; }
-                    if (t_cnt > 5u) { const uint s = s0 + t_base + 5u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa5 * routing_weights[s]; }
-                    if (t_cnt > 6u) { const uint s = s0 + t_base + 6u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa6 * routing_weights[s]; }
-                    if (t_cnt > 7u) { const uint s = s0 + t_base + 7u; down_out[(ulong(token_indices[s]) * p.top_k + slot_k_indices[s]) * p.hidden_size + row] = sa7 * routing_weights[s]; }
-                }
+                const uint k_off = g * Q_GROUP_SIZE + lane_in_grp * 8u;
+                const device half *ip = i_base + k_off;
+                a0 += dot(float4(*(const device half4 *)ip), dw0) + dot(float4(*(const device half4 *)(ip + 4u)), dw1);
+                if (t_cnt > 1u) { const device half *p1 = ip + 1ul * i_stride; a1 += dot(float4(*(const device half4 *)p1), dw0) + dot(float4(*(const device half4 *)(p1 + 4u)), dw1); }
+                if (t_cnt > 2u) { const device half *p2 = ip + 2ul * i_stride; a2 += dot(float4(*(const device half4 *)p2), dw0) + dot(float4(*(const device half4 *)(p2 + 4u)), dw1); }
+                if (t_cnt > 3u) { const device half *p3 = ip + 3ul * i_stride; a3 += dot(float4(*(const device half4 *)p3), dw0) + dot(float4(*(const device half4 *)(p3 + 4u)), dw1); }
+                if (t_cnt > 4u) { const device half *p4 = ip + 4ul * i_stride; a4 += dot(float4(*(const device half4 *)p4), dw0) + dot(float4(*(const device half4 *)(p4 + 4u)), dw1); }
+                if (t_cnt > 5u) { const device half *p5 = ip + 5ul * i_stride; a5 += dot(float4(*(const device half4 *)p5), dw0) + dot(float4(*(const device half4 *)(p5 + 4u)), dw1); }
+                if (t_cnt > 6u) { const device half *p6 = ip + 6ul * i_stride; a6 += dot(float4(*(const device half4 *)p6), dw0) + dot(float4(*(const device half4 *)(p6 + 4u)), dw1); }
+                if (t_cnt > 7u) { const device half *p7 = ip + 7ul * i_stride; a7 += dot(float4(*(const device half4 *)p7), dw0) + dot(float4(*(const device half4 *)(p7 + 4u)), dw1); }
             }
-            t_base += t_cnt;
+
+            float sa = simd_sum(a0);
+            if (t_cnt > 1u) { const float v = simd_sum(a1); if (lane == 1u) sa = v; }
+            if (t_cnt > 2u) { const float v = simd_sum(a2); if (lane == 2u) sa = v; }
+            if (t_cnt > 3u) { const float v = simd_sum(a3); if (lane == 3u) sa = v; }
+            if (t_cnt > 4u) { const float v = simd_sum(a4); if (lane == 4u) sa = v; }
+            if (t_cnt > 5u) { const float v = simd_sum(a5); if (lane == 5u) sa = v; }
+            if (t_cnt > 6u) { const float v = simd_sum(a6); if (lane == 6u) sa = v; }
+            if (t_cnt > 7u) { const float v = simd_sum(a7); if (lane == 7u) sa = v; }
+            if (lane < t_cnt) {
+                down_out[lane_out_base + row] = sa * lane_rw;
+            }
         }
     }
 }
