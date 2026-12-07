@@ -14,8 +14,10 @@ from aminfer_tools import APPLE_PAGE_SIZE
 from aminfer_tools.agx_check import (
     DEFAULT_ARCH,
     DEFAULT_MAX_SPILL_BYTES,
+    VALID_AGX_SUITES,
     AgxCheckError,
     format_report_table,
+    resolve_kernel_manifest,
     run_agx_register_check,
 )
 from aminfer_tools.amf import (
@@ -62,6 +64,13 @@ from aminfer_tools.cold_regression import (
     DEFAULT_TIMEOUT_S,
     VALID_ANE_POLICIES,
     run_cold_regression_guard,
+)
+from aminfer_tools.dmtp import (
+    DMTP_QUANT_PROFILES,
+    export_qwen4_dmtp,
+    is_dmtp_checkpoint,
+    is_dmtp_config,
+    validate_dmtp_metadata_dir,
 )
 from aminfer_tools.gguf import pack_amf_from_gguf
 from aminfer_tools.inkling2 import (
@@ -464,12 +473,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     pack.add_argument(
         "--quant-profile",
-        choices=QUANT_PROFILES,
+        choices=(*QUANT_PROFILES, *DMTP_QUANT_PROFILES),
         default="uniform",
         help=(
             "Quantization profile: uniform (default, preserves source dtypes unchanged) or "
-            "gsq-rco (ADR-0017 offline GSQ + RCO per-tensor / per-expert hybrid quantization)"
+            "gsq-rco (ADR-0017 offline GSQ + RCO per-tensor / per-expert hybrid quantization); "
+            "DMTP checkpoints also accept bf16, q4-linear, or q4-all"
         ),
+    )
+    pack.add_argument(
+        "--quantize-codebooks",
+        action="store_true",
+        help="Also quantize DMTP candidate_selector codebooks to q4_affine when exporting quantized DMTP",
     )
     pack.add_argument(
         "--target-bits",
@@ -1496,6 +1511,33 @@ def _build_parser() -> argparse.ArgumentParser:
     sling3.add_argument("--model-id", default=None)
     sling3.add_argument("--seed", type=int, default=42)
 
+    cdmtp = sub.add_parser(
+        "convert-dmtp",
+        help="Export DMTP (`DFlash2-HC` + `mtp_prefix_conditioner` + `CandidateSelector`) checkpoint to .amf + dmtp_config.json",
+    )
+    cdmtp.add_argument("--input", required=True, type=pathlib.Path, help="Input DMTP directory, index.json, or .safetensors")
+    cdmtp.add_argument("--output", required=True, type=pathlib.Path, help="Output .amf path")
+    cdmtp.add_argument("--config-output", type=pathlib.Path, default=None, help="Output dmtp_config.json path (default: sibling config JSON)")
+    cdmtp.add_argument(
+        "--quant-profile",
+        choices=DMTP_QUANT_PROFILES,
+        default="bf16",
+        help="Quantization profile: bf16 (lossless), q4-linear (2D linears incl. blk_inj in q4_affine), or q4-all (+ codebooks in q4_affine)",
+    )
+    cdmtp.add_argument(
+        "--quantize-codebooks",
+        action="store_true",
+        help="Upgrade q4-linear to q4-all (also quantize predecessor/successor codebooks to q4_affine)",
+    )
+    cdmtp.add_argument("--dtype", choices=DTYPE_MODES, default="bf16", help="Float dtype for unquantized tensors (default: bf16)")
+    cdmtp.add_argument("--group-size", type=int, choices=AFFINE_GROUP_SIZES, default=64, help="Quantization group size (default: 64)")
+    cdmtp.add_argument("--no-rco", action="store_true", help="Disable RCO refinement under q4-linear / q4-all")
+    cdmtp.add_argument("--dflash-block-size", type=int, choices=(8, 16), default=None, help="Optional block_size override")
+    cdmtp.add_argument("--model-id", default=None, help="Override model identifier stored in header")
+    cdmtp.add_argument("--config", type=pathlib.Path, default=None, help="Optional explicit config.json path")
+    cdmtp.add_argument("--no-embed-metadata", action="store_true", help="Do not embed __meta.config_json inside .amf")
+    cdmtp.add_argument("--workers", type=int, default=1, help="Parallel quantization workers/threads (default: 1)")
+
     part = sub.add_parser(
         "partition-experts",
         help=(
@@ -1544,6 +1586,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "glm_moe_dsa",
             "glm5_next",
             "dflash2",
+            "dmtp",
             "bailing_hybrid",
             "ling3",
         ),
@@ -2174,6 +2217,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Repository root containing build.zig and src/kernels (defaults to cwd auto-detection)",
     )
+    agx_check.add_argument(
+        "--suite",
+        choices=VALID_AGX_SUITES,
+        default="baseline",
+        help="Kernel suite to verify: baseline (19 baseline kernels, default), dmtp (10 dflare_gpu.metal DMTP kernels), or all",
+    )
     return parser
 
 
@@ -2289,15 +2338,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             cand_cfg = base_probe / "config.json"
             if cand_cfg.is_file():
                 probe_cfg_p = cand_cfg
+        is_standalone_dmtp = False
         is_standalone_dflash2 = False
-        if probe_cfg_p is not None and probe_cfg_p.is_file() and not _is_gguf_input(in_p):
+        if not _is_gguf_input(in_p):
+            is_standalone_dmtp = is_dmtp_checkpoint(in_p, config_path=probe_cfg_p)
+        if not is_standalone_dmtp and probe_cfg_p is not None and probe_cfg_p.is_file() and not _is_gguf_input(in_p):
             try:
                 probe_cfg_obj = json.loads(probe_cfg_p.read_text(encoding="utf-8"))
             except ValueError:
                 probe_cfg_obj = None
             if isinstance(probe_cfg_obj, dict) and is_glm5_dflash2_config(probe_cfg_obj):
                 is_standalone_dflash2 = True
-        use_qwen4_pipeline = (not is_standalone_dflash2) and (
+        if not is_standalone_dmtp:
+            if args.quant_profile not in QUANT_PROFILES:
+                parser.error(f"--quant-profile {args.quant_profile!r} is only valid for DMTP checkpoints")
+            if args.quantize_codebooks:
+                parser.error("--quantize-codebooks is only valid for DMTP checkpoints")
+        use_qwen4_pipeline = (not is_standalone_dmtp) and (not is_standalone_dflash2) and (
             args.ple_output is not None
             or args.ple_shards != 1
             or args.ple_fp8_export
@@ -2314,7 +2371,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         stripped_vision = 0
         extra_notes: list[str] = []
-        if is_standalone_dflash2:
+        if is_standalone_dmtp:
+            eff_dmtp_profile = (
+                ("q4-all" if args.quantize_codebooks else "q4-linear")
+                if args.coding_priority
+                else args.quant_profile
+            )
+            eff_dmtp_cfg_out = args.config_output or args.dflash2_config_output
+            eff_dmtp_dtype = "bf16" if args.dtype == "auto" else args.dtype
+            metas = export_qwen4_dmtp(
+                in_p,
+                args.output,
+                block_size_override=args.dflash_block_size,
+                model_id=args.model_id,
+                dtype_mode=eff_dmtp_dtype,
+                quant_profile=eff_dmtp_profile,
+                group_size=args.group_size or 64,
+                use_rco=not args.no_rco,
+                quantize_codebooks=bool(args.quantize_codebooks),
+                embed_metadata=True,
+                config_output=eff_dmtp_cfg_out,
+                config_path=args.config,
+                workers=args.workers,
+            )
+            extra_notes.append("arch=dmtp")
+            if eff_dmtp_cfg_out is not None:
+                extra_notes.append(f"config={eff_dmtp_cfg_out.name}")
+        elif is_standalone_dflash2:
             eff_quant_profile = "gsq-rco" if args.coding_priority else args.quant_profile
             eff_df2_cfg_out = args.config_output or args.dflash2_config_output
             metas = export_glm5_dflash2(
@@ -2575,7 +2658,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 extra_notes.append(f"vision_tensors={stats_map['included_vision_tensors']}")
             reported_output = args.output
         elapsed = time.monotonic() - started
-        if is_standalone_dflash2 or (not use_qwen4_pipeline and _is_gguf_input(args.input)):
+        if is_standalone_dmtp or is_standalone_dflash2 or (not use_qwen4_pipeline and _is_gguf_input(args.input)):
             reported_output = args.output
         total_bytes = reported_output.stat().st_size
         by_dtype: dict[str, int] = {}
@@ -2940,12 +3023,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "check-agx-registers":
         try:
+            eff_manifest = None if args.suite == "baseline" else resolve_kernel_manifest(args.suite)
             agx_report = run_agx_register_check(
                 arches=args.arch,
                 kernel_filter=args.kernel,
                 max_spill=args.max_spill,
                 report_only=bool(args.report_only),
                 repo_root=args.repo_root,
+                manifest=eff_manifest,
             )
         except (AgxCheckError, FileNotFoundError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
@@ -3809,6 +3894,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
+    if args.command == "convert-dmtp":
+        started = time.monotonic()
+        eff_mid = (args.model_id or (args.input.name if args.input.is_dir() else args.output.stem))[:63]
+        metas = export_qwen4_dmtp(
+            args.input,
+            args.output,
+            block_size_override=args.dflash_block_size,
+            model_id=eff_mid,
+            dtype_mode=args.dtype,
+            quant_profile=args.quant_profile,
+            group_size=args.group_size,
+            use_rco=not args.no_rco,
+            quantize_codebooks=bool(args.quantize_codebooks),
+            embed_metadata=not args.no_embed_metadata,
+            config_output=args.config_output,
+            config_path=args.config,
+            workers=args.workers,
+        )
+        elapsed = time.monotonic() - started
+        total_bytes = args.output.stat().st_size
+        by_dtype: dict[str, int] = {}
+        for m in metas:
+            if m.kind != TensorKind.METADATA:
+                by_dtype[m.dtype.name.lower()] = by_dtype.get(m.dtype.name.lower(), 0) + 1
+        dtype_summary = ", ".join(f"{k}={v}" for k, v in sorted(by_dtype.items()))
+        print(
+            f"converted dmtp ({len(metas)} entries, {total_bytes} bytes, "
+            f"profile={args.quant_profile}) into {args.output} in {elapsed:.2f} s [{dtype_summary}]"
+        )
+        return 0
+
     if args.command == "synth-vit":
         started = time.monotonic()
         vit_cfg = SyntheticVitConfig(
@@ -3864,7 +3980,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             mt = str(raw_cfg.get("model_type", "")).lower()
             tc_mt = str(raw_cfg.get("text_config", {}).get("model_type", "")).lower() if isinstance(raw_cfg.get("text_config"), dict) else ""
             combined_mt = f"{mt} {tc_mt}"
-            if is_glm5_dflash2_config(raw_cfg):
+            if is_dmtp_config(raw_cfg):
+                arch = "dmtp"
+            elif is_glm5_dflash2_config(raw_cfg):
                 arch = "dflash2"
             elif is_ling3_config(raw_cfg):
                 arch = "bailing_hybrid"
@@ -3894,6 +4012,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rep = validate_glm5_next_metadata_dir(base, host_ram_gib=args.host_ram_gib)
             elif arch in ("bailing_hybrid", "ling3"):
                 rep = validate_ling3_metadata_dir(base, host_ram_gib=args.host_ram_gib)
+            elif arch == "dmtp":
+                rep = validate_dmtp_metadata_dir(base)
             elif arch == "dflash2":
                 rep = validate_glm5_dflash2_metadata_dir(base)
             elif arch == "mimo_v2":
@@ -3943,6 +4063,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"(Q4={rep.q4_always_active_plus_mtp_gib:.2f} GiB -> RCO-Q3={rep.rco_q3_always_active_plus_mtp_gib:.2f} GiB, "
                 f"M4_hot_cache={rep.m4_24gb_hot_cache_rco_q3_gib:.2f} GiB), "
                 f"KDA_state={rep.kda_state_bytes_fp32 / (1024**2):.1f} MiB, names>47B={rep.long_backbone_names}"
+            )
+        elif arch == "dmtp":
+            print(
+                f"dmtp metadata OK: layers={rep.num_hidden_layers}, hidden={rep.hidden_size}, "
+                f"block={rep.block_size}, hc=({rep.hc_count}x{rep.hc_lowrank}), "
+                f"selector_rank={rep.selector_rank}, taps={list(rep.target_layer_ids)}, "
+                f"names>47B={rep.long_names}"
             )
         elif arch == "dflash2":
             print(

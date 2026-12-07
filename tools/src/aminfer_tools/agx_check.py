@@ -375,6 +375,97 @@ DEFAULT_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
     ),
 )
 
+VALID_AGX_SUITES: tuple[str, ...] = ("baseline", "dmtp", "all")
+
+# M9.20 DMTP / DFlash2-HC GPU kernels in `src/kernels/dflare_gpu.metal` (kept separate
+# from `DEFAULT_KERNEL_MANIFEST` so the 19-kernel / 38/38 baseline gate remains unchanged).
+DMTP_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
+    KernelSpec(
+        label="dflare_mix_taps_rmsnorm",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflare_mix_taps_rmsnorm",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflare_seed_block",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflare_seed_block",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflare_rmsnorm_rows",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflare_rmsnorm_rows",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflare_qk_norm_rope",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflare_qk_norm_rope",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflare_ctx_kv_norm_rope_store",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflare_ctx_kv_norm_rope_store",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflare_block_gqa_attn",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflare_block_gqa_attn",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflash2_grouped_conv",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflash2_grouped_conv",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflash2_topk_unary_logits",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflash2_topk_unary_logits",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflash2_selector_score_edges",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflash2_selector_score_edges",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dflash2_selector_walk_path",
+        metal_file="src/kernels/dflare_gpu.metal",
+        kernel_name="dflash2_selector_walk_path",
+        function_constants=(),
+        max_spill_bytes=0,
+    ),
+)
+
+
+def resolve_kernel_manifest(suite: str = "baseline") -> tuple[KernelSpec, ...]:
+    """Return kernel manifest for `baseline` (19 kernels), `dmtp` (10 kernels), or `all`."""
+    key = suite.strip().lower()
+    if key == "baseline":
+        return DEFAULT_KERNEL_MANIFEST
+    if key == "dmtp":
+        return DMTP_KERNEL_MANIFEST
+    if key == "all":
+        seen = {spec.label for spec in DEFAULT_KERNEL_MANIFEST}
+        extra = tuple(spec for spec in DMTP_KERNEL_MANIFEST if spec.label not in seen)
+        return DEFAULT_KERNEL_MANIFEST + extra
+    raise ValueError(f"unsupported AGX kernel suite {suite!r}; expected one of {VALID_AGX_SUITES}")
+
 
 def parse_arches(raw_arches: Sequence[str] | None) -> tuple[str, ...]:
     """Normalize repeatable or comma-separated `--arch` arguments preserving order."""
@@ -928,13 +1019,14 @@ def run_agx_register_check(
     report_only: bool = False,
     repo_root: pathlib.Path | None = None,
     manifest: Sequence[KernelSpec] | None = None,
+    suite: str = "baseline",
     max_workers: int | None = None,
 ) -> AgxCheckReport:
     """Compile selected `.metal` kernels and verify AGX register/spill limits."""
     parsed_arches = parse_arches(arches)
     if max_spill is not None and max_spill < 0:
         raise ValueError(f"--max-spill must be >= 0, got {max_spill}")
-    effective_manifest = DEFAULT_KERNEL_MANIFEST if manifest is None else manifest
+    effective_manifest = resolve_kernel_manifest(suite) if manifest is None else manifest
     selected_specs = select_kernels(effective_manifest, kernel_filter)
     resolved_root = detect_repo_root(repo_root)
     if not has_metal_toolchain():
