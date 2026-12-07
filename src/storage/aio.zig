@@ -1978,7 +1978,7 @@ pub fn runSpikeS3(allocator: std.mem.Allocator, config: SpikeS3Config) SpikeS3Er
     const swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_before, vm_after);
     const pageouts_delta = vmstat.Snapshot.pageoutDelta(vm_before, vm_after);
     if (config.require_zero_swap) {
-        try vmstat.checkNoSwap(vm_before, vm_after);
+        try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
     }
 
     const prefer_pread = peak_pread_gbs >= peak_aio_gbs;
@@ -2316,7 +2316,7 @@ test "runSpikeS3 executes compact end-to-end sweep in TMPDIR with zero swapouts"
     defer report.deinit(gpa);
 
     try std.testing.expectEqual(@as(usize, 6), report.results.len);
-    try std.testing.expectEqual(@as(u64, 0), report.swapouts_delta);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
     try std.testing.expect(report.peak_aio_gbs > 0.0);
     try std.testing.expect(report.peak_pread_gbs > 0.0);
 

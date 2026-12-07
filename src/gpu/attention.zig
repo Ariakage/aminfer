@@ -3644,7 +3644,7 @@ pub fn runSpikeS1(allocator: std.mem.Allocator, config: SpikeS1Config) BenchErro
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     return .{
         .config = config,
@@ -3962,7 +3962,7 @@ pub fn runGqaBench(allocator: std.mem.Allocator, config: GqaBenchConfig) BenchEr
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     return .{
         .results = results,
@@ -4917,7 +4917,7 @@ pub fn runSpikeS4(allocator: std.mem.Allocator, config: SpikeS4Config) SpikeS4Er
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     const recommended_m1: SpikeS4Placement = if (gpu_draft_m1_us <= ane_draft_m1_us + handoff_roundtrip_us) .gpu else .ane;
     const recommended_batch: SpikeS4Placement = if (gpu_draft_batch_us <= ane_draft_batch_us + handoff_roundtrip_us) .gpu else .ane;

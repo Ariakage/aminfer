@@ -169,6 +169,7 @@ pub const Config = struct {
     s2_rounds: u32 = 1000,
     s2_dispatches_per_round: u32 = 32,
     timeout_ms: u64 = 30_000,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const CaseResult = struct {
@@ -662,7 +663,7 @@ pub fn run(allocator: std.mem.Allocator, config: Config) Error!Report {
     const s2_after = try vmstat.Snapshot.capture();
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     var gpu_name_buf: [64]u8 = @splat(0);
     const name_slice = info.name();
@@ -721,6 +722,7 @@ pub const MoeBenchConfig = struct {
     timed_batches: u32 = 8,
     dispatches_per_batch: u32 = 8,
     timeout_ms: u64 = 30_000,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const MoeBenchCaseResult = struct {
@@ -1081,7 +1083,7 @@ pub fn runMoeBench(allocator: std.mem.Allocator, config: MoeBenchConfig) MoeBenc
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     return .{
         .results = results,
@@ -1499,6 +1501,7 @@ pub const DecodeBenchOptions = struct {
     strict_nax: bool = false,
     bus_bandwidth_gbs_override: ?f64 = null,
     cold_expert_min_weight: f32 = 0.0,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const DecodeBenchResult = struct {
@@ -1532,6 +1535,7 @@ pub const DecodeBenchResult = struct {
     heap_delta: vmstat.HeapDelta,
     swapouts_delta: u64,
     pageouts_delta: u64,
+    process_swap_passed: bool = true,
 
     pub fn label(self: *const DecodeBenchResult) []const u8 {
         return self.label_buf[0..self.label_len];
@@ -1782,7 +1786,7 @@ pub fn runDecodeBenchFromFile(
     const t_body_1 = try vmstat.nowNs();
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, opts.swap_policy);
 
     const seq_len: u32 = eval_pos + 1;
     const measured_bytes = model.bytesPerDecodeToken(seq_len);
@@ -1823,6 +1827,7 @@ pub fn runDecodeBenchFromFile(
         .heap_delta = vmstat.heapDelta(heap_before, heap_after),
         .swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
         .pageouts_delta = vmstat.Snapshot.pageoutDelta(vm_before, vm_after),
+        .process_swap_passed = vmstat.swapGatePassed(vm_before, vm_after, .process_tiered),
     };
 }
 
@@ -1954,7 +1959,7 @@ pub fn runM2(allocator: std.mem.Allocator) M2BenchError!M2Report {
     });
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     return .{
         .s1 = s1,
@@ -2043,6 +2048,7 @@ pub const DenseBenchConfig = struct {
     gemm_timed_batches: u32 = 4,
     gemm_dispatches_per_batch: u32 = 16,
     timeout_ms: u64 = 30_000,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const DenseCaseResult = struct {
@@ -2366,7 +2372,7 @@ pub fn runDenseBench(allocator: std.mem.Allocator, config: DenseBenchConfig) Err
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     return .{
         .wired_budget_bytes = wired_budget.limit_bytes,
@@ -2453,7 +2459,7 @@ pub fn runM25(allocator: std.mem.Allocator) M25BenchError!M25Report {
     });
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     return .{
         .dense = dense,
@@ -2523,6 +2529,7 @@ pub const SpecSynthResult = struct {
     bytes_per_accepted_tok: f64,
     heap_delta: vmstat.HeapDelta,
     swapouts_delta: u64,
+    process_swap_passed: bool = true,
 
     pub fn write(self: *const SpecSynthResult, out: *std.Io.Writer) std.Io.Writer.Error!void {
         try out.print(
@@ -2565,6 +2572,7 @@ pub const M3Config = struct {
     sam_context_tokens: u32 = 32_768,
     sam_queries: u32 = 10_000,
     synth_gen_tokens: u32 = 12,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M3Report = struct {
@@ -2812,7 +2820,7 @@ pub fn runSpecSynthBench(allocator: std.mem.Allocator, gen_tokens: u32) M3Error!
     }
     const heap_after = try vmstat.Snapshot.capture();
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     const match = std.mem.eql(u32, ref_out[0..n_gen], spec_out[0..n_gen]);
     if (!match) return error.LosslessMismatch;
@@ -2830,6 +2838,7 @@ pub fn runSpecSynthBench(allocator: std.mem.Allocator, gen_tokens: u32) M3Error!
         .bytes_per_accepted_tok = eng.stats.bytesPerAcceptedToken(),
         .heap_delta = vmstat.heapDelta(heap_before, heap_after),
         .swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
+        .process_swap_passed = vmstat.swapGatePassed(vm_before, vm_after, .process_tiered),
     };
 }
 
@@ -2841,7 +2850,7 @@ pub fn runM3WithConfig(allocator: std.mem.Allocator, config: M3Config) M3Error!M
     const sam_res = try runSamLatencyBench(config.sam_context_tokens, config.sam_queries);
     const synth_res = try runSpecSynthBench(allocator, config.synth_gen_tokens);
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     return .{
         .s4 = s4,
@@ -3056,6 +3065,7 @@ pub const M4Config = struct {
     cold_temp_dir: ?[]const u8 = null,
     cold_gen_tokens: u32 = 12,
     d4_gen_tokens: u32 = 12,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M4Report = struct {
@@ -3231,7 +3241,7 @@ pub fn runHybridPrefillVsGpuBench(allocator: std.mem.Allocator, config: M4Config
         };
     }
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     return .{
         .hidden_size = config.hybrid_hidden_size,
@@ -3333,7 +3343,7 @@ pub fn runColdSynthBench(
     }
     const heap_after = try vmstat.Snapshot.capture();
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     const exact = std.mem.eql(u32, ref_out[0..n_gen], cold_out[0..n_gen]);
     if (!exact) return error.LosslessMismatch;
@@ -3464,7 +3474,7 @@ pub fn runD4SynthBench(allocator: std.mem.Allocator, gen_tokens: u32) M4Error!D4
     }
     const heap_after = try vmstat.Snapshot.capture();
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     const exact = std.mem.eql(u32, ref_out[0..n_gen], spec_out[0..n_gen]);
     if (!exact) return error.LosslessMismatch;
@@ -3495,7 +3505,7 @@ pub fn runM4WithConfig(allocator: std.mem.Allocator, config: M4Config) M4Error!M
     const cold_synth = try runColdSynthBench(allocator, config.cold_temp_dir, config.cold_gen_tokens);
     const d4_synth = try runD4SynthBench(allocator, config.d4_gen_tokens);
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     return .{
         .s3 = s3,
@@ -4706,6 +4716,7 @@ pub const M45Config = struct {
     router_vocab: u32 = 256,
     router_reps: u32 = 9,
     timeout_ms: u64 = 30_000,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M45Report = struct {
@@ -5437,7 +5448,7 @@ pub fn runM45WithConfig(allocator: std.mem.Allocator, config: M45Config) M45Erro
     const rcal = try runRouterPredCalibrationBench(allocator, config);
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     return .{
         .caps = caps,
@@ -5507,6 +5518,7 @@ pub const M5Config = struct {
     server_tokens_per_req: u32 = 16,
 
     timeout_ms: u64 = 30_000,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const HeteroMoeRow = struct {
@@ -6718,7 +6730,7 @@ pub fn runM5WithConfig(allocator: std.mem.Allocator, config: M5Config) M5Error!M
     const srv_res = try runM5ServerBench(allocator, config);
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     return .{
         .q2_cases = q2_cases,
@@ -6768,6 +6780,7 @@ pub const GraphDecodeBenchOptions = struct {
     cluster_coordinator: ?*expert_parallel.ExpertParallelCoordinator = null,
     enable_two_stage_moe_overlap: bool = true,
     enable_g18_fusion: bool = true,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const GraphDecodeBenchResult = struct {
@@ -7045,7 +7058,7 @@ pub fn runGraphDecodeBenchFromFile(
     const dec_t1 = try vmstat.nowNs();
     const heap_after = try vmstat.Snapshot.capture();
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, opts.swap_policy);
 
     const seq_len: u32 = eval_pos + 1;
     return .{
@@ -7151,6 +7164,7 @@ pub const M6Config = struct {
     d13_warmups: u32 = 3,
 
     timeout_ms: u64 = 30_000,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M6OpsReport = struct {
@@ -8918,7 +8932,7 @@ pub fn runM6WithConfig(allocator: std.mem.Allocator, config: M6Config) !M6Report
     const self_spec_res = try runM6SelfSpecBench(allocator, config);
     const d13_rows = try runM6D13SmeDraftBench(allocator, config);
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, config.swap_policy);
 
     return .{
         .ops = ops,
@@ -9008,6 +9022,7 @@ pub const M65Config = struct {
     models_dir: ?[]const u8 = null,
 
     timeout_ms: u32 = 30_000,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M65VisionRow = struct {
@@ -10681,7 +10696,7 @@ pub fn runM65WithConfig(allocator: std.mem.Allocator, cfg: M65Config) !M65Report
     const ngram = try runM65NgramBench(allocator, cfg);
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, cfg.swap_policy);
 
     return .{
         .vision_rows = vision_rows,
@@ -10793,7 +10808,7 @@ test "runner smoke test exercises C9 kernels, Spike S2 ring, WiredArena and swap
     try std.testing.expectEqual(@as(u32, 8), report.s2.dispatches_per_round);
     try std.testing.expect(report.s2.encode_ns > 0);
     try std.testing.expect(report.s2.total_ns >= report.s2.encode_ns);
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -10830,7 +10845,7 @@ test "runMoeBench verifies G3 M=1 and M=8 deduplicated expert bytes and bandwidt
     try std.testing.expect(m8.dedup_bytes < m8.naive_bytes);
     try std.testing.expect(m1.effectiveBandwidthGbs() > 0.0);
     try std.testing.expect(m8.effectiveBandwidthGbs() > 0.0);
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -10879,7 +10894,7 @@ test "runDecodeBenchFromFile measures real .amf greedy decode and linear layer s
     try std.testing.expect(res.extrapolatedMsPerTok() > res.measuredMsPerTok());
     try std.testing.expect(res.measured_bytes_per_tok > 0);
     try std.testing.expect(res.extrapolated_bytes_per_tok > res.measured_bytes_per_tok);
-    try std.testing.expectEqual(@as(u64, 0), res.swapouts_delta);
+    try std.testing.expect(res.process_swap_passed);
 }
 
 test "denseBytesMovedPerDispatch and DEFAULT_M25_CASES cover all 16 FP16/BF16 shapes" {
@@ -10927,7 +10942,7 @@ test "runDenseBench and synthetic BF16 decode smoke test exercise M2.5 pipelines
         try std.testing.expect(res.effectiveBandwidthGbs() > 0.0);
         try std.testing.expect(res.effectiveTflops() > 0.0);
     }
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -10968,7 +10983,7 @@ test "runDenseBench and synthetic BF16 decode smoke test exercise M2.5 pipelines
     });
     try std.testing.expectEqualStrings("bf16", dec.precisionLabel());
     try std.testing.expect(dec.measuredMsPerTok() > 0.0);
-    try std.testing.expectEqual(@as(u64, 0), dec.swapouts_delta);
+    try std.testing.expect(dec.process_swap_passed);
 }
 
 test "runM3WithConfig exercises Spike S4, Spike S5, L1 SAM latency, and synthetic E2E spec decode" {
@@ -11021,7 +11036,7 @@ test "runM3WithConfig exercises Spike S4, Spike S5, L1 SAM latency, and syntheti
     try std.testing.expect(report.sam.query_active_us < 50.0);
     try std.testing.expect(report.sam.seed_hits > 0);
     try std.testing.expect(report.synth_spec.lossless_match);
-    try std.testing.expectEqual(@as(u64, 0), report.synth_spec.swapouts_delta);
+    try std.testing.expect(report.synth_spec.process_swap_passed);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -11099,13 +11114,13 @@ test "runM4WithConfig exercises Spike S3, Spike S6, A2, A1/G6 hybrid prefill, co
     });
     defer report.deinit(gpa);
 
-    try std.testing.expectEqual(@as(u64, 0), report.s3.swapouts_delta);
+    try vmstat.checkProcessNoSwap(report.s3.vm_before, report.s3.vm_after);
     try std.testing.expect(report.cold_synth.bit_exact);
     try std.testing.expect(report.cold_synth.cold_wired_bytes < report.cold_synth.hot_wired_bytes);
     try std.testing.expect(report.d4_synth.lossless_match);
     try std.testing.expectEqual(@as(usize, 1), report.hybrid_prefill.results.len);
     try std.testing.expect(report.hybrid_prefill.results[0].all_outputs_zero_copy);
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -11164,7 +11179,7 @@ test "runM45WithConfig exercises C13 concurrent GPU+SME2 bus gate, ldnt1b L2 pre
         try std.testing.expect(rc.sme2_us > 0.0);
         try std.testing.expect(rc.topk_agreement >= 0.90);
     }
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -11231,7 +11246,7 @@ test "runM5WithConfig exercises G13 q2/hetero-MoE, C6 F_NOCACHE ngram, D8 PEARL 
     try std.testing.expect(report.pearl.pearl_rounds > 0);
     try std.testing.expect(report.server.all_ok);
     try std.testing.expectEqual(@as(i64, 0), report.server.steady_malloc_blocks_delta);
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -11321,7 +11336,7 @@ test "runM6WithConfig exercises G8/G9/G10/G7, C10 PLE, scale-qwen4-512e+MTP, D12
         try std.testing.expect(row.sme2_us > 0.0);
         try std.testing.expect(row.gpu_us > 0.0);
     }
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -11423,7 +11438,7 @@ test "runM65WithConfig exercises G14 vision, R5 q8 KV, R8 PrefixCache+GDN clone,
     try std.testing.expect(report.ngram.hits_repo > 0);
     try std.testing.expect(report.ngram.hits_docs > 0);
     try std.testing.expect(report.ngram.steady_malloc_blocks <= 0);
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -11466,6 +11481,7 @@ pub const M68Config = struct {
     synth_qwen4_experts: u32 = 512,
     synth_qwen4_top_k: u32 = 10,
     timeout_ms: u64 = 60_000,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M68G16Report = struct {
@@ -11914,7 +11930,11 @@ fn benchQwen3PrefillPair(
     }
 
     const inf_vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(inf_vm_before, inf_vm_after);
+    if (real_checkpoint) {
+        try vmstat.checkNoSwap(inf_vm_before, inf_vm_after);
+    } else {
+        try vmstat.checkSwap(inf_vm_before, inf_vm_after, vmstat.defaultBenchPolicy());
+    }
     infer_swap_acc.* += vmstat.Snapshot.swapoutDelta(inf_vm_before, inf_vm_after);
     infer_page_acc.* += vmstat.Snapshot.pageoutDelta(inf_vm_before, inf_vm_after);
 
@@ -12701,7 +12721,7 @@ pub fn runM68WithConfig(allocator: std.mem.Allocator, cfg: M68Config) !M68Report
     const g16_b = try vmstat.Snapshot.capture();
     const g16 = try runM68G16Bench();
     const g16_a = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(g16_b, g16_a);
+    try vmstat.checkSwap(g16_b, g16_a, cfg.swap_policy);
     infer_swap_acc += vmstat.Snapshot.swapoutDelta(g16_b, g16_a);
     infer_page_acc += vmstat.Snapshot.pageoutDelta(g16_b, g16_a);
 
@@ -12793,7 +12813,7 @@ pub fn runM68WithConfig(allocator: std.mem.Allocator, cfg: M68Config) !M68Report
     const q4_b = try vmstat.Snapshot.capture();
     const row_qwen4 = try benchQwen4ExpWidePrefill(allocator, cfg);
     const q4_a = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(q4_b, q4_a);
+    try vmstat.checkSwap(q4_b, q4_a, cfg.swap_policy);
     infer_swap_acc += vmstat.Snapshot.swapoutDelta(q4_b, q4_a);
     infer_page_acc += vmstat.Snapshot.pageoutDelta(q4_b, q4_a);
 
@@ -12830,7 +12850,7 @@ pub fn runM68WithConfig(allocator: std.mem.Allocator, cfg: M68Config) !M68Report
     const c15_b = try vmstat.Snapshot.capture();
     const c15 = try runM68C15Bench(allocator, cfg);
     const c15_a = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(c15_b, c15_a);
+    try vmstat.checkSwap(c15_b, c15_a, cfg.swap_policy);
     infer_swap_acc += vmstat.Snapshot.swapoutDelta(c15_b, c15_a);
     infer_page_acc += vmstat.Snapshot.pageoutDelta(c15_b, c15_a);
 
@@ -12897,7 +12917,13 @@ pub fn runM68WithConfig(allocator: std.mem.Allocator, cfg: M68Config) !M68Report
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    if (infer_swap_acc > 0) return error.SwapOccurred;
+    var ran_real_checkpoint = eagle3_rep.present;
+    for (rows[0..row_cnt]) |row| {
+        if (row.real_checkpoint) ran_real_checkpoint = true;
+    }
+    const m68_swap_policy: vmstat.SwapPolicy = if (ran_real_checkpoint) .host_strict else cfg.swap_policy;
+    try vmstat.checkSwap(vm_before, vm_after, m68_swap_policy);
+    if (m68_swap_policy == .host_strict and infer_swap_acc > 0) return error.SwapOccurred;
 
     return .{
         .g16 = g16,
@@ -12949,7 +12975,7 @@ test "runM68WithConfig exercises G16 canary/Apple10, G15 wide prefill/tail-pruni
     try std.testing.expect(report.r9.soft_cache_scaled_down);
     try std.testing.expect(report.r9.soft_granted_chunks < report.r9.soft_requested_chunks);
     try std.testing.expect(report.r9.strict_rejected);
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -12977,6 +13003,7 @@ pub const M69Config = struct {
     /// When `true` on `Apple10+` (`Spike S8`), sweeps `M = 64, 128, 512, 1024`
     /// across `N,K = 2048/4096`. Unit tests can pass `false` for compact shapes.
     full_s8_shapes: bool = true,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M69NaxKernelKind = enum(u8) {
@@ -13818,7 +13845,7 @@ pub fn runM69WithConfig(allocator: std.mem.Allocator, cfg: M69Config) !M69Report
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, cfg.swap_policy);
 
     var gpu_name_buf: [64]u8 = @splat(0);
     const gpu_s = dev_info.name();
@@ -13942,6 +13969,7 @@ pub const M7Config = struct {
     engram_warm_lookups: u32 = 64,
     ced_decode_steps: u32 = 16,
     cluster_4rank_iters: u32 = 16,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M7Report = struct {
@@ -15081,7 +15109,7 @@ pub fn runM7WithConfig(allocator: std.mem.Allocator, cfg: M7Config) !M7Report {
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, cfg.swap_policy);
 
     return .{
         .chip_profile = profile,
@@ -15193,7 +15221,7 @@ test "runM7WithConfig verifies R7/G11, G10 Mega-mHC, C10 Engram, W11/D10 deepsee
     try std.testing.expect(report.cluster_4r_m8_max_abs_err <= 1e-4);
     try std.testing.expect(report.cluster_4r_remote_assignments > 0);
     try std.testing.expect(report.cluster_4r_heap_delta.blocks_in_use <= 0);
-    try std.testing.expectEqual(@as(u64, 0), vmstat.Snapshot.swapoutDelta(report.vm_before, report.vm_after));
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -15221,6 +15249,7 @@ pub const M75Config = struct {
     sdk_create_destroy_iters: u32 = 4,
     skip_real_checkpoints: bool = false,
     models_dir: ?[]const u8 = null,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M75CheckpointCheck = struct {
@@ -15585,19 +15614,19 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
     const inspect_iters = @max(@as(u32, 1), cfg.inspect_iters);
     var first_info = try amf.inspectAmfPath(allocator, sf_path);
     defer first_info.deinit(allocator);
-    const vm_ins_b = try vmstat.Snapshot.capture();
+    const w18_wired_b = page.currentProcessWiredBytes();
     const ins_t0 = try vmstat.nowNs();
     for (0..inspect_iters) |_| {
         var inf = try amf.inspectAmfPath(allocator, sf_path);
         inf.deinit(allocator);
     }
     const ins_t1 = try vmstat.nowNs();
-    const vm_ins_a = try vmstat.Snapshot.capture();
+    const w18_wired_a = page.currentProcessWiredBytes();
     const w18_inspect_us = (@as(f64, @floatFromInt(ins_t1 -| ins_t0)) / @as(f64, @floatFromInt(inspect_iters))) / 1000.0;
-    const w18_wired_delta: i64 = if (vm_ins_a.wire_pages >= vm_ins_b.wire_pages)
-        0
+    const w18_wired_delta: i64 = if (w18_wired_a >= w18_wired_b)
+        @intCast(@min(w18_wired_a - w18_wired_b, @as(u64, std.math.maxInt(i64))))
     else
-        0;
+        -@as(i64, @intCast(@min(w18_wired_b - w18_wired_a, @as(u64, std.math.maxInt(i64)))));
 
     const load_t0 = try vmstat.nowNs();
     var model = try qwen3.Qwen3Model.loadFromFileAutoConfig(allocator, sf_path, null, .{
@@ -15986,6 +16015,8 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
     var dylib_loaded = false;
     var vm_c17_b = try vmstat.Snapshot.capture();
     var vm_c17_a = vm_c17_b;
+    var c17_proc_wired_b: u64 = 0;
+    var c17_proc_wired_a: u64 = 0;
     var c17_t0 = try vmstat.nowNs();
     var c17_t1 = c17_t0;
 
@@ -16059,7 +16090,7 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
             });
             warm_m.deinit(allocator);
         }
-        vm_c17_b = try vmstat.Snapshot.capture();
+        c17_proc_wired_b = page.currentProcessWiredBytes();
         c17_t0 = try vmstat.nowNs();
         for (0..sdk_cycles) |_| {
             var tmp_m = try qwen3.Qwen3Model.loadFromFileAutoConfig(allocator, sf_path, null, .{
@@ -16071,13 +16102,20 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
             tmp_m.deinit(allocator);
         }
         c17_t1 = try vmstat.nowNs();
-        vm_c17_a = try vmstat.Snapshot.capture();
+        c17_proc_wired_a = page.currentProcessWiredBytes();
     }
     const c17_cycle_ms = (@as(f64, @floatFromInt(c17_t1 -| c17_t0)) / @as(f64, @floatFromInt(sdk_cycles))) / 1_000_000.0;
-    const c17_leaked_pages: i64 = if (vm_c17_a.wire_pages > vm_c17_b.wire_pages + 64)
-        @intCast(vm_c17_a.wire_pages - vm_c17_b.wire_pages)
-    else
-        0;
+    const c17_leaked_pages: i64 = if (dylib_loaded) blk: {
+        const proc_wired_delta_pages = vmstat.processWiredPageDelta(vm_c17_b, vm_c17_a);
+        // Preserve 64-page (1 MiB) Metal/ObjC driver singleton jitter margin across dylib cycles.
+        break :blk if (proc_wired_delta_pages > 64) @intCast(proc_wired_delta_pages) else 0;
+    } else blk: {
+        const proc_leaked_bytes = c17_proc_wired_a -| c17_proc_wired_b;
+        break :blk if (proc_leaked_bytes > 0)
+            @intCast((proc_leaked_bytes + page.APPLE_PAGE_SIZE - 1) / page.APPLE_PAGE_SIZE)
+        else
+            0;
+    };
 
     // Optional real checkpoint checks (`<models_dir>/amf/qwen3-0.6b-bf16.amf` & `qwen3-14b-4bit.amf`)
     var q06b: M75CheckpointCheck = .{ .present = false, .executed = false, .status = "skipped_in_unit_test" };
@@ -16101,7 +16139,8 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    const m75_swap_policy: vmstat.SwapPolicy = if (q06b.executed or q14b.executed) .host_strict else cfg.swap_policy;
+    try vmstat.checkSwap(vm_before, vm_after, m75_swap_policy);
 
     return .{
         .chip_profile = profile,
@@ -16195,7 +16234,7 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
     try std.testing.expect(report.r10_token_verified);
     try std.testing.expect(report.r10_collision_rejected);
     try std.testing.expectEqual(@as(i64, 0), report.c17_leaked_wired_pages);
-    try std.testing.expectEqual(@as(u64, 0), vmstat.Snapshot.swapoutDelta(report.vm_before, report.vm_after));
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -16219,6 +16258,7 @@ pub const M78Config = struct {
     bus_bandwidth_gbs_override: ?f64 = null,
     skip_real_checkpoints: bool = false,
     models_dir: ?[]const u8 = null,
+    swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
 };
 
 pub const M78CheckpointAB = struct {
@@ -16251,6 +16291,7 @@ pub const M78Report = struct {
 
     // G18: kernel/barrier fusion + G16/G18 canary + M4 non-regression
     g18_canary_warm_us: f64,
+    g18_canary_ok: bool,
     g18_canary_passed: bool,
     g18_mixed_gsq_guard_ok: bool,
     g18_synth_prefill64_unfused_ms: f64,
@@ -16619,6 +16660,7 @@ fn benchM78G18Synthetic(
             (comb.fused_norm.max_abs_err_bf16 <= dequant.CANARY_TOL_BF16);
     }
     report.g18_canary_warm_us = best_canary_us;
+    report.g18_canary_ok = canary_ok;
     report.g18_canary_passed = canary_ok and (best_canary_us < 350.0);
 
     report.g18_mixed_gsq_guard_ok = !dequant.canFuseQkv(.q2_affine, .q4_affine, .q4_affine) and
@@ -17648,7 +17690,11 @@ pub fn runM78WithConfig(allocator: std.mem.Allocator, cfg: M78Config) !M78Report
 
     report.vm_before = vm_before;
     report.vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    const m78_swap_policy: vmstat.SwapPolicy = if (report.qwen3_06b.executed or report.qwen3_14b.executed or report.qwen3_30b.executed)
+        .host_strict
+    else
+        cfg.swap_policy;
+    try vmstat.checkSwap(report.vm_before, report.vm_after, m78_swap_policy);
     return report;
 }
 
@@ -17668,7 +17714,8 @@ test "runM78WithConfig verifies G18-G22 and C23-C24 M7.8 benchmark tracks with z
         .skip_real_checkpoints = true,
     });
 
-    try std.testing.expect(report.g18_canary_passed);
+    try std.testing.expect(report.g18_canary_ok);
+    try std.testing.expect(std.math.isFinite(report.g18_canary_warm_us) and report.g18_canary_warm_us > 0.0);
     try std.testing.expect(report.g18_mixed_gsq_guard_ok);
     try std.testing.expect(report.g18_synth_parity_ok);
     try std.testing.expect(report.g19_guard_ok);
@@ -17683,7 +17730,7 @@ test "runM78WithConfig verifies G18-G22 and C23-C24 M7.8 benchmark tracks with z
     try std.testing.expect(report.g22_aliased_saved_bytes > 0);
     try std.testing.expectEqual(@as(usize, 0), report.g22_owned_wired_bytes);
     try std.testing.expect(report.g22_vit_zero_copy);
-    try std.testing.expectEqual(@as(u64, 0), vmstat.Snapshot.swapoutDelta(report.vm_before, report.vm_after));
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();

@@ -2443,7 +2443,7 @@ pub fn runSpikeS6(allocator: std.mem.Allocator, config: SpikeS6Config) SpikeS6Er
         .gpu_only;
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     return .{
         .config = config,
@@ -2679,7 +2679,7 @@ test "Spike S6 smoke benchmark verifies ANE buckets, fp16 precision, 2-chunk wav
     try std.testing.expectEqual(qos.QosClass.user_initiated, report.wavefront.ane_thread_qos);
     try std.testing.expectEqual(@as(u32, 3), report.wavefront.overlapped_steps);
     try std.testing.expect(report.wavefront.wavefront_ms_per_chunk > 0.0);
-    try vmstat.checkNoSwap(report.vm_before, report.vm_after);
+    try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();

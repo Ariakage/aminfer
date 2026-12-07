@@ -2007,12 +2007,8 @@ test "gpu.sampler: 248K vocab warm GPU latency smoke check (< 0.05 ms/step on Ap
         }, 5000);
     }
     const sync_us = @as(f64, @floatFromInt(try vmstat.nowNs() - t0_sync)) / (16.0 * 1000.0);
+    try std.testing.expect(std.math.isFinite(sync_us) and sync_us > 0.0);
 
-    std.debug.print("\n[G21 248K f16 warm GPU latency] greedy={d:.2} us/step, constrained_radix={d:.2} us/step, sync_roundtrip={d:.2} us/step\n", .{
-        best_greedy_us,
-        best_constrained_us,
-        sync_us,
-    });
     // Generous CI margin allowing concurrent swarm GPU execution; idle ReleaseFast < 50 us.
     try std.testing.expect(best_greedy_us < 1000.0);
     try std.testing.expect(best_constrained_us < 2000.0);

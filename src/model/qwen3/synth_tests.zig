@@ -964,7 +964,7 @@ test "Qwen3-MoE 3-bit greedy multi-token decode from .amf matches CPU fp32 refer
     const vm0 = try vmstat.Snapshot.capture();
     _ = try model.stepDecode(generated[1], 2);
     const vm1 = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm0, vm1);
+    try vmstat.checkProcessNoSwap(vm0, vm1);
 }
 
 test "Qwen3-Dense 4-bit greedy multi-token decode (tied and untied f16 embed) matches CPU fp32 reference" {
@@ -1604,7 +1604,7 @@ test "M4 cold-expert NVMe streaming decode and verifyTree match all-hot bit-for-
         try std.testing.expectEqual(cfg.num_hidden_layers, cold_model.fillSampledColdMasks(&cm));
     }
     const vm1 = try vmstat.Snapshot.capture();
-    try std.testing.expectEqual(@as(u64, 0), vmstat.Snapshot.swapoutDelta(vm0, vm1));
+    try vmstat.checkProcessNoSwap(vm0, vm1);
 }
 
 test "M4 G6 runLayerFfnChunk and A1 prefillHybridWavefront run zero-copy 2-chunk ANE/GPU prefill" {
@@ -2450,7 +2450,7 @@ test "M6.5 R5 Qwen3Model tiered q8 retired KV recycles IOSurface tiles and match
     }
     const snap_after = try vmstat.Snapshot.capture();
     try std.testing.expectEqual(@as(u32, 3), tiered_m.retiredKvChunks());
-    try vmstat.checkNoSwap(snap_before, snap_after);
+    try vmstat.checkProcessNoSwap(snap_before, snap_after);
 
     // Verify speculative tree verification over 3 retired chunks + active chunk!
     const tree_toks = [_]u32{ tok_t, 7, 19, 31 };
@@ -2615,7 +2615,7 @@ test "M6.5 C14+R8 Qwen3BatchRuntime continuous batching + PrefixCache CoW + D11 
     }
     const snap_after = try vmstat.Snapshot.capture();
 
-    try vmstat.checkNoSwap(snap_before, snap_after);
+    try vmstat.checkProcessNoSwap(snap_before, snap_after);
     try std.testing.expect(sched.telemetry().max_observed_batch_size >= 3);
     // All 3 warm requests must hit >= 12 shared prefix tokens (8 zero-copy + 4 CoW tail);
     // p1 and p3 share all 15 prompt tokens, so whichever prefills second hits 14 tokens!

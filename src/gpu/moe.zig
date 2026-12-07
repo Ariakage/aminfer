@@ -5517,7 +5517,7 @@ pub fn runSpikeS5(allocator: std.mem.Allocator, config: SpikeS5Config) SpikeS5Er
     }
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     var beta_dedup_by_m: [65]f32 = undefined;
     var beta_perslot_by_m: [65]f32 = undefined;

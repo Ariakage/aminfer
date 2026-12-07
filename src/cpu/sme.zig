@@ -5182,7 +5182,7 @@ pub fn runSpikeS7Standalone(allocator: std.mem.Allocator) SpikeS7Error!SpikeS7Re
 
     const vm_after = try vmstat.Snapshot.capture();
     report.swapouts_delta = vmstat.Snapshot.swapoutDelta(vm_before, vm_after);
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
     return report;
 }
 
@@ -5695,7 +5695,7 @@ test "SmeDispatcher executes multi-threaded with zero hot-path malloc allocation
     }
     const snap_after = try vmstat.Snapshot.capture();
 
-    try vmstat.checkNoSwap(snap_before, snap_after);
+    try vmstat.checkProcessNoSwap(snap_before, snap_after);
     const hdelta = vmstat.heapDelta(snap_before, snap_after);
     try std.testing.expectEqual(@as(i64, 0), hdelta.blocks_in_use);
     try std.testing.expectEqual(@as(i64, 0), hdelta.size_in_use);

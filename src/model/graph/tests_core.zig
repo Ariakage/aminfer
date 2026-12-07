@@ -1414,7 +1414,7 @@ test "M7 X2/X3 2-rank live loopback TCP ExpertParallelCoordinator matches 1-rank
     try std.testing.expect(m7s.cluster_dispatches > 0);
     try std.testing.expect(m7s.cluster_remote_assignments > 0);
     try std.testing.expect(m7s.cluster_bytes_transferred > 0);
-    try std.testing.expectEqual(@as(u64, 0), vmstat.Snapshot.swapoutDelta(snap_before, snap_after));
+    try vmstat.checkProcessNoSwap(snap_before, snap_after);
     _ = hdelta;
     try coord.shutdownPeers();
 }
@@ -1525,7 +1525,7 @@ test "M7.8 G22 GraphModel text-only zero-overhead fast path + multi-layer ViT/An
     const d1 = try vis_m.stepDecode(mm.first_token, mm.total_prompt_tokens);
     const snap1 = try vmstat.Snapshot.capture();
     try std.testing.expect(d1 < bundle.cfg.vocab_size);
-    try std.testing.expectEqual(@as(u64, 0), vmstat.Snapshot.swapoutDelta(snap0, snap1));
+    try vmstat.checkProcessNoSwap(snap0, snap1);
 
     // 5. ANE vision-tower offload execution path (`spatial_merge = 1`, `in_frame -> predictZeroCopy -> out_frame`).
     const lm_h = bundle.cfg.hidden_size;

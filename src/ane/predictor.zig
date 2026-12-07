@@ -1554,7 +1554,7 @@ pub fn runPredictorBenchmark(
     const cpu_us = (@as(f64, @floatFromInt(ct1 -| ct0)) / @as(f64, @floatFromInt(config.timed_iters))) / 1000.0;
 
     const vm_after = try vmstat.Snapshot.capture();
-    try vmstat.checkNoSwap(vm_before, vm_after);
+    try vmstat.checkSwap(vm_before, vm_after, vmstat.defaultBenchPolicy());
 
     const denom: f64 = @floatFromInt(@max(eval_count, 1));
     const r8 = ane_r8_sum / denom;
@@ -1834,7 +1834,7 @@ test "AneExpertPredictor loadFromPath auto-discovers feature names from .mlpacka
     try std.testing.expect(rep.recall_at_16 >= rep.recall_at_12);
     try std.testing.expect(rep.ane_predict_us > 0.0);
     try std.testing.expect(rep.lead_time_us > 0.0);
-    try vmstat.checkNoSwap(rep.vm_before, rep.vm_after);
+    try vmstat.checkProcessNoSwap(rep.vm_before, rep.vm_after);
 
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
