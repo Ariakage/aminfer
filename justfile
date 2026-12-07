@@ -90,6 +90,11 @@ python-sdk-test: build
 tools-test:
     cd tools && uv run python -m unittest discover -s tests -v
 
+# Run deterministic fixed-slot cold-expert regression guard (`--record` or `--verify`; uses AMINFER_* env vars or CLI flags).
+[positional-arguments]
+cold-regression-guard *args:
+    uv run --project tools aminfer-tools cold-regression-guard "$@"
+
 # Refresh the local ikat repository index to match HEAD.
 ikat-sync:
     npx -y ikat-cli@0.2.0 sync

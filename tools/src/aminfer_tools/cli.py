@@ -46,6 +46,16 @@ from aminfer_tools.coding_calib import (
     export_calibration_corpus_jsonl,
     run_multilang_coding_suite,
 )
+from aminfer_tools.cold_regression import (
+    DEFAULT_ANE_POLICY,
+    DEFAULT_COLD_SLOTS,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_PROMPT,
+    DEFAULT_TEMPERATURE,
+    DEFAULT_TIMEOUT_S,
+    VALID_ANE_POLICIES,
+    run_cold_regression_guard,
+)
 from aminfer_tools.gguf import pack_amf_from_gguf
 from aminfer_tools.inkling2 import (
     INKLING2_SYNTH_PRESETS,
@@ -1958,6 +1968,149 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Extra argument forwarded verbatim to each aminfer decode invocation (repeatable; e.g. --extra-decode-arg=--cold-media --extra-decode-arg=/path/model.cold.amf)",
     )
+
+    cold_guard = sub.add_parser(
+        "cold-regression-guard",
+        help="Record or verify deterministic fixed-slot greedy cold-expert regression baselines (M9.16, C33)",
+    )
+    cold_guard_mode = cold_guard.add_mutually_exclusive_group(required=True)
+    cold_guard_mode.add_argument(
+        "--record",
+        type=pathlib.Path,
+        default=None,
+        metavar="BASELINE_JSON",
+        help="Record deterministic fixed-slot greedy baseline to JSON",
+    )
+    cold_guard_mode.add_argument(
+        "--verify",
+        type=pathlib.Path,
+        default=None,
+        metavar="BASELINE_JSON",
+        help="Verify live decode against a previously recorded baseline JSON",
+    )
+    cold_guard.add_argument(
+        "--aminfer-bin",
+        type=pathlib.Path,
+        default=None,
+        help="Path to compiled `aminfer` binary (fallback: $AMINFER_BIN or ./zig-out/bin/aminfer)",
+    )
+    cold_guard.add_argument(
+        "-m",
+        "--amf",
+        "--model",
+        dest="amf",
+        type=pathlib.Path,
+        default=None,
+        help="Input .amf model path (fallback: $AMINFER_AMF or $AMINFER_MODELS_DIR/amf/qwen4-35b-a3b/model.amf)",
+    )
+    cold_guard.add_argument(
+        "--cold-media",
+        type=pathlib.Path,
+        default=None,
+        help="Cold-expert sidecar .cold.amf path (fallback: $AMINFER_COLD_MEDIA)",
+    )
+    cold_guard.add_argument(
+        "-c",
+        "--config",
+        type=pathlib.Path,
+        default=None,
+        help="Optional config.json override (fallback: $AMINFER_CONFIG_JSON)",
+    )
+    cold_guard.add_argument(
+        "-k",
+        "--tokenizer",
+        type=pathlib.Path,
+        default=None,
+        help="Optional tokenizer.json override (fallback: $AMINFER_TOKENIZER_JSON)",
+    )
+    cold_guard.add_argument(
+        "--ple-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Optional PLE shard directory override (fallback: $AMINFER_PLE_DIR)",
+    )
+    cold_guard.add_argument(
+        "--model-id",
+        default=None,
+        help="Optional logical model_id recorded in baseline/report JSON",
+    )
+    cold_guard.add_argument(
+        "--cold-slots",
+        type=str,
+        default=str(DEFAULT_COLD_SLOTS),
+        help="Fixed positive integer cold cache slots (default: 512; 'auto' and <= 0 fail closed)",
+    )
+    cold_guard.add_argument(
+        "--temperature",
+        type=float,
+        default=DEFAULT_TEMPERATURE,
+        help="Decode temperature (must remain 0.0 for greedy determinism)",
+    )
+    cold_guard.add_argument(
+        "--ane-policy",
+        choices=VALID_ANE_POLICIES,
+        default=DEFAULT_ANE_POLICY,
+        help="ANE predictor policy (default: auto)",
+    )
+    cold_guard.add_argument(
+        "-p",
+        "--prompt",
+        default=DEFAULT_PROMPT,
+        help="Deterministic probe prompt passed to aminfer decode",
+    )
+    cold_guard.add_argument(
+        "-n",
+        "--max-tokens",
+        type=int,
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Maximum tokens to generate (default: {DEFAULT_MAX_TOKENS})",
+    )
+    cold_guard.add_argument(
+        "--reasoning-effort",
+        default=None,
+        help="Optional --reasoning-effort passed to aminfer decode",
+    )
+    cold_guard.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT_S,
+        help=f"Subprocess decode timeout in seconds (default: {DEFAULT_TIMEOUT_S:.0f})",
+    )
+    cold_guard.add_argument(
+        "--extra-decode-arg",
+        action="append",
+        default=[],
+        help="Extra argument forwarded to aminfer decode (cannot override --cold-slots, --temperature/-t, or --ane-policy)",
+    )
+    cold_guard.add_argument(
+        "--sync-misses-tol",
+        type=int,
+        default=0,
+        help="Allowed absolute drift in decode.cold_sync_misses on --verify (default: 0)",
+    )
+    cold_guard.add_argument(
+        "--bytes-read-tol",
+        type=int,
+        default=0,
+        help="Allowed absolute drift in decode.cold_bytes_read on --verify (default: 0)",
+    )
+    cold_guard.add_argument(
+        "--hit-rate-tol",
+        type=float,
+        default=0.0,
+        help="Allowed absolute drift in rounded(decode.cold_hit_rate, 3) on --verify (default: 0.0)",
+    )
+    cold_guard.add_argument(
+        "--strict-host-swap",
+        action="store_true",
+        help="Also fail if host-wide vm_stat swapouts delta around the subprocess is non-zero",
+    )
+    cold_guard.add_argument(
+        "--report-json",
+        type=pathlib.Path,
+        default=None,
+        help="Optional path to write structured pass/fail report JSON atomically",
+    )
     return parser
 
 
@@ -2676,6 +2829,41 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(report.to_dict(), indent=2))
         return 0 if report.all_passed else 1
+
+    if args.command == "cold-regression-guard":
+        guard_mode = "record" if args.record is not None else "verify"
+        baseline_file = args.record if args.record is not None else args.verify
+        assert baseline_file is not None
+        try:
+            guard_report = run_cold_regression_guard(
+                mode=guard_mode,
+                baseline_path=baseline_file,
+                aminfer_bin=args.aminfer_bin,
+                amf_path=args.amf,
+                cold_media_path=args.cold_media,
+                config_path=args.config,
+                tokenizer_path=args.tokenizer,
+                ple_dir=args.ple_dir,
+                model_id=args.model_id,
+                cold_slots=args.cold_slots,
+                temperature=args.temperature,
+                ane_policy=args.ane_policy,
+                prompt=args.prompt,
+                max_tokens=args.max_tokens,
+                reasoning_effort=args.reasoning_effort,
+                timeout_s=args.timeout,
+                extra_decode_args=tuple(args.extra_decode_arg or ()),
+                sync_misses_tol=args.sync_misses_tol,
+                bytes_read_tol=args.bytes_read_tol,
+                hit_rate_tol=args.hit_rate_tol,
+                strict_host_swap=args.strict_host_swap,
+                report_json_path=args.report_json,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(guard_report.to_dict(), indent=2))
+        return guard_report.exit_code
 
     if args.command == "export-coreml":
         started = time.monotonic()
