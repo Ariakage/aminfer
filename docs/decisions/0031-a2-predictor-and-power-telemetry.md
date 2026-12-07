@@ -192,3 +192,17 @@ Code inspection of the `M9.13` (`C32`) phase-timing finding (`decode.phase.drain
   drain + deterministic per-layer-delta `AneAutoGate` (`--ane-policy auto|always|off`)
   and archived active-desktop `24 GB` M4 A/B verification in
   [benchmarks/results.md](../benchmarks/results.md#m9131-a4-post-commit-async-ane-drain-and-adaptive-hit-rate-auto-bypass-ab-on-24-gb-m4-2026-12-06).
+- **`M9.16` (`C33`, `Spike S9` closed, `899175e..f58af84`, `f58af84`)**:
+  tiered test-gate hygiene (`Spike S9` closed: Tier 1 `.process_tiered`
+  `ledger_swapins_bytes == 0` for `zig build test` vs Tier 2 `.host_strict`
+  `swapouts_delta == 0` kept fail-closed across CLI and real-checkpoint
+  benchmarks), `96 B` `CEngineOptions` + `ri_wired_size`, `g18_canary_ok`
+  decoupling, `sampler.zig` P15 silence, `telemetry.zig` `resetDeltas()` rebase
+  fix, and fixed-slot deterministic `aminfer-tools cold-regression-guard` all
+  passed `ReleaseSafe` uncached soak (`5` runs, `0/3,670` swap/compression/ABI
+  failures), Tier 2 CLI gates, and live `Qwen4-35B-A3B` guard checks. The
+  optional `224`-prompt aligned `bench-a2-graph` recapture remains deferred
+  until a quiet desktop provides `>= 10 GiB` reclaimable RAM (`6.12 GiB` live
+  active-desktop reclaimable RAM < `~9.2 GiB` needed; existing
+  `capture-align-evidence/` `920/920` alignment proof stands) — see
+  [benchmarks/results.md](../benchmarks/results.md#m916-c33-c9-spike-s9--tiered-test-gate-hygiene-fixed-slot-regression-guard--releasesafe-uncached-soak-2026-12-07).
