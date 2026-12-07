@@ -72,7 +72,7 @@ const usage =
     \\                    [--act-quant <none|emulate|mxfp8_g32|fp8_g128|nvfp4_g16|fouroversix_mae>]
     \\                    [--cold-expert-min-weight <float>] [--steps N] [--no-synthetic]
     \\                    [--multilang-coding] [--require-zero-q2] [--thinking-eval]
-    \\                    [--ref-cold-media <sidecar.cold.amf>] [--cand-cold-media <sidecar.cold.amf>]
+    \\                    [--ref-cold-media <sidecar.cold.amf>] [--cand-cold-media <sidecar.cold.amf>] [--ple-dir <dir>]
     \\  bench             run full M1–M8.1 benchmark suites
     \\  bench-m1          run M1 C9 kernel bandwidth calibration and Spike S2 hot-path probe
     \\  bench-m2          run M2 Spike S1, G3 MoE, G4 GQA and end-to-end .amf decode benchmarks
@@ -4844,6 +4844,15 @@ fn parseQualityGateArgs(args: []const [:0]const u8) !aminfer.bench.QualityGateCo
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             cfg.cand_cold_media_path = args[i];
+        } else if (std.mem.eql(u8, flag, "--ple-dir")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            if (args[i].len == 0) return error.InvalidFlagValue;
+            cfg.ple_dir = args[i];
+        } else if (std.mem.startsWith(u8, flag, "--ple-dir=")) {
+            const val = flag["--ple-dir=".len..];
+            if (val.len == 0) return error.InvalidFlagValue;
+            cfg.ple_dir = val;
         } else if (std.mem.eql(u8, flag, "--act-quant")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -4883,7 +4892,42 @@ fn parseQualityGateArgs(args: []const [:0]const u8) !aminfer.bench.QualityGateCo
 }
 
 fn runQualityGate(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
-    const cfg = try parseQualityGateArgs(raw_args);
+    var cfg = try parseQualityGateArgs(raw_args);
+    var resolved_ple_paths: [][:0]u8 = &.{};
+    defer if (resolved_ple_paths.len > 0) freePlePaths(allocator, resolved_ple_paths);
+    if (cfg.ref_amf_path) |ref_path| {
+        if (aminfer.amf.AmfFile.open(allocator, ref_path)) |opened_ref| {
+            var ref_file = opened_ref;
+            defer ref_file.close(allocator);
+            if (aminfer.amf.resolveConfigJsonAlloc(
+                allocator,
+                &ref_file,
+                ref_path,
+                if (cfg.config_path) |cp| @as([]const u8, cp) else null,
+            )) |cfg_meta_val| {
+                var cfg_meta = cfg_meta_val;
+                defer cfg_meta.deinit(allocator);
+                if (aminfer.graph.GraphConfig.isGraphConfigJson(cfg_meta.bytes)) {
+                    var gcfg = try aminfer.graph.GraphConfig.fromJson(allocator, cfg_meta.bytes);
+                    defer gcfg.deinit(allocator);
+                    var m6: M6GraphCliFlags = .{};
+                    if (cfg.ple_dir) |pd| {
+                        try m6.setPleDir(pd);
+                    }
+                    resolved_ple_paths = try resolvePlePathsAlloc(allocator, &m6, cfg.config_path, ref_path, &gcfg);
+                    cfg.ple_paths = resolved_ple_paths;
+                } else if (cfg.ple_dir != null) {
+                    return error.InvalidFlagCombination;
+                }
+            } else |err| {
+                if (cfg.ple_dir != null) return err;
+            }
+        } else |err| {
+            if (cfg.ple_dir != null) return err;
+        }
+    } else if (cfg.ple_dir != null) {
+        return error.MissingRequiredFlag;
+    }
     const report = try aminfer.bench.runQualityGate(allocator, cfg);
     try report.write(out);
     try out.flush();
@@ -14595,11 +14639,19 @@ test "M9.8 C30 CLI parsers (decode, spec-decode, chat, serve) parse LoopCD flags
         "--require-zero-q2",
         "--thinking-eval",
         "--no-synthetic",
+        "--ple-dir",
+        "ple_shards_dir",
     });
     try std.testing.expect(qg_w31.multilang_coding);
     try std.testing.expect(qg_w31.require_zero_q2);
     try std.testing.expect(qg_w31.thinking_eval);
     try std.testing.expect(!qg_w31.include_synthetic_sweep);
+    try std.testing.expectEqualStrings("ple_shards_dir", qg_w31.ple_dir.?);
+    const qg_ple_eq = try parseQualityGateArgs(&.{"--ple-dir=ple_eq"});
+    try std.testing.expectEqualStrings("ple_eq", qg_ple_eq.ple_dir.?);
+    try std.testing.expectError(error.MissingFlagValue, parseQualityGateArgs(&.{"--ple-dir"}));
+    try std.testing.expectError(error.InvalidFlagValue, parseQualityGateArgs(&.{ "--ple-dir", "" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseQualityGateArgs(&.{"--ple-dir="}));
 
     const cli_cfg = loopCdConfigFromCli(dec.loop_cd, dec.m6.max_loops);
     try std.testing.expect(cli_cfg.enabled);

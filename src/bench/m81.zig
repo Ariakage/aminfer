@@ -355,6 +355,8 @@ pub const QualityGateConfig = struct {
     // changes cold-read latency during the gate.
     ref_cold_media_path: ?[:0]const u8 = null,
     cand_cold_media_path: ?[:0]const u8 = null,
+    ple_dir: ?[:0]const u8 = null,
+    ple_paths: []const [:0]const u8 = &.{},
     config_path: ?[:0]const u8 = null,
     tokenizer_path: ?[:0]const u8 = null,
     act_quant_policy: quant_formats.ActQuantPolicy = .none,
@@ -1408,6 +1410,7 @@ pub fn runFileQualityGateWithOptions(
             seq_cap: u32,
             cold_min: f32,
             cold_media: ?[:0]const u8,
+            ple_paths: []const [:0]const u8,
             act_q: quant_formats.ActQuantPolicy,
             fn load(self: @This(), alloc: std.mem.Allocator) !graph.GraphModel {
                 return graph.GraphModel.loadFromFile(alloc, self.path, self.gcfg, .{
@@ -1416,6 +1419,7 @@ pub fn runFileQualityGateWithOptions(
                     .startup_canary = false,
                     .cold_slot_count = 64,
                     .cold_media_path = self.cold_media,
+                    .ple_paths = self.ple_paths,
                     .cold_expert_min_weight = self.cold_min,
                     .act_quant_policy = self.act_q,
                 });
@@ -1424,8 +1428,8 @@ pub fn runFileQualityGateWithOptions(
         return runPairSequentialGeneric(
             graph.GraphModel,
             allocator,
-            Loader{ .path = ref_amf_path, .gcfg = gcfg, .seq_cap = seq_cap, .cold_min = 0.0, .cold_media = cfg_in.ref_cold_media_path, .act_q = .none },
-            Loader{ .path = cand_amf_path, .gcfg = gcfg, .seq_cap = seq_cap, .cold_min = cfg_in.cold_expert_min_weight, .cold_media = cfg_in.cand_cold_media_path, .act_q = cfg_in.act_quant_policy },
+            Loader{ .path = ref_amf_path, .gcfg = gcfg, .seq_cap = seq_cap, .cold_min = 0.0, .cold_media = cfg_in.ref_cold_media_path, .ple_paths = cfg_in.ple_paths, .act_q = .none },
+            Loader{ .path = cand_amf_path, .gcfg = gcfg, .seq_cap = seq_cap, .cold_min = cfg_in.cold_expert_min_weight, .cold_media = cfg_in.cand_cold_media_path, .ple_paths = cfg_in.ple_paths, .act_q = cfg_in.act_quant_policy },
             vocab,
             tok_bytes_opt,
             cfg_in,
