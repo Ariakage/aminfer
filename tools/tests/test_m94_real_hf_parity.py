@@ -36,6 +36,7 @@ from aminfer_tools.gsq_rco import _role_of_tensor, resolve_gsq_arch_tier_profile
 from aminfer_tools.mimo_v2 import dequantize_hf_mxfp4_row_f32
 from aminfer_tools.qwen4_exp import (
     _resolve_default_cold_experts_per_layer,
+    build_qwen4_mtp_config_dict,
     generate_real_hf_qwen4_synth_bundle,
     is_dense_ple_tensor,
     is_ple_tensor,
@@ -1163,15 +1164,362 @@ class TestM911Qwen4MoeW32(unittest.TestCase):
                     f"MTP experts must quantize to q4_affine under the ceiling, got {expert_dtypes}",
                 )
                 # 2D MTP projection weights (fc/fc_hidden) must not stay bf16 either —
-                # the only float survivors are structurally pinned norms/conv/scalars and
-                # the sparse-attention indexer `qk_proj` (pinned by name in the packer).
-                _pinned_suffixes = (".a_proj.weight", ".b_proj.weight", ".in_proj_a.weight", ".in_proj_b.weight", ".qk_proj.weight")
+                # the only float survivors are structurally pinned norms/conv/scalars,
+                # the sparse-attention indexer `qk_proj`, and the `[1, H]` scalar
+                # `shared_expert_gate.weight` (-1 quantized tensor vs pre-M9.17; pinned
+                # in BF16 with `.weight` preserved so `src/spec/draft.zig` binds it).
+                _pinned_suffixes = (
+                    ".a_proj.weight",
+                    ".b_proj.weight",
+                    ".in_proj_a.weight",
+                    ".in_proj_b.weight",
+                    ".qk_proj.weight",
+                    ".shared_expert_gate.weight",
+                )
                 big_float = [
                     m.name for m in r.entries
                     if m.dtype in (DType.BF16, DType.F16) and len(m.shape) == 2 and m.shape[1] % 64 == 0
                     and not m.name.endswith(_pinned_suffixes)
                 ]
                 self.assertEqual(big_float, [], f"2D weights left in bf16 despite the ceiling: {big_float}")
+                self.assertIn("layers.0.mlp.shared_expert_gate.weight", r.by_name)
+                self.assertNotIn("layers.0.mlp.shared_expert_gate", r.by_name)
+                sg_meta = r.by_name["layers.0.mlp.shared_expert_gate.weight"]
+                self.assertEqual(sg_meta.dtype, DType.BF16)
+                self.assertEqual(sg_meta.kind, TensorKind.SHARED_EXPERT)
+                self.assertEqual(r.by_name["fc_embedding"].dtype, DType.Q4_AFFINE)
+                self.assertEqual(r.by_name["fc_hidden"].dtype, DType.Q4_AFFINE)
+            _verify_amf_cli(self, bundle.mtp_path)
+            assert bundle.mtp_config_path is not None
+            mtp_cfg = json.loads(bundle.mtp_config_path.read_text(encoding="utf-8"))
+            self.assertEqual(mtp_cfg["rope_theta"], 10_000_000.0)
+            self.assertEqual(mtp_cfg["partial_rotary_factor"], 0.25)
+            self.assertAlmostEqual(mtp_cfg["rms_norm_eps"], 1e-6)
+            self.assertTrue(mtp_cfg["norm_topk_prob"])
+            self.assertEqual(mtp_cfg["indexer_compress_ratio"], 4)
+            self.assertEqual(mtp_cfg["indexer_budget"], 64)
+
+    def test_qwen4_mtp_config_emits_rope_theta_and_hf_fields(self) -> None:
+        """M9.17: `mtp_config.json` must emit HF `rope_theta` (1e7), `partial_rotary_factor`,
+        `rms_norm_eps`, `norm_topk_prob`, `indexer_compress_ratio`, and `indexer_budget`."""
+        hf_cfg = {
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {
+                "model_type": "qwen4_moe_text",
+                "hidden_size": 2048,
+                "vocab_size": 248320,
+                "num_hidden_layers": 40,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "partial_rotary_factor": 0.25,
+                "rms_norm_eps": 1e-6,
+                "hc_count": 4,
+                "hc_lowrank": 256,
+                "output_gate_type": "sigmoid",
+                "indexer_n_heads": 4,
+                "indexer_kv_heads": 1,
+                "indexer_head_dim": 128,
+                "indexer_compress_ratio": 4,
+                "indexer_budget": 2048,
+                "num_experts": 256,
+                "num_experts_per_tok": 8,
+                "moe_intermediate_size": 512,
+                "shared_expert_intermediate_size": 512,
+                "mtp_num_hidden_layers": 1,
+                "mtp": {
+                    "hybrid": True,
+                    "layer_types": ["full_attention"],
+                    "num_hidden_layers": 1,
+                    "rope_theta": 10000000,
+                },
+                "rope_parameters": {
+                    "mrope_interleaved": True,
+                    "mrope_section": [11, 11, 10],
+                    "partial_rotary_factor": 0.25,
+                    "rope_theta": 10000000,
+                    "rope_type": "default",
+                },
+            },
+        }
+        out = build_qwen4_mtp_config_dict(hf_cfg)
+        self.assertEqual(out["draft_format"], "qwen4_exp_mtp")
+        self.assertEqual(out["num_hidden_layers"], 1)
+        self.assertEqual(out["rope_theta"], 10_000_000.0)
+        self.assertEqual(out["partial_rotary_factor"], 0.25)
+        self.assertAlmostEqual(out["rms_norm_eps"], 1e-6)
+        self.assertTrue(out["norm_topk_prob"])
+        self.assertEqual(out["indexer_compress_ratio"], 4)
+        self.assertEqual(out["indexer_budget"], 2048)
+
+        # Precedence chain: mtp.rope_theta -> text_config.rope_parameters.rope_theta ->
+        # text_config.rope_theta -> rope_parameters.rope_theta -> rope_theta -> 10000000.0.
+        self.assertEqual(
+            build_qwen4_mtp_config_dict(
+                {
+                    "rope_theta": 1_000_000,
+                    "rope_parameters": {"rope_theta": 2_000_000},
+                    "text_config": {
+                        "rope_theta": 3_000_000,
+                        "rope_parameters": {"rope_theta": 4_000_000},
+                        "mtp": {"rope_theta": 5_000_000},
+                    },
+                }
+            )["rope_theta"],
+            5_000_000.0,
+        )
+        self.assertEqual(
+            build_qwen4_mtp_config_dict(
+                {
+                    "rope_theta": 1_000_000,
+                    "rope_parameters": {"rope_theta": 2_000_000},
+                    "text_config": {
+                        "rope_theta": 3_000_000,
+                        "rope_parameters": {"rope_theta": 4_000_000},
+                    },
+                }
+            )["rope_theta"],
+            4_000_000.0,
+        )
+        self.assertEqual(
+            build_qwen4_mtp_config_dict(
+                {
+                    "rope_theta": 1_000_000,
+                    "rope_parameters": {"rope_theta": 2_000_000},
+                    "text_config": {"rope_theta": 3_000_000},
+                }
+            )["rope_theta"],
+            3_000_000.0,
+        )
+        self.assertEqual(
+            build_qwen4_mtp_config_dict(
+                {"rope_theta": 1_000_000, "rope_parameters": {"rope_theta": 2_000_000}}
+            )["rope_theta"],
+            2_000_000.0,
+        )
+        self.assertEqual(build_qwen4_mtp_config_dict({"rope_theta": 1_000_000})["rope_theta"], 1_000_000.0)
+        self.assertEqual(build_qwen4_mtp_config_dict({})["rope_theta"], 10_000_000.0)
+
+        # Explicit False on `norm_topk_prob` must not be overridden by default True.
+        explicit_false = build_qwen4_mtp_config_dict(
+            {"text_config": {"norm_topk_prob": False, "partial_rotary_factor": 0.5, "rms_norm_eps": 1e-5}}
+        )
+        self.assertFalse(explicit_false["norm_topk_prob"])
+        self.assertEqual(explicit_false["partial_rotary_factor"], 0.5)
+        self.assertAlmostEqual(explicit_false["rms_norm_eps"], 1e-5)
+
+    def test_qwen4_moe_mtp_gsq_rco_pins_shared_expert_gate_bf16_and_emits_config(self) -> None:
+        """M9.17: both `gsq-rco` and `--max-bits 4` MTP export must keep `shared_expert_gate.weight`
+        unquantized in BF16 with `.weight` preserved, quantize MoE experts, and emit HF MTP config."""
+        h, qh, hd, n_exp, moe_i, vocab = 128, 2, 64, 4, 64, 128
+
+        def _bf16(cnt: int, val: float) -> bytes:
+            return _bf16_list([val] * cnt)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sf_dir = pathlib.Path(tmp) / "sf"
+            sf_dir.mkdir(parents=True)
+            cfg = {
+                "model_type": "qwen4_moe",
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "qwen4_moe_text",
+                    "num_hidden_layers": 1,
+                    "layer_types": ["full_attention"],
+                    "hidden_size": h,
+                    "vocab_size": vocab,
+                    "num_attention_heads": qh,
+                    "num_key_value_heads": 1,
+                    "head_dim": hd,
+                    "output_gate_type": "sigmoid",
+                    "partial_rotary_factor": 0.25,
+                    "rms_norm_eps": 1e-6,
+                    "norm_topk_prob": True,
+                    "hc_count": 4,
+                    "hc_lowrank": 16,
+                    "indexer_n_heads": 2,
+                    "indexer_kv_heads": 1,
+                    "indexer_head_dim": 32,
+                    "indexer_compress_ratio": 4,
+                    "indexer_budget": 2048,
+                    "num_experts": n_exp,
+                    "num_experts_per_tok": 2,
+                    "moe_intermediate_size": moe_i,
+                    "shared_expert_intermediate_size": moe_i,
+                    "mtp_num_hidden_layers": 1,
+                    "mtp": {
+                        "hybrid": True,
+                        "layer_types": ["full_attention"],
+                        "num_hidden_layers": 1,
+                        "rope_theta": 10000000,
+                    },
+                    "rope_parameters": {
+                        "partial_rotary_factor": 0.25,
+                        "rope_theta": 10000000,
+                        "rope_type": "default",
+                    },
+                    "tie_word_embeddings": False,
+                },
+            }
+            tensors: dict[str, tuple[str, tuple[int, ...], bytes]] = {
+                "model.language_model.embed_tokens.weight": ("BF16", (vocab, h), _bf16(vocab * h, 0.05)),
+                "lm_head.weight": ("BF16", (vocab, h), _bf16(vocab * h, 0.05)),
+                "model.language_model.hyper_connection_mixer.hc_norm.weight": ("BF16", (4 * h,), _bf16(4 * h, 0.0)),
+                "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight": ("BF16", (16, 4 * h), _bf16(16 * 4 * h, 0.01)),
+                "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight": ("BF16", (4 * h, 16), _bf16(4 * h * 16, 0.01)),
+                "model.language_model.layers.0.input_layernorm.weight": ("BF16", (h,), _bf16(h, 0.0)),
+                "model.language_model.layers.0.post_attention_layernorm.weight": ("BF16", (h,), _bf16(h, 0.0)),
+                "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight": ("BF16", (4 * h,), _bf16(4 * h, 0.0)),
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight": ("BF16", (16, 4 * h), _bf16(16 * 4 * h, 0.01)),
+                "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight": ("BF16", (4 * h, 16), _bf16(4 * h * 16, 0.01)),
+                "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight": ("BF16", (4, 4 * h), _bf16(4 * 4 * h, 0.01)),
+                "model.language_model.layers.0.mlp_hyper_connection.hc_norm.weight": ("BF16", (4 * h,), _bf16(4 * h, 0.0)),
+                "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": ("BF16", (16, 4 * h), _bf16(16 * 4 * h, 0.01)),
+                "model.language_model.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": ("BF16", (4 * h, 16), _bf16(4 * h * 16, 0.01)),
+                "model.language_model.layers.0.mlp_hyper_connection.block_inject_weight.weight": ("BF16", (4, 4 * h), _bf16(4 * 4 * h, 0.01)),
+                "model.language_model.layers.0.self_attn.q_proj.weight": ("BF16", (2 * qh * hd, h), _bf16(2 * qh * hd * h, 0.11)),
+                "model.language_model.layers.0.self_attn.k_proj.weight": ("BF16", (hd, h), _bf16(hd * h, 0.12)),
+                "model.language_model.layers.0.self_attn.v_proj.weight": ("BF16", (hd, h), _bf16(hd * h, 0.13)),
+                "model.language_model.layers.0.self_attn.o_proj.weight": ("BF16", (h, qh * hd), _bf16(h * qh * hd, 0.14)),
+                "model.language_model.layers.0.self_attn.q_norm.weight": ("BF16", (hd,), _bf16(hd, 0.0)),
+                "model.language_model.layers.0.self_attn.k_norm.weight": ("BF16", (hd,), _bf16(hd, 0.0)),
+                "model.language_model.layers.0.self_attn.indexer.index_qk_proj.weight": ("BF16", (96, h), _bf16(96 * h, 0.1)),
+                "model.language_model.layers.0.self_attn.indexer.q_layernorm.weight": ("BF16", (32,), _bf16(32, 0.0)),
+                "model.language_model.layers.0.self_attn.indexer.k_layernorm.weight": ("BF16", (32,), _bf16(32, 0.0)),
+                "model.language_model.layers.0.mlp.gate.weight": ("BF16", (n_exp, h), _bf16(n_exp * h, 0.02)),
+                "model.language_model.layers.0.mlp.experts.gate_up_proj": ("BF16", (n_exp, 2 * moe_i, h), _bf16(n_exp * 2 * moe_i * h, 0.2)),
+                "model.language_model.layers.0.mlp.experts.down_proj": ("BF16", (n_exp, h, moe_i), _bf16(n_exp * h * moe_i, 0.25)),
+                "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight": ("BF16", (moe_i, h), _bf16(moe_i * h, 0.3)),
+                "model.language_model.layers.0.mlp.shared_expert.up_proj.weight": ("BF16", (moe_i, h), _bf16(moe_i * h, 0.3)),
+                "model.language_model.layers.0.mlp.shared_expert.down_proj.weight": ("BF16", (h, moe_i), _bf16(h * moe_i, 0.3)),
+                "model.language_model.layers.0.mlp.shared_expert_gate.weight": ("BF16", (1, h), _bf16(h, 0.35)),
+                # Embedded 1L MTP tensors with distinct shared_expert_gate scalar values.
+                "mtp.pre_fc_norm_embedding.weight": ("BF16", (h,), _bf16(h, 0.0)),
+                "mtp.pre_fc_norm_hidden.weight": ("BF16", (4 * h,), _bf16(4 * h, 0.0)),
+                "mtp.fc_embedding.weight": ("BF16", (h, h), _bf16(h * h, 0.02)),
+                "mtp.fc_hidden.weight": ("BF16", (h, h), _bf16(h * h, 0.03)),
+                "mtp.hyper_connection_mixer.hc_norm.weight": ("BF16", (4 * h,), _bf16(4 * h, 0.0)),
+                "mtp.hyper_connection_mixer.input_mix_weight_down.weight": ("BF16", (16, 4 * h), _bf16(16 * 4 * h, 0.01)),
+                "mtp.hyper_connection_mixer.input_mix_weight_up.weight": ("BF16", (4 * h, 16), _bf16(4 * h * 16, 0.01)),
+                "mtp.layers.0.attn_hyper_connection.hc_norm.weight": ("BF16", (4 * h,), _bf16(4 * h, 0.0)),
+                "mtp.layers.0.attn_hyper_connection.input_mix_weight_down.weight": ("BF16", (16, 4 * h), _bf16(16 * 4 * h, 0.01)),
+                "mtp.layers.0.attn_hyper_connection.input_mix_weight_up.weight": ("BF16", (4 * h, 16), _bf16(4 * h * 16, 0.01)),
+                "mtp.layers.0.attn_hyper_connection.block_inject_weight.weight": ("BF16", (4, 4 * h), _bf16(4 * 4 * h, 0.01)),
+                "mtp.layers.0.mlp_hyper_connection.hc_norm.weight": ("BF16", (4 * h,), _bf16(4 * h, 0.0)),
+                "mtp.layers.0.mlp_hyper_connection.input_mix_weight_down.weight": ("BF16", (16, 4 * h), _bf16(16 * 4 * h, 0.01)),
+                "mtp.layers.0.mlp_hyper_connection.input_mix_weight_up.weight": ("BF16", (4 * h, 16), _bf16(4 * h * 16, 0.01)),
+                "mtp.layers.0.mlp_hyper_connection.block_inject_weight.weight": ("BF16", (4, 4 * h), _bf16(4 * 4 * h, 0.01)),
+                "mtp.layers.0.self_attn.q_proj.weight": ("BF16", (2 * qh * hd, h), _bf16(2 * qh * hd * h, 0.11)),
+                "mtp.layers.0.self_attn.k_proj.weight": ("BF16", (hd, h), _bf16(hd * h, 0.12)),
+                "mtp.layers.0.self_attn.v_proj.weight": ("BF16", (hd, h), _bf16(hd * h, 0.13)),
+                "mtp.layers.0.self_attn.o_proj.weight": ("BF16", (h, qh * hd), _bf16(h * qh * hd, 0.14)),
+                "mtp.layers.0.self_attn.q_norm.weight": ("BF16", (hd,), _bf16(hd, 0.0)),
+                "mtp.layers.0.self_attn.k_norm.weight": ("BF16", (hd,), _bf16(hd, 0.0)),
+                "mtp.layers.0.self_attn.indexer.index_qk_proj.weight": ("BF16", (96, h), _bf16(96 * h, 0.1)),
+                "mtp.layers.0.self_attn.indexer.q_layernorm.weight": ("BF16", (32,), _bf16(32, 0.0)),
+                "mtp.layers.0.self_attn.indexer.k_layernorm.weight": ("BF16", (32,), _bf16(32, 0.0)),
+                "mtp.layers.0.mlp.gate.weight": ("BF16", (n_exp, h), _bf16(n_exp * h, 0.02)),
+                "mtp.layers.0.mlp.experts.gate_up_proj": ("BF16", (n_exp, 2 * moe_i, h), _bf16(n_exp * 2 * moe_i * h, 0.2)),
+                "mtp.layers.0.mlp.experts.down_proj": ("BF16", (n_exp, h, moe_i), _bf16(n_exp * h * moe_i, 0.25)),
+                "mtp.layers.0.mlp.shared_expert.gate_proj.weight": ("BF16", (moe_i, h), _bf16(moe_i * h, 0.3)),
+                "mtp.layers.0.mlp.shared_expert.up_proj.weight": ("BF16", (moe_i, h), _bf16(moe_i * h, 0.3)),
+                "mtp.layers.0.mlp.shared_expert.down_proj.weight": ("BF16", (h, moe_i), _bf16(h * moe_i, 0.3)),
+                "mtp.layers.0.mlp.shared_expert_gate.weight": (
+                    "BF16",
+                    (1, h),
+                    _bf16_list([0.25 + 0.001 * i for i in range(h)]),
+                ),
+            }
+            _write_safetensors(sf_dir / "model.safetensors", tensors)
+            (sf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            out_dir = pathlib.Path(tmp) / "out_max4"
+            rc = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(sf_dir),
+                    "--output",
+                    str(out_dir / "model.amf"),
+                    "--mtp-output",
+                    str(out_dir / "mtp.amf"),
+                    "--config-output",
+                    str(out_dir / "config.json"),
+                    "--quant-profile",
+                    "gsq-rco",
+                    "--target-bits",
+                    "6.5",
+                    "--min-bits",
+                    "4",
+                    "--uniform-moe-bits",
+                    "4",
+                    "--max-bits",
+                    "4",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            _verify_amf_cli(self, out_dir / "model.amf")
+            _verify_amf_cli(self, out_dir / "mtp.amf")
+
+            with AmfReader(out_dir / "mtp.amf", verify_header_crc=True, verify_dir_crc=True) as mr:
+                self.assertIn("layers.0.mlp.shared_expert_gate.weight", mr.by_name)
+                self.assertNotIn("layers.0.mlp.shared_expert_gate", mr.by_name)
+                sg = mr.by_name["layers.0.mlp.shared_expert_gate.weight"]
+                self.assertEqual(sg.dtype, DType.BF16)
+                self.assertEqual(sg.kind, TensorKind.SHARED_EXPERT)
+                self.assertEqual(sg.shape, (1, h))
+                got_sg = mr.read_matrix_f32(sg)[0]
+                for i in range(h):
+                    self.assertAlmostEqual(got_sg[i], 0.25 + 0.001 * i, delta=5e-3)
+                exp_dtypes = {
+                    m.dtype for m in mr.entries if m.kind in (TensorKind.HOT_EXPERT, TensorKind.COLD_EXPERT)
+                }
+                self.assertEqual(exp_dtypes, {DType.Q4_AFFINE})
+
+            mtp_cfg = json.loads((out_dir / "mtp_config.json").read_text(encoding="utf-8"))
+            self.assertEqual(mtp_cfg["draft_format"], "qwen4_exp_mtp")
+            self.assertEqual(mtp_cfg["rope_theta"], 10_000_000.0)
+            self.assertEqual(mtp_cfg["partial_rotary_factor"], 0.25)
+            self.assertAlmostEqual(mtp_cfg["rms_norm_eps"], 1e-6)
+            self.assertTrue(mtp_cfg["norm_topk_prob"])
+            self.assertEqual(mtp_cfg["indexer_compress_ratio"], 4)
+            self.assertEqual(mtp_cfg["indexer_budget"], 2048)
+
+            # Plain `gsq-rco` (no `--max-bits` ceiling) also keeps `shared_expert_gate.weight`
+            # unquantized in BF16 while quantizing experts.
+            out_gsq = pathlib.Path(tmp) / "out_gsq"
+            rc_gsq = cli_main(
+                [
+                    "pack-amf",
+                    "--input",
+                    str(sf_dir),
+                    "--output",
+                    str(out_gsq / "model.amf"),
+                    "--mtp-output",
+                    str(out_gsq / "mtp.amf"),
+                    "--config-output",
+                    str(out_gsq / "config.json"),
+                    "--quant-profile",
+                    "gsq-rco",
+                    "--target-bits",
+                    "6.5",
+                    "--min-bits",
+                    "4",
+                    "--uniform-moe-bits",
+                    "4",
+                ]
+            )
+            self.assertEqual(rc_gsq, 0)
+            _verify_amf_cli(self, out_gsq / "mtp.amf")
+            with AmfReader(out_gsq / "mtp.amf", verify_header_crc=True, verify_dir_crc=True) as mr_gsq:
+                self.assertIn("layers.0.mlp.shared_expert_gate.weight", mr_gsq.by_name)
+                self.assertNotIn("layers.0.mlp.shared_expert_gate", mr_gsq.by_name)
+                self.assertEqual(mr_gsq.by_name["layers.0.mlp.shared_expert_gate.weight"].dtype, DType.BF16)
+                self.assertEqual(
+                    {m.dtype for m in mr_gsq.entries if m.kind in (TensorKind.HOT_EXPERT, TensorKind.COLD_EXPERT)},
+                    {DType.Q4_AFFINE},
+                )
 
     def test_qwen4_moe_gsq_ceiling_flag_validation(self) -> None:
         from aminfer_tools.gsq_rco import gsq_convert

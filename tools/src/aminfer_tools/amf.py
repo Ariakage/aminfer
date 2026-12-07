@@ -1568,6 +1568,8 @@ def _should_sme2_pack(
         return False
     if dtype not in (DType.F16, DType.BF16, DType.Q4_AFFINE, DType.Q3_AFFINE, DType.Q2_AFFINE):
         return False
+    if name.lower().endswith((".shared_expert_gate", ".shared_expert_gate.weight")):
+        return False
     if sme2_pack_loop_adapters and kind == TensorKind.LOOP_ADAPTER:
         return True
     if sme2_pack == "none":
@@ -2494,6 +2496,9 @@ def plan_amf_entries(
         ) or (
             (ling3_config is not None or ling3_mtp_standalone)
             and norm_name.endswith((".self_attn.g_proj.weight", ".mlp.gate.weight"))
+        ) or (
+            (qwen4_config is not None or qwen4_mtp_standalone)
+            and norm_name.endswith(".shared_expert_gate.weight")
         ):
             kind, layer, expert = _classify_tensor(norm_name, cold_set, all_experts_cold)
             entries.append(

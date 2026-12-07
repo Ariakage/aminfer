@@ -5131,6 +5131,8 @@ def gsq_convert(
                     ".ple.conv1d.weight",
                     ".engram.q_weight",
                     ".engram.k_weight",
+                    ".shared_expert_gate",
+                    ".shared_expert_gate.weight",
                 )
             )
             is_ctrl = is_inkling2_controller_tensor(t.name) and t.layer != NO_LAYER

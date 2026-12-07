@@ -1507,6 +1507,151 @@ def _prepare_loop_adapter_records(
     return records, summary
 
 
+def _first_present(*vals: object) -> object | None:
+    """Return the first value that is not ``None``."""
+    for v in vals:
+        if v is not None:
+            return v
+    return None
+
+
+def build_qwen4_mtp_config_dict(
+    src_config: Mapping[str, object] | None,
+    *,
+    amf_file: str = "mtp.amf",
+    eff_cfg: Mapping[str, object] | None = None,
+    mtp_metas: Iterable[PackedTensorMeta] = (),
+) -> dict[str, object]:
+    """Build standalone 1L ``mtp_config.json`` for ``qwen4_exp_mtp`` / ``qwen4_moe_mtp``.
+
+    Resolves ``rope_theta`` (``mtp.rope_theta`` -> ``text_config.rope_parameters.rope_theta``
+    -> ``text_config.rope_theta`` -> ``rope_parameters.rope_theta`` -> ``rope_theta`` ->
+    ``10000000.0``), ``partial_rotary_factor``, ``rms_norm_eps``, ``norm_topk_prob``,
+    ``indexer_compress_ratio``, and ``indexer_budget`` so Zig ``DraftConfig.fromJson``
+    matches HF ``Qwen4`` / ``Qwen3.8`` geometry without falling back to ``1e6``.
+    """
+    raw = src_config if isinstance(src_config, Mapping) else {}
+    tc = raw.get("text_config") if isinstance(raw.get("text_config"), Mapping) else {}
+    eff: Mapping[str, object] = eff_cfg if eff_cfg is not None else _effective_text_config(dict(raw))
+
+    tc_mtp = tc.get("mtp") if isinstance(tc.get("mtp"), Mapping) else {}
+    raw_mtp = raw.get("mtp") if isinstance(raw.get("mtp"), Mapping) else {}
+    mtp_sub = tc_mtp if tc_mtp else raw_mtp
+
+    tc_rp = tc.get("rope_parameters") if isinstance(tc.get("rope_parameters"), Mapping) else {}
+    raw_rp = raw.get("rope_parameters") if isinstance(raw.get("rope_parameters"), Mapping) else {}
+    mtp_rp = mtp_sub.get("rope_parameters") if isinstance(mtp_sub.get("rope_parameters"), Mapping) else {}
+    tc_rs = tc.get("rope_scaling") if isinstance(tc.get("rope_scaling"), Mapping) else {}
+    raw_rs = raw.get("rope_scaling") if isinstance(raw.get("rope_scaling"), Mapping) else {}
+    mtp_rs = mtp_sub.get("rope_scaling") if isinstance(mtp_sub.get("rope_scaling"), Mapping) else {}
+
+    raw_theta = _first_present(
+        tc_mtp.get("rope_theta"),
+        raw_mtp.get("rope_theta"),
+        mtp_rp.get("rope_theta"),
+        mtp_rs.get("rope_theta"),
+        tc_rp.get("rope_theta"),
+        tc.get("rope_theta"),
+        raw_rp.get("rope_theta"),
+        raw.get("rope_theta"),
+        tc_rs.get("rope_theta"),
+        raw_rs.get("rope_theta"),
+        eff.get("rope_theta"),
+    )
+    rope_theta = float(raw_theta) if raw_theta is not None else 10_000_000.0
+
+    raw_prf = _first_present(
+        tc_mtp.get("partial_rotary_factor"),
+        raw_mtp.get("partial_rotary_factor"),
+        mtp_rp.get("partial_rotary_factor"),
+        mtp_rs.get("partial_rotary_factor"),
+        tc.get("partial_rotary_factor"),
+        tc_rp.get("partial_rotary_factor"),
+        tc_rs.get("partial_rotary_factor"),
+        raw.get("partial_rotary_factor"),
+        raw_rp.get("partial_rotary_factor"),
+        raw_rs.get("partial_rotary_factor"),
+        eff.get("partial_rotary_factor"),
+    )
+    partial_rotary_factor = float(raw_prf) if raw_prf is not None else 0.25
+
+    raw_eps = _first_present(
+        tc_mtp.get("rms_norm_eps"),
+        raw_mtp.get("rms_norm_eps"),
+        tc.get("rms_norm_eps"),
+        raw.get("rms_norm_eps"),
+        eff.get("rms_norm_eps"),
+        tc.get("layernorm_epsilon"),
+        raw.get("layernorm_epsilon"),
+        eff.get("layernorm_epsilon"),
+    )
+    rms_norm_eps = float(raw_eps) if raw_eps is not None else 1e-6
+
+    raw_norm_topk = _first_present(
+        tc_mtp.get("norm_topk_prob"),
+        raw_mtp.get("norm_topk_prob"),
+        tc.get("norm_topk_prob"),
+        raw.get("norm_topk_prob"),
+        eff.get("norm_topk_prob"),
+    )
+    norm_topk_prob = bool(raw_norm_topk) if raw_norm_topk is not None else True
+
+    raw_idx_cr = _first_present(
+        tc_mtp.get("indexer_compress_ratio"),
+        raw_mtp.get("indexer_compress_ratio"),
+        tc.get("indexer_compress_ratio"),
+        raw.get("indexer_compress_ratio"),
+        eff.get("indexer_compress_ratio"),
+    )
+    indexer_compress_ratio = int(raw_idx_cr) if raw_idx_cr is not None else 4
+
+    raw_idx_budget = _first_present(
+        tc_mtp.get("indexer_budget"),
+        raw_mtp.get("indexer_budget"),
+        tc.get("indexer_budget"),
+        raw.get("indexer_budget"),
+        eff.get("indexer_budget"),
+    )
+    indexer_budget = int(raw_idx_budget) if raw_idx_budget is not None else 2048
+
+    raw_num_layers = _first_present(
+        tc_mtp.get("num_hidden_layers"),
+        raw_mtp.get("num_hidden_layers"),
+        eff.get("mtp_num_hidden_layers"),
+    )
+    num_layers = int(raw_num_layers) if raw_num_layers is not None and int(raw_num_layers) > 0 else 1
+
+    metas_list = list(mtp_metas)
+    return {
+        "draft_format": "qwen4_exp_mtp",
+        "amf_file": amf_file,
+        "num_hidden_layers": num_layers,
+        "hidden_size": int(eff.get("hidden_size", 0) or 0),
+        "vocab_size": int(eff.get("vocab_size", 0) or 0),
+        "num_attention_heads": int(eff.get("num_attention_heads", 0) or 0),
+        "num_key_value_heads": int(eff.get("num_key_value_heads", 0) or 0),
+        "head_dim": int(eff.get("head_dim", 0) or 0),
+        "partial_rotary_factor": partial_rotary_factor,
+        "rope_theta": rope_theta,
+        "rms_norm_eps": rms_norm_eps,
+        "hc_count": int(eff.get("hc_count", 4) or 4),
+        "hc_lowrank": int(eff.get("hc_lowrank", 0) or 0),
+        "output_gate_type": str(eff.get("output_gate_type", "sigmoid") or "sigmoid"),
+        "indexer_n_heads": int(eff.get("indexer_n_heads", 0) or 0),
+        "indexer_kv_heads": int(eff.get("indexer_kv_heads", 1) or 1),
+        "indexer_head_dim": int(eff.get("indexer_head_dim", 0) or 0),
+        "indexer_compress_ratio": indexer_compress_ratio,
+        "indexer_budget": indexer_budget,
+        "num_experts": int(eff.get("num_experts", 0) or 0),
+        "num_experts_per_tok": int(eff.get("num_experts_per_tok", 0) or 0),
+        "norm_topk_prob": norm_topk_prob,
+        "moe_intermediate_size": int(eff.get("moe_intermediate_size", 0) or 0),
+        "shared_expert_intermediate_size": int(eff.get("shared_expert_intermediate_size", 0) or 0),
+        "tensor_count": len(metas_list),
+        "tensor_names_max_bytes": max((len(m.name.encode("utf-8")) for m in metas_list), default=0),
+    }
+
+
 def _effective_text_config(config: dict[str, object] | None) -> dict[str, object]:
     """Flatten HF `config.json` by merging nested `text_config` over top-level fields."""
     if not isinstance(config, dict):
@@ -2231,28 +2376,12 @@ def pack_qwen4_checkpoint(
                 )
             )
             eff_tc = eff_qwen4_cfg if eff_qwen4_cfg is not None else _effective_text_config(src_config)
-            mtp_cfg_obj = {
-                "draft_format": "qwen4_exp_mtp",
-                "amf_file": mtp_path.name,
-                "num_hidden_layers": int(eff_tc.get("mtp_num_hidden_layers", 1) or 1),
-                "hidden_size": int(eff_tc.get("hidden_size", 0) or 0),
-                "vocab_size": int(eff_tc.get("vocab_size", 0) or 0),
-                "num_attention_heads": int(eff_tc.get("num_attention_heads", 0) or 0),
-                "num_key_value_heads": int(eff_tc.get("num_key_value_heads", 0) or 0),
-                "head_dim": int(eff_tc.get("head_dim", 0) or 0),
-                "hc_count": int(eff_tc.get("hc_count", 4) or 4),
-                "hc_lowrank": int(eff_tc.get("hc_lowrank", 0) or 0),
-                "output_gate_type": str(eff_tc.get("output_gate_type", "sigmoid") or "sigmoid"),
-                "indexer_n_heads": int(eff_tc.get("indexer_n_heads", 0) or 0),
-                "indexer_kv_heads": int(eff_tc.get("indexer_kv_heads", 1) or 1),
-                "indexer_head_dim": int(eff_tc.get("indexer_head_dim", 0) or 0),
-                "num_experts": int(eff_tc.get("num_experts", 0) or 0),
-                "num_experts_per_tok": int(eff_tc.get("num_experts_per_tok", 0) or 0),
-                "moe_intermediate_size": int(eff_tc.get("moe_intermediate_size", 0) or 0),
-                "shared_expert_intermediate_size": int(eff_tc.get("shared_expert_intermediate_size", 0) or 0),
-                "tensor_count": len(mtp_metas),
-                "tensor_names_max_bytes": max((len(m.name.encode("utf-8")) for m in mtp_metas), default=0),
-            }
+            mtp_cfg_obj = build_qwen4_mtp_config_dict(
+                src_config,
+                amf_file=mtp_path.name,
+                eff_cfg=eff_tc,
+                mtp_metas=mtp_metas,
+            )
             mtp_cfg_out_path.parent.mkdir(parents=True, exist_ok=True)
             mtp_cfg_out_path.write_text(json.dumps(mtp_cfg_obj, indent=2) + "\n", encoding="utf-8")
 
