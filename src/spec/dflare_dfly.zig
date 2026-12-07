@@ -21,6 +21,7 @@ const vmstat = @import("../platform/vmstat.zig");
 const quant = @import("../quant/spec.zig");
 const quant_formats = @import("../gpu/quant_formats.zig");
 const dequant = @import("../gpu/dequant.zig");
+const hybrid = @import("../gpu/hybrid.zig");
 const moe = @import("../gpu/moe.zig");
 const metal = @import("../bridge/metal.zig");
 const amf = @import("../format/amf.zig");
@@ -59,6 +60,7 @@ pub const Error = arena_mod.WiredArena.InitError ||
     metal.WrapError ||
     dequant.InitError ||
     dequant.EncodeError ||
+    hybrid.EncodeError ||
     quant_formats.InitError ||
     quant_formats.EncodeError ||
     quant.ShapeError ||
@@ -225,6 +227,7 @@ pub fn detectDraftKindFromJson(json_bytes: []const u8) ?DraftKindDetected {
         std.mem.indexOf(u8, json_bytes, "\"DFlash2DraftModel\"") != null or
         std.mem.indexOf(u8, json_bytes, "\"DFlash2BeamDraftModel\"") != null or
         std.mem.indexOf(u8, json_bytes, "\"DFlashForCausalLM\"") != null or
+        std.mem.indexOf(u8, json_bytes, "\"mtp_t1_residual\"") != null or
         std.mem.indexOf(u8, json_bytes, "\"markov_head_type\"") != null)
     {
         return .dflare;
@@ -383,8 +386,88 @@ pub const CandidateSelectorWeights = struct {
     }
 };
 
+/// Mask token initialization mode for direct block-diffusion / `DMTP` blocks.
+pub const MaskMode = enum(u8) {
+    /// All masked slots reuse `embed(mask_token_id)`.
+    single = 0,
+    /// Consecutive slots `pos >= 1` use `embed(mask_token_id + (pos - 1))`
+    /// (in `DMTP`, slot 1 is overwritten by `E(T1) + cond(h_MTP)` and slots `2..7`
+    /// use `mask_token_id + 1 .. mask_token_id + 6`).
+    consecutive = 1,
+};
+
+/// 4-stream `Qwen4` / `DFlash2-HC` Hyper-Connection sublayer weights (`attn_hc`, `mlp_hc`, `hc_mixer`).
+pub const HyperConnWeights = struct {
+    /// Grouped RMSNorm weights `[hc_count * hidden_size]` (raw `w`; `+1` applied when `rmsnorm_unit_offset`).
+    hc_norm: []const f32 = &.{},
+    /// `[hc_lowrank, hc_count * hidden_size]`
+    in_mix_dn: []const f32 = &.{},
+    in_mix_dn_bf16: ?[]const u16 = null,
+    in_mix_dn_raw: ?RawLinearMat = null,
+    /// `[hc_count * hidden_size, hc_lowrank]`
+    in_mix_up: []const f32 = &.{},
+    in_mix_up_bf16: ?[]const u16 = null,
+    in_mix_up_raw: ?RawLinearMat = null,
+    /// Present on `attn_hc` & `mlp_hc` (`[hc_count, hc_count * hidden_size]`); `null` on terminal `hc_mixer`.
+    blk_inj: ?[]const f32 = null,
+    blk_inj_bf16: ?[]const u16 = null,
+    blk_inj_raw: ?RawLinearMat = null,
+
+    pub fn validate(self: HyperConnWeights, hc_count: usize, hidden_size: usize, lowrank: usize, require_inj: bool) Error!void {
+        const hc_h = std.math.mul(usize, hc_count, hidden_size) catch return error.Overflow;
+        if (self.hc_norm.len != hc_h) return error.InvalidWeights;
+        const dn_elems = std.math.mul(usize, lowrank, hc_h) catch return error.Overflow;
+        const dn_ok = (self.in_mix_dn.len == dn_elems) or
+            (if (self.in_mix_dn_bf16) |b| b.len == dn_elems else false) or
+            (if (self.in_mix_dn_raw) |r| r.matches(lowrank, hc_h) else false);
+        const up_ok = (self.in_mix_up.len == dn_elems) or
+            (if (self.in_mix_up_bf16) |b| b.len == dn_elems else false) or
+            (if (self.in_mix_up_raw) |r| r.matches(hc_h, lowrank) else false);
+        if (!dn_ok or !up_ok) return error.InvalidWeights;
+        const has_inj = (self.blk_inj != null) or (self.blk_inj_bf16 != null) or (self.blk_inj_raw != null);
+        if (require_inj and !has_inj) return error.InvalidWeights;
+        if (has_inj) {
+            const inj_elems = std.math.mul(usize, hc_count, hc_h) catch return error.Overflow;
+            const inj_ok = (if (self.blk_inj) |f| f.len == inj_elems else false) or
+                (if (self.blk_inj_bf16) |b| b.len == inj_elems else false) or
+                (if (self.blk_inj_raw) |r| r.matches(hc_count, hc_h) else false);
+            if (!inj_ok) return error.InvalidWeights;
+        }
+    }
+};
+
+/// M9.20 (`D20`) `DMTP` `FrozenT1LowRankResidualConditioner` (`mtp_prefix_conditioner`):
+/// `E[slot 1] += proj(down_proj(RMSNorm(h_MTP, norm, unit_offset=false, eps=1e-6)))` (pure linear, NO SiLU).
+pub const MtpPrefixConditionerWeights = struct {
+    /// `[hidden_size]` (standard `RMSNorm` `w`, NOT `1 + w`).
+    norm: []const f32 = &.{},
+    /// `[rank, hidden_size]`
+    down_proj: []const f32 = &.{},
+    down_proj_bf16: ?[]const u16 = null,
+    down_proj_raw: ?RawLinearMat = null,
+    /// `[hidden_size, rank]`
+    proj: []const f32 = &.{},
+    proj_bf16: ?[]const u16 = null,
+    proj_raw: ?RawLinearMat = null,
+    rank: u32 = 256,
+
+    pub fn validate(self: MtpPrefixConditionerWeights, hidden_size: usize) Error!void {
+        if (self.rank == 0) return error.InvalidWeights;
+        if (self.norm.len != hidden_size) return error.InvalidWeights;
+        const r: usize = self.rank;
+        const rh = std.math.mul(usize, r, hidden_size) catch return error.Overflow;
+        const dn_ok = (self.down_proj.len == rh) or
+            (if (self.down_proj_bf16) |b| b.len == rh else false) or
+            (if (self.down_proj_raw) |m| m.matches(r, hidden_size) else false);
+        const pr_ok = (self.proj.len == rh) or
+            (if (self.proj_bf16) |b| b.len == rh else false) or
+            (if (self.proj_raw) |m| m.matches(hidden_size, r) else false);
+        if (!dn_ok or !pr_ok) return error.InvalidWeights;
+    }
+};
+
 /// Shared lightweight block-parallel transformer layer weights used by both
-/// `DFlareProposer` (`3L`/`5L`, `DFlash`, `DFlash2`) and `DFly2Proposer` (`5L`).
+/// `DFlareProposer` (`3L`/`5L`, `DFlash`, `DFlash2`, `DFlash2-HC`) and `DFly2Proposer` (`5L`).
 pub const TransformerBlockWeights = struct {
     in_norm_weight: ?[]const f32 = null,
     q_proj: []const f32 = &.{}, // [q_dim, hidden_size]
@@ -427,6 +510,13 @@ pub const TransformerBlockWeights = struct {
     /// Optional `DFlash2` `DFlashGroupedConv` sublayer wrappers (`attn_conv`, `mlp_conv`).
     attn_conv: ?GroupedConvWeights = null,
     mlp_conv: ?GroupedConvWeights = null,
+    /// Optional M9.20 `DFlash2-HC` pre-`o_proj` attention output gate (`[q_dim, hidden_size]`).
+    output_gate_proj: ?[]const f32 = null,
+    output_gate_bf16: ?[]const u16 = null,
+    output_gate_raw: ?RawLinearMat = null,
+    /// Optional M9.20 `DFlash2-HC` 4-stream hyper-connections (`attn_hc`, `mlp_hc`).
+    attn_hc: ?HyperConnWeights = null,
+    mlp_hc: ?HyperConnWeights = null,
     /// Optional Hy4 MLA attention weights (`DFly2` layers).
     mla: ?MlaBlockWeights = null,
 
@@ -479,6 +569,12 @@ pub const TransformerBlockWeights = struct {
         }
         if (self.attn_conv) |ac| try ac.validate(hidden_size);
         if (self.mlp_conv) |mc| try mc.validate(hidden_size);
+        if (self.output_gate_proj != null or self.output_gate_bf16 != null or self.output_gate_raw != null) {
+            const og_ok = (if (self.output_gate_proj) |f| f.len == qh else false) or
+                (if (self.output_gate_bf16) |b| b.len == qh else false) or
+                (if (self.output_gate_raw) |r| r.matches(q_dim, hidden_size) else false);
+            if (!og_ok) return error.InvalidWeights;
+        }
     }
 };
 
@@ -504,21 +600,27 @@ pub const DFlareConfig = struct {
     num_target_taps: u8 = 3,
     target_layer_ids: [MAX_TARGET_TAPS]u16 = .{ 2, 11, 20, 0, 0, 0, 0, 0 },
     rms_eps: f32 = 1e-6,
-    /// Unit-offset / Gemma RMSNorm (`(1 + w)`). `DFlare`/`DFlash2` kernels use standard
-    /// `x * inv_rms * w` (`use_gemma_norm = false`, confirmed on `RadixArk/Qwen4-35B-A3B-Dflash2`).
+    /// Unit-offset / Gemma RMSNorm (`(1 + w)`): `true` on M9.20 `Piggy12/Qwen4-35B-A3B-dmtp`
+    /// (`hidden_norm`, `q_norm`, `k_norm`, `hc_norm`), `false` on standard `DFlare`/`DFlash2`.
     rmsnorm_unit_offset: bool = false,
     rope_theta: f32 = 0.0,
-    /// Optional partial NeoX RoPE dimension (`0` => full `head_dim`; `64` on MiMo-V2.6 `DFlash`).
+    /// Optional partial NeoX RoPE dimension (`0` => full `head_dim`; `64` on MiMo-V2.6 `DFlash` & `Qwen4` `DMTP`).
     rope_dim: u32 = 0,
     /// Optional attention value scale (`1.0` default; `0.612` on MiMo-V2.6 `DFlash`).
     attention_value_scale: f32 = 1.0,
-    /// Optional causal sliding window over prior accepted context KV (`0` => full ctx ring; `1024` on MiMo-V2.6 `DFlash`).
+    /// Optional causal sliding window over prior accepted context KV (`0` => full ctx ring; `1024` on MiMo-V2.6 `DFlash`; `2049` on `DMTP` L0..L3).
     sliding_window: u32 = 0,
+    /// Optional per-layer sliding window override parsed from `layer_types` + `sliding_window`
+    /// (`sliding_attention` -> `sliding_window`, `full_attention` -> `0`).
+    has_layer_sliding_windows: bool = false,
+    layer_sliding_windows: [MAX_LAYERS]u32 = @splat(0),
     /// Whether intra-block self-attention is causal (`true` on `Qwen4-35B-A3B-Dflash2` / `sliding_attention` layers,
-    /// `false` for legacy bidirectional `GLM-5.3-Flash` / `MiMo-V2.6` DFlash blocks).
+    /// `false` for legacy bidirectional `GLM-5.3-Flash` / `MiMo-V2.6` / `DMTP` DFlash2-HC blocks).
     attention_causal: bool = false,
-    /// Optional mask token ID (`151675` on MiMo-V2.6 `DFlash`) used to initialize slots `1..B-1` via `embed(mask_token_id)`.
+    /// Optional mask token ID (`151675` on MiMo-V2.6 `DFlash`, `248280` on `DMTP`) used to initialize masked slots.
     mask_token_id: ?u32 = null,
+    /// Mask token expansion mode (`single` = repeat `mask_token_id`, `consecutive` = `mask_token_id + (pos - 1)`).
+    mask_mode: MaskMode = .single,
     /// Direct block-diffusion refinement passes (`1` = single-pass `8..16` block; `2` = optional 2-iteration refinement).
     refinement_iters: u8 = 1,
     /// Probability threshold for retaining predicted tokens in iteration 2 of direct block-diffusion refinement.
@@ -526,12 +628,33 @@ pub const DFlareConfig = struct {
     /// When `> 0.0`, forks a runner-up top-2 branch at uncertain direct block-diffusion slots (`top1_prob < threshold`)
     /// up to `max_tree_nodes` (e.g. `16`).
     fork_top2_threshold: f32 = 0.0,
-    /// Direct block-diffusion version (`1` = MiMo-V2.6 `DFlash`, `2` = `GLM-5.3-Flash` `DFlash2`).
+    /// Direct block-diffusion version (`1` = MiMo-V2.6 `DFlash`, `2` = `GLM-5.3-Flash` / `DMTP` `DFlash2`).
     dflash_version: u8 = 1,
-    /// `DFlash2` `DFlashGroupedConv` kernel tap count (`2` on `GLM-5.3-Flash-DFlash2-Agentic`; `0` disables grouped conv).
+    /// `DFlash2` `DFlashGroupedConv` kernel tap count (`2` on `GLM-5.3-Flash-DFlash2-Agentic` & `DMTP`; `0` disables grouped conv).
     conv_kernel_size: u8 = 0,
     /// `DFlash2` `DFlashGroupedConv` channels per group (`16` -> `num_groups = hidden_size / 16`; `0` disables grouped conv).
     conv_group_size: u32 = 0,
+    /// When `true` (default), `base_kernel` already has tap-0 identity folded (`coef = base + delta`).
+    /// When `false`, `+1.0` is added to tap-0 at runtime.
+    conv_base_kernel_identity_folded: bool = true,
+    /// M9.20 (`D20`) `DFlash2-HC` 4-stream hyper-connection backbone configuration.
+    use_hc: bool = false,
+    hc_count: u8 = 4,
+    hc_lowrank: u32 = 256,
+    has_final_layernorm: bool = true,
+    use_attn_output_gate: bool = false,
+    /// Optional MLP output clamp limit (`1000.0` on `DMTP`, applied after `mlp_conv.finish` and before `mlp_hc.combine`).
+    clip_mlp_output: f32 = 0.0,
+    /// M9.20 (`D20`) 2-stage `DMTP` (`MTP -> DFlash2-HC`) protocol & `FrozenT1LowRankResidualConditioner`.
+    is_dmtp: bool = false,
+    mtp_t1_residual: bool = false,
+    mtp_t1_residual_rank: u32 = 256,
+    mtp_t1_residual_eps: f32 = 1e-6,
+    mtp_t1_residual_norm_unit_offset: bool = false,
+    mtp_t1_input_slot: u8 = 1,
+    /// Explicit scored query window (`DMTP`: `start = 1, count = 6` -> slots `[1..6]`, slot `7` unused).
+    scored_query_start: u8 = 1,
+    scored_query_count: u8 = 0,
     /// `DFlash2` `CandidateSelector` low-rank state dimension (`256`; `0` disables candidate selector).
     selector_rank: u32 = 0,
     /// `DFlash2` `CandidateSelector` base vocabulary candidate shortlist per slot (`16`; `0` disables candidate selector).
@@ -620,6 +743,38 @@ pub const DFlareConfig = struct {
         return self.selector_rank > 0 and self.selector_top_k > 0;
     }
 
+    pub inline fn hasQwen4Hc(self: DFlareConfig) bool {
+        return self.use_hc;
+    }
+
+    pub inline fn effectiveLayerSlidingWindow(self: DFlareConfig, layer_idx: usize) u32 {
+        if (self.has_layer_sliding_windows and layer_idx < MAX_LAYERS) {
+            return self.layer_sliding_windows[layer_idx];
+        }
+        return self.sliding_window;
+    }
+
+    pub inline fn maxSlidingWindow(self: DFlareConfig) u32 {
+        if (!self.has_layer_sliding_windows) return self.sliding_window;
+        var mx: u32 = 0;
+        const n: usize = @min(@as(usize, self.num_layers), MAX_LAYERS);
+        for (0..n) |i| {
+            if (self.layer_sliding_windows[i] > mx) mx = self.layer_sliding_windows[i];
+        }
+        return mx;
+    }
+
+    pub inline fn effectiveScoredQueryStart(self: DFlareConfig) usize {
+        if (self.scored_query_count > 0) return self.scored_query_start;
+        return if (self.block_size > 1) 1 else 0;
+    }
+
+    pub inline fn effectiveScoredQueryCount(self: DFlareConfig) usize {
+        if (self.scored_query_count > 0) return self.scored_query_count;
+        if (self.is_dmtp and self.block_size > 2) return self.block_size - 2;
+        return if (self.block_size > 1) self.block_size - 1 else 1;
+    }
+
     pub fn validate(self: DFlareConfig) Error!void {
         if (self.num_layers == 0 or self.num_layers > MAX_LAYERS) return error.InvalidConfig;
         if (self.block_size == 0 or self.block_size > MAX_BLOCK_SIZE) return error.InvalidConfig;
@@ -636,17 +791,34 @@ pub const DFlareConfig = struct {
         if (!std.math.isFinite(self.refine_confidence_threshold) or self.refine_confidence_threshold < 0.0 or self.refine_confidence_threshold > 1.0) return error.InvalidConfig;
         if (!std.math.isFinite(self.fork_top2_threshold) or self.fork_top2_threshold < 0.0 or self.fork_top2_threshold > 1.0) return error.InvalidConfig;
         if (!std.math.isFinite(self.output_multiplier) or self.output_multiplier <= 0.0) return error.InvalidConfig;
+        if (!std.math.isFinite(self.clip_mlp_output) or self.clip_mlp_output < 0.0) return error.InvalidConfig;
         if (self.hasGroupedConv()) {
             if ((self.hidden_size % self.conv_group_size) != 0) return error.InvalidConfig;
+        }
+        if (self.use_hc) {
+            if (self.hc_count != 4 or self.hc_lowrank == 0) return error.InvalidConfig;
+        }
+        if (self.mtp_t1_residual) {
+            if (self.mtp_t1_residual_rank == 0 or !std.math.isFinite(self.mtp_t1_residual_eps) or self.mtp_t1_residual_eps <= 0.0) {
+                return error.InvalidConfig;
+            }
+            if (self.mtp_t1_input_slot >= self.block_size) return error.InvalidConfig;
+        }
+        if (self.scored_query_count > 0) {
+            if (@as(usize, self.scored_query_start) + @as(usize, self.scored_query_count) > self.block_size) {
+                return error.InvalidConfig;
+            }
         }
         if (self.selector_rank > 512) return error.InvalidConfig;
         if (self.selector_top_k > 16 or (self.selector_top_k > 0 and self.selector_top_k > self.vocab_size)) return error.InvalidConfig;
         if (self.mask_token_id) |mtid| {
             if (mtid >= self.vocab_size) return error.InvalidConfig;
+            if (self.mask_mode == .consecutive and self.block_size > 1) {
+                if (@as(u64, mtid) + @as(u64, self.block_size - 2) >= self.vocab_size) return error.InvalidConfig;
+            }
         }
         if (self.num_target_taps == 0 or self.num_target_taps > MAX_TARGET_TAPS) return error.InvalidConfig;
         if (!std.math.isFinite(self.rms_eps) or self.rms_eps <= 0.0) return error.InvalidConfig;
-        if (self.rmsnorm_unit_offset) return error.InvalidConfig;
         if (!std.math.isFinite(self.temperature) or self.temperature <= 0.0) return error.InvalidConfig;
         if (self.l1_max_draft_len > MAX_L1_DRAFT_LEN) return error.InvalidConfig;
     }
@@ -737,11 +909,28 @@ pub const DFlareConfig = struct {
         const sliding_window: u32 = jsonU32Opt(obj, "sliding_window") orelse
             jsonU32Opt(obj, "sliding_window_size") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "sliding_window") orelse jsonU32Opt(dfo, "sliding_window_size") else null) orelse 0;
+        const lt_opt = obj.get("layer_types") orelse (if (df_obj) |dfo| dfo.get("layer_types") else null);
+        var has_layer_sliding_windows: bool = false;
+        var layer_sliding_windows: [MAX_LAYERS]u32 = @splat(sliding_window);
+        if (lt_opt) |ltv| {
+            if (ltv == .array and ltv.array.items.len > 0) {
+                has_layer_sliding_windows = true;
+                for (ltv.array.items, 0..) |item, li| {
+                    if (li >= MAX_LAYERS) break;
+                    if (item == .string and std.mem.eql(u8, item.string, "full_attention")) {
+                        layer_sliding_windows[li] = 0;
+                    } else if (item == .string and std.mem.eql(u8, item.string, "sliding_attention")) {
+                        layer_sliding_windows[li] = sliding_window;
+                    } else {
+                        layer_sliding_windows[li] = sliding_window;
+                    }
+                }
+            }
+        }
         const explicit_causal: ?bool = jsonBoolOpt(obj, "attention_causal") orelse
             jsonBoolOpt(obj, "is_causal") orelse
             (if (df_obj) |dfo| jsonBoolOpt(dfo, "attention_causal") orelse jsonBoolOpt(dfo, "is_causal") else null);
         const attention_causal: bool = explicit_causal orelse blk: {
-            const lt_opt = obj.get("layer_types") orelse (if (df_obj) |dfo| dfo.get("layer_types") else null);
             if (lt_opt) |ltv| {
                 if (ltv == .array and ltv.array.items.len > 0) {
                     var all_sliding = true;
@@ -758,6 +947,13 @@ pub const DFlareConfig = struct {
         };
         const mask_token_id: ?u32 = jsonU32Opt(obj, "mask_token_id") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "mask_token_id") else null);
+        const mask_mode: MaskMode = blk: {
+            const mv = obj.get("mask_mode") orelse (if (df_obj) |dfo| dfo.get("mask_mode") else null);
+            if (mv) |v| {
+                if (v == .string and std.mem.eql(u8, v.string, "consecutive")) break :blk .consecutive;
+            }
+            break :blk .single;
+        };
         const refinement_iters: u8 = @intCast(jsonU32Opt(obj, "refinement_iters") orelse 1);
         const refine_conf: f32 = jsonF32Opt(obj, "refine_confidence_threshold") orelse 0.5;
         const fork_top2: f32 = jsonF32Opt(obj, "fork_top2_threshold") orelse 0.0;
@@ -767,6 +963,63 @@ pub const DFlareConfig = struct {
             (if (df_obj) |dfo| jsonU32Opt(dfo, "conv_group_size") else null) orelse
             jsonU32Opt(obj, "conv_groups") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "conv_groups") else null) orelse 0;
+        const conv_base_kernel_identity_folded: bool = jsonBoolOpt(obj, "conv_base_kernel_identity_folded") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "conv_base_kernel_identity_folded") else null) orelse true;
+        const use_hc: bool = jsonBoolOpt(obj, "use_hc") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "use_hc") else null) orelse false;
+        const hc_count: u8 = @intCast(jsonU32Opt(obj, "hc_count") orelse
+            (if (df_obj) |dfo| jsonU32Opt(dfo, "hc_count") else null) orelse 4);
+        const hc_lowrank: u32 = jsonU32Opt(obj, "hc_lowrank") orelse
+            (if (df_obj) |dfo| jsonU32Opt(dfo, "hc_lowrank") else null) orelse 256;
+        const has_final_layernorm: bool = jsonBoolOpt(obj, "has_final_layernorm") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "has_final_layernorm") else null) orelse (!use_hc);
+        const use_attn_output_gate: bool = jsonBoolOpt(obj, "use_attn_output_gate") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "use_attn_output_gate") else null) orelse false;
+        const clip_mlp_output: f32 = jsonF32Opt(obj, "clip_mlp_output") orelse
+            (if (df_obj) |dfo| jsonF32Opt(dfo, "clip_mlp_output") else null) orelse 0.0;
+        const mtp_flag: bool = jsonBoolOpt(obj, "mtp") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "mtp") else null) orelse false;
+        const mtp_prefix_flag: bool = jsonBoolOpt(obj, "mtp_prefix") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "mtp_prefix") else null) orelse false;
+        const mtp_t1_residual: bool = jsonBoolOpt(obj, "mtp_t1_residual") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "mtp_t1_residual") else null) orelse false;
+        const is_dmtp: bool = mtp_flag or mtp_prefix_flag or mtp_t1_residual;
+        const mtp_t1_residual_rank: u32 = jsonU32Opt(obj, "mtp_t1_residual_rank") orelse
+            (if (df_obj) |dfo| jsonU32Opt(dfo, "mtp_t1_residual_rank") else null) orelse 256;
+        const mtp_t1_residual_eps: f32 = jsonF32Opt(obj, "mtp_t1_residual_eps") orelse
+            (if (df_obj) |dfo| jsonF32Opt(dfo, "mtp_t1_residual_eps") else null) orelse 1e-6;
+        const mtp_t1_residual_norm_unit_offset: bool = jsonBoolOpt(obj, "mtp_t1_residual_norm_zero_centered_gamma") orelse
+            jsonBoolOpt(obj, "mtp_t1_residual_norm_unit_offset") orelse
+            (if (df_obj) |dfo| jsonBoolOpt(dfo, "mtp_t1_residual_norm_zero_centered_gamma") orelse jsonBoolOpt(dfo, "mtp_t1_residual_norm_unit_offset") else null) orelse false;
+        const mtp_t1_input_slot: u8 = @intCast(jsonU32Opt(obj, "mtp_t1_input_slot") orelse
+            (if (df_obj) |dfo| jsonU32Opt(dfo, "mtp_t1_input_slot") else null) orelse 1);
+        var scored_query_start: u8 = @intCast(jsonU32Opt(obj, "scored_query_start") orelse
+            (if (df_obj) |dfo| jsonU32Opt(dfo, "scored_query_start") else null) orelse 1);
+        var scored_query_count: u8 = @intCast(jsonU32Opt(obj, "scored_query_count") orelse
+            jsonU32Opt(obj, "dflash_proposal_token_count") orelse
+            (if (df_obj) |dfo| jsonU32Opt(dfo, "scored_query_count") orelse jsonU32Opt(dfo, "dflash_proposal_token_count") else null) orelse 0);
+        const sq_arr_opt = obj.get("scored_query_slots") orelse (if (df_obj) |dfo| dfo.get("scored_query_slots") else null);
+        if (sq_arr_opt) |sqv| {
+            if (sqv == .array and sqv.array.items.len > 0) {
+                if (sqv.array.items[0] == .integer and sqv.array.items[0].integer >= 0) {
+                    const start_u: u32 = @intCast(sqv.array.items[0].integer);
+                    // Require contiguous ascending slots `[start, start+1, ..., start+count-1]`.
+                    var contiguous = true;
+                    for (sqv.array.items, 0..) |item, idx| {
+                        if (item != .integer or item.integer != @as(i64, @intCast(start_u + idx))) {
+                            contiguous = false;
+                            break;
+                        }
+                    }
+                    if (!contiguous) return error.InvalidConfig;
+                    scored_query_start = @intCast(start_u);
+                    scored_query_count = @intCast(sqv.array.items.len);
+                }
+            }
+        } else if (is_dmtp and scored_query_count == 0 and block_size > 2) {
+            scored_query_start = 1;
+            scored_query_count = block_size - 2;
+        }
         const selector_rank: u32 = jsonU32Opt(obj, "selector_rank") orelse
             (if (df_obj) |dfo| jsonU32Opt(dfo, "selector_rank") else null) orelse 0;
         const selector_top_k: u8 = @intCast(jsonU32Opt(obj, "selector_top_k") orelse
@@ -790,8 +1043,8 @@ pub const DFlareConfig = struct {
                 }
             }
         }
-        const dflash_version: u8 = if (is_dflash2_arch) @max(explicit_dflash_ver, @as(u8, 2)) else 1;
-        const variant: DFlareVariant = if (is_dflash2_arch)
+        const dflash_version: u8 = if (is_dflash2_arch or use_hc or is_dmtp) @max(explicit_dflash_ver, @as(u8, 2)) else 1;
+        const variant: DFlareVariant = if (is_dflash2_arch or use_hc or is_dmtp)
             .dflash2
         else if (is_dflash_arch)
             .dflash_standalone
@@ -810,7 +1063,7 @@ pub const DFlareConfig = struct {
             .num_key_value_heads = num_kv_heads,
             .head_dim = head_dim,
             .vocab_size = vocab_size,
-            .markov_rank = markov_rank,
+            .markov_rank = if (is_dmtp or use_hc) 0 else markov_rank,
             .num_target_taps = num_taps,
             .target_layer_ids = tap_ids,
             .rms_eps = rms_eps,
@@ -819,14 +1072,32 @@ pub const DFlareConfig = struct {
             .rope_dim = rope_dim,
             .attention_value_scale = v_scale,
             .sliding_window = sliding_window,
+            .has_layer_sliding_windows = has_layer_sliding_windows,
+            .layer_sliding_windows = layer_sliding_windows,
             .attention_causal = attention_causal,
             .mask_token_id = mask_token_id,
+            .mask_mode = mask_mode,
             .refinement_iters = refinement_iters,
             .refine_confidence_threshold = refine_conf,
             .fork_top2_threshold = fork_top2,
             .dflash_version = dflash_version,
             .conv_kernel_size = conv_kernel_size,
             .conv_group_size = conv_group_size,
+            .conv_base_kernel_identity_folded = conv_base_kernel_identity_folded,
+            .use_hc = use_hc,
+            .hc_count = hc_count,
+            .hc_lowrank = hc_lowrank,
+            .has_final_layernorm = has_final_layernorm,
+            .use_attn_output_gate = use_attn_output_gate,
+            .clip_mlp_output = clip_mlp_output,
+            .is_dmtp = is_dmtp,
+            .mtp_t1_residual = mtp_t1_residual,
+            .mtp_t1_residual_rank = mtp_t1_residual_rank,
+            .mtp_t1_residual_eps = mtp_t1_residual_eps,
+            .mtp_t1_residual_norm_unit_offset = mtp_t1_residual_norm_unit_offset,
+            .mtp_t1_input_slot = mtp_t1_input_slot,
+            .scored_query_start = scored_query_start,
+            .scored_query_count = scored_query_count,
             .selector_rank = selector_rank,
             .selector_top_k = selector_top_k,
             .output_multiplier = output_multiplier,
@@ -858,6 +1129,10 @@ pub const DFlareWeights = struct {
     /// `3L` / `5L` block-parallel transformer layers.
     layers: []const TransformerBlockWeights,
     final_norm: ?[]const f32 = null,
+    /// Optional M9.20 `DFlash2-HC` terminal 4-stream mixer (`hc_mixer`, `blk_inj == null`).
+    hc_mixer: ?HyperConnWeights = null,
+    /// Optional M9.20 `DMTP` Stage 1 `h_MTP` low-rank residual conditioner on slot 1.
+    mtp_prefix_conditioner: ?MtpPrefixConditionerWeights = null,
     /// Low-rank Markov head `markov_w1`: `[markov_rank, 2*H]`, `[markov_rank, H]`, or empty when `markov_w1_vocab_bf16` is set.
     markov_w1: []const f32 = &.{},
     markov_w1_raw: ?RawLinearMat = null,
@@ -928,6 +1203,26 @@ pub const DFlareWeights = struct {
         if (self.layers.len != cfg.num_layers) return error.InvalidWeights;
         for (self.layers) |layer| {
             try layer.validate(h, inter, q_dim, kv_dim, cfg.head_dim);
+            if (cfg.use_hc) {
+                const ahc = layer.attn_hc orelse return error.InvalidWeights;
+                const mhc = layer.mlp_hc orelse return error.InvalidWeights;
+                try ahc.validate(cfg.hc_count, h, cfg.hc_lowrank, true);
+                try mhc.validate(cfg.hc_count, h, cfg.hc_lowrank, true);
+            }
+            if (cfg.use_attn_output_gate) {
+                if (layer.output_gate_proj == null and layer.output_gate_bf16 == null and layer.output_gate_raw == null) {
+                    return error.InvalidWeights;
+                }
+            }
+        }
+        if (cfg.use_hc) {
+            const mixer = self.hc_mixer orelse return error.InvalidWeights;
+            try mixer.validate(cfg.hc_count, h, cfg.hc_lowrank, false);
+        }
+        if (self.mtp_prefix_conditioner) |cond| {
+            try cond.validate(h);
+        } else if (cfg.mtp_t1_residual) {
+            return error.InvalidWeights;
         }
         if (self.final_norm) |fnw| {
             if (fnw.len != h) return error.InvalidWeights;
@@ -1077,6 +1372,32 @@ pub const DFlareWorkspace = struct {
     sel_pred_row: []f32,
     sel_succ_row: []f32,
     gpu_sel_hidden_f16: []f16,
+    // M9.20 (`D20`) `DFlash2-HC` + `output_gate_proj` + `mtp_prefix_conditioner` zero-copy preallocated buffers.
+    hc_streams: []f32,
+    hc_normed: []f32,
+    hc_lowrank_u: []f32,
+    hc_wmix: []f32,
+    hc_inj: []f32,
+    hc_sub_out: []f32,
+    attn_gate: []f32,
+    t1_cond_buf: []f32,
+    mtp_cond_norm: []f32,
+    mtp_cond_low: []f32,
+    gpu_hc_stream_a_f16: []f16,
+    gpu_hc_stream_b_f16: []f16,
+    gpu_hc_normed_f16: []f16,
+    gpu_hc_lowrank_u_f16: []f16,
+    gpu_hc_wmix_f16: []f16,
+    gpu_hc_inj_raw_f16: []f16,
+    gpu_hc_inj_a_f32: []f32,
+    gpu_hc_inj_b_f32: []f32,
+    gpu_hc_sub_out_f16: []f16,
+    gpu_attn_gate_f16: []f16,
+    gpu_t1_embed_f16: []f16,
+    gpu_mtp_h_f16: []f16,
+    gpu_mtp_cond_norm_f16: []f16,
+    gpu_mtp_cond_low_f16: []f16,
+    gpu_mtp_cond_out_f16: []f16,
 
     pub fn requiredBytes(cfg: DFlareConfig) Error!usize {
         try cfg.validate();
@@ -1090,10 +1411,12 @@ pub const DFlareWorkspace = struct {
         const q_dim: usize = cfg.qDim();
         const kv_dim: usize = cfg.kvDim();
         const max_nodes: usize = cfg.max_tree_nodes;
-        const max_ctx: usize = if (cfg.sliding_window > 0) @min(@as(usize, cfg.sliding_window), 2048) else if (cfg.hidden_size >= 1024) 1024 else 64;
+        const max_sw: usize = cfg.maxSlidingWindow();
+        const max_ctx: usize = if (max_sw > 0) @min(max_sw, 2048) else if (cfg.hidden_size >= 1024) 1024 else 64;
         const ctx_batch_cap: usize = @min(max_ctx, 64);
         const ctx_kv_elems: usize = @as(usize, cfg.num_layers) * max_ctx * kv_dim;
         const mask_words: usize = (v + 31) / 32;
+        const mask_tmp_elems: usize = if (cfg.mask_mode == .consecutive) w * h else h;
         const conv_tmp_elems: usize = if (cfg.hasGroupedConv()) w * h else 1;
         const conv_delta_elems: usize = if (cfg.hasGroupedConv())
             w * 2 * @as(usize, cfg.conv_kernel_size) * (h / cfg.conv_group_size)
@@ -1104,14 +1427,25 @@ pub const DFlareWorkspace = struct {
         const sel_hidden_elems: usize = if (cfg.hasCandidateSelector()) w * sel_r else 1;
         const sel_cand_elems: usize = if (cfg.hasCandidateSelector()) w * sel_k else 1;
         const sel_score_elems: usize = if (cfg.hasCandidateSelector()) w * sel_k * sel_k else 1;
-        const row_scratch_elems: usize = @max(taps * h, @max(h, @max(inter, @max(q_dim, @max(2 * h + 2 * mr, sel_r)))));
+        const hc_c: usize = if (cfg.use_hc) cfg.hc_count else 1;
+        const hc_h: usize = if (cfg.use_hc) hc_c * h else 1;
+        const hc_lr: usize = if (cfg.use_hc) cfg.hc_lowrank else 1;
+        const hc_stream_elems: usize = if (cfg.use_hc) w * hc_h else 1;
+        const hc_lr_elems: usize = if (cfg.use_hc) w * hc_lr else 1;
+        const hc_inj_elems: usize = if (cfg.use_hc) w * hc_c else 1;
+        const hc_sub_elems: usize = if (cfg.use_hc) w * h else 1;
+        const attn_gate_elems: usize = if (cfg.use_attn_output_gate) w * q_dim else 1;
+        const has_dmtp_scratch: bool = cfg.is_dmtp or cfg.mtp_t1_residual;
+        const dmtp_h_elems: usize = if (has_dmtp_scratch) h else 1;
+        const dmtp_r_elems: usize = if (has_dmtp_scratch) @max(@as(usize, cfg.mtp_t1_residual_rank), 1) else 1;
+        const row_scratch_elems: usize = @max(taps * h, @max(h, @max(inter, @max(q_dim, @max(2 * h + 2 * mr, @max(sel_r, @max(hc_h, dmtp_r_elems)))))));
 
         const chunks = [_]usize{
             try alignUp64((taps * h) * @sizeOf(f32)), // taps_flat
             try alignUp64(h * @sizeOf(f32)), // ctx_hidden
             try alignUp64(h * @sizeOf(f32)), // ctx_markov
             try alignUp64(h * @sizeOf(f32)), // tok_embed_tmp
-            try alignUp64(h * @sizeOf(f32)), // mask_embed_tmp
+            try alignUp64(mask_tmp_elems * @sizeOf(f32)), // mask_embed_tmp
             try alignUp64((w * h) * @sizeOf(f32)), // slot_hiddens
             try alignUp64((w * h) * @sizeOf(f32)), // norm_buf
             try alignUp64((w * q_dim) * @sizeOf(f32)), // q_buf
@@ -1182,6 +1516,31 @@ pub const DFlareWorkspace = struct {
             try alignUp64(sel_r * @sizeOf(f32)), // sel_pred_row
             try alignUp64(sel_r * @sizeOf(f32)), // sel_succ_row
             try alignUp64(sel_hidden_elems * @sizeOf(f16)), // gpu_sel_hidden_f16
+            try alignUp64(hc_stream_elems * @sizeOf(f32)), // hc_streams
+            try alignUp64(hc_stream_elems * @sizeOf(f32)), // hc_normed
+            try alignUp64(hc_lr_elems * @sizeOf(f32)), // hc_lowrank_u
+            try alignUp64(hc_stream_elems * @sizeOf(f32)), // hc_wmix
+            try alignUp64(hc_inj_elems * @sizeOf(f32)), // hc_inj
+            try alignUp64(hc_sub_elems * @sizeOf(f32)), // hc_sub_out
+            try alignUp64(attn_gate_elems * @sizeOf(f32)), // attn_gate
+            try alignUp64(dmtp_h_elems * @sizeOf(f32)), // t1_cond_buf
+            try alignUp64(dmtp_h_elems * @sizeOf(f32)), // mtp_cond_norm
+            try alignUp64(dmtp_r_elems * @sizeOf(f32)), // mtp_cond_low
+            try alignUp64(hc_stream_elems * @sizeOf(f16)), // gpu_hc_stream_a_f16
+            try alignUp64(hc_stream_elems * @sizeOf(f16)), // gpu_hc_stream_b_f16
+            try alignUp64(hc_stream_elems * @sizeOf(f16)), // gpu_hc_normed_f16
+            try alignUp64(hc_lr_elems * @sizeOf(f16)), // gpu_hc_lowrank_u_f16
+            try alignUp64(hc_stream_elems * @sizeOf(f16)), // gpu_hc_wmix_f16
+            try alignUp64(hc_inj_elems * @sizeOf(f16)), // gpu_hc_inj_raw_f16
+            try alignUp64(hc_inj_elems * @sizeOf(f32)), // gpu_hc_inj_a_f32
+            try alignUp64(hc_inj_elems * @sizeOf(f32)), // gpu_hc_inj_b_f32
+            try alignUp64(hc_sub_elems * @sizeOf(f16)), // gpu_hc_sub_out_f16
+            try alignUp64(attn_gate_elems * @sizeOf(f16)), // gpu_attn_gate_f16
+            try alignUp64(dmtp_h_elems * @sizeOf(f16)), // gpu_t1_embed_f16
+            try alignUp64(dmtp_h_elems * @sizeOf(f16)), // gpu_mtp_h_f16
+            try alignUp64(dmtp_h_elems * @sizeOf(f16)), // gpu_mtp_cond_norm_f16
+            try alignUp64(dmtp_r_elems * @sizeOf(f16)), // gpu_mtp_cond_low_f16
+            try alignUp64(dmtp_h_elems * @sizeOf(f16)), // gpu_mtp_cond_out_f16
         };
         var total: usize = 0;
         for (chunks) |c| total = std.math.add(usize, total, c) catch return error.Overflow;
@@ -1206,10 +1565,12 @@ pub const DFlareWorkspace = struct {
         const q_dim: usize = cfg.qDim();
         const kv_dim: usize = cfg.kvDim();
         const max_nodes: usize = cfg.max_tree_nodes;
-        const max_ctx: usize = if (cfg.sliding_window > 0) @min(@as(usize, cfg.sliding_window), 2048) else if (cfg.hidden_size >= 1024) 1024 else 64;
+        const max_sw: usize = cfg.maxSlidingWindow();
+        const max_ctx: usize = if (max_sw > 0) @min(max_sw, 2048) else if (cfg.hidden_size >= 1024) 1024 else 64;
         const ctx_batch_cap: usize = @min(max_ctx, 64);
         const ctx_kv_elems: usize = @as(usize, cfg.num_layers) * max_ctx * kv_dim;
         const mask_words: usize = (v + 31) / 32;
+        const mask_tmp_elems: usize = if (cfg.mask_mode == .consecutive) w * h else h;
         const conv_tmp_elems: usize = if (cfg.hasGroupedConv()) w * h else 1;
         const conv_delta_elems: usize = if (cfg.hasGroupedConv())
             w * 2 * @as(usize, cfg.conv_kernel_size) * (h / cfg.conv_group_size)
@@ -1220,13 +1581,24 @@ pub const DFlareWorkspace = struct {
         const sel_hidden_elems: usize = if (cfg.hasCandidateSelector()) w * sel_r else 1;
         const sel_cand_elems: usize = if (cfg.hasCandidateSelector()) w * sel_k else 1;
         const sel_score_elems: usize = if (cfg.hasCandidateSelector()) w * sel_k * sel_k else 1;
-        const row_scratch_elems: usize = @max(taps * h, @max(h, @max(inter, @max(q_dim, @max(2 * h + 2 * mr, sel_r)))));
+        const hc_c: usize = if (cfg.use_hc) cfg.hc_count else 1;
+        const hc_h: usize = if (cfg.use_hc) hc_c * h else 1;
+        const hc_lr: usize = if (cfg.use_hc) cfg.hc_lowrank else 1;
+        const hc_stream_elems: usize = if (cfg.use_hc) w * hc_h else 1;
+        const hc_lr_elems: usize = if (cfg.use_hc) w * hc_lr else 1;
+        const hc_inj_elems: usize = if (cfg.use_hc) w * hc_c else 1;
+        const hc_sub_elems: usize = if (cfg.use_hc) w * h else 1;
+        const attn_gate_elems: usize = if (cfg.use_attn_output_gate) w * q_dim else 1;
+        const has_dmtp_scratch: bool = cfg.is_dmtp or cfg.mtp_t1_residual;
+        const dmtp_h_elems: usize = if (has_dmtp_scratch) h else 1;
+        const dmtp_r_elems: usize = if (has_dmtp_scratch) @max(@as(usize, cfg.mtp_t1_residual_rank), 1) else 1;
+        const row_scratch_elems: usize = @max(taps * h, @max(h, @max(inter, @max(q_dim, @max(2 * h + 2 * mr, @max(sel_r, @max(hc_h, dmtp_r_elems)))))));
 
         const taps_flat = try allocArenaSlice(f32, &mem_arena, taps * h);
         const ctx_hidden = try allocArenaSlice(f32, &mem_arena, h);
         const ctx_markov = try allocArenaSlice(f32, &mem_arena, h);
         const tok_embed_tmp = try allocArenaSlice(f32, &mem_arena, h);
-        const mask_embed_tmp = try allocArenaSlice(f32, &mem_arena, h);
+        const mask_embed_tmp = try allocArenaSlice(f32, &mem_arena, mask_tmp_elems);
         const slot_hiddens = try allocArenaSlice(f32, &mem_arena, w * h);
         const norm_buf = try allocArenaSlice(f32, &mem_arena, w * h);
         const q_buf = try allocArenaSlice(f32, &mem_arena, w * q_dim);
@@ -1298,6 +1670,31 @@ pub const DFlareWorkspace = struct {
         const sel_pred_row = try allocArenaSlice(f32, &mem_arena, sel_r);
         const sel_succ_row = try allocArenaSlice(f32, &mem_arena, sel_r);
         const gpu_sel_hidden_f16 = try allocArenaSlice(f16, &mem_arena, sel_hidden_elems);
+        const hc_streams = try allocArenaSlice(f32, &mem_arena, hc_stream_elems);
+        const hc_normed = try allocArenaSlice(f32, &mem_arena, hc_stream_elems);
+        const hc_lowrank_u = try allocArenaSlice(f32, &mem_arena, hc_lr_elems);
+        const hc_wmix = try allocArenaSlice(f32, &mem_arena, hc_stream_elems);
+        const hc_inj = try allocArenaSlice(f32, &mem_arena, hc_inj_elems);
+        const hc_sub_out = try allocArenaSlice(f32, &mem_arena, hc_sub_elems);
+        const attn_gate = try allocArenaSlice(f32, &mem_arena, attn_gate_elems);
+        const t1_cond_buf = try allocArenaSlice(f32, &mem_arena, dmtp_h_elems);
+        const mtp_cond_norm = try allocArenaSlice(f32, &mem_arena, dmtp_h_elems);
+        const mtp_cond_low = try allocArenaSlice(f32, &mem_arena, dmtp_r_elems);
+        const gpu_hc_stream_a_f16 = try allocArenaSlice(f16, &mem_arena, hc_stream_elems);
+        const gpu_hc_stream_b_f16 = try allocArenaSlice(f16, &mem_arena, hc_stream_elems);
+        const gpu_hc_normed_f16 = try allocArenaSlice(f16, &mem_arena, hc_stream_elems);
+        const gpu_hc_lowrank_u_f16 = try allocArenaSlice(f16, &mem_arena, hc_lr_elems);
+        const gpu_hc_wmix_f16 = try allocArenaSlice(f16, &mem_arena, hc_stream_elems);
+        const gpu_hc_inj_raw_f16 = try allocArenaSlice(f16, &mem_arena, hc_inj_elems);
+        const gpu_hc_inj_a_f32 = try allocArenaSlice(f32, &mem_arena, hc_inj_elems);
+        const gpu_hc_inj_b_f32 = try allocArenaSlice(f32, &mem_arena, hc_inj_elems);
+        const gpu_hc_sub_out_f16 = try allocArenaSlice(f16, &mem_arena, hc_sub_elems);
+        const gpu_attn_gate_f16 = try allocArenaSlice(f16, &mem_arena, attn_gate_elems);
+        const gpu_t1_embed_f16 = try allocArenaSlice(f16, &mem_arena, dmtp_h_elems);
+        const gpu_mtp_h_f16 = try allocArenaSlice(f16, &mem_arena, dmtp_h_elems);
+        const gpu_mtp_cond_norm_f16 = try allocArenaSlice(f16, &mem_arena, dmtp_h_elems);
+        const gpu_mtp_cond_low_f16 = try allocArenaSlice(f16, &mem_arena, dmtp_r_elems);
+        const gpu_mtp_cond_out_f16 = try allocArenaSlice(f16, &mem_arena, dmtp_h_elems);
 
         @memset(mask_embed_tmp, 0.0);
         @memset(node_log_probs, 0.0);
@@ -1390,6 +1787,31 @@ pub const DFlareWorkspace = struct {
             .sel_pred_row = sel_pred_row,
             .sel_succ_row = sel_succ_row,
             .gpu_sel_hidden_f16 = gpu_sel_hidden_f16,
+            .hc_streams = hc_streams,
+            .hc_normed = hc_normed,
+            .hc_lowrank_u = hc_lowrank_u,
+            .hc_wmix = hc_wmix,
+            .hc_inj = hc_inj,
+            .hc_sub_out = hc_sub_out,
+            .attn_gate = attn_gate,
+            .t1_cond_buf = t1_cond_buf,
+            .mtp_cond_norm = mtp_cond_norm,
+            .mtp_cond_low = mtp_cond_low,
+            .gpu_hc_stream_a_f16 = gpu_hc_stream_a_f16,
+            .gpu_hc_stream_b_f16 = gpu_hc_stream_b_f16,
+            .gpu_hc_normed_f16 = gpu_hc_normed_f16,
+            .gpu_hc_lowrank_u_f16 = gpu_hc_lowrank_u_f16,
+            .gpu_hc_wmix_f16 = gpu_hc_wmix_f16,
+            .gpu_hc_inj_raw_f16 = gpu_hc_inj_raw_f16,
+            .gpu_hc_inj_a_f32 = gpu_hc_inj_a_f32,
+            .gpu_hc_inj_b_f32 = gpu_hc_inj_b_f32,
+            .gpu_hc_sub_out_f16 = gpu_hc_sub_out_f16,
+            .gpu_attn_gate_f16 = gpu_attn_gate_f16,
+            .gpu_t1_embed_f16 = gpu_t1_embed_f16,
+            .gpu_mtp_h_f16 = gpu_mtp_h_f16,
+            .gpu_mtp_cond_norm_f16 = gpu_mtp_cond_norm_f16,
+            .gpu_mtp_cond_low_f16 = gpu_mtp_cond_low_f16,
+            .gpu_mtp_cond_out_f16 = gpu_mtp_cond_out_f16,
         };
     }
 
@@ -1469,6 +1891,31 @@ pub const DFlareWorkspace = struct {
         self.sel_pred_row = &.{};
         self.sel_succ_row = &.{};
         self.gpu_sel_hidden_f16 = &.{};
+        self.hc_streams = &.{};
+        self.hc_normed = &.{};
+        self.hc_lowrank_u = &.{};
+        self.hc_wmix = &.{};
+        self.hc_inj = &.{};
+        self.hc_sub_out = &.{};
+        self.attn_gate = &.{};
+        self.t1_cond_buf = &.{};
+        self.mtp_cond_norm = &.{};
+        self.mtp_cond_low = &.{};
+        self.gpu_hc_stream_a_f16 = &.{};
+        self.gpu_hc_stream_b_f16 = &.{};
+        self.gpu_hc_normed_f16 = &.{};
+        self.gpu_hc_lowrank_u_f16 = &.{};
+        self.gpu_hc_wmix_f16 = &.{};
+        self.gpu_hc_inj_raw_f16 = &.{};
+        self.gpu_hc_inj_a_f32 = &.{};
+        self.gpu_hc_inj_b_f32 = &.{};
+        self.gpu_hc_sub_out_f16 = &.{};
+        self.gpu_attn_gate_f16 = &.{};
+        self.gpu_t1_embed_f16 = &.{};
+        self.gpu_mtp_h_f16 = &.{};
+        self.gpu_mtp_cond_norm_f16 = &.{};
+        self.gpu_mtp_cond_low_f16 = &.{};
+        self.gpu_mtp_cond_out_f16 = &.{};
         self.arena.deinit();
     }
 
@@ -1502,7 +1949,7 @@ const MixTapsParams = extern struct {
     has_norm_w: u32,
     write_f32: u32,
     rms_eps: f32,
-    _pad0: u32 = 0,
+    unit_offset: u32 = 0,
 };
 
 const SeedBlockParams = extern struct {
@@ -1512,7 +1959,7 @@ const SeedBlockParams = extern struct {
     mask_rows: u32,
     anchor_is_f16: u32,
     out_is_f32: u32 = 0,
-    _pad1: u32 = 0,
+    has_t1_slot: u32 = 0,
     _pad2: u32 = 0,
 };
 
@@ -1523,7 +1970,7 @@ const DFlareRmsNormParams = extern struct {
     has_weight: u32,
     write_f32: u32,
     eps: f32,
-    _pad0: u32 = 0,
+    unit_offset: u32 = 0,
     _pad1: u32 = 0,
 };
 
@@ -1538,7 +1985,7 @@ const DFlareQkNormRopeParams = extern struct {
     rope_dim: u32 = 0,
     rms_eps: f32,
     rope_theta: f32,
-    _pad1: u32 = 0,
+    unit_offset: u32 = 0,
     _pad2: u32 = 0,
 };
 
@@ -1554,7 +2001,7 @@ const DFlareCtxKvStoreParams = extern struct {
     rms_eps: f32,
     rope_theta: f32,
     rope_dim: u32 = 0,
-    _pad1: u32 = 0,
+    unit_offset: u32 = 0,
 };
 
 const DFlareBlockGqaParams = extern struct {
@@ -1707,6 +2154,13 @@ const DFlash2GroupedConvParams = extern struct {
     side: u32,
     add_residual: u32,
     res_out_is_f32: u32 = 0,
+    clamp_limit: f32 = 0.0,
+    add_identity_tap0: u32 = 0,
+    _pad2: u32 = 0,
+};
+
+const MulSigmoidParams = extern struct {
+    count: u32,
     _pad0: u32 = 0,
     _pad1: u32 = 0,
     _pad2: u32 = 0,
@@ -1765,6 +2219,7 @@ comptime {
     if (@sizeOf(DFlareLogitsEpilogueParams) != 32) @compileError("DFlareLogitsEpilogueParams size");
     if (@sizeOf(DFlareTopKParams) != 48) @compileError("DFlareTopKParams size");
     if (@sizeOf(DFlash2GroupedConvParams) != 48) @compileError("DFlash2GroupedConvParams size");
+    if (@sizeOf(MulSigmoidParams) != 16) @compileError("MulSigmoidParams size");
     if (@sizeOf(DFlash2TopKUnaryParams) != 32) @compileError("DFlash2TopKUnaryParams size");
     if (@sizeOf(DFlash2SelectorScoreParams) != 32) @compileError("DFlash2SelectorScoreParams size");
     if (@sizeOf(DFlash2SelectorWalkParams) != 32) @compileError("DFlash2SelectorWalkParams size");
@@ -1796,6 +2251,7 @@ pub const DFlareGpuPipelines = struct {
     dflash2_topk_unary_logits: metal.Pipeline,
     dflash2_selector_score_edges: metal.Pipeline,
     dflash2_selector_walk_path: metal.Pipeline,
+    mul_sigmoid_f16: metal.Pipeline,
 
     pub fn init(device: metal.Device, library: metal.Library) metal.Error!DFlareGpuPipelines {
         const pack_taps8 = try metal.Pipeline.init(device, library, "dflare_pack_taps8");
@@ -1846,6 +2302,8 @@ pub const DFlareGpuPipelines = struct {
         errdefer dflash2_selector_score_edges.close();
         const dflash2_selector_walk_path = try metal.Pipeline.init(device, library, "dflash2_selector_walk_path");
         errdefer dflash2_selector_walk_path.close();
+        const mul_sigmoid_f16 = try metal.Pipeline.init(device, library, "ami_mul_sigmoid_f16");
+        errdefer mul_sigmoid_f16.close();
 
         return .{
             .pack_taps8 = pack_taps8,
@@ -1872,10 +2330,12 @@ pub const DFlareGpuPipelines = struct {
             .dflash2_topk_unary_logits = dflash2_topk_unary_logits,
             .dflash2_selector_score_edges = dflash2_selector_score_edges,
             .dflash2_selector_walk_path = dflash2_selector_walk_path,
+            .mul_sigmoid_f16 = mul_sigmoid_f16,
         };
     }
 
     pub fn close(self: DFlareGpuPipelines) void {
+        self.mul_sigmoid_f16.close();
         self.dflash2_selector_walk_path.close();
         self.dflash2_selector_score_edges.close();
         self.dflash2_topk_unary_logits.close();
@@ -1914,6 +2374,10 @@ pub const DFlareGpuAttachOptions = struct {
     dequant_pipes: ?*const dequant.DequantPipelines = null,
     /// Optional borrowed `QuantFormatPipelines` (e.g., target `GraphModel.qf_pipes`).
     qf_pipes: ?*const quant_formats.QuantFormatPipelines = null,
+    /// Optional borrowed `HybridPipelines` (e.g., target `GraphModel.hybrid_pipes`) for
+    /// M9.20 `DFlash2-HC` 4-stream hyper-connections. When `null` and `cfg.use_hc` is true,
+    /// `DFlareProposer` creates and owns a `HybridPipelines` instance (for standalone tests).
+    hybrid_pipes: ?*const hybrid.HybridPipelines = null,
     /// Optional GPU binding for target `lm_head` so `3L`/`5L` Markov scoring and
     /// `dflash` `base_logits` stay inside the same `MTL4CommandBuffer`.
     target_lm_head: ?GpuLinearBinding = null,
@@ -1922,6 +2386,20 @@ pub const DFlareGpuAttachOptions = struct {
     /// Optional target embedding RMSNorm weight `[hidden_size]` `f32`.
     target_embed_norm_f32: ?[]const f32 = null,
     timeout_ms: u64 = 30_000,
+};
+
+const GpuHyperConnBindings = struct {
+    hc_norm_w: metal.BufferBinding, // f32 [hc_count * H] (raw w; unit_offset applied in shader)
+    in_mix_dn: GpuLinearBinding, // [hc_lowrank, hc_count * H]
+    in_mix_up: GpuLinearBinding, // [hc_count * H, hc_lowrank]
+    blk_inj: ?GpuLinearBinding = null, // [hc_count, hc_count * H]
+};
+
+const GpuMtpPrefixConditionerBindings = struct {
+    norm_w: metal.BufferBinding, // f32 [H] (standard RMSNorm w, unit_offset=false)
+    down_proj: GpuLinearBinding, // [rank, H]
+    proj: GpuLinearBinding, // [H, rank]
+    rank: u32,
 };
 
 const GpuGroupedConvBindings = struct {
@@ -1935,8 +2413,10 @@ const GpuGroupedConvBindings = struct {
 const GpuCandidateSelectorBindings = struct {
     hidden_proj: GpuLinearBinding,
     pred_cb: metal.BufferBinding,
-    pred_dtype: u32, // 0 = f32, 1 = bf16, 2 = f16
+    pred_sb: ?metal.BufferBinding = null,
+    pred_dtype: u32, // 0 = f32, 1 = bf16, 2 = f16, 3 = q4_affine (g=64)
     succ_cb: metal.BufferBinding,
+    succ_sb: ?metal.BufferBinding = null,
     succ_dtype: u32,
     state_rank: u32,
     top_k: u32,
@@ -1948,6 +2428,7 @@ const GpuLayerBindings = struct {
     k_proj: GpuLinearBinding,
     v_proj: GpuLinearBinding,
     o_proj: GpuLinearBinding,
+    output_gate_proj: ?GpuLinearBinding = null,
     k_proj_ctx: ?GpuLinearBinding = null,
     v_proj_ctx: ?GpuLinearBinding = null,
     ctx_norm_w: ?metal.BufferBinding = null,
@@ -1961,6 +2442,8 @@ const GpuLayerBindings = struct {
     mlp_down: GpuLinearBinding,
     attn_conv: ?GpuGroupedConvBindings = null,
     mlp_conv: ?GpuGroupedConvBindings = null,
+    attn_hc: ?GpuHyperConnBindings = null,
+    mlp_hc: ?GpuHyperConnBindings = null,
 };
 
 /// Zero-copy `WiredArena` Metal 4 runtime context bound to `DFlareProposer`.
@@ -1973,6 +2456,8 @@ pub const DFlareGpuContext = struct {
     owned_dequant: ?dequant.DequantPipelines = null,
     borrowed_qf: ?*const quant_formats.QuantFormatPipelines = null,
     owned_qf: ?quant_formats.QuantFormatPipelines = null,
+    hybrid_ptr: ?*const hybrid.HybridPipelines = null,
+    owned_hybrid: ?hybrid.HybridPipelines = null,
     pipes: DFlareGpuPipelines,
     ws_buf: metal.Buffer,
     weight_buf: ?metal.Buffer = null,
@@ -2011,6 +2496,8 @@ pub const DFlareGpuContext = struct {
     markov_w2_vocab_rows: u32 = 0,
     markov_norm: ?metal.BufferBinding = null,
     candidate_selector: ?GpuCandidateSelectorBindings = null,
+    hc_mixer: ?GpuHyperConnBindings = null,
+    mtp_prefix_conditioner: ?GpuMtpPrefixConditionerBindings = null,
     lm_head: ?GpuLinearBinding = null,
     target_embed_norm: ?metal.BufferBinding = null,
 
@@ -2052,6 +2539,7 @@ pub const DFlareGpuContext = struct {
             self.resident_count = 0;
         }
         self.pipes.close();
+        if (self.owned_hybrid) |*oh| oh.close();
         if (self.owned_qf) |*oqf| oqf.close();
         if (self.owned_dequant) |*odq| odq.close();
         if (self.staging_buf) |sb| sb.close();
@@ -2060,6 +2548,27 @@ pub const DFlareGpuContext = struct {
         self.ws_buf.close();
         if (self.owned_compute) |oc| oc.close();
     }
+};
+
+/// Input bundle for M9.20 (`D20`) 2-stage `DMTP` Stage 2 (`DFlash2-HC` + `mtp_prefix_conditioner`):
+/// pairs Stage 1 native MTP's `(t1_token_id, t1_prob, h_mtp)` with target taps / context ring
+/// to draft `[A, T1, T2..T7]` (`block_size = 8`, `scored_query_slots = [1..6]`, slot `7` unused).
+pub const DmtpStage2Inputs = struct {
+    anchor_token_id: u32,
+    t1_token_id: u32,
+    t1_prob: f32 = 1.0,
+    /// GPU-resident Stage 1 `h_MTP` (`f16 [hidden_size]`, e.g., `DraftHead.hiddenPoolRowBinding(0)`).
+    h_mtp_gpu: ?metal.BufferBinding = null,
+    /// Optional host Stage 1 `h_MTP` (`f32 [hidden_size]`) for CPU reference or GPU host-staging.
+    h_mtp_cpu: ?[]const f32 = null,
+    /// Optional host `f16` Stage 1 `h_MTP` (`f16 [hidden_size]`, e.g., `DraftHead.hidden_pool_host[0..H]`).
+    h_mtp_f16_cpu: ?[]const f16 = null,
+    /// Optional host target hidden taps (`[num_target_taps][hidden_size]`) for CPU reference or GPU host-staging.
+    target_taps_cpu: ?[]const []const f32 = null,
+    /// Optional GPU-resident target hidden taps (`[num_target_taps]`).
+    target_taps_gpu: ?GpuTargetTaps = null,
+    /// Optional GPU-resident circular ring of committed target context taps (`dflare_ctx_hist`).
+    target_ctx_hist_gpu: ?GpuContextHistory = null,
 };
 
 pub const DFlareProposeResult = struct {
@@ -2139,20 +2648,43 @@ pub const DFlareProposer = struct {
         if (self.weights.mask_embed.len > 0) return self.weights.mask_embed;
         const mtid = self.config.mask_token_id orelse return error.InvalidWeights;
         const h: usize = self.config.hidden_size;
+        const w: usize = self.config.block_size;
+        if (self.config.mask_mode == .consecutive and w > 1) {
+            if (self.workspace.mask_embed_tmp.len < w * h) return error.BufferTooSmall;
+            for (0..w) |slot| {
+                const tok_id: u32 = if (slot >= 2) mtid + @as(u32, @intCast(slot - 1)) else mtid;
+                const dst = self.workspace.mask_embed_tmp[slot * h ..][0..h];
+                const raw = try resolveTokEmbed(
+                    self.weights.tok_embed,
+                    self.weights.tok_embed_raw,
+                    self.weights.tok_embed_hook,
+                    tok_id,
+                    h,
+                    dst,
+                );
+                if (raw.ptr != dst.ptr) @memcpy(dst, raw[0..h]);
+                if (self.weights.tok_embed_hook == null) {
+                    if (self.weights.token_embd_norm) |ten| {
+                        applyRmsNormInPlaceEx(dst, ten, self.config.rms_eps, self.config.rmsnorm_unit_offset);
+                    }
+                }
+            }
+            return self.workspace.mask_embed_tmp[0 .. w * h];
+        }
         const raw = try resolveTokEmbed(
             self.weights.tok_embed,
             self.weights.tok_embed_raw,
             self.weights.tok_embed_hook,
             mtid,
             h,
-            self.workspace.mask_embed_tmp,
+            self.workspace.mask_embed_tmp[0..h],
         );
         if (raw.ptr != self.workspace.mask_embed_tmp.ptr) {
             @memcpy(self.workspace.mask_embed_tmp[0..h], raw[0..h]);
         }
         if (self.weights.tok_embed_hook == null) {
             if (self.weights.token_embd_norm) |ten| {
-                applyRmsNormInPlace(self.workspace.mask_embed_tmp[0..h], ten, self.config.rms_eps);
+                applyRmsNormInPlaceEx(self.workspace.mask_embed_tmp[0..h], ten, self.config.rms_eps, self.config.rmsnorm_unit_offset);
             }
         }
         return self.workspace.mask_embed_tmp[0..h];
@@ -2183,7 +2715,11 @@ pub const DFlareProposer = struct {
             workspace.config.vocab_size != config.vocab_size or
             workspace.config.markov_rank != config.markov_rank or
             workspace.config.top_k_per_pos != config.top_k_per_pos or
-            workspace.config.max_tree_nodes < config.max_tree_nodes)
+            workspace.config.max_tree_nodes < config.max_tree_nodes or
+            (config.use_hc and (!workspace.config.use_hc or workspace.config.hc_count != config.hc_count or workspace.config.hc_lowrank < config.hc_lowrank)) or
+            (config.use_attn_output_gate and !workspace.config.use_attn_output_gate) or
+            ((config.is_dmtp or config.mtp_t1_residual) and !(workspace.config.is_dmtp or workspace.config.mtp_t1_residual)) or
+            (config.mask_mode == .consecutive and workspace.config.mask_mode != .consecutive))
         {
             return error.WorkspaceMismatch;
         }
@@ -2233,6 +2769,12 @@ pub const DFlareProposer = struct {
         const pipes = try DFlareGpuPipelines.init(opts.device, opts.library);
         errdefer pipes.close();
 
+        var owned_hybrid: ?hybrid.HybridPipelines = null;
+        errdefer if (owned_hybrid) |*oh| oh.close();
+        if (opts.hybrid_pipes == null and self.config.use_hc) {
+            owned_hybrid = try hybrid.HybridPipelines.init(opts.device, opts.library);
+        }
+
         // Collect missing QuantFormatPipelines specs across all DFlare weights + target hooks.
         var missing_specs: [quant_formats.ALL_FORMAT_SPECS.len]quant_formats.FormatSpec = undefined;
         var missing_len: usize = 0;
@@ -2241,6 +2783,9 @@ pub const DFlareProposer = struct {
         const q_dim: u32 = self.config.qDim();
         const kv_dim: u32 = self.config.kvDim();
         const mr: u32 = self.config.markov_rank;
+        const hc_c: u32 = self.config.hc_count;
+        const hc_h: u32 = hc_c * h;
+        const hc_lr: u32 = self.config.hc_lowrank;
 
         try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, self.weights.target_fusion_proj_raw);
         for (self.weights.layers) |ly| {
@@ -2248,6 +2793,7 @@ pub const DFlareProposer = struct {
             try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ly.k_proj_raw);
             try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ly.v_proj_raw);
             try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ly.o_proj_raw);
+            try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ly.output_gate_raw);
             try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ly.k_proj_ctx_raw);
             try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ly.v_proj_ctx_raw);
             try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ly.mlp_gate_raw);
@@ -2255,6 +2801,24 @@ pub const DFlareProposer = struct {
             try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ly.mlp_down_raw);
             if (ly.attn_conv) |ac| try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ac.kernel_proj_raw);
             if (ly.mlp_conv) |mc| try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, mc.kernel_proj_raw);
+            if (ly.attn_hc) |ahc| {
+                try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ahc.in_mix_dn_raw);
+                try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ahc.in_mix_up_raw);
+                try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, ahc.blk_inj_raw);
+            }
+            if (ly.mlp_hc) |mhc| {
+                try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, mhc.in_mix_dn_raw);
+                try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, mhc.in_mix_up_raw);
+                try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, mhc.blk_inj_raw);
+            }
+        }
+        if (self.weights.hc_mixer) |hm| {
+            try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, hm.in_mix_dn_raw);
+            try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, hm.in_mix_up_raw);
+        }
+        if (self.weights.mtp_prefix_conditioner) |cond| {
+            try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, cond.down_proj_raw);
+            try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, cond.proj_raw);
         }
         if (self.weights.candidate_selector) |cs| {
             try collectMissingQfSpec(opts.qf_pipes, &missing_specs, &missing_len, cs.hidden_proj_raw);
@@ -2318,6 +2882,7 @@ pub const DFlareProposer = struct {
             stage_bytes += stageMeasureLayerProj(wired_opt, ly.k_proj, ly.k_proj_bf16, ly.k_proj_raw);
             stage_bytes += stageMeasureLayerProj(wired_opt, ly.v_proj, ly.v_proj_bf16, ly.v_proj_raw);
             stage_bytes += stageMeasureLayerProj(wired_opt, ly.o_proj, ly.o_proj_bf16, ly.o_proj_raw);
+            stage_bytes += stageMeasureLayerProj(wired_opt, ly.output_gate_proj orelse &.{}, ly.output_gate_bf16, ly.output_gate_raw);
             stage_bytes += stageMeasureLayerProj(wired_opt, ly.k_proj_ctx orelse &.{}, ly.k_proj_ctx_bf16, ly.k_proj_ctx_raw);
             stage_bytes += stageMeasureLayerProj(wired_opt, ly.v_proj_ctx orelse &.{}, ly.v_proj_ctx_bf16, ly.v_proj_ctx_raw);
             stage_bytes += stageMeasureLayerProj(wired_opt, ly.mlp_gate_proj, ly.mlp_gate_bf16, ly.mlp_gate_raw);
@@ -2331,6 +2896,28 @@ pub const DFlareProposer = struct {
                 stage_bytes += stageMeasureSlice(wired_opt, std.mem.sliceAsBytes(mc.base_kernel));
                 stage_bytes += stageMeasureLayerProj(wired_opt, mc.kernel_proj, mc.kernel_proj_bf16, mc.kernel_proj_raw);
             }
+            if (ly.attn_hc) |ahc| {
+                stage_bytes += stageMeasureSlice(wired_opt, std.mem.sliceAsBytes(ahc.hc_norm));
+                stage_bytes += stageMeasureLayerProj(wired_opt, ahc.in_mix_dn, ahc.in_mix_dn_bf16, ahc.in_mix_dn_raw);
+                stage_bytes += stageMeasureLayerProj(wired_opt, ahc.in_mix_up, ahc.in_mix_up_bf16, ahc.in_mix_up_raw);
+                stage_bytes += stageMeasureLayerProj(wired_opt, ahc.blk_inj orelse &.{}, ahc.blk_inj_bf16, ahc.blk_inj_raw);
+            }
+            if (ly.mlp_hc) |mhc| {
+                stage_bytes += stageMeasureSlice(wired_opt, std.mem.sliceAsBytes(mhc.hc_norm));
+                stage_bytes += stageMeasureLayerProj(wired_opt, mhc.in_mix_dn, mhc.in_mix_dn_bf16, mhc.in_mix_dn_raw);
+                stage_bytes += stageMeasureLayerProj(wired_opt, mhc.in_mix_up, mhc.in_mix_up_bf16, mhc.in_mix_up_raw);
+                stage_bytes += stageMeasureLayerProj(wired_opt, mhc.blk_inj orelse &.{}, mhc.blk_inj_bf16, mhc.blk_inj_raw);
+            }
+        }
+        if (self.weights.hc_mixer) |hm| {
+            stage_bytes += stageMeasureSlice(wired_opt, std.mem.sliceAsBytes(hm.hc_norm));
+            stage_bytes += stageMeasureLayerProj(wired_opt, hm.in_mix_dn, hm.in_mix_dn_bf16, hm.in_mix_dn_raw);
+            stage_bytes += stageMeasureLayerProj(wired_opt, hm.in_mix_up, hm.in_mix_up_bf16, hm.in_mix_up_raw);
+        }
+        if (self.weights.mtp_prefix_conditioner) |cond| {
+            stage_bytes += stageMeasureSlice(wired_opt, std.mem.sliceAsBytes(cond.norm));
+            stage_bytes += stageMeasureLayerProj(wired_opt, cond.down_proj, cond.down_proj_bf16, cond.down_proj_raw);
+            stage_bytes += stageMeasureLayerProj(wired_opt, cond.proj, cond.proj_bf16, cond.proj_raw);
         }
         if (self.weights.candidate_selector) |cs| {
             stage_bytes += stageMeasureLayerProj(wired_opt, cs.hidden_proj, cs.hidden_proj_bf16, cs.hidden_proj_raw);
@@ -2388,6 +2975,8 @@ pub const DFlareProposer = struct {
             .owned_dequant = owned_dequant,
             .borrowed_qf = opts.qf_pipes,
             .owned_qf = owned_qf,
+            .hybrid_ptr = opts.hybrid_pipes,
+            .owned_hybrid = owned_hybrid,
             .pipes = pipes,
             .ws_buf = ws_buf,
             .weight_buf = weight_buf,
@@ -2398,10 +2987,12 @@ pub const DFlareProposer = struct {
         };
         ctx.compute_ptr = if (ctx.owned_compute) |*oc| oc else opts.compute.?;
         ctx.dequant_ptr = if (ctx.owned_dequant) |*odq| odq else opts.dequant_pipes.?;
+        if (ctx.owned_hybrid) |*oh| ctx.hybrid_ptr = oh;
         // Ownership moved into `ctx`; clear local errdefers and guard remaining setup with `errdefer ctx.close()`.
         owned_compute = null;
         owned_dequant = null;
         owned_qf = null;
+        owned_hybrid = null;
         staging_arena = null;
         staging_buf = null;
         weight_buf = null;
@@ -2420,7 +3011,7 @@ pub const DFlareProposer = struct {
             ctx.mask_rows = @intCast(self.weights.mask_embed.len / h);
         } else {
             ctx.mask_embed = self.workspace.sliceBinding(ctx.ws_buf, self.workspace.mask_embed_tmp);
-            ctx.mask_rows = 1;
+            ctx.mask_rows = if (self.config.mask_mode == .consecutive) self.config.block_size else 1;
         }
         if (self.weights.fuse_scalar_weights) |fsw| {
             ctx.fuse_scalar_weights = try bind_ctx.bindSlice(std.mem.sliceAsBytes(fsw));
@@ -2487,12 +3078,25 @@ pub const DFlareProposer = struct {
                     .num_groups = ng,
                 };
             } else null;
+            const attn_hc_b: ?GpuHyperConnBindings = if (ly.attn_hc) |ahc| .{
+                .hc_norm_w = try bind_ctx.bindSlice(std.mem.sliceAsBytes(ahc.hc_norm)),
+                .in_mix_dn = try bind_ctx.bindLayerProj(ahc.in_mix_dn, ahc.in_mix_dn_bf16, ahc.in_mix_dn_raw, hc_lr, hc_h),
+                .in_mix_up = try bind_ctx.bindLayerProj(ahc.in_mix_up, ahc.in_mix_up_bf16, ahc.in_mix_up_raw, hc_h, hc_lr),
+                .blk_inj = try bind_ctx.bindLayerProjOpt(ahc.blk_inj, ahc.blk_inj_bf16, ahc.blk_inj_raw, hc_c, hc_h),
+            } else null;
+            const mlp_hc_b: ?GpuHyperConnBindings = if (ly.mlp_hc) |mhc| .{
+                .hc_norm_w = try bind_ctx.bindSlice(std.mem.sliceAsBytes(mhc.hc_norm)),
+                .in_mix_dn = try bind_ctx.bindLayerProj(mhc.in_mix_dn, mhc.in_mix_dn_bf16, mhc.in_mix_dn_raw, hc_lr, hc_h),
+                .in_mix_up = try bind_ctx.bindLayerProj(mhc.in_mix_up, mhc.in_mix_up_bf16, mhc.in_mix_up_raw, hc_h, hc_lr),
+                .blk_inj = try bind_ctx.bindLayerProjOpt(mhc.blk_inj, mhc.blk_inj_bf16, mhc.blk_inj_raw, hc_c, hc_h),
+            } else null;
             ctx.layers[li] = .{
                 .in_norm_w = if (ly.in_norm_weight) |w| try bind_ctx.bindSlice(std.mem.sliceAsBytes(w)) else null,
                 .q_proj = try bind_ctx.bindLayerProj(ly.q_proj, ly.q_proj_bf16, ly.q_proj_raw, q_dim, h),
                 .k_proj = try bind_ctx.bindLayerProj(ly.k_proj, ly.k_proj_bf16, ly.k_proj_raw, kv_dim, h),
                 .v_proj = try bind_ctx.bindLayerProj(ly.v_proj, ly.v_proj_bf16, ly.v_proj_raw, kv_dim, h),
                 .o_proj = try bind_ctx.bindLayerProj(ly.o_proj, ly.o_proj_bf16, ly.o_proj_raw, h, q_dim),
+                .output_gate_proj = try bind_ctx.bindLayerProjOpt(ly.output_gate_proj, ly.output_gate_bf16, ly.output_gate_raw, q_dim, h),
                 .k_proj_ctx = try bind_ctx.bindLayerProjOpt(ly.k_proj_ctx, ly.k_proj_ctx_bf16, ly.k_proj_ctx_raw, kv_dim, h),
                 .v_proj_ctx = try bind_ctx.bindLayerProjOpt(ly.v_proj_ctx, ly.v_proj_ctx_bf16, ly.v_proj_ctx_raw, kv_dim, h),
                 .ctx_norm_w = if (ly.ctx_norm_weight) |w| try bind_ctx.bindSlice(std.mem.sliceAsBytes(w)) else null,
@@ -2506,12 +3110,32 @@ pub const DFlareProposer = struct {
                 .mlp_down = try bind_ctx.bindLayerProj(ly.mlp_down_proj, ly.mlp_down_bf16, ly.mlp_down_raw, h, inter),
                 .attn_conv = attn_conv_b,
                 .mlp_conv = mlp_conv_b,
+                .attn_hc = attn_hc_b,
+                .mlp_hc = mlp_hc_b,
+            };
+        }
+
+        if (self.weights.hc_mixer) |hm| {
+            ctx.hc_mixer = .{
+                .hc_norm_w = try bind_ctx.bindSlice(std.mem.sliceAsBytes(hm.hc_norm)),
+                .in_mix_dn = try bind_ctx.bindLayerProj(hm.in_mix_dn, hm.in_mix_dn_bf16, hm.in_mix_dn_raw, hc_lr, hc_h),
+                .in_mix_up = try bind_ctx.bindLayerProj(hm.in_mix_up, hm.in_mix_up_bf16, hm.in_mix_up_raw, hc_h, hc_lr),
+                .blk_inj = null,
+            };
+        }
+        if (self.weights.mtp_prefix_conditioner) |cond| {
+            ctx.mtp_prefix_conditioner = .{
+                .norm_w = try bind_ctx.bindSlice(std.mem.sliceAsBytes(cond.norm)),
+                .down_proj = try bind_ctx.bindLayerProj(cond.down_proj, cond.down_proj_bf16, cond.down_proj_raw, cond.rank, h),
+                .proj = try bind_ctx.bindLayerProj(cond.proj, cond.proj_bf16, cond.proj_raw, h, cond.rank),
+                .rank = cond.rank,
             };
         }
 
         if (self.weights.candidate_selector) |cs| {
             const hp = try bind_ctx.bindLayerProj(cs.hidden_proj, cs.hidden_proj_bf16, cs.hidden_proj_raw, cs.state_rank, h);
             var pred_cb: metal.BufferBinding = undefined;
+            var pred_sb: ?metal.BufferBinding = null;
             var pred_dt: u32 = 0;
             if (cs.predecessor_codebook_raw) |pr| {
                 pred_cb = try bind_ctx.bindSlice(pr.data);
@@ -2519,6 +3143,13 @@ pub const DFlareProposer = struct {
                     .f32 => 0,
                     .bf16 => 1,
                     .f16 => 2,
+                    .q4_affine => blk: {
+                        if ((pr.group_size != 0 and pr.group_size != 64) or (cs.state_rank % 64) != 0 or pr.params.len == 0) {
+                            return error.InvalidWeights;
+                        }
+                        pred_sb = try bind_ctx.bindSlice(pr.params);
+                        break :blk 3;
+                    },
                     else => return error.InvalidWeights,
                 };
             } else if (cs.predecessor_codebook_bf16) |pb| {
@@ -2529,6 +3160,7 @@ pub const DFlareProposer = struct {
                 pred_dt = 0;
             }
             var succ_cb: metal.BufferBinding = undefined;
+            var succ_sb: ?metal.BufferBinding = null;
             var succ_dt: u32 = 0;
             if (cs.successor_codebook_raw) |sr| {
                 succ_cb = try bind_ctx.bindSlice(sr.data);
@@ -2536,6 +3168,13 @@ pub const DFlareProposer = struct {
                     .f32 => 0,
                     .bf16 => 1,
                     .f16 => 2,
+                    .q4_affine => blk: {
+                        if ((sr.group_size != 0 and sr.group_size != 64) or (cs.state_rank % 64) != 0 or sr.params.len == 0) {
+                            return error.InvalidWeights;
+                        }
+                        succ_sb = try bind_ctx.bindSlice(sr.params);
+                        break :blk 3;
+                    },
                     else => return error.InvalidWeights,
                 };
             } else if (cs.successor_codebook_bf16) |sb| {
@@ -2548,8 +3187,10 @@ pub const DFlareProposer = struct {
             ctx.candidate_selector = .{
                 .hidden_proj = hp,
                 .pred_cb = pred_cb,
+                .pred_sb = pred_sb,
                 .pred_dtype = pred_dt,
                 .succ_cb = succ_cb,
+                .succ_sb = succ_sb,
                 .succ_dtype = succ_dt,
                 .state_rank = cs.state_rank,
                 .top_k = cs.top_k,
@@ -2665,6 +3306,15 @@ pub const DFlareProposer = struct {
         }
     }
 
+    /// Registers an external Stage 1 MTP `h_MTP` Metal buffer (e.g., `DraftHead.scratch_buf`)
+    /// with `DFlareProposer`'s owned `MTL4` residency set once at startup (`0` hot-path allocs).
+    /// When `DFlareProposer` borrows `target.compute`, `DraftHead` already owns residency on that
+    /// shared compute context, so this is a safe no-op.
+    pub fn attachMtpBuffer(self: *DFlareProposer, buf: metal.Buffer) Error!void {
+        const gpu = self.gpu_ctx orelse return;
+        try gpu.ensureResident(buf);
+    }
+
     /// Updates or attaches a GPU target `lm_head` binding after `attachGpu`.
     pub fn setTargetLmHeadGpu(self: *DFlareProposer, binding: ?GpuLinearBinding) Error!void {
         const gpu = self.gpu_ctx orelse return error.InvalidWeights;
@@ -2758,11 +3408,11 @@ pub const DFlareProposer = struct {
             const row_idx = if ((li + 1) * taps <= fsw.len) li else 0;
             mixScalarTaps(fsw[row_idx * taps ..][0..taps], taps_flat[0 .. taps * h], taps, h, self.workspace.ctx_hidden[0..h]);
             if (layer.ctx_norm_weight) |cnw| {
-                applyRmsNormInPlace(self.workspace.ctx_hidden[0..h], cnw, self.config.rms_eps);
+                applyRmsNormInPlaceEx(self.workspace.ctx_hidden[0..h], cnw, self.config.rms_eps, self.config.rmsnorm_unit_offset);
             }
         } else if (layer.ctx_norm_weight) |cnw| {
             @memcpy(self.workspace.norm_buf[0..h], self.workspace.ctx_hidden[0..h]);
-            applyRmsNormInPlace(self.workspace.norm_buf[0..h], cnw, self.config.rms_eps);
+            applyRmsNormInPlaceEx(self.workspace.norm_buf[0..h], cnw, self.config.rms_eps, self.config.rmsnorm_unit_offset);
         }
         const ctx_in = if (self.weights.fuse_scalar_weights == null and layer.ctx_norm_weight != null)
             self.workspace.norm_buf[0..h]
@@ -2822,7 +3472,7 @@ pub const DFlareProposer = struct {
         }
 
         if (layer.k_norm_ctx_weight orelse layer.k_norm_weight) |kn| {
-            applyHeadRmsNorm(dst_k[0..kv_dim], self.config.num_key_value_heads, self.config.head_dim, kn, self.config.rms_eps);
+            applyHeadRmsNormEx(dst_k[0..kv_dim], self.config.num_key_value_heads, self.config.head_dim, kn, self.config.rms_eps, self.config.rmsnorm_unit_offset);
         }
         if (self.config.rope_theta > 0.0) {
             applyRopeNeoXInPlace(dst_k[0..kv_dim], self.config.num_key_value_heads, self.config.head_dim, self.config.effectiveRopeDim(), pos, self.config.rope_theta);
@@ -2834,17 +3484,20 @@ pub const DFlareProposer = struct {
         root_token: u32,
         target_hiddens: []const []const f32,
     ) Error!void {
-        return self.runBlockBackboneOnceForRootImpl(root_token, target_hiddens, false);
+        return self.runBlockBackboneOnceForRootImpl(root_token, target_hiddens, false, null);
     }
 
     fn runBlockBackboneOnceForRootImpl(
         self: *DFlareProposer,
         root_token: u32,
-        target_hiddens: []const []const f32,
+        target_hiddens: ?[]const []const f32,
         preseeded_slots: bool,
+        t1_cond_cpu: ?[]const f32,
     ) Error!void {
         if (self.gpu_ctx) |gpu| {
-            return self.runBlockBackboneGpuImpl(gpu, root_token, target_hiddens, null, null, true);
+            if (t1_cond_cpu == null and target_hiddens != null) {
+                return self.runBlockBackboneGpuImpl(gpu, root_token, target_hiddens.?, null, null, true);
+            }
         }
         const taps: usize = self.config.num_target_taps;
         const h: usize = self.config.hidden_size;
@@ -2853,7 +3506,9 @@ pub const DFlareProposer = struct {
         const kv_dim: usize = self.config.kvDim();
         const is_real = self.isRealGru();
         const anchor_mask_mode = self.usesAnchorMaskSeeding();
-        if (target_hiddens.len != taps) return error.DimensionMismatch;
+        if (target_hiddens) |th| {
+            if (th.len != taps) return error.DimensionMismatch;
+        }
 
         // 0. For real DFlare/DFlash, resolve anchor token embedding (and mask_token_id embedding if needed)
         //    FIRST (this also registers GraphModel's context tap history provider on the exact target pointer).
@@ -2865,7 +3520,7 @@ pub const DFlareProposer = struct {
             }
             if (self.weights.tok_embed_hook == null) {
                 if (self.weights.token_embd_norm) |ten| {
-                    applyRmsNormInPlace(self.workspace.tok_embed_tmp[0..h], ten, self.config.rms_eps);
+                    applyRmsNormInPlaceEx(self.workspace.tok_embed_tmp[0..h], ten, self.config.rms_eps, self.config.rmsnorm_unit_offset);
                 }
             }
             eff_mask_embed = try self.resolveEffectiveMaskEmbed();
@@ -2923,7 +3578,7 @@ pub const DFlareProposer = struct {
                                 @memcpy(self.workspace.ctx_hidden[0..h], self.workspace.taps_flat[0..h]);
                             }
                             if (self.weights.target_fusion_norm) |fnw| {
-                                applyRmsNormInPlace(self.workspace.ctx_hidden[0..h], fnw, self.config.rms_eps);
+                                applyRmsNormInPlaceEx(self.workspace.ctx_hidden[0..h], fnw, self.config.rms_eps, self.config.rmsnorm_unit_offset);
                             }
                         }
                         const slot: usize = @intCast(p % self.workspace.max_ctx_len);
@@ -2946,38 +3601,42 @@ pub const DFlareProposer = struct {
             }
         }
 
-        // 2. Copy current anchor-conditioning `target_hiddens` into `taps_flat` and compute `ctx_hidden` / `ctx_markov` (`f_rnn`).
-        for (target_hiddens, 0..) |tap, ti| {
-            if (tap.len != h) return error.DimensionMismatch;
-            @memcpy(self.workspace.taps_flat[ti * h ..][0..h], tap);
-        }
+        if (!use_cached_ctx and target_hiddens == null) return error.DimensionMismatch;
 
-        if (self.weights.fuse_scalar_weights) |fsw| {
-            mixScalarTaps(fsw[0..taps], self.workspace.taps_flat[0 .. taps * h], taps, h, self.workspace.ctx_hidden[0..h]);
-            const m_row = if (fsw.len >= (self.weights.layers.len + 1) * taps) self.weights.layers.len else 0;
-            mixScalarTaps(fsw[m_row * taps ..][0..taps], self.workspace.taps_flat[0 .. taps * h], taps, h, self.workspace.ctx_markov[0..h]);
-            if (self.weights.markov_ctx_norm) |mcn| {
-                applyRmsNormInPlace(self.workspace.ctx_markov[0..h], mcn, self.config.rms_eps);
+        // 2. Copy current anchor-conditioning `target_hiddens` into `taps_flat` and compute `ctx_hidden` / `ctx_markov` (`f_rnn`).
+        if (target_hiddens) |th| {
+            for (th, 0..) |tap, ti| {
+                if (tap.len != h) return error.DimensionMismatch;
+                @memcpy(self.workspace.taps_flat[ti * h ..][0..h], tap);
             }
-        } else if (self.weights.target_fusion_proj != null or self.weights.target_fusion_proj_raw != null) {
-            matVecLayer(
-                self.weights.target_fusion_proj orelse &.{},
-                null,
-                self.weights.target_fusion_proj_raw,
-                self.workspace.taps_flat[0 .. taps * h],
-                h,
-                taps * h,
-                self.workspace.ctx_hidden[0..h],
-                false,
-                self.workspace.cpu_quant_row_scratch,
-            );
-            @memcpy(self.workspace.ctx_markov[0..h], self.workspace.ctx_hidden[0..h]);
-        } else {
-            @memcpy(self.workspace.ctx_hidden[0..h], self.workspace.taps_flat[0..h]);
-            @memcpy(self.workspace.ctx_markov[0..h], self.workspace.ctx_hidden[0..h]);
-        }
-        if (self.weights.target_fusion_norm) |fnw| {
-            applyRmsNormInPlace(self.workspace.ctx_hidden[0..h], fnw, self.config.rms_eps);
+
+            if (self.weights.fuse_scalar_weights) |fsw| {
+                mixScalarTaps(fsw[0..taps], self.workspace.taps_flat[0 .. taps * h], taps, h, self.workspace.ctx_hidden[0..h]);
+                const m_row = if (fsw.len >= (self.weights.layers.len + 1) * taps) self.weights.layers.len else 0;
+                mixScalarTaps(fsw[m_row * taps ..][0..taps], self.workspace.taps_flat[0 .. taps * h], taps, h, self.workspace.ctx_markov[0..h]);
+                if (self.weights.markov_ctx_norm) |mcn| {
+                    applyRmsNormInPlaceEx(self.workspace.ctx_markov[0..h], mcn, self.config.rms_eps, self.config.rmsnorm_unit_offset);
+                }
+            } else if (self.weights.target_fusion_proj != null or self.weights.target_fusion_proj_raw != null) {
+                matVecLayer(
+                    self.weights.target_fusion_proj orelse &.{},
+                    null,
+                    self.weights.target_fusion_proj_raw,
+                    self.workspace.taps_flat[0 .. taps * h],
+                    h,
+                    taps * h,
+                    self.workspace.ctx_hidden[0..h],
+                    false,
+                    self.workspace.cpu_quant_row_scratch,
+                );
+                @memcpy(self.workspace.ctx_markov[0..h], self.workspace.ctx_hidden[0..h]);
+            } else {
+                @memcpy(self.workspace.ctx_hidden[0..h], self.workspace.taps_flat[0..h]);
+                @memcpy(self.workspace.ctx_markov[0..h], self.workspace.ctx_hidden[0..h]);
+            }
+            if (self.weights.target_fusion_norm) |fnw| {
+                applyRmsNormInPlaceEx(self.workspace.ctx_hidden[0..h], fnw, self.config.rms_eps, self.config.rmsnorm_unit_offset);
+            }
         }
 
         // 3. Seed noise block `slot_hiddens[0..w-1]` (skipped when caller pre-populated refined slot embeddings).
@@ -2985,11 +3644,15 @@ pub const DFlareProposer = struct {
             const per_pos_mask = eff_mask_embed.len == w * h;
             const tail_pos_mask = (w > 1 and eff_mask_embed.len == (w - 1) * h);
             if (anchor_mask_mode) {
-                // Exact `dflash.py` / `dspark.cpp:build_dspark_inp_block`:
-                // slot 0 = anchor token embedding; slots 1..w-1 = pure mask_embed / embed(mask_token_id).
+                // Exact `dflash.py` / `dspark.cpp:build_dspark_inp_block` / `sglang-dmtp`:
+                // slot 0 = E(A); slot 1 = `t1_cond_cpu` (when DMTP) else mask; remaining slots = mask_embed.
                 @memcpy(self.workspace.slot_hiddens[0..h], self.workspace.tok_embed_tmp[0..h]);
                 for (1..w) |pos| {
                     const dst = self.workspace.slot_hiddens[pos * h ..][0..h];
+                    if (pos == 1 and t1_cond_cpu != null) {
+                        @memcpy(dst, t1_cond_cpu.?[0..h]);
+                        continue;
+                    }
                     const m_slice = if (tail_pos_mask)
                         eff_mask_embed[(pos - 1) * h ..][0..h]
                     else if (per_pos_mask)
@@ -3021,18 +3684,44 @@ pub const DFlareProposer = struct {
             }
         }
 
-        // 4. Execute `3L`/`5L` block-parallel transformer layers with cached context KV (or single-token fallback) + Partial NeoX RoPE + SWA + sink_bias + v_scale.
-        const block_extras: BlockAttnExtras = .{
-            .rope_dim = self.config.effectiveRopeDim(),
-            .sliding_window = self.config.sliding_window,
-            .attention_causal = self.config.attention_causal,
-            .max_ctx = max_ctx,
-            .v_scale = self.config.attention_value_scale,
-            .block_size = self.config.block_size,
-            .conv_tmp = if (self.config.hasGroupedConv()) self.workspace.conv_tmp else null,
-            .conv_delta = if (self.config.hasGroupedConv()) self.workspace.conv_delta else null,
-        };
+        // 3b. When `use_hc`, expand `slot_hiddens [w, H]` into 4-stream `hc_streams [w, 4*H]`.
+        if (self.config.use_hc) {
+            const hc_c: usize = self.config.hc_count;
+            const hc_h: usize = hc_c * h;
+            for (0..w) |pos| {
+                const src = self.workspace.slot_hiddens[pos * h ..][0..h];
+                for (0..hc_c) |s| {
+                    @memcpy(self.workspace.hc_streams[pos * hc_h + s * h ..][0..h], src);
+                }
+            }
+        }
+
+        // 4. Execute `3L`/`5L` block-parallel transformer layers (standard or `DFlash2-HC`) with cached context KV
+        //    (or single-token fallback) + Partial NeoX RoPE + per-layer SWA + sink_bias + v_scale + output_gate + dual conv.
         for (self.weights.layers, 0..) |layer, li| {
+            const block_extras: BlockAttnExtras = .{
+                .rope_dim = self.config.effectiveRopeDim(),
+                .sliding_window = self.config.effectiveLayerSlidingWindow(li),
+                .attention_causal = self.config.attention_causal,
+                .max_ctx = max_ctx,
+                .v_scale = self.config.attention_value_scale,
+                .block_size = self.config.block_size,
+                .rmsnorm_unit_offset = self.config.rmsnorm_unit_offset,
+                .conv_identity_folded = self.config.conv_base_kernel_identity_folded,
+                .clip_mlp_output = self.config.clip_mlp_output,
+                .conv_tmp = if (self.config.hasGroupedConv()) self.workspace.conv_tmp else null,
+                .conv_delta = if (self.config.hasGroupedConv()) self.workspace.conv_delta else null,
+                .attn_gate = if (self.config.use_attn_output_gate) self.workspace.attn_gate else null,
+                .use_hc = self.config.use_hc,
+                .hc_count = self.config.hc_count,
+                .hc_lowrank = self.config.hc_lowrank,
+                .hc_streams = if (self.config.use_hc) self.workspace.hc_streams else null,
+                .hc_normed = if (self.config.use_hc) self.workspace.hc_normed else null,
+                .hc_lowrank_u = if (self.config.use_hc) self.workspace.hc_lowrank_u else null,
+                .hc_wmix = if (self.config.use_hc) self.workspace.hc_wmix else null,
+                .hc_inj = if (self.config.use_hc) self.workspace.hc_inj else null,
+                .hc_sub_out = if (self.config.use_hc) self.workspace.hc_sub_out else null,
+            };
             if (use_cached_ctx) {
                 const layer_off = li * max_ctx * kv_dim;
                 try runTransformerBlock(
@@ -3098,9 +3787,32 @@ pub const DFlareProposer = struct {
             }
         }
 
-        if (self.weights.final_norm) |fnw| {
-            for (0..w) |pos| {
-                applyRmsNormInPlace(self.workspace.slot_hiddens[pos * h ..][0..h], fnw, self.config.rms_eps);
+        // 4b. Terminal `hc_mixer` collapses `[w, 4*H]` -> `slot_hiddens [w, H]` (no extra final norm when `has_final_layernorm == false`).
+        if (self.config.use_hc) {
+            const mixer = self.weights.hc_mixer orelse return error.InvalidWeights;
+            runHyperConnPreCpu(
+                mixer,
+                self.workspace.hc_streams,
+                w,
+                self.config.hc_count,
+                h,
+                self.config.hc_lowrank,
+                self.config.rms_eps,
+                self.config.rmsnorm_unit_offset,
+                self.workspace.hc_normed,
+                self.workspace.hc_lowrank_u,
+                self.workspace.hc_wmix,
+                self.workspace.slot_hiddens[0 .. w * h],
+                null,
+                self.workspace.cpu_quant_row_scratch,
+            );
+        }
+
+        if (self.config.has_final_layernorm) {
+            if (self.weights.final_norm) |fnw| {
+                for (0..w) |pos| {
+                    applyRmsNormInPlaceEx(self.workspace.slot_hiddens[pos * h ..][0..h], fnw, self.config.rms_eps, self.config.rmsnorm_unit_offset);
+                }
             }
         }
 
@@ -3454,6 +4166,282 @@ pub const DFlareProposer = struct {
         return self.proposeIntoConstrainedGpuImpl(max_nodes, gpu, root_token, null, gpu_taps, gpu_ctx_history, sam, grammar_opt, out_tree);
     }
 
+    /// M9.20 (`D20`) 2-stage `DMTP` Stage 2 proposer (`DFlash2-HC` + `mtp_prefix_conditioner`):
+    /// dispatches to single-frame Metal 4 GPU (`proposeIntoDmtpGpu`) when `attachGpu` has been
+    /// called, or falls back to the exact FP32 CPU reference (`proposeIntoDmtpCpu`).
+    pub fn proposeIntoDmtp(
+        self: *DFlareProposer,
+        comptime max_nodes: u16,
+        inputs: DmtpStage2Inputs,
+        sam: ?*const sam_mod.SuffixAutomaton,
+        grammar_opt: ?accept_mod.GrammarTreeAdapter,
+        out_tree: *tree_mod.DraftTree(max_nodes),
+    ) Error!DFlareProposeResult {
+        if (self.gpu_ctx != null) {
+            return self.proposeIntoDmtpGpu(max_nodes, inputs, sam, grammar_opt, out_tree);
+        }
+        return self.proposeIntoDmtpCpu(max_nodes, inputs, sam, grammar_opt, out_tree);
+    }
+
+    /// Exact FP32 CPU reference for M9.20 (`D20`) `DMTP` Stage 2 (`DFlash2-HC` +
+    /// `mtp_prefix_conditioner` + `CandidateSelector` on `scored_query_slots = [1..6]`,
+    /// emitting `[A, T1, T2..T7]` with zero dynamic heap allocations).
+    pub fn proposeIntoDmtpCpu(
+        self: *DFlareProposer,
+        comptime max_nodes: u16,
+        inputs: DmtpStage2Inputs,
+        sam: ?*const sam_mod.SuffixAutomaton,
+        grammar_opt: ?accept_mod.GrammarTreeAdapter,
+        out_tree: *tree_mod.DraftTree(max_nodes),
+    ) Error!DFlareProposeResult {
+        const h: usize = self.config.hidden_size;
+        const w: usize = self.config.block_size;
+        const v: usize = self.config.vocab_size;
+        if (inputs.anchor_token_id >= v or inputs.t1_token_id >= v) return error.TokenOutOfRange;
+        if (w < 2) return error.InvalidConfig;
+
+        out_tree.reset(inputs.anchor_token_id);
+        const node_limit: u16 = @min(@as(u16, self.config.max_tree_nodes), max_nodes);
+        const eff_v: usize = if (self.config.unpadded_vocab_size > 0 and self.config.unpadded_vocab_size < v) self.config.unpadded_vocab_size else v;
+        const slot_offset: usize = self.config.effectiveScoredQueryStart();
+        const draft_slots: usize = self.config.effectiveScoredQueryCount();
+        if (slot_offset + draft_slots > w) return error.InvalidConfig;
+        const eff_k: usize = if (self.config.fork_top2_threshold > 0.0 or self.config.top_k_per_pos >= 2) 2 else 1;
+        const inv_temp: f32 = 1.0 / self.config.temperature;
+
+        @memset(self.workspace.node_log_probs[0..node_limit], 0.0);
+
+        const gram_active = if (grammar_opt) |ga| ga.isActive() else false;
+        var node_states: [tree_mod.MAX_SUPPORTED_NODES]grammar_mod.GrammarState = undefined;
+        var node_valid: [tree_mod.MAX_SUPPORTED_NODES]bool = @splat(false);
+        node_valid[0] = true;
+        if (grammar_opt) |ga| {
+            if (ga.isActive()) node_states[0] = ga.state.snapshot();
+        }
+
+        const l1 = mergeOptionalL1Sam(
+            max_nodes,
+            out_tree,
+            sam,
+            self.config.l1_max_draft_len,
+            node_limit,
+            self.config.l1_seed_step_prob,
+            self.config.l1_branch_step_prob,
+            self.workspace.l1_draft_buf,
+            self.workspace.node_log_probs,
+            gram_active,
+            grammar_opt,
+            &node_states,
+            &node_valid,
+        );
+
+        // 1. Resolve E(T1) and apply `mtp_prefix_conditioner`:
+        //    `E[1] = E(T1) + proj(down_proj(RMSNorm(h_MTP, cond.norm, unit_offset=false, eps=1e-6)))` (NO SiLU).
+        if (self.workspace.t1_cond_buf.len < h) return error.BufferTooSmall;
+        const raw_t1 = try resolveTokEmbed(
+            self.weights.tok_embed,
+            self.weights.tok_embed_raw,
+            self.weights.tok_embed_hook,
+            inputs.t1_token_id,
+            h,
+            self.workspace.t1_cond_buf[0..h],
+        );
+        if (raw_t1.ptr != self.workspace.t1_cond_buf.ptr) {
+            @memcpy(self.workspace.t1_cond_buf[0..h], raw_t1[0..h]);
+        }
+        if (self.weights.tok_embed_hook == null) {
+            if (self.weights.token_embd_norm) |ten| {
+                applyRmsNormInPlaceEx(self.workspace.t1_cond_buf[0..h], ten, self.config.rms_eps, self.config.rmsnorm_unit_offset);
+            }
+        }
+        if (self.weights.mtp_prefix_conditioner) |cond| {
+            const has_h_mtp = (inputs.h_mtp_cpu != null) or (inputs.h_mtp_f16_cpu != null);
+            if (has_h_mtp) {
+                if (self.workspace.mtp_cond_norm.len < h or self.workspace.mtp_cond_low.len < cond.rank) {
+                    return error.BufferTooSmall;
+                }
+                if (inputs.h_mtp_cpu) |hm| {
+                    if (hm.len != h) return error.DimensionMismatch;
+                    @memcpy(self.workspace.mtp_cond_norm[0..h], hm);
+                } else if (inputs.h_mtp_f16_cpu) |hm16| {
+                    if (hm16.len != h) return error.DimensionMismatch;
+                    for (0..h) |d| self.workspace.mtp_cond_norm[d] = @floatCast(hm16[d]);
+                }
+                applyRmsNormInPlaceEx(
+                    self.workspace.mtp_cond_norm[0..h],
+                    cond.norm,
+                    self.config.mtp_t1_residual_eps,
+                    self.config.mtp_t1_residual_norm_unit_offset,
+                );
+                matVecLayer(
+                    cond.down_proj,
+                    cond.down_proj_bf16,
+                    cond.down_proj_raw,
+                    self.workspace.mtp_cond_norm[0..h],
+                    cond.rank,
+                    h,
+                    self.workspace.mtp_cond_low[0..cond.rank],
+                    false,
+                    self.workspace.cpu_quant_row_scratch,
+                );
+                matVecLayer(
+                    cond.proj,
+                    cond.proj_bf16,
+                    cond.proj_raw,
+                    self.workspace.mtp_cond_low[0..cond.rank],
+                    h,
+                    cond.rank,
+                    self.workspace.t1_cond_buf[0..h],
+                    true,
+                    self.workspace.cpu_quant_row_scratch,
+                );
+            }
+        }
+
+        // 2. Run 5L `DFlash2-HC` backbone with `slot 0 = E(A)`, `slot 1 = t1_cond_buf`, `slots 2..B-1 = mask_embed`.
+        const base_backbone = self.backbone_runs;
+        const base_markov = self.markov_steps;
+        const saved_gpu = self.gpu_ctx;
+        self.gpu_ctx = null;
+        defer self.gpu_ctx = saved_gpu;
+        try self.runBlockBackboneOnceForRootImpl(
+            inputs.anchor_token_id,
+            inputs.target_taps_cpu,
+            false,
+            self.workspace.t1_cond_buf[0..h],
+        );
+
+        // 3. Score ONLY `scored_query_slots = [slot_offset .. slot_offset + draft_slots]` (slots `[1..6]`, slot `7` unused).
+        try evalLmHead(
+            self.weights.lm_head,
+            self.weights.lm_head_raw,
+            self.workspace.slot_hiddens[slot_offset * h .. (slot_offset + draft_slots) * h],
+            @intCast(draft_slots),
+            self.config.hidden_size,
+            self.config.vocab_size,
+            self.workspace.base_logits_buf[0 .. draft_slots * v],
+            self.workspace.cpu_quant_row_scratch,
+        );
+
+        var slot_cands: [MAX_BLOCK_SIZE][2]moe.TopKCandidate = undefined;
+        var slot_counts: [MAX_BLOCK_SIZE]u8 = @splat(0);
+        if (self.weights.candidate_selector) |cs| {
+            try self.runCandidateSelectorCpu(
+                cs,
+                inputs.t1_token_id,
+                self.workspace.slot_hiddens[slot_offset * h .. (slot_offset + draft_slots) * h],
+                self.workspace.base_logits_buf[0 .. draft_slots * v],
+                draft_slots,
+                eff_v,
+                eff_k,
+                inv_temp,
+                &slot_cands,
+                &slot_counts,
+            );
+        } else {
+            for (0..draft_slots) |si| {
+                const row = self.workspace.base_logits_buf[si * v ..][0..eff_v];
+                if (self.config.output_multiplier != 1.0) {
+                    for (row) |*lv| lv.* *= self.config.output_multiplier;
+                }
+                if (self.config.final_logit_softcapping > 0.0) {
+                    const cap = self.config.final_logit_softcapping;
+                    for (row) |*lv| lv.* = std.math.tanh(lv.* / cap) * cap;
+                }
+                const got = try extractDeterministicTopKMasked(
+                    row,
+                    inv_temp,
+                    null,
+                    self.workspace.topk_tokens[0..eff_k],
+                    self.workspace.topk_probs[0..eff_k],
+                );
+                slot_counts[si] = @intCast(got);
+                for (0..got) |ki| {
+                    const p = self.workspace.topk_probs[ki];
+                    slot_cands[si][ki] = .{
+                        .token_id = self.workspace.topk_tokens[ki],
+                        .prob = p,
+                        .log_prob = logProbOf(p),
+                    };
+                }
+            }
+        }
+
+        // 4. Insert Stage 1 `T1` under root `A`, then append Stage 2 `[T2..T7]` under `T1` -> `[A, T1, T2..T7]`.
+        if (self.insertDmtpT1Node(
+            max_nodes,
+            inputs.t1_token_id,
+            inputs.t1_prob,
+            node_limit,
+            gram_active,
+            grammar_opt,
+            &node_states,
+            &node_valid,
+            out_tree,
+        )) |t1_node| {
+            self.insertDirectBlockIntoTreeFromParent(
+                max_nodes,
+                t1_node,
+                draft_slots,
+                slot_cands[0..draft_slots],
+                slot_counts[0..draft_slots],
+                node_limit,
+                gram_active,
+                grammar_opt,
+                &node_states,
+                &node_valid,
+                out_tree,
+            );
+        }
+
+        return .{
+            .tree_nodes = out_tree.count,
+            .max_depth = out_tree.max_depth,
+            .l1_match_len = l1.match_len,
+            .l1_inserted = l1.inserted,
+            .l1_is_seed = l1.is_seed,
+            .backbone_runs = self.backbone_runs - base_backbone,
+            .markov_steps = self.markov_steps - base_markov,
+            .expected_tokens = out_tree.expectedTokens(),
+        };
+    }
+
+    fn insertDmtpT1Node(
+        self: *DFlareProposer,
+        comptime max_nodes: u16,
+        t1_token_id: u32,
+        t1_prob: f32,
+        node_limit: u16,
+        gram_active: bool,
+        grammar_opt: ?accept_mod.GrammarTreeAdapter,
+        node_states: *[tree_mod.MAX_SUPPORTED_NODES]grammar_mod.GrammarState,
+        node_valid: *[tree_mod.MAX_SUPPORTED_NODES]bool,
+        out_tree: *tree_mod.DraftTree(max_nodes),
+    ) ?u16 {
+        if (gram_active and !node_valid[0]) return null;
+        var child_state: grammar_mod.GrammarState = undefined;
+        if (gram_active) {
+            child_state = node_states[0].snapshot();
+            if (!grammar_opt.?.advanceTokenOnState(&child_state, t1_token_id)) return null;
+        }
+        const eff_prob: f32 = if (std.math.isFinite(t1_prob) and t1_prob > 0.0) @min(t1_prob, 1.0) else 1.0;
+        const child = if (out_tree.findChild(0, t1_token_id)) |existing| blk: {
+            break :blk out_tree.insertChild(0, t1_token_id, eff_prob, .l2) orelse existing;
+        } else blk: {
+            if (out_tree.count >= node_limit) break :blk null;
+            break :blk out_tree.insertChild(0, t1_token_id, eff_prob, .l2);
+        };
+        if (child) |c_idx| {
+            self.workspace.node_log_probs[c_idx] = logProbOf(eff_prob);
+            if (gram_active) {
+                node_states[c_idx] = child_state;
+                node_valid[c_idx] = true;
+            }
+            return c_idx;
+        }
+        return null;
+    }
+
     /// Populates `DraftTree(max_nodes)` with a linear chain (`top_k_per_pos == 1`,
     /// length `block_size = 8`) or a breadth-first top-k tree (`<= max_tree_nodes`),
     /// executing the `3L`/`5L` backbone ONCE and stepping the low-rank `rnn_hidden`
@@ -3642,9 +4630,38 @@ pub const DFlareProposer = struct {
         node_valid: *[tree_mod.MAX_SUPPORTED_NODES]bool,
         out_tree: *tree_mod.DraftTree(max_nodes),
     ) void {
+        self.insertDirectBlockIntoTreeFromParent(
+            max_nodes,
+            0,
+            draft_slots,
+            slot_cands,
+            slot_cand_counts,
+            node_limit,
+            gram_active,
+            grammar_opt,
+            node_states,
+            node_valid,
+            out_tree,
+        );
+    }
+
+    fn insertDirectBlockIntoTreeFromParent(
+        self: *DFlareProposer,
+        comptime max_nodes: u16,
+        start_parent: u16,
+        draft_slots: usize,
+        slot_cands: []const [2]moe.TopKCandidate,
+        slot_cand_counts: []const u8,
+        node_limit: u16,
+        gram_active: bool,
+        grammar_opt: ?accept_mod.GrammarTreeAdapter,
+        node_states: *[tree_mod.MAX_SUPPORTED_NODES]grammar_mod.GrammarState,
+        node_valid: *[tree_mod.MAX_SUPPORTED_NODES]bool,
+        out_tree: *tree_mod.DraftTree(max_nodes),
+    ) void {
         const v: usize = self.config.vocab_size;
         var parent_of_slot: [MAX_BLOCK_SIZE]u16 = @splat(tree_mod.NO_NODE);
-        var parent: u16 = 0;
+        var parent: u16 = start_parent;
 
         // 1. Primary greedy/top-1 block chain `root -> slot 1 -> ... -> slot B-1`.
         for (0..draft_slots) |si| {
@@ -3762,14 +4779,14 @@ pub const DFlareProposer = struct {
         const iters: u8 = self.config.refinement_iters;
         for (0..iters) |iter| {
             if (iter == 0) {
-                try self.runBlockBackboneOnceForRootImpl(root_token, target_hiddens, false);
+                try self.runBlockBackboneOnceForRootImpl(root_token, target_hiddens, false, null);
             } else {
                 // Iteration 2 refinement: retain high-confidence predicted token embeddings, re-mask uncertain slots.
                 const eff_mask = try self.resolveEffectiveMaskEmbed();
                 const anchor_e = try resolveTokEmbed(self.weights.tok_embed, self.weights.tok_embed_raw, self.weights.tok_embed_hook, root_token, h, self.workspace.tok_embed_tmp);
                 @memcpy(self.workspace.slot_hiddens[0..h], anchor_e[0..h]);
                 if (self.weights.tok_embed_hook == null) {
-                    if (self.weights.token_embd_norm) |ten| applyRmsNormInPlace(self.workspace.slot_hiddens[0..h], ten, self.config.rms_eps);
+                    if (self.weights.token_embd_norm) |ten| applyRmsNormInPlaceEx(self.workspace.slot_hiddens[0..h], ten, self.config.rms_eps, self.config.rmsnorm_unit_offset);
                 }
                 for (0..draft_slots) |si| {
                     const dst = self.workspace.slot_hiddens[(slot_offset + si) * h ..][0..h];
@@ -3777,7 +4794,7 @@ pub const DFlareProposer = struct {
                         const te = try resolveTokEmbed(self.weights.tok_embed, self.weights.tok_embed_raw, self.weights.tok_embed_hook, slot_cands[si][0].token_id, h, self.workspace.tok_embed_tmp);
                         @memcpy(dst, te[0..h]);
                         if (self.weights.tok_embed_hook == null) {
-                            if (self.weights.token_embd_norm) |ten| applyRmsNormInPlace(dst, ten, self.config.rms_eps);
+                            if (self.weights.token_embd_norm) |ten| applyRmsNormInPlaceEx(dst, ten, self.config.rms_eps, self.config.rmsnorm_unit_offset);
                         }
                     } else {
                         const m_slice = if (eff_mask.len == w * h)
@@ -3789,7 +4806,7 @@ pub const DFlareProposer = struct {
                         @memcpy(dst, m_slice);
                     }
                 }
-                try self.runBlockBackboneOnceForRootImpl(root_token, target_hiddens, true);
+                try self.runBlockBackboneOnceForRootImpl(root_token, target_hiddens, true, null);
             }
 
             // Score all `draft_slots` in ONE batched `lm_head` call.
@@ -4209,6 +5226,7 @@ pub const DFlareProposer = struct {
                     .has_weight = 1,
                     .write_f32 = 0,
                     .eps = self.config.rms_eps,
+                    .unit_offset = if (self.config.rmsnorm_unit_offset) 1 else 0,
                 };
                 try frame.encodeThreadgroups(
                     gpu.pipes.rmsnorm_rows,
@@ -4237,6 +5255,7 @@ pub const DFlareProposer = struct {
                         .has_weight = 1,
                         .write_f32 = 0,
                         .eps = self.config.rms_eps,
+                        .unit_offset = if (self.config.rmsnorm_unit_offset) 1 else 0,
                     };
                     const tmp_norm_b = ws.sliceBinding(wb, ws.gpu_norm_f16);
                     if (num_pos <= self.config.block_size) {
@@ -4272,6 +5291,7 @@ pub const DFlareProposer = struct {
                         .has_weight = 1,
                         .write_f32 = 0,
                         .eps = self.config.rms_eps,
+                        .unit_offset = if (self.config.rmsnorm_unit_offset) 1 else 0,
                     };
                     try frame.encodeThreadgroups(
                         gpu.pipes.rmsnorm_rows,
@@ -4304,6 +5324,7 @@ pub const DFlareProposer = struct {
                     .has_norm_w = if (norm_opt != null) 1 else 0,
                     .write_f32 = 0,
                     .rms_eps = self.config.rms_eps,
+                    .unit_offset = if (self.config.rmsnorm_unit_offset) 1 else 0,
                 };
                 try frame.encodeThreadgroups(
                     gpu.pipes.mix_taps_rmsnorm,
@@ -4331,6 +5352,7 @@ pub const DFlareProposer = struct {
                 .rms_eps = self.config.rms_eps,
                 .rope_theta = self.config.rope_theta,
                 .rope_dim = self.config.effectiveRopeDim(),
+                .unit_offset = if (self.config.rmsnorm_unit_offset) 1 else 0,
             };
             try frame.encodeThreadgroups(
                 gpu.pipes.ctx_kv_norm_rope_store,
@@ -4343,6 +5365,180 @@ pub const DFlareProposer = struct {
         }
     }
 
+    const DFlareHcRuntimeState = struct {
+        stream_a: metal.BufferBinding,
+        stream_b: metal.BufferBinding,
+        normed: metal.BufferBinding,
+        lowrank_u: metal.BufferBinding,
+        wmix: metal.BufferBinding,
+        inj_raw: metal.BufferBinding,
+        inj_a: metal.BufferBinding,
+        inj_b: metal.BufferBinding,
+        stream_parity: u1 = 0,
+        inj_parity: u1 = 0,
+        pending_post: bool = false,
+        pending_sub_out: metal.BufferBinding = undefined,
+
+        inline fn activeStream(self: *const DFlareHcRuntimeState) metal.BufferBinding {
+            return if (self.stream_parity == 0) self.stream_a else self.stream_b;
+        }
+        inline fn altStream(self: *const DFlareHcRuntimeState) metal.BufferBinding {
+            return if (self.stream_parity == 0) self.stream_b else self.stream_a;
+        }
+        inline fn activeInj(self: *const DFlareHcRuntimeState) metal.BufferBinding {
+            return if (self.inj_parity == 0) self.inj_a else self.inj_b;
+        }
+        inline fn altInj(self: *const DFlareHcRuntimeState) metal.BufferBinding {
+            return if (self.inj_parity == 0) self.inj_b else self.inj_a;
+        }
+    };
+
+    fn encodeDFlareHcPre(
+        self: *const DFlareProposer,
+        gpu: *const DFlareGpuContext,
+        frame: *metal.Compute.Frame,
+        st: *DFlareHcRuntimeState,
+        hc: GpuHyperConnBindings,
+        m: u32,
+        out_bind: metal.BufferBinding,
+        barrier_before: bool,
+    ) Error!void {
+        const hp = gpu.hybrid_ptr orelse return error.InvalidWeights;
+        const h: u32 = self.config.hidden_size;
+        const can_fuse = (self.config.hc_count == 4) and
+            (m < 16) and
+            ((hc.hc_norm_w.offset % 16) == 0) and
+            hybrid.canFuseQwen4Hc(.{
+                .hidden_size = h,
+                .lowrank_dim = hc.in_mix_dn.n,
+                .dn_dtype = hc.in_mix_dn.amf_dtype,
+                .dn_group_size = hc.in_mix_dn.group_size,
+                .up_dtype = hc.in_mix_up.amf_dtype,
+                .up_group_size = hc.in_mix_up.group_size,
+                .blk_inj_dtype = if (hc.blk_inj) |bi| bi.amf_dtype else null,
+                .blk_inj_group_size = if (hc.blk_inj) |bi| bi.group_size else 64,
+            });
+        if (can_fuse) {
+            const has_post = st.pending_post;
+            const has_inj = (hc.blk_inj != null);
+            try hp.encodeQwen4HcStage1(frame, .{
+                .stream_in = st.activeStream(),
+                .hc_norm_w = hc.hc_norm_w,
+                .w_dn = hc.in_mix_dn.weight,
+                .sb_dn = hc.in_mix_dn.params,
+                .w_inj = if (hc.blk_inj) |bi| bi.weight else null,
+                .sb_inj = if (hc.blk_inj) |bi| bi.params else null,
+                .sub_out = if (has_post) st.pending_sub_out else null,
+                .prev_inj = if (has_post) st.activeInj() else null,
+                .stream_out = if (has_post) st.altStream() else null,
+                .h_normed_out = st.normed,
+                .lowrank_u_out = st.lowrank_u,
+                .inj_f32_out = if (has_inj) st.altInj() else null,
+                .m = m,
+                .hidden_size = h,
+                .lowrank_dim = hc.in_mix_dn.n,
+                .weight_dtype = hc.in_mix_dn.amf_dtype,
+                .group_size = hc.in_mix_dn.group_size,
+                .norm_w_dtype = .f32,
+                .unit_offset = self.config.rmsnorm_unit_offset,
+                .rms_eps = self.config.rms_eps,
+            }, barrier_before);
+            if (has_post) {
+                st.stream_parity ^= 1;
+                st.pending_post = false;
+            }
+            if (has_inj) {
+                st.inj_parity ^= 1;
+            }
+            try hp.encodeQwen4HcStage2(frame, .{
+                .lowrank_u = st.lowrank_u,
+                .w_up = hc.in_mix_up.weight,
+                .sb_up = hc.in_mix_up.params,
+                .h_normed = st.normed,
+                .mixed_out = out_bind,
+                .m = m,
+                .hidden_size = h,
+                .lowrank_dim = hc.in_mix_dn.n,
+                .weight_dtype = hc.in_mix_up.amf_dtype,
+                .group_size = hc.in_mix_up.group_size,
+            }, true);
+            return;
+        }
+
+        // Unfused HC fallback (handles f32 synthetic tests, mixed blk_inj dtypes, or m >= 16).
+        var norm_barrier = barrier_before;
+        if (st.pending_post) {
+            try hp.encodeQwen4HcInject(frame, .{
+                .h_streams = st.activeStream(),
+                .sub_out = st.pending_sub_out,
+                .inj = st.activeInj(),
+                .m = m,
+                .hc_count = self.config.hc_count,
+                .hidden_size = h,
+            }, barrier_before);
+            st.pending_post = false;
+            norm_barrier = true;
+        }
+        try hp.encodeQwen4HcNorm(frame, .{
+            .x = st.activeStream(),
+            .w = hc.hc_norm_w,
+            .y = st.normed,
+            .m = m,
+            .num_groups = self.config.hc_count,
+            .group_size = h,
+            .w_dtype = .f32,
+            .unit_offset = self.config.rmsnorm_unit_offset,
+            .rms_eps = self.config.rms_eps,
+        }, norm_barrier);
+        try encodeGpuLinear(gpu, frame, hc.in_mix_dn, st.normed, st.lowrank_u, m, null, false, true);
+        if (hc.blk_inj) |bi| {
+            try encodeGpuLinear(gpu, frame, bi, st.normed, st.inj_raw, m, null, false, false);
+        }
+        try hp.encodeQwen4HcScaleSilu(
+            frame,
+            st.lowrank_u,
+            m * hc.in_mix_dn.n,
+            1.0 / @as(f32, @floatFromInt(self.config.hc_count)),
+            true,
+        );
+        try encodeGpuLinear(gpu, frame, hc.in_mix_up, st.lowrank_u, st.wmix, m, null, false, true);
+        try hp.encodeQwen4HcMixReduce(frame, .{
+            .h_normed = st.normed,
+            .w_mix = st.wmix,
+            .inj_raw = if (hc.blk_inj != null) st.inj_raw else null,
+            .mixed_out = out_bind,
+            .inj_out = if (hc.blk_inj != null) st.activeInj() else null,
+            .m = m,
+            .hc_count = self.config.hc_count,
+            .hidden_size = h,
+        }, true);
+    }
+
+    fn encodeDFlareHcPost(
+        self: *const DFlareProposer,
+        gpu: *const DFlareGpuContext,
+        frame: *metal.Compute.Frame,
+        st: *DFlareHcRuntimeState,
+        m: u32,
+        sub_out: metal.BufferBinding,
+        barrier_before: bool,
+    ) Error!void {
+        if (st.pending_post) {
+            const hp = gpu.hybrid_ptr orelse return error.InvalidWeights;
+            try hp.encodeQwen4HcInject(frame, .{
+                .h_streams = st.activeStream(),
+                .sub_out = st.pending_sub_out,
+                .inj = st.activeInj(),
+                .m = m,
+                .hc_count = self.config.hc_count,
+                .hidden_size = self.config.hidden_size,
+            }, barrier_before);
+            st.pending_post = false;
+        }
+        st.pending_post = true;
+        st.pending_sub_out = sub_out;
+    }
+
     fn encodeGpuBackboneIntoFrame(
         self: *DFlareProposer,
         gpu: *const DFlareGpuContext,
@@ -4353,6 +5549,7 @@ pub const DFlareProposer = struct {
         gpu_taps_opt: ?GpuTargetTaps,
         first_barrier: bool,
         preseeded_slots: bool,
+        t1_cond_b_opt: ?metal.BufferBinding,
     ) Error!void {
         const ws = self.workspace;
         const wb = gpu.ws_buf;
@@ -4363,6 +5560,8 @@ pub const DFlareProposer = struct {
         const kv_dim: u32 = self.config.kvDim();
         const taps: u32 = self.config.num_target_taps;
         const anchor_mask_mode = self.usesAnchorMaskSeeding();
+        const norm_unit_offset: u32 = if (self.config.rmsnorm_unit_offset) 1 else 0;
+        const conv_add_id: u32 = if (self.config.conv_base_kernel_identity_folded) 0 else 1;
 
         const taps_f32_b = ws.sliceBinding(wb, ws.taps_flat);
         const taps_f16_b = ws.sliceBinding(wb, ws.gpu_taps_flat_f16);
@@ -4388,182 +5587,195 @@ pub const DFlareProposer = struct {
         var taps_dtype: u32 = 0;
         var cur_barrier = first_barrier;
 
-        if (gpu_taps_opt) |gt| {
-            var pack_binds: [9]metal.BufferBinding = undefined;
-            for (0..8) |ti| {
-                pack_binds[ti] = if (ti < gt.taps.len) gt.taps[ti] else gt.taps[0];
+        // Skip single-pos `ctx_hidden`/`ctx_markov` fusion when direct block-diffusion / DMTP
+        // already uses cached context KV and has no Markov head.
+        const need_anchor_ctx_mix = need_ctx_kv_single or !self.isDirectBlockDiffusion() or !anchor_mask_mode;
+        if (need_anchor_ctx_mix) {
+            if (gpu_taps_opt) |gt| {
+                var pack_binds: [9]metal.BufferBinding = undefined;
+                for (0..8) |ti| {
+                    pack_binds[ti] = if (ti < gt.taps.len) gt.taps[ti] else gt.taps[0];
+                }
+                pack_binds[8] = taps_f16_b;
+                const pp: PackTapsParams = .{
+                    .num_taps = taps,
+                    .hidden_size = h,
+                    .src_is_f16 = if (gt.dtype == .f16) 1 else 0,
+                    .dst_is_f16 = 1,
+                };
+                try frame.encodeThreads(
+                    gpu.pipes.pack_taps8,
+                    &pack_binds,
+                    std.mem.asBytes(&pp),
+                    .{ h, taps, 1 },
+                    .{ @min(h, 256), 1, 1 },
+                    cur_barrier,
+                );
+                taps_src_b = taps_f16_b;
+                taps_dtype = 1;
+                cur_barrier = true;
             }
-            pack_binds[8] = taps_f16_b;
-            const pp: PackTapsParams = .{
-                .num_taps = taps,
-                .hidden_size = h,
-                .src_is_f16 = if (gt.dtype == .f16) 1 else 0,
-                .dst_is_f16 = 1,
-            };
-            try frame.encodeThreads(
-                gpu.pipes.pack_taps8,
-                &pack_binds,
-                std.mem.asBytes(&pp),
-                .{ h, taps, 1 },
-                .{ @min(h, 256), 1, 1 },
-                cur_barrier,
-            );
-            taps_src_b = taps_f16_b;
-            taps_dtype = 1;
-            cur_barrier = true;
-        }
 
-        // Compute `ctx_hidden` and `ctx_markov` (`f_rnn`).
-        if (gpu.fuse_scalar_weights) |fsw| {
-            const mp0: MixTapsParams = .{
-                .num_pos = 1,
-                .num_taps = taps,
-                .hidden_size = h,
-                .taps_dtype = taps_dtype,
-                .ring_cap = 0,
-                .ring_start = 0,
-                .has_mix_w = 1,
-                .apply_norm = if (gpu.target_fusion_norm != null) 1 else 0,
-                .has_norm_w = if (gpu.target_fusion_norm != null) 1 else 0,
-                .write_f32 = 0,
-                .rms_eps = self.config.rms_eps,
-            };
-            try frame.encodeThreadgroups(
-                gpu.pipes.mix_taps_rmsnorm,
-                &.{ taps_src_b, fsw, gpu.target_fusion_norm orelse dummy_b, ctx_h_b, dummy_b },
-                std.mem.asBytes(&mp0),
-                .{ 1, 1, 1 },
-                .{ 256, 1, 1 },
-                cur_barrier,
-            );
-            const m_row: u64 = if (gpu.fuse_rows >= self.config.num_layers + 1) self.config.num_layers else 0;
-            const m_fsw: metal.BufferBinding = .{ .buffer = fsw.buffer, .offset = fsw.offset + m_row * taps * @sizeOf(f32) };
-            const mp1: MixTapsParams = .{
-                .num_pos = 1,
-                .num_taps = taps,
-                .hidden_size = h,
-                .taps_dtype = taps_dtype,
-                .ring_cap = 0,
-                .ring_start = 0,
-                .has_mix_w = 1,
-                .apply_norm = if (gpu.markov_ctx_norm != null) 1 else 0,
-                .has_norm_w = if (gpu.markov_ctx_norm != null) 1 else 0,
-                .write_f32 = 1,
-                .rms_eps = self.config.rms_eps,
-            };
-            try frame.encodeThreadgroups(
-                gpu.pipes.mix_taps_rmsnorm,
-                &.{ taps_src_b, m_fsw, gpu.markov_ctx_norm orelse dummy_b, ctx_mf16_b, ctx_mf32_b },
-                std.mem.asBytes(&mp1),
-                .{ 1, 1, 1 },
-                .{ 256, 1, 1 },
-                false,
-            );
-        } else if (gpu.target_fusion_proj) |fp| {
-            // For `target_fusion_proj`, input is `taps_f16_b` (already packed if `gpu_taps_opt`, else converted on host).
-            try encodeGpuLinear(gpu, frame, fp, taps_f16_b, ctx_h_b, 1, null, false, cur_barrier);
-            const copy_p: MixTapsParams = .{
-                .num_pos = 1,
-                .num_taps = 1,
-                .hidden_size = h,
-                .taps_dtype = 1,
-                .ring_cap = 0,
-                .ring_start = 0,
-                .has_mix_w = 0,
-                .apply_norm = 0,
-                .has_norm_w = 0,
-                .write_f32 = 1,
-                .rms_eps = self.config.rms_eps,
-            };
-            try frame.encodeThreadgroups(
-                gpu.pipes.mix_taps_rmsnorm,
-                &.{ ctx_h_b, dummy_b, dummy_b, ctx_mf16_b, ctx_mf32_b },
-                std.mem.asBytes(&copy_p),
-                .{ 1, 1, 1 },
-                .{ 256, 1, 1 },
-                true,
-            );
-            if (gpu.target_fusion_norm) |fnw| {
-                const np: DFlareRmsNormParams = .{
-                    .num_rows = 1,
-                    .dim = h,
-                    .x_is_f32 = 0,
-                    .has_weight = 1,
+            // Compute `ctx_hidden` and `ctx_markov` (`f_rnn`).
+            if (gpu.fuse_scalar_weights) |fsw| {
+                const mp0: MixTapsParams = .{
+                    .num_pos = 1,
+                    .num_taps = taps,
+                    .hidden_size = h,
+                    .taps_dtype = taps_dtype,
+                    .ring_cap = 0,
+                    .ring_start = 0,
+                    .has_mix_w = 1,
+                    .apply_norm = if (gpu.target_fusion_norm != null) 1 else 0,
+                    .has_norm_w = if (gpu.target_fusion_norm != null) 1 else 0,
                     .write_f32 = 0,
-                    .eps = self.config.rms_eps,
+                    .rms_eps = self.config.rms_eps,
+                    .unit_offset = norm_unit_offset,
                 };
                 try frame.encodeThreadgroups(
-                    gpu.pipes.rmsnorm_rows,
-                    &.{ ctx_h_b, fnw, ctx_h_b, dummy_b },
-                    std.mem.asBytes(&np),
+                    gpu.pipes.mix_taps_rmsnorm,
+                    &.{ taps_src_b, fsw, gpu.target_fusion_norm orelse dummy_b, ctx_h_b, dummy_b },
+                    std.mem.asBytes(&mp0),
+                    .{ 1, 1, 1 },
+                    .{ 256, 1, 1 },
+                    cur_barrier,
+                );
+                const m_row: u64 = if (gpu.fuse_rows >= self.config.num_layers + 1) self.config.num_layers else 0;
+                const m_fsw: metal.BufferBinding = .{ .buffer = fsw.buffer, .offset = fsw.offset + m_row * taps * @sizeOf(f32) };
+                const mp1: MixTapsParams = .{
+                    .num_pos = 1,
+                    .num_taps = taps,
+                    .hidden_size = h,
+                    .taps_dtype = taps_dtype,
+                    .ring_cap = 0,
+                    .ring_start = 0,
+                    .has_mix_w = 1,
+                    .apply_norm = if (gpu.markov_ctx_norm != null) 1 else 0,
+                    .has_norm_w = if (gpu.markov_ctx_norm != null) 1 else 0,
+                    .write_f32 = 1,
+                    .rms_eps = self.config.rms_eps,
+                    .unit_offset = norm_unit_offset,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.mix_taps_rmsnorm,
+                    &.{ taps_src_b, m_fsw, gpu.markov_ctx_norm orelse dummy_b, ctx_mf16_b, ctx_mf32_b },
+                    std.mem.asBytes(&mp1),
+                    .{ 1, 1, 1 },
+                    .{ 256, 1, 1 },
+                    false,
+                );
+                cur_barrier = true;
+            } else if (gpu.target_fusion_proj) |fp| {
+                // For `target_fusion_proj`, input is `taps_f16_b` (already packed if `gpu_taps_opt`, else converted on host).
+                try encodeGpuLinear(gpu, frame, fp, taps_f16_b, ctx_h_b, 1, null, false, cur_barrier);
+                const copy_p: MixTapsParams = .{
+                    .num_pos = 1,
+                    .num_taps = 1,
+                    .hidden_size = h,
+                    .taps_dtype = 1,
+                    .ring_cap = 0,
+                    .ring_start = 0,
+                    .has_mix_w = 0,
+                    .apply_norm = 0,
+                    .has_norm_w = 0,
+                    .write_f32 = 1,
+                    .rms_eps = self.config.rms_eps,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.mix_taps_rmsnorm,
+                    &.{ ctx_h_b, dummy_b, dummy_b, ctx_mf16_b, ctx_mf32_b },
+                    std.mem.asBytes(&copy_p),
                     .{ 1, 1, 1 },
                     .{ 256, 1, 1 },
                     true,
                 );
+                if (gpu.target_fusion_norm) |fnw| {
+                    const np: DFlareRmsNormParams = .{
+                        .num_rows = 1,
+                        .dim = h,
+                        .x_is_f32 = 0,
+                        .has_weight = 1,
+                        .write_f32 = 0,
+                        .eps = self.config.rms_eps,
+                        .unit_offset = norm_unit_offset,
+                    };
+                    try frame.encodeThreadgroups(
+                        gpu.pipes.rmsnorm_rows,
+                        &.{ ctx_h_b, fnw, ctx_h_b, dummy_b },
+                        std.mem.asBytes(&np),
+                        .{ 1, 1, 1 },
+                        .{ 256, 1, 1 },
+                        true,
+                    );
+                }
+                cur_barrier = true;
+            } else {
+                const cp_m: MixTapsParams = .{
+                    .num_pos = 1,
+                    .num_taps = 1,
+                    .hidden_size = h,
+                    .taps_dtype = taps_dtype,
+                    .ring_cap = 0,
+                    .ring_start = 0,
+                    .has_mix_w = 0,
+                    .apply_norm = 0,
+                    .has_norm_w = 0,
+                    .write_f32 = 1,
+                    .rms_eps = self.config.rms_eps,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.mix_taps_rmsnorm,
+                    &.{ taps_src_b, dummy_b, dummy_b, ctx_mf16_b, ctx_mf32_b },
+                    std.mem.asBytes(&cp_m),
+                    .{ 1, 1, 1 },
+                    .{ 256, 1, 1 },
+                    cur_barrier,
+                );
+                const cp_h: MixTapsParams = .{
+                    .num_pos = 1,
+                    .num_taps = 1,
+                    .hidden_size = h,
+                    .taps_dtype = taps_dtype,
+                    .ring_cap = 0,
+                    .ring_start = 0,
+                    .has_mix_w = 0,
+                    .apply_norm = if (gpu.target_fusion_norm != null) 1 else 0,
+                    .has_norm_w = if (gpu.target_fusion_norm != null) 1 else 0,
+                    .write_f32 = 0,
+                    .rms_eps = self.config.rms_eps,
+                    .unit_offset = norm_unit_offset,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.mix_taps_rmsnorm,
+                    &.{ taps_src_b, dummy_b, gpu.target_fusion_norm orelse dummy_b, ctx_h_b, dummy_b },
+                    std.mem.asBytes(&cp_h),
+                    .{ 1, 1, 1 },
+                    .{ 256, 1, 1 },
+                    false,
+                );
+                cur_barrier = true;
             }
-        } else {
-            const cp_m: MixTapsParams = .{
-                .num_pos = 1,
-                .num_taps = 1,
-                .hidden_size = h,
-                .taps_dtype = taps_dtype,
-                .ring_cap = 0,
-                .ring_start = 0,
-                .has_mix_w = 0,
-                .apply_norm = 0,
-                .has_norm_w = 0,
-                .write_f32 = 1,
-                .rms_eps = self.config.rms_eps,
-            };
-            try frame.encodeThreadgroups(
-                gpu.pipes.mix_taps_rmsnorm,
-                &.{ taps_src_b, dummy_b, dummy_b, ctx_mf16_b, ctx_mf32_b },
-                std.mem.asBytes(&cp_m),
-                .{ 1, 1, 1 },
-                .{ 256, 1, 1 },
-                cur_barrier,
-            );
-            const cp_h: MixTapsParams = .{
-                .num_pos = 1,
-                .num_taps = 1,
-                .hidden_size = h,
-                .taps_dtype = taps_dtype,
-                .ring_cap = 0,
-                .ring_start = 0,
-                .has_mix_w = 0,
-                .apply_norm = if (gpu.target_fusion_norm != null) 1 else 0,
-                .has_norm_w = if (gpu.target_fusion_norm != null) 1 else 0,
-                .write_f32 = 0,
-                .rms_eps = self.config.rms_eps,
-            };
-            try frame.encodeThreadgroups(
-                gpu.pipes.mix_taps_rmsnorm,
-                &.{ taps_src_b, dummy_b, gpu.target_fusion_norm orelse dummy_b, ctx_h_b, dummy_b },
-                std.mem.asBytes(&cp_h),
-                .{ 1, 1, 1 },
-                .{ 256, 1, 1 },
-                false,
-            );
+
+            // Single-position fallback context KV if no context history provider was active.
+            if (need_ctx_kv_single) {
+                try self.encodeGpuContextKvBatch(
+                    gpu,
+                    frame,
+                    taps_src_b,
+                    taps_dtype,
+                    0,
+                    0,
+                    1,
+                    0,
+                    true,
+                    gpu.fuse_scalar_weights == null,
+                    true,
+                );
+                cur_barrier = true;
+            }
         }
 
-        // Single-position fallback context KV if no context history provider was active.
-        if (need_ctx_kv_single) {
-            try self.encodeGpuContextKvBatch(
-                gpu,
-                frame,
-                taps_src_b,
-                taps_dtype,
-                0,
-                0,
-                1,
-                0,
-                true,
-                gpu.fuse_scalar_weights == null,
-                true,
-            );
-        }
-
-        // Seed `slot_hiddens[0..w-1]` in FP32 (skipped when caller pre-populated refined slot embeddings).
+        // Seed `slot_hiddens[0..w-1]` (`f16` directly when `use_hc`, else `f32`; skipped when caller pre-populated refined slots).
         if (!preseeded_slots) {
             const seed_p: SeedBlockParams = .{
                 .block_size = w,
@@ -4571,16 +5783,72 @@ pub const DFlareProposer = struct {
                 .is_real_gru = if (anchor_mask_mode) 1 else 0,
                 .mask_rows = gpu.mask_rows,
                 .anchor_is_f16 = 1,
-                .out_is_f32 = 1,
+                .out_is_f32 = if (self.config.use_hc) 0 else 1,
+                .has_t1_slot = if (t1_cond_b_opt != null) 1 else 0,
             };
             try frame.encodeThreads(
                 gpu.pipes.seed_block,
-                &.{ anchor_b, ctx_h_b, gpu.mask_embed, slot_f32_b },
+                &.{
+                    anchor_b,
+                    ctx_h_b,
+                    gpu.mask_embed,
+                    if (self.config.use_hc) slot_f16_b else slot_f32_b,
+                    t1_cond_b_opt orelse dummy_b,
+                },
                 std.mem.asBytes(&seed_p),
                 .{ h, w, 1 },
                 .{ @min(h, 256), 1, 1 },
-                true,
+                cur_barrier,
             );
+            cur_barrier = true;
+        } else if (self.config.use_hc) {
+            // Convert host-preseeded `slot_f32_b` -> `slot_f16_b` before HC stream expansion.
+            const cast_p: MixTapsParams = .{
+                .num_pos = w,
+                .num_taps = 1,
+                .hidden_size = h,
+                .taps_dtype = 0,
+                .ring_cap = 0,
+                .ring_start = 0,
+                .has_mix_w = 0,
+                .apply_norm = 0,
+                .has_norm_w = 0,
+                .write_f32 = 0,
+                .rms_eps = self.config.rms_eps,
+            };
+            try frame.encodeThreadgroups(
+                gpu.pipes.mix_taps_rmsnorm,
+                &.{ slot_f32_b, dummy_b, dummy_b, slot_f16_b, dummy_b },
+                std.mem.asBytes(&cast_p),
+                .{ w, 1, 1 },
+                .{ 256, 1, 1 },
+                cur_barrier,
+            );
+            cur_barrier = true;
+        }
+
+        var hc_state: DFlareHcRuntimeState = .{
+            .stream_a = ws.sliceBinding(wb, ws.gpu_hc_stream_a_f16),
+            .stream_b = ws.sliceBinding(wb, ws.gpu_hc_stream_b_f16),
+            .normed = ws.sliceBinding(wb, ws.gpu_hc_normed_f16),
+            .lowrank_u = ws.sliceBinding(wb, ws.gpu_hc_lowrank_u_f16),
+            .wmix = ws.sliceBinding(wb, ws.gpu_hc_wmix_f16),
+            .inj_raw = ws.sliceBinding(wb, ws.gpu_hc_inj_raw_f16),
+            .inj_a = ws.sliceBinding(wb, ws.gpu_hc_inj_a_f32),
+            .inj_b = ws.sliceBinding(wb, ws.gpu_hc_inj_b_f32),
+        };
+        const hc_sub_out_b = ws.sliceBinding(wb, ws.gpu_hc_sub_out_f16);
+        const attn_gate_b = ws.sliceBinding(wb, ws.gpu_attn_gate_f16);
+
+        if (self.config.use_hc) {
+            const hp = gpu.hybrid_ptr orelse return error.InvalidWeights;
+            try hp.encodeQwen4HcInitStreams(frame, .{
+                .x_in = slot_f16_b,
+                .stream_out = hc_state.stream_a,
+                .m = w,
+                .hidden_size = h,
+            }, cur_barrier);
+            cur_barrier = true;
         }
 
         // Execute all `num_layers` (`3L` / `5L`) block-parallel transformer layers.
@@ -4590,22 +5858,28 @@ pub const DFlareProposer = struct {
         const conv_delta_b = ws.sliceBinding(wb, ws.gpu_conv_delta_f16);
         for (0..self.config.num_layers) |li| {
             const gl = gpu.layers[li];
-            const in_np: DFlareRmsNormParams = .{
-                .num_rows = w,
-                .dim = h,
-                .x_is_f32 = 1,
-                .has_weight = if (gl.in_norm_w != null) 1 else 0,
-                .write_f32 = 0,
-                .eps = self.config.rms_eps,
-            };
-            try frame.encodeThreadgroups(
-                gpu.pipes.rmsnorm_rows,
-                &.{ slot_f32_b, gl.in_norm_w orelse dummy_b, norm_b, dummy_b },
-                std.mem.asBytes(&in_np),
-                .{ w, 1, 1 },
-                .{ 256, 1, 1 },
-                true,
-            );
+            if (self.config.use_hc) {
+                const ahc = gl.attn_hc orelse return error.InvalidWeights;
+                try self.encodeDFlareHcPre(gpu, frame, &hc_state, ahc, w, norm_b, true);
+            } else {
+                const in_np: DFlareRmsNormParams = .{
+                    .num_rows = w,
+                    .dim = h,
+                    .x_is_f32 = 1,
+                    .has_weight = if (gl.in_norm_w != null) 1 else 0,
+                    .write_f32 = 0,
+                    .eps = self.config.rms_eps,
+                    .unit_offset = norm_unit_offset,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.rmsnorm_rows,
+                    &.{ slot_f32_b, gl.in_norm_w orelse dummy_b, norm_b, dummy_b },
+                    std.mem.asBytes(&in_np),
+                    .{ w, 1, 1 },
+                    .{ 256, 1, 1 },
+                    true,
+                );
+            }
 
             var attn_in_b = norm_b;
             if (gl.attn_conv) |ac| {
@@ -4620,6 +5894,8 @@ pub const DFlareProposer = struct {
                     .side = 0,
                     .add_residual = 0,
                     .res_out_is_f32 = 0,
+                    .clamp_limit = 0.0,
+                    .add_identity_tap0 = conv_add_id,
                 };
                 try frame.encodeThreads(
                     gpu.pipes.dflash2_grouped_conv,
@@ -4635,6 +5911,9 @@ pub const DFlareProposer = struct {
             try encodeGpuLinear(gpu, frame, gl.q_proj, attn_in_b, q_b, w, null, false, true);
             try encodeGpuLinear(gpu, frame, gl.k_proj, attn_in_b, k_b, w, null, false, false);
             try encodeGpuLinear(gpu, frame, gl.v_proj, attn_in_b, v_b, w, null, false, false);
+            if (gl.output_gate_proj) |og| {
+                try encodeGpuLinear(gpu, frame, og, attn_in_b, attn_gate_b, w, null, false, false);
+            }
 
             if (gl.q_norm_w != null or gl.k_norm_w != null or self.config.rope_theta > 0.0) {
                 const qp: DFlareQkNormRopeParams = .{
@@ -4648,6 +5927,7 @@ pub const DFlareProposer = struct {
                     .rope_dim = self.config.effectiveRopeDim(),
                     .rms_eps = self.config.rms_eps,
                     .rope_theta = self.config.rope_theta,
+                    .unit_offset = norm_unit_offset,
                 };
                 try frame.encodeThreadgroups(
                     gpu.pipes.qk_norm_rope,
@@ -4670,7 +5950,7 @@ pub const DFlareProposer = struct {
                 .v_scale = self.config.attention_value_scale,
                 .max_ctx = max_ctx,
                 .anchor_pos = anchor_pos,
-                .sliding_window = self.config.sliding_window,
+                .sliding_window = self.config.effectiveLayerSlidingWindow(li),
                 .has_sink_bias = if (gl.sink_bias_w != null) 1 else 0,
                 .is_causal = if (self.config.attention_causal) 1 else 0,
             };
@@ -4683,8 +5963,52 @@ pub const DFlareProposer = struct {
                 true,
             );
 
-            // `o_proj` + optional `DFlash2` `attn_conv.finish` + fused FP32 residual into `slot_f32_b`.
-            if (gl.attn_conv) |ac| {
+            // Optional M9.20 pre-`o_proj` attention output gate: `attn_out *= sigmoid(output_gate_proj(attn_in))`.
+            if (gl.output_gate_proj != null) {
+                const gate_cnt: u32 = w * q_dim;
+                const ms_p: MulSigmoidParams = .{ .count = gate_cnt };
+                const vec_elems: u64 = (@as(u64, gate_cnt) + 3) / 4;
+                const groups: u64 = (vec_elems + 255) / 256;
+                try frame.encodeThreadgroups(
+                    gpu.pipes.mul_sigmoid_f16,
+                    &.{ attn_out_b, attn_gate_b },
+                    std.mem.asBytes(&ms_p),
+                    .{ groups, 1, 1 },
+                    .{ 256, 1, 1 },
+                    true,
+                );
+            }
+
+            // `o_proj` + optional `DFlash2` `attn_conv.finish` + `attn_hc.combine` (HC) or FP32 residual (non-HC).
+            if (self.config.use_hc) {
+                if (gl.attn_conv) |ac| {
+                    try encodeGpuLinear(gpu, frame, gl.o_proj, attn_out_b, conv_tmp_b, w, null, false, true);
+                    const ac_out_p: DFlash2GroupedConvParams = .{
+                        .seq_len = w,
+                        .hidden_size = h,
+                        .block_size = w,
+                        .taps = ac.taps,
+                        .num_groups = ac.num_groups,
+                        .group_size = ac.group_size,
+                        .side = 1,
+                        .add_residual = 0,
+                        .res_out_is_f32 = 0,
+                        .clamp_limit = 0.0,
+                        .add_identity_tap0 = conv_add_id,
+                    };
+                    try frame.encodeThreads(
+                        gpu.pipes.dflash2_grouped_conv,
+                        &.{ conv_tmp_b, conv_delta_b, ac.base_kernel, dummy_b, hc_sub_out_b },
+                        std.mem.asBytes(&ac_out_p),
+                        .{ h, w, 1 },
+                        .{ @min(h, 256), 1, 1 },
+                        true,
+                    );
+                } else {
+                    try encodeGpuLinear(gpu, frame, gl.o_proj, attn_out_b, hc_sub_out_b, w, null, false, true);
+                }
+                try self.encodeDFlareHcPost(gpu, frame, &hc_state, w, hc_sub_out_b, true);
+            } else if (gl.attn_conv) |ac| {
                 try encodeGpuLinear(gpu, frame, gl.o_proj, attn_out_b, conv_tmp_b, w, null, false, true);
                 const ac_out_p: DFlash2GroupedConvParams = .{
                     .seq_len = w,
@@ -4696,6 +6020,8 @@ pub const DFlareProposer = struct {
                     .side = 1,
                     .add_residual = 1,
                     .res_out_is_f32 = 1,
+                    .clamp_limit = 0.0,
+                    .add_identity_tap0 = conv_add_id,
                 };
                 try frame.encodeThreads(
                     gpu.pipes.dflash2_grouped_conv,
@@ -4709,23 +6035,29 @@ pub const DFlareProposer = struct {
                 try encodeGpuLinearAccumF32(gpu, frame, gl.o_proj, attn_out_b, mlp_down_b, slot_f32_b, w, true);
             }
 
-            // Post-attention RMSNorm + optional `DFlash2` `mlp_conv` + SwiGLU MLP + fused FP32 residual.
-            const post_np: DFlareRmsNormParams = .{
-                .num_rows = w,
-                .dim = h,
-                .x_is_f32 = 1,
-                .has_weight = if (gl.post_norm_w != null) 1 else 0,
-                .write_f32 = 0,
-                .eps = self.config.rms_eps,
-            };
-            try frame.encodeThreadgroups(
-                gpu.pipes.rmsnorm_rows,
-                &.{ slot_f32_b, gl.post_norm_w orelse dummy_b, norm_b, dummy_b },
-                std.mem.asBytes(&post_np),
-                .{ w, 1, 1 },
-                .{ 256, 1, 1 },
-                true,
-            );
+            // Post-attention RMSNorm / `mlp_hc.mix` + optional `DFlash2` `mlp_conv` + SwiGLU MLP + clamp + combine/residual.
+            if (self.config.use_hc) {
+                const mhc = gl.mlp_hc orelse return error.InvalidWeights;
+                try self.encodeDFlareHcPre(gpu, frame, &hc_state, mhc, w, norm_b, true);
+            } else {
+                const post_np: DFlareRmsNormParams = .{
+                    .num_rows = w,
+                    .dim = h,
+                    .x_is_f32 = 1,
+                    .has_weight = if (gl.post_norm_w != null) 1 else 0,
+                    .write_f32 = 0,
+                    .eps = self.config.rms_eps,
+                    .unit_offset = norm_unit_offset,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.rmsnorm_rows,
+                    &.{ slot_f32_b, gl.post_norm_w orelse dummy_b, norm_b, dummy_b },
+                    std.mem.asBytes(&post_np),
+                    .{ w, 1, 1 },
+                    .{ 256, 1, 1 },
+                    true,
+                );
+            }
 
             var mlp_in_b = norm_b;
             if (gl.mlp_conv) |mc| {
@@ -4740,6 +6072,8 @@ pub const DFlareProposer = struct {
                     .side = 0,
                     .add_residual = 0,
                     .res_out_is_f32 = 0,
+                    .clamp_limit = 0.0,
+                    .add_identity_tap0 = conv_add_id,
                 };
                 try frame.encodeThreads(
                     gpu.pipes.dflash2_grouped_conv,
@@ -4766,7 +6100,35 @@ pub const DFlareProposer = struct {
                 true,
             );
 
-            if (gl.mlp_conv) |mc| {
+            if (self.config.use_hc) {
+                if (gl.mlp_conv) |mc| {
+                    try encodeGpuLinear(gpu, frame, gl.mlp_down, mlp_gate_b, conv_tmp_b, w, null, false, true);
+                    const mc_out_p: DFlash2GroupedConvParams = .{
+                        .seq_len = w,
+                        .hidden_size = h,
+                        .block_size = w,
+                        .taps = mc.taps,
+                        .num_groups = mc.num_groups,
+                        .group_size = mc.group_size,
+                        .side = 1,
+                        .add_residual = 0,
+                        .res_out_is_f32 = 0,
+                        .clamp_limit = self.config.clip_mlp_output,
+                        .add_identity_tap0 = conv_add_id,
+                    };
+                    try frame.encodeThreads(
+                        gpu.pipes.dflash2_grouped_conv,
+                        &.{ conv_tmp_b, conv_delta_b, mc.base_kernel, dummy_b, hc_sub_out_b },
+                        std.mem.asBytes(&mc_out_p),
+                        .{ h, w, 1 },
+                        .{ @min(h, 256), 1, 1 },
+                        true,
+                    );
+                } else {
+                    try encodeGpuLinear(gpu, frame, gl.mlp_down, mlp_gate_b, hc_sub_out_b, w, null, false, true);
+                }
+                try self.encodeDFlareHcPost(gpu, frame, &hc_state, w, hc_sub_out_b, true);
+            } else if (gl.mlp_conv) |mc| {
                 try encodeGpuLinear(gpu, frame, gl.mlp_down, mlp_gate_b, conv_tmp_b, w, null, false, true);
                 const mc_out_p: DFlash2GroupedConvParams = .{
                     .seq_len = w,
@@ -4778,6 +6140,8 @@ pub const DFlareProposer = struct {
                     .side = 1,
                     .add_residual = 1,
                     .res_out_is_f32 = 1,
+                    .clamp_limit = self.config.clip_mlp_output,
+                    .add_identity_tap0 = conv_add_id,
                 };
                 try frame.encodeThreads(
                     gpu.pipes.dflash2_grouped_conv,
@@ -4790,10 +6154,33 @@ pub const DFlareProposer = struct {
             } else {
                 try encodeGpuLinearAccumF32(gpu, frame, gl.mlp_down, mlp_gate_b, mlp_down_b, slot_f32_b, w, true);
             }
-            _ = q_dim;
         }
 
-        if (gpu.final_norm) |fnw| {
+        if (self.config.use_hc) {
+            const mixer = gpu.hc_mixer orelse return error.InvalidWeights;
+            try self.encodeDFlareHcPre(gpu, frame, &hc_state, mixer, w, slot_f16_b, true);
+            if (self.config.has_final_layernorm) {
+                if (gpu.final_norm) |fnw| {
+                    const fnp: DFlareRmsNormParams = .{
+                        .num_rows = w,
+                        .dim = h,
+                        .x_is_f32 = 0,
+                        .has_weight = 1,
+                        .write_f32 = 0,
+                        .eps = self.config.rms_eps,
+                        .unit_offset = norm_unit_offset,
+                    };
+                    try frame.encodeThreadgroups(
+                        gpu.pipes.rmsnorm_rows,
+                        &.{ slot_f16_b, fnw, slot_f16_b, dummy_b },
+                        std.mem.asBytes(&fnp),
+                        .{ w, 1, 1 },
+                        .{ 256, 1, 1 },
+                        true,
+                    );
+                }
+            }
+        } else if (gpu.final_norm) |fnw| {
             const fnp: DFlareRmsNormParams = .{
                 .num_rows = w,
                 .dim = h,
@@ -4801,6 +6188,7 @@ pub const DFlareProposer = struct {
                 .has_weight = 1,
                 .write_f32 = 0,
                 .eps = self.config.rms_eps,
+                .unit_offset = norm_unit_offset,
             };
             try frame.encodeThreadgroups(
                 gpu.pipes.rmsnorm_rows,
@@ -5263,7 +6651,7 @@ pub const DFlareProposer = struct {
             }
             if (self.weights.tok_embed_hook == null) {
                 if (self.weights.token_embd_norm) |ten| {
-                    applyRmsNormInPlace(ws.tok_embed_tmp[0..h], ten, self.config.rms_eps);
+                    applyRmsNormInPlaceEx(ws.tok_embed_tmp[0..h], ten, self.config.rms_eps, self.config.rmsnorm_unit_offset);
                 }
             }
             for (0..h) |d| ws.gpu_anchor_f16[d] = @floatCast(ws.tok_embed_tmp[d]);
@@ -5461,6 +6849,7 @@ pub const DFlareProposer = struct {
             gpu_taps_opt,
             first_b,
             false,
+            null,
         );
 
         self.base_logits_ready = false;
@@ -5482,7 +6871,7 @@ pub const DFlareProposer = struct {
         try gpu.compute_ptr.wait(sig, gpu.timeout_ms);
 
         if (sync_host_outputs or (need_base and !base_computed_gpu and (hasLmHeadHook(self.weights.lm_head) or self.weights.lm_head_raw != null))) {
-            if (gpu.final_norm != null) {
+            if (gpu.final_norm != null or self.config.use_hc) {
                 for (0..w * h) |i| ws.slot_hiddens[i] = @floatCast(ws.gpu_slot_hiddens_f16[i]);
             } else {
                 @memcpy(ws.slot_hiddens[0 .. w * h], ws.gpu_slot_hiddens_f32[0 .. w * h]);
@@ -5638,6 +7027,7 @@ pub const DFlareProposer = struct {
                 gpu_taps_opt,
                 first_b,
                 false,
+                null,
             );
 
             self.base_logits_ready = false;
@@ -5983,6 +7373,7 @@ pub const DFlareProposer = struct {
                 gpu_taps_opt,
                 first_b,
                 is_refine,
+                null,
             );
 
             if (gpu.lm_head) |lmh| {
@@ -6035,7 +7426,16 @@ pub const DFlareProposer = struct {
                     };
                     try frame.encodeThreadgroups(
                         gpu.pipes.dflash2_selector_score_edges,
-                        &.{ sel.pred_cb, sel.succ_cb, sel_h_b, cand_ids_b, unary_b, scores_b },
+                        &.{
+                            sel.pred_cb,
+                            sel.succ_cb,
+                            sel_h_b,
+                            cand_ids_b,
+                            unary_b,
+                            scores_b,
+                            sel.pred_sb orelse sel.pred_cb,
+                            sel.succ_sb orelse sel.succ_cb,
+                        },
                         std.mem.asBytes(&sc_p),
                         .{ eff_sel_k, draft_slots, 1 },
                         .{ 128, 1, 1 },
@@ -6100,7 +7500,7 @@ pub const DFlareProposer = struct {
                 try gpu.compute_ptr.wait(sig, gpu.timeout_ms);
                 self.backbone_runs += 1;
 
-                if (gpu.final_norm != null) {
+                if (gpu.final_norm != null or self.config.use_hc) {
                     for (0..w * h) |i| ws.slot_hiddens[i] = @floatCast(ws.gpu_slot_hiddens_f16[i]);
                 } else {
                     @memcpy(ws.slot_hiddens[0 .. w * h], ws.gpu_slot_hiddens_f32[0 .. w * h]);
@@ -6171,6 +7571,409 @@ pub const DFlareProposer = struct {
             node_valid,
             out_tree,
         );
+    }
+
+    /// Single-frame Metal 4 GPU execution for M9.20 (`D20`) 2-stage `DMTP` Stage 2
+    /// (`mtp_prefix_conditioner` + incremental `ctx_kv` + `dflare_seed_block` + 5L `DFlash2-HC`
+    /// + terminal `hc_mixer` + `lm_head` + `CandidateSelector` on `scored_query_slots = [1..6]`).
+    /// Executes in ONE `MTL4CommandBuffer` with zero hot-path dynamic heap allocations.
+    pub fn proposeIntoDmtpGpu(
+        self: *DFlareProposer,
+        comptime max_nodes: u16,
+        inputs: DmtpStage2Inputs,
+        sam: ?*const sam_mod.SuffixAutomaton,
+        grammar_opt: ?accept_mod.GrammarTreeAdapter,
+        out_tree: *tree_mod.DraftTree(max_nodes),
+    ) Error!DFlareProposeResult {
+        const gpu = self.gpu_ctx orelse return error.InvalidWeights;
+        const ws = self.workspace;
+        const wb = gpu.ws_buf;
+        const h: usize = self.config.hidden_size;
+        const w: usize = self.config.block_size;
+        const v: usize = self.config.vocab_size;
+        if (inputs.anchor_token_id >= v or inputs.t1_token_id >= v) return error.TokenOutOfRange;
+        if (w < 2) return error.InvalidConfig;
+        if (inputs.target_taps_gpu) |gt| {
+            if (gt.taps.len != self.config.num_target_taps) return error.DimensionMismatch;
+        }
+
+        out_tree.reset(inputs.anchor_token_id);
+        const node_limit: u16 = @min(@as(u16, self.config.max_tree_nodes), max_nodes);
+        const eff_v: u32 = if (self.config.unpadded_vocab_size > 0 and self.config.unpadded_vocab_size < v) self.config.unpadded_vocab_size else self.config.vocab_size;
+        const slot_offset: usize = self.config.effectiveScoredQueryStart();
+        const draft_slots: usize = self.config.effectiveScoredQueryCount();
+        if (slot_offset + draft_slots > w) return error.InvalidConfig;
+        const eff_k: u32 = if (self.config.fork_top2_threshold > 0.0 or self.config.top_k_per_pos >= 2) 2 else 1;
+        const inv_temp: f32 = 1.0 / self.config.temperature;
+
+        @memset(ws.node_log_probs[0..node_limit], 0.0);
+
+        const gram_active = if (grammar_opt) |ga| ga.isActive() else false;
+        var node_states: [tree_mod.MAX_SUPPORTED_NODES]grammar_mod.GrammarState = undefined;
+        var node_valid: [tree_mod.MAX_SUPPORTED_NODES]bool = @splat(false);
+        node_valid[0] = true;
+        if (grammar_opt) |ga| {
+            if (ga.isActive()) node_states[0] = ga.state.snapshot();
+        }
+
+        const l1 = mergeOptionalL1Sam(
+            max_nodes,
+            out_tree,
+            sam,
+            self.config.l1_max_draft_len,
+            node_limit,
+            self.config.l1_seed_step_prob,
+            self.config.l1_branch_step_prob,
+            ws.l1_draft_buf,
+            ws.node_log_probs,
+            gram_active,
+            grammar_opt,
+            &node_states,
+            &node_valid,
+        );
+
+        const base_backbone = self.backbone_runs;
+        const base_markov = self.markov_steps;
+
+        // 0. Prepare E(A), context ring metadata, E(T1), and h_MTP residency (`0` hot-path allocs).
+        const prep = try self.prepareAnchorAndContextGpu(
+            gpu,
+            inputs.anchor_token_id,
+            inputs.target_taps_cpu,
+            inputs.target_taps_gpu,
+            inputs.target_ctx_hist_gpu,
+        );
+        if (!prep.use_cached_ctx and inputs.target_taps_gpu == null and inputs.target_taps_cpu == null) {
+            return error.DimensionMismatch;
+        }
+        if (ws.gpu_t1_embed_f16.len < h) return error.BufferTooSmall;
+        const raw_t1 = try resolveTokEmbed(
+            self.weights.tok_embed,
+            self.weights.tok_embed_raw,
+            self.weights.tok_embed_hook,
+            inputs.t1_token_id,
+            h,
+            ws.tok_embed_tmp,
+        );
+        if (raw_t1.ptr != ws.tok_embed_tmp.ptr) {
+            @memcpy(ws.tok_embed_tmp[0..h], raw_t1[0..h]);
+        }
+        if (self.weights.tok_embed_hook == null) {
+            if (self.weights.token_embd_norm) |ten| {
+                applyRmsNormInPlaceEx(ws.tok_embed_tmp[0..h], ten, self.config.rms_eps, self.config.rmsnorm_unit_offset);
+            }
+        }
+        for (0..h) |d| ws.gpu_t1_embed_f16[d] = @floatCast(ws.tok_embed_tmp[d]);
+
+        var h_mtp_b_opt: ?metal.BufferBinding = null;
+        if (inputs.h_mtp_gpu) |hmg| {
+            try gpu.ensureResident(hmg.buffer);
+            h_mtp_b_opt = hmg;
+        } else if (inputs.h_mtp_cpu) |hmc| {
+            if (hmc.len != h) return error.DimensionMismatch;
+            if (ws.gpu_mtp_h_f16.len < h) return error.BufferTooSmall;
+            for (0..h) |d| ws.gpu_mtp_h_f16[d] = @floatCast(hmc[d]);
+            h_mtp_b_opt = ws.sliceBinding(wb, ws.gpu_mtp_h_f16);
+        } else if (inputs.h_mtp_f16_cpu) |hm16| {
+            if (hm16.len != h) return error.DimensionMismatch;
+            if (ws.gpu_mtp_h_f16.len < h) return error.BufferTooSmall;
+            @memcpy(ws.gpu_mtp_h_f16[0..h], hm16);
+            h_mtp_b_opt = ws.sliceBinding(wb, ws.gpu_mtp_h_f16);
+        }
+
+        const t1_embed_b = ws.sliceBinding(wb, ws.gpu_t1_embed_f16);
+        var t1_cond_b = t1_embed_b;
+        const dummy_b = ws.sliceBinding(wb, ws.gpu_ctx_hidden_f16);
+
+        var frame = try gpu.compute_ptr.beginFrame(gpu.timeout_ms);
+        errdefer frame.abort();
+
+        var first_b = false;
+
+        // (a) `mtp_prefix_conditioner`: RMSNorm(h_MTP, unit_offset=0, eps=1e-6) -> down_proj (NO SiLU) -> proj + E(T1).
+        if (gpu.mtp_prefix_conditioner) |cond| {
+            if (h_mtp_b_opt) |h_mtp_b| {
+                const cond_norm_b = ws.sliceBinding(wb, ws.gpu_mtp_cond_norm_f16);
+                const cond_low_b = ws.sliceBinding(wb, ws.gpu_mtp_cond_low_f16);
+                const cond_out_b = ws.sliceBinding(wb, ws.gpu_mtp_cond_out_f16);
+                const np: DFlareRmsNormParams = .{
+                    .num_rows = 1,
+                    .dim = @intCast(h),
+                    .x_is_f32 = 0,
+                    .has_weight = 1,
+                    .write_f32 = 0,
+                    .eps = self.config.mtp_t1_residual_eps,
+                    .unit_offset = if (self.config.mtp_t1_residual_norm_unit_offset) 1 else 0,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.rmsnorm_rows,
+                    &.{ h_mtp_b, cond.norm_w, cond_norm_b, dummy_b },
+                    std.mem.asBytes(&np),
+                    .{ 1, 1, 1 },
+                    .{ 256, 1, 1 },
+                    false,
+                );
+                try encodeGpuLinear(gpu, &frame, cond.down_proj, cond_norm_b, cond_low_b, 1, null, false, true);
+                try encodeGpuLinear(gpu, &frame, cond.proj, cond_low_b, cond_out_b, 1, t1_embed_b, false, true);
+                t1_cond_b = cond_out_b;
+                first_b = true;
+            }
+        }
+
+        // (b) Incremental context KV update from `dflare_ctx_hist` (fc + GemmaRMSNorm -> k/v + GemmaRMSNorm + partial RoPE).
+        if (prep.final_chunk_len > 0) {
+            const taps_b = if (inputs.target_ctx_hist_gpu) |gch| gch.taps_ring else ws.sliceBinding(wb, ws.gpu_ctx_taps_f32);
+            try self.encodeGpuContextKvBatch(
+                gpu,
+                &frame,
+                taps_b,
+                prep.taps_dtype,
+                prep.ring_cap,
+                prep.ring_start,
+                prep.final_chunk_len,
+                prep.final_chunk_pos,
+                false,
+                false,
+                first_b,
+            );
+            first_b = true;
+        }
+
+        // (c)-(e) `dflare_seed_block` (slot 0=E(A), slot 1=t1_cond_b, slots 2..7=consecutive mask) ->
+        //         `ami_qwen4_hc_init_streams` -> 5L `DFlash2-HC` -> terminal `hc_mixer` -> `gpu_slot_hiddens_f16 [8, H]`.
+        try self.encodeGpuBackboneIntoFrame(
+            gpu,
+            &frame,
+            prep.anchor_pos,
+            prep.active_ctx_len,
+            !prep.use_cached_ctx,
+            inputs.target_taps_gpu,
+            first_b,
+            false,
+            t1_cond_b,
+        );
+
+        // (f) `lm_head` + `CandidateSelector` on `scored_query_slots = [1..6]` (`draft_slots = 6`, `pred_id(0) = T1`).
+        var slot_cands: [MAX_BLOCK_SIZE][2]moe.TopKCandidate = undefined;
+        var slot_counts: [MAX_BLOCK_SIZE]u8 = @splat(0);
+
+        if (gpu.lm_head) |lmh| {
+            const slot_draft_b: metal.BufferBinding = .{
+                .buffer = wb,
+                .offset = ws.sliceBinding(wb, ws.gpu_slot_hiddens_f16).offset + @as(u64, slot_offset) * h * @sizeOf(f16),
+            };
+            const base_logits_b = ws.sliceBinding(wb, ws.gpu_base_logits_f16);
+            try encodeGpuLinear(gpu, &frame, lmh, slot_draft_b, base_logits_b, @intCast(draft_slots), null, false, true);
+
+            if (gpu.candidate_selector) |sel| {
+                const eff_sel_k: u32 = @min(sel.top_k, eff_v);
+                const cand_ids_b = ws.sliceBinding(wb, ws.sel_cand_ids);
+                const unary_b = ws.sliceBinding(wb, ws.sel_unary_logits);
+                const sel_h_b = ws.sliceBinding(wb, ws.gpu_sel_hidden_f16);
+                const scores_b = ws.sliceBinding(wb, ws.sel_scores);
+                const out_cands_b = ws.sliceBinding(wb, ws.gpu_topk_cands);
+
+                const tk_p: DFlash2TopKUnaryParams = .{
+                    .num_slots = @intCast(draft_slots),
+                    .vocab_size = self.config.vocab_size,
+                    .eff_vocab_size = eff_v,
+                    .top_k = eff_sel_k,
+                    .logits_is_f16 = 1,
+                    .aligned_vec4 = if ((base_logits_b.offset & 7) == 0) 1 else 0,
+                    .output_multiplier = self.config.output_multiplier,
+                    .softcap = self.config.final_logit_softcapping,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.dflash2_topk_unary_logits,
+                    &.{ base_logits_b, cand_ids_b, unary_b },
+                    std.mem.asBytes(&tk_p),
+                    .{ draft_slots, 1, 1 },
+                    .{ 64, 1, 1 },
+                    true,
+                );
+                try encodeGpuLinear(gpu, &frame, sel.hidden_proj, slot_draft_b, sel_h_b, @intCast(draft_slots), null, false, false);
+
+                const sc_p: DFlash2SelectorScoreParams = .{
+                    .num_slots = @intCast(draft_slots),
+                    .top_k = eff_sel_k,
+                    .state_rank = sel.state_rank,
+                    .vocab_size = self.config.vocab_size,
+                    .anchor_token_id = inputs.t1_token_id,
+                    .pred_dtype = sel.pred_dtype,
+                    .succ_dtype = sel.succ_dtype,
+                    .hidden_is_f32 = 0,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.dflash2_selector_score_edges,
+                    &.{
+                        sel.pred_cb,
+                        sel.succ_cb,
+                        sel_h_b,
+                        cand_ids_b,
+                        unary_b,
+                        scores_b,
+                        sel.pred_sb orelse sel.pred_cb,
+                        sel.succ_sb orelse sel.succ_cb,
+                    },
+                    std.mem.asBytes(&sc_p),
+                    .{ eff_sel_k, draft_slots, 1 },
+                    .{ 128, 1, 1 },
+                    true,
+                );
+
+                const wk_p: DFlash2SelectorWalkParams = .{
+                    .num_slots = @intCast(draft_slots),
+                    .top_k = eff_sel_k,
+                    .out_k = eff_k,
+                    .inv_temp = inv_temp,
+                };
+                try frame.encodeThreadgroups(
+                    gpu.pipes.dflash2_selector_walk_path,
+                    &.{ cand_ids_b, scores_b, out_cands_b },
+                    std.mem.asBytes(&wk_p),
+                    .{ 1, 1, 1 },
+                    .{ 32, 1, 1 },
+                    true,
+                );
+            } else {
+                const row_bytes: u64 = @as(u64, v) * @sizeOf(f16);
+                for (0..draft_slots) |si| {
+                    const row_b: metal.BufferBinding = .{
+                        .buffer = wb,
+                        .offset = base_logits_b.offset + @as(u64, si) * row_bytes,
+                    };
+                    try encodeGpuTopK(
+                        gpu,
+                        ws,
+                        &frame,
+                        row_b,
+                        true,
+                        eff_v,
+                        eff_k,
+                        inv_temp,
+                        self.config.final_logit_softcapping,
+                        false,
+                        @intCast(si * eff_k),
+                        false,
+                        0,
+                    );
+                }
+            }
+
+            const sig = try frame.commit();
+            try gpu.compute_ptr.wait(sig, gpu.timeout_ms);
+            self.backbone_runs += 1;
+
+            for (0..draft_slots) |si| {
+                var cnt: u8 = 0;
+                for (0..eff_k) |ki| {
+                    const c = ws.gpu_topk_cands[si * eff_k + ki];
+                    if (c.token_id == std.math.maxInt(u32) or c.token_id >= v) continue;
+                    slot_cands[si][cnt] = c;
+                    cnt += 1;
+                }
+                slot_counts[si] = cnt;
+            }
+        } else {
+            // Host `LmHeadHook.callback` fallback when no GPU `lm_head` binding was provided.
+            const sig = try frame.commit();
+            try gpu.compute_ptr.wait(sig, gpu.timeout_ms);
+            self.backbone_runs += 1;
+
+            if (gpu.final_norm != null or self.config.use_hc) {
+                for (0..w * h) |i| ws.slot_hiddens[i] = @floatCast(ws.gpu_slot_hiddens_f16[i]);
+            } else {
+                @memcpy(ws.slot_hiddens[0 .. w * h], ws.gpu_slot_hiddens_f32[0 .. w * h]);
+            }
+            try evalLmHead(
+                self.weights.lm_head,
+                self.weights.lm_head_raw,
+                ws.slot_hiddens[slot_offset * h .. (slot_offset + draft_slots) * h],
+                @intCast(draft_slots),
+                self.config.hidden_size,
+                self.config.vocab_size,
+                ws.base_logits_buf[0 .. draft_slots * v],
+                ws.cpu_quant_row_scratch,
+            );
+            if (self.weights.candidate_selector) |cs| {
+                try self.runCandidateSelectorCpu(
+                    cs,
+                    inputs.t1_token_id,
+                    ws.slot_hiddens[slot_offset * h .. (slot_offset + draft_slots) * h],
+                    ws.base_logits_buf[0 .. draft_slots * v],
+                    draft_slots,
+                    eff_v,
+                    eff_k,
+                    inv_temp,
+                    &slot_cands,
+                    &slot_counts,
+                );
+            } else {
+                for (0..draft_slots) |si| {
+                    const row = ws.base_logits_buf[si * v ..][0..eff_v];
+                    if (self.config.output_multiplier != 1.0) {
+                        for (row) |*lv| lv.* *= self.config.output_multiplier;
+                    }
+                    if (self.config.final_logit_softcapping > 0.0) {
+                        const cap = self.config.final_logit_softcapping;
+                        for (row) |*lv| lv.* = std.math.tanh(lv.* / cap) * cap;
+                    }
+                    const got = try extractDeterministicTopKMasked(
+                        row,
+                        inv_temp,
+                        null,
+                        ws.topk_tokens[0..eff_k],
+                        ws.topk_probs[0..eff_k],
+                    );
+                    slot_counts[si] = @intCast(got);
+                    for (0..got) |ki| {
+                        const p = ws.topk_probs[ki];
+                        slot_cands[si][ki] = .{
+                            .token_id = ws.topk_tokens[ki],
+                            .prob = p,
+                            .log_prob = logProbOf(p),
+                        };
+                    }
+                }
+            }
+        }
+
+        if (self.insertDmtpT1Node(
+            max_nodes,
+            inputs.t1_token_id,
+            inputs.t1_prob,
+            node_limit,
+            gram_active,
+            grammar_opt,
+            &node_states,
+            &node_valid,
+            out_tree,
+        )) |t1_node| {
+            self.insertDirectBlockIntoTreeFromParent(
+                max_nodes,
+                t1_node,
+                draft_slots,
+                slot_cands[0..draft_slots],
+                slot_counts[0..draft_slots],
+                node_limit,
+                gram_active,
+                grammar_opt,
+                &node_states,
+                &node_valid,
+                out_tree,
+            );
+        }
+
+        return .{
+            .tree_nodes = out_tree.count,
+            .max_depth = out_tree.max_depth,
+            .l1_match_len = l1.match_len,
+            .l1_inserted = l1.inserted,
+            .l1_is_seed = l1.is_seed,
+            .backbone_runs = self.backbone_runs - base_backbone,
+            .markov_steps = self.markov_steps - base_markov,
+            .expected_tokens = out_tree.expectedTokens(),
+        };
     }
 
     /// Returns token log-prob `ln(step_prob)` recorded for node `idx`.
@@ -6282,7 +8085,7 @@ pub const DFlareProposer = struct {
                 const draft_slots: usize = if (w > 1) @as(usize, w) - 1 else 1;
                 const slot_offset: usize = if (w > 1) 1 else 0;
                 const steps: usize = @min(@as(usize, req.draft_len), draft_slots);
-                try self.runBlockBackboneOnceForRootImpl(req.root_token, req.target_hiddens, false);
+                try self.runBlockBackboneOnceForRootImpl(req.root_token, req.target_hiddens, false, null);
                 try evalLmHead(
                     self.weights.lm_head,
                     self.weights.lm_head_raw,
@@ -6576,6 +8379,7 @@ pub const LoadedDFlareBundle = struct {
         k_proj: *const amf.TensorEntry = undefined,
         v_proj: *const amf.TensorEntry = undefined,
         o_proj: *const amf.TensorEntry = undefined,
+        output_gate_proj: ?*const amf.TensorEntry = null,
         k_proj_ctx: ?*const amf.TensorEntry = null,
         v_proj_ctx: ?*const amf.TensorEntry = null,
         mlp_gate: *const amf.TensorEntry = undefined,
@@ -6585,6 +8389,14 @@ pub const LoadedDFlareBundle = struct {
         attn_conv_proj: ?*const amf.TensorEntry = null,
         mlp_conv_base: ?*const amf.TensorEntry = null,
         mlp_conv_proj: ?*const amf.TensorEntry = null,
+        attn_hc_norm: ?*const amf.TensorEntry = null,
+        attn_hc_dn: ?*const amf.TensorEntry = null,
+        attn_hc_up: ?*const amf.TensorEntry = null,
+        attn_hc_inj: ?*const amf.TensorEntry = null,
+        mlp_hc_norm: ?*const amf.TensorEntry = null,
+        mlp_hc_dn: ?*const amf.TensorEntry = null,
+        mlp_hc_up: ?*const amf.TensorEntry = null,
+        mlp_hc_inj: ?*const amf.TensorEntry = null,
         ctx_mix: ?*const amf.TensorEntry = null,
     };
 
@@ -6679,7 +8491,8 @@ pub const LoadedDFlareBundle = struct {
         if (mask_entry) |me| {
             mask_elems = try planF32Bytes(&weight_bytes, &max_small_blob, me, null);
         } else if (cfg.mask_token_id != null) {
-            weight_bytes = std.math.add(usize, weight_bytes, try alignUp64(h * @sizeOf(f32))) catch return error.Overflow;
+            const mask_rows_plan: usize = if (cfg.mask_mode == .consecutive and cfg.block_size > 1) cfg.block_size else 1;
+            weight_bytes = std.math.add(usize, weight_bytes, try alignUp64(mask_rows_plan * h * @sizeOf(f32))) catch return error.Overflow;
         } else {
             return error.MissingTensor;
         }
@@ -6727,6 +8540,12 @@ pub const LoadedDFlareBundle = struct {
             refs.o_proj = (try findLayerEntry(amf_file, l, &.{ "self_attn.o_proj.weight", "attn.o_proj.weight", "attn_output.weight" }, &nb0, &nb1, &nb2)) orelse return error.MissingTensor;
             try planRawBytes(&weight_bytes, refs.o_proj, h, q_dim, false);
 
+            refs.output_gate_proj = try findLayerEntry(amf_file, l, &.{ "self_attn.output_gate_proj.weight", "self_attn.output_gate_proj", "attn.output_gate_proj.weight" }, &nb0, &nb1, &nb2);
+            if (refs.output_gate_proj) |e| {
+                cfg.use_attn_output_gate = true;
+                try planRawBytes(&weight_bytes, e, q_dim, h, false);
+            }
+
             refs.k_proj_ctx = try findLayerEntry(amf_file, l, &.{ "self_attn.k_proj_ctx.weight", "attn.k_proj_ctx.weight" }, &nb0, &nb1, &nb2);
             if (refs.k_proj_ctx) |e| try planRawBytes(&weight_bytes, e, kv_dim, h, false);
             refs.v_proj_ctx = try findLayerEntry(amf_file, l, &.{ "self_attn.v_proj_ctx.weight", "attn.v_proj_ctx.weight" }, &nb0, &nb1, &nb2);
@@ -6741,7 +8560,7 @@ pub const LoadedDFlareBundle = struct {
 
             // Optional `DFlash2` `DFlashGroupedConv` (`attn_conv` / `attention_conv` & `mlp_conv`).
             refs.attn_conv_base = try findLayerEntry(amf_file, l, &.{ "attn_conv.base_kernel", "attention_conv.base_kernel" }, &nb0, &nb1, &nb2);
-            refs.attn_conv_proj = try findLayerEntry(amf_file, l, &.{ "attn_conv.kernel_projection.weight", "attention_conv.kernel_projection.weight" }, &nb0, &nb1, &nb2);
+            refs.attn_conv_proj = try findLayerEntry(amf_file, l, &.{ "attn_conv.kernel_projection.weight", "attn_conv.kernel_projection", "attention_conv.kernel_projection.weight", "attention_conv.kernel_projection" }, &nb0, &nb1, &nb2);
             if ((refs.attn_conv_base != null) != (refs.attn_conv_proj != null)) return error.MissingTensor;
             if (refs.attn_conv_base) |acb| {
                 const acp = refs.attn_conv_proj.?;
@@ -6759,7 +8578,7 @@ pub const LoadedDFlareBundle = struct {
                 try planRawBytes(&weight_bytes, acp, proj_rows, h, false);
             }
             refs.mlp_conv_base = try findLayerEntry(amf_file, l, &.{"mlp_conv.base_kernel"}, &nb0, &nb1, &nb2);
-            refs.mlp_conv_proj = try findLayerEntry(amf_file, l, &.{"mlp_conv.kernel_projection.weight"}, &nb0, &nb1, &nb2);
+            refs.mlp_conv_proj = try findLayerEntry(amf_file, l, &.{ "mlp_conv.kernel_projection.weight", "mlp_conv.kernel_projection" }, &nb0, &nb1, &nb2);
             if ((refs.mlp_conv_base != null) != (refs.mlp_conv_proj != null)) return error.MissingTensor;
             if (refs.mlp_conv_base) |mcb| {
                 const mcp = refs.mlp_conv_proj.?;
@@ -6775,6 +8594,48 @@ pub const LoadedDFlareBundle = struct {
                 cfg.conv_group_size = gs;
                 _ = try planF32Bytes(&weight_bytes, &max_small_blob, mcb, b_elems);
                 try planRawBytes(&weight_bytes, mcp, proj_rows, h, false);
+            }
+
+            // Optional M9.20 `DFlash2-HC` 4-stream hyper-connection sublayers (`attn_hc`, `mlp_hc`).
+            refs.attn_hc_norm = try findLayerEntry(amf_file, l, &.{ "attn_hc.hc_norm.weight", "attn_hc.hc_norm" }, &nb0, &nb1, &nb2);
+            refs.attn_hc_dn = try findLayerEntry(amf_file, l, &.{ "attn_hc.in_mix_dn.weight", "attn_hc.in_mix_dn", "attn_hc.input_mix_weight_down.weight", "attn_hc.input_mix_weight_down" }, &nb0, &nb1, &nb2);
+            refs.attn_hc_up = try findLayerEntry(amf_file, l, &.{ "attn_hc.in_mix_up.weight", "attn_hc.in_mix_up", "attn_hc.input_mix_weight_up.weight", "attn_hc.input_mix_weight_up" }, &nb0, &nb1, &nb2);
+            refs.attn_hc_inj = try findLayerEntry(amf_file, l, &.{ "attn_hc.blk_inj.weight", "attn_hc.blk_inj", "attn_hc.block_inject_weight.weight", "attn_hc.block_inject_weight" }, &nb0, &nb1, &nb2);
+            if (refs.attn_hc_norm != null or refs.attn_hc_dn != null or refs.attn_hc_up != null or refs.attn_hc_inj != null) {
+                if (refs.attn_hc_norm == null or refs.attn_hc_dn == null or refs.attn_hc_up == null or refs.attn_hc_inj == null) {
+                    return error.MissingTensor;
+                }
+                const dne = refs.attn_hc_dn.?;
+                const inje = refs.attn_hc_inj.?;
+                if (dne.rank != 2 or inje.rank != 2 or inje.shape[0] == 0 or dne.shape[0] == 0) return error.DimensionMismatch;
+                cfg.use_hc = true;
+                cfg.hc_count = @intCast(inje.shape[0]);
+                cfg.hc_lowrank = dne.shape[0];
+                const hc_h: usize = @as(usize, cfg.hc_count) * h;
+                _ = try planF32Bytes(&weight_bytes, &max_small_blob, refs.attn_hc_norm.?, hc_h);
+                try planRawBytes(&weight_bytes, dne, cfg.hc_lowrank, hc_h, false);
+                try planRawBytes(&weight_bytes, refs.attn_hc_up.?, hc_h, cfg.hc_lowrank, false);
+                try planRawBytes(&weight_bytes, inje, cfg.hc_count, hc_h, false);
+            }
+            refs.mlp_hc_norm = try findLayerEntry(amf_file, l, &.{ "mlp_hc.hc_norm.weight", "mlp_hc.hc_norm" }, &nb0, &nb1, &nb2);
+            refs.mlp_hc_dn = try findLayerEntry(amf_file, l, &.{ "mlp_hc.in_mix_dn.weight", "mlp_hc.in_mix_dn", "mlp_hc.input_mix_weight_down.weight", "mlp_hc.input_mix_weight_down" }, &nb0, &nb1, &nb2);
+            refs.mlp_hc_up = try findLayerEntry(amf_file, l, &.{ "mlp_hc.in_mix_up.weight", "mlp_hc.in_mix_up", "mlp_hc.input_mix_weight_up.weight", "mlp_hc.input_mix_weight_up" }, &nb0, &nb1, &nb2);
+            refs.mlp_hc_inj = try findLayerEntry(amf_file, l, &.{ "mlp_hc.blk_inj.weight", "mlp_hc.blk_inj", "mlp_hc.block_inject_weight.weight", "mlp_hc.block_inject_weight" }, &nb0, &nb1, &nb2);
+            if (refs.mlp_hc_norm != null or refs.mlp_hc_dn != null or refs.mlp_hc_up != null or refs.mlp_hc_inj != null) {
+                if (refs.mlp_hc_norm == null or refs.mlp_hc_dn == null or refs.mlp_hc_up == null or refs.mlp_hc_inj == null) {
+                    return error.MissingTensor;
+                }
+                const dne = refs.mlp_hc_dn.?;
+                const inje = refs.mlp_hc_inj.?;
+                if (dne.rank != 2 or inje.rank != 2 or inje.shape[0] == 0 or dne.shape[0] == 0) return error.DimensionMismatch;
+                cfg.use_hc = true;
+                cfg.hc_count = @intCast(inje.shape[0]);
+                cfg.hc_lowrank = dne.shape[0];
+                const hc_h: usize = @as(usize, cfg.hc_count) * h;
+                _ = try planF32Bytes(&weight_bytes, &max_small_blob, refs.mlp_hc_norm.?, hc_h);
+                try planRawBytes(&weight_bytes, dne, cfg.hc_lowrank, hc_h, false);
+                try planRawBytes(&weight_bytes, refs.mlp_hc_up.?, hc_h, cfg.hc_lowrank, false);
+                try planRawBytes(&weight_bytes, inje, cfg.hc_count, hc_h, false);
             }
 
             if (has_ctx_mix) {
@@ -6803,10 +8664,44 @@ pub const LoadedDFlareBundle = struct {
             eff_mr = 0;
             cfg.markov_rank = 0;
         }
+        // Optional M9.20 `DFlash2-HC` terminal `hc_mixer` & `mtp_prefix_conditioner`.
+        const hc_mixer_norm_entry = findAnyEntry(amf_file, &.{ "hc_mixer.hc_norm.weight", "hc_mixer.hc_norm" });
+        const hc_mixer_dn_entry = findAnyEntry(amf_file, &.{ "hc_mixer.in_mix_dn.weight", "hc_mixer.in_mix_dn", "hc_mixer.input_mix_weight_down.weight", "hc_mixer.input_mix_weight_down" });
+        const hc_mixer_up_entry = findAnyEntry(amf_file, &.{ "hc_mixer.in_mix_up.weight", "hc_mixer.in_mix_up", "hc_mixer.input_mix_weight_up.weight", "hc_mixer.input_mix_weight_up" });
+        if (hc_mixer_norm_entry != null or hc_mixer_dn_entry != null or hc_mixer_up_entry != null) {
+            if (hc_mixer_norm_entry == null or hc_mixer_dn_entry == null or hc_mixer_up_entry == null) return error.MissingTensor;
+            cfg.use_hc = true;
+            if (final_norm_entry == null) cfg.has_final_layernorm = false;
+            const hc_h: usize = @as(usize, cfg.hc_count) * h;
+            if (hc_mixer_dn_entry.?.rank != 2 or hc_mixer_dn_entry.?.shape[0] == 0) return error.DimensionMismatch;
+            cfg.hc_lowrank = hc_mixer_dn_entry.?.shape[0];
+            _ = try planF32Bytes(&weight_bytes, &max_small_blob, hc_mixer_norm_entry.?, hc_h);
+            try planRawBytes(&weight_bytes, hc_mixer_dn_entry.?, cfg.hc_lowrank, hc_h, false);
+            try planRawBytes(&weight_bytes, hc_mixer_up_entry.?, hc_h, cfg.hc_lowrank, false);
+        }
+        const cond_norm_entry = findAnyEntry(amf_file, &.{ "mtp_prefix_conditioner.norm.weight", "mtp_prefix_conditioner.norm" });
+        const cond_dn_entry = findAnyEntry(amf_file, &.{ "mtp_prefix_conditioner.down_proj.weight", "mtp_prefix_conditioner.down_proj" });
+        const cond_proj_entry = findAnyEntry(amf_file, &.{ "mtp_prefix_conditioner.proj.weight", "mtp_prefix_conditioner.proj" });
+        if (cond_norm_entry != null or cond_dn_entry != null or cond_proj_entry != null) {
+            if (cond_norm_entry == null or cond_dn_entry == null or cond_proj_entry == null) return error.MissingTensor;
+            const dne = cond_dn_entry.?;
+            if (dne.rank != 2 or dne.shape[0] == 0 or dne.shape[1] != h) return error.DimensionMismatch;
+            cfg.mtp_t1_residual = true;
+            cfg.is_dmtp = true;
+            cfg.mtp_t1_residual_rank = dne.shape[0];
+            if (cfg.scored_query_count == 0 and cfg.block_size > 2) {
+                cfg.scored_query_start = 1;
+                cfg.scored_query_count = cfg.block_size - 2;
+            }
+            _ = try planF32Bytes(&weight_bytes, &max_small_blob, cond_norm_entry.?, h);
+            try planRawBytes(&weight_bytes, dne, cfg.mtp_t1_residual_rank, h, false);
+            try planRawBytes(&weight_bytes, cond_proj_entry.?, h, cfg.mtp_t1_residual_rank, false);
+        }
+
         // Optional `DFlash2` `CandidateSelector` weights (`candidate_selector.{hidden_projection.weight,predecessor_codebook,successor_codebook}`).
         const cs_hp_entry = findAnyEntry(amf_file, &.{ "candidate_selector.hidden_projection.weight", "candidate_selector.hidden_projection" });
-        const cs_pred_entry = findAnyEntry(amf_file, &.{"candidate_selector.predecessor_codebook"});
-        const cs_succ_entry = findAnyEntry(amf_file, &.{"candidate_selector.successor_codebook"});
+        const cs_pred_entry = findAnyEntry(amf_file, &.{ "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight" });
+        const cs_succ_entry = findAnyEntry(amf_file, &.{ "candidate_selector.successor_codebook", "candidate_selector.successor_codebook.weight" });
         var cs_rank: u32 = cfg.selector_rank;
         if (cs_hp_entry != null or cs_pred_entry != null or cs_succ_entry != null) {
             if (cs_hp_entry == null or cs_pred_entry == null or cs_succ_entry == null) return error.MissingTensor;
@@ -6823,9 +8718,13 @@ pub const LoadedDFlareBundle = struct {
             try planRawBytes(&weight_bytes, cs_pred_entry.?, v, cs_rank, false);
             try planRawBytes(&weight_bytes, cs_succ_entry.?, v, cs_rank, false);
         }
-        if (cfg.hasGroupedConv()) {
+        if (cfg.hasGroupedConv() or cfg.use_hc or cfg.is_dmtp) {
             cfg.dflash_version = 2;
             cfg.variant = .dflash2;
+            if (cfg.use_hc or cfg.is_dmtp) {
+                cfg.markov_rank = 0;
+                eff_mr = 0;
+            }
         }
         const is_direct_dflash: bool = (eff_mr == 0);
         const is_real_gru: bool = if (!is_direct_dflash) (if (gru_entry) |ge| (ge.shape[0] == 3 * eff_mr and ge.shape[1] == 2 * h + 2 * eff_mr) else false) else false;
@@ -6993,11 +8892,25 @@ pub const LoadedDFlareBundle = struct {
             try readF32EntryIntoArena(&weight_arena, small_scratch, amf_file, me, mask_elems)
         else blk: {
             const mtid = cfg.mask_token_id orelse return error.MissingTensor;
+            if (cfg.mask_mode == .consecutive and cfg.block_size > 1) {
+                const b: usize = cfg.block_size;
+                const dst = try allocArenaSlice(f32, &weight_arena, b * h);
+                for (0..b) |slot| {
+                    const tok_id: u32 = if (slot >= 2) mtid + @as(u32, @intCast(slot - 1)) else mtid;
+                    const row_dst = dst[slot * h ..][0..h];
+                    const raw = try resolveTokEmbed(&.{}, tok_embed_raw, tok_embed_override, tok_id, h, row_dst);
+                    if (raw.ptr != row_dst.ptr) @memcpy(row_dst, raw[0..h]);
+                    if (tok_embed_override == null) {
+                        if (tok_embed_norm) |ten| applyRmsNormInPlaceEx(row_dst, ten, cfg.rms_eps, cfg.rmsnorm_unit_offset);
+                    }
+                }
+                break :blk dst;
+            }
             const dst = try allocArenaSlice(f32, &weight_arena, h);
             const raw = try resolveTokEmbed(&.{}, tok_embed_raw, tok_embed_override, mtid, h, dst);
             if (raw.ptr != dst.ptr) @memcpy(dst, raw[0..h]);
             if (tok_embed_override == null) {
-                if (tok_embed_norm) |ten| applyRmsNormInPlace(dst, ten, cfg.rms_eps);
+                if (tok_embed_norm) |ten| applyRmsNormInPlaceEx(dst, ten, cfg.rms_eps, cfg.rmsnorm_unit_offset);
             }
             break :blk dst;
         };
@@ -7020,6 +8933,7 @@ pub const LoadedDFlareBundle = struct {
                 .k_proj_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.k_proj, kv_dim, h, false),
                 .v_proj_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.v_proj, kv_dim, h, false),
                 .o_proj_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.o_proj, h, q_dim, false),
+                .output_gate_raw = if (refs.output_gate_proj) |e| try readRawEntryIntoArena(&weight_arena, amf_file, e, q_dim, h, false) else null,
                 .k_proj_ctx_raw = if (refs.k_proj_ctx) |e| try readRawEntryIntoArena(&weight_arena, amf_file, e, kv_dim, h, false) else null,
                 .v_proj_ctx_raw = if (refs.v_proj_ctx) |e| try readRawEntryIntoArena(&weight_arena, amf_file, e, kv_dim, h, false) else null,
                 .mlp_gate_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.mlp_gate, inter, h, false),
@@ -7051,8 +8965,42 @@ pub const LoadedDFlareBundle = struct {
                         .group_size = gs,
                     };
                 } else null,
+                .attn_hc = if (refs.attn_hc_norm) |hn| blk: {
+                    const hc_h: usize = @as(usize, cfg.hc_count) * h;
+                    break :blk .{
+                        .hc_norm = try readF32EntryIntoArena(&weight_arena, small_scratch, amf_file, hn, hc_h),
+                        .in_mix_dn_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.attn_hc_dn.?, cfg.hc_lowrank, hc_h, false),
+                        .in_mix_up_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.attn_hc_up.?, hc_h, cfg.hc_lowrank, false),
+                        .blk_inj_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.attn_hc_inj.?, cfg.hc_count, hc_h, false),
+                    };
+                } else null,
+                .mlp_hc = if (refs.mlp_hc_norm) |hn| blk: {
+                    const hc_h: usize = @as(usize, cfg.hc_count) * h;
+                    break :blk .{
+                        .hc_norm = try readF32EntryIntoArena(&weight_arena, small_scratch, amf_file, hn, hc_h),
+                        .in_mix_dn_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.mlp_hc_dn.?, cfg.hc_lowrank, hc_h, false),
+                        .in_mix_up_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.mlp_hc_up.?, hc_h, cfg.hc_lowrank, false),
+                        .blk_inj_raw = try readRawEntryIntoArena(&weight_arena, amf_file, refs.mlp_hc_inj.?, cfg.hc_count, hc_h, false),
+                    };
+                } else null,
             };
         }
+
+        const hc_mixer: ?HyperConnWeights = if (hc_mixer_norm_entry) |hn| blk: {
+            const hc_h: usize = @as(usize, cfg.hc_count) * h;
+            break :blk .{
+                .hc_norm = try readF32EntryIntoArena(&weight_arena, small_scratch, amf_file, hn, hc_h),
+                .in_mix_dn_raw = try readRawEntryIntoArena(&weight_arena, amf_file, hc_mixer_dn_entry.?, cfg.hc_lowrank, hc_h, false),
+                .in_mix_up_raw = try readRawEntryIntoArena(&weight_arena, amf_file, hc_mixer_up_entry.?, hc_h, cfg.hc_lowrank, false),
+            };
+        } else null;
+
+        const mtp_prefix_conditioner: ?MtpPrefixConditionerWeights = if (cond_norm_entry) |cn| .{
+            .norm = try readF32EntryIntoArena(&weight_arena, small_scratch, amf_file, cn, h),
+            .down_proj_raw = try readRawEntryIntoArena(&weight_arena, amf_file, cond_dn_entry.?, cfg.mtp_t1_residual_rank, h, false),
+            .proj_raw = try readRawEntryIntoArena(&weight_arena, amf_file, cond_proj_entry.?, h, cfg.mtp_t1_residual_rank, false),
+            .rank = cfg.mtp_t1_residual_rank,
+        } else null;
 
         const markov_ctx_norm = if (markov_ctx_norm_entry) |e| try readF32EntryIntoArena(&weight_arena, small_scratch, amf_file, e, h) else null;
         const markov_norm = if (markov_norm_entry) |e| try readF32EntryIntoArena(&weight_arena, small_scratch, amf_file, e, h) else null;
@@ -7121,6 +9069,8 @@ pub const LoadedDFlareBundle = struct {
             .token_embd_norm = tok_embed_norm,
             .layers = layers,
             .final_norm = final_norm,
+            .hc_mixer = hc_mixer,
+            .mtp_prefix_conditioner = mtp_prefix_conditioner,
             .markov_w1_raw = markov_w1_raw,
             .markov_w1_vocab_raw = markov_w1_vocab_raw,
             .markov_w1_vocab_rows = markov_w1_vocab_rows,
@@ -8274,9 +10224,97 @@ const BlockAttnExtras = struct {
     max_ctx: usize = 0,
     v_scale: f32 = 1.0,
     block_size: usize = 0,
+    rmsnorm_unit_offset: bool = false,
+    conv_identity_folded: bool = true,
+    clip_mlp_output: f32 = 0.0,
     conv_tmp: ?[]f32 = null,
     conv_delta: ?[]f32 = null,
+    attn_gate: ?[]f32 = null,
+    use_hc: bool = false,
+    hc_count: usize = 4,
+    hc_lowrank: usize = 256,
+    hc_streams: ?[]f32 = null,
+    hc_normed: ?[]f32 = null,
+    hc_lowrank_u: ?[]f32 = null,
+    hc_wmix: ?[]f32 = null,
+    hc_inj: ?[]f32 = null,
+    hc_sub_out: ?[]f32 = null,
 };
+
+fn runHyperConnPreCpu(
+    hc: HyperConnWeights,
+    hc_streams: []const f32,
+    seq_len: usize,
+    hc_count: usize,
+    hidden_size: usize,
+    lowrank: usize,
+    rms_eps: f32,
+    unit_offset: bool,
+    hc_normed: []f32,
+    hc_lowrank_u: []f32,
+    hc_wmix: []f32,
+    mixed_out: []f32,
+    inj_out: ?[]f32,
+    scratch: []f32,
+) void {
+    const hc_h = hc_count * hidden_size;
+    const inv_hc: f32 = 1.0 / @as(f32, @floatFromInt(hc_count));
+    for (0..seq_len) |pos| {
+        const src_row = hc_streams[pos * hc_h ..][0..hc_h];
+        const norm_row = hc_normed[pos * hc_h ..][0..hc_h];
+        for (0..hc_count) |s| {
+            const s_off = s * hidden_size;
+            @memcpy(norm_row[s_off..][0..hidden_size], src_row[s_off..][0..hidden_size]);
+            applyRmsNormInPlaceEx(norm_row[s_off..][0..hidden_size], hc.hc_norm[s_off..][0..hidden_size], rms_eps, unit_offset);
+        }
+        const u_row = hc_lowrank_u[pos * lowrank ..][0..lowrank];
+        matVecLayer(hc.in_mix_dn, hc.in_mix_dn_bf16, hc.in_mix_dn_raw, norm_row, lowrank, hc_h, u_row, false, scratch);
+        for (u_row) |*u| {
+            u.* = siluF32(u.* * inv_hc);
+        }
+        const wm_row = hc_wmix[pos * hc_h ..][0..hc_h];
+        matVecLayer(hc.in_mix_up, hc.in_mix_up_bf16, hc.in_mix_up_raw, u_row, hc_h, lowrank, wm_row, false, scratch);
+        const dst_row = mixed_out[pos * hidden_size ..][0..hidden_size];
+        for (0..hidden_size) |d| {
+            var acc: f32 = 0.0;
+            for (0..hc_count) |s| {
+                acc += sigmoidF32(wm_row[s * hidden_size + d]) * norm_row[s * hidden_size + d];
+            }
+            dst_row[d] = acc * inv_hc;
+        }
+        if (inj_out) |io| {
+            if (hc.blk_inj != null or hc.blk_inj_bf16 != null or hc.blk_inj_raw != null) {
+                const inj_row = io[pos * hc_count ..][0..hc_count];
+                matVecLayer(hc.blk_inj orelse &.{}, hc.blk_inj_bf16, hc.blk_inj_raw, norm_row, hc_count, hc_h, inj_row, false, scratch);
+                for (inj_row) |*iv| {
+                    iv.* = 2.0 * sigmoidF32(iv.* * inv_hc);
+                }
+            }
+        }
+    }
+}
+
+fn runHyperConnPostCpu(
+    hc_streams: []f32,
+    sub_out: []const f32,
+    hc_inj: []const f32,
+    seq_len: usize,
+    hc_count: usize,
+    hidden_size: usize,
+) void {
+    const hc_h = hc_count * hidden_size;
+    for (0..seq_len) |pos| {
+        const sub_row = sub_out[pos * hidden_size ..][0..hidden_size];
+        const inj_row = hc_inj[pos * hc_count ..][0..hc_count];
+        for (0..hc_count) |s| {
+            const g = inj_row[s];
+            const dst = hc_streams[pos * hc_h + s * hidden_size ..][0..hidden_size];
+            for (0..hidden_size) |d| {
+                dst[d] += g * sub_row[d];
+            }
+        }
+    }
+}
 
 fn applyGroupedConvCpu(
     x: []const f32,
@@ -8290,6 +10328,8 @@ fn applyGroupedConvCpu(
     side: usize,
     out: []f32,
     add_residual: bool,
+    clamp_limit: f32,
+    add_identity_tap0: bool,
 ) void {
     const num_groups = hidden_size / group_size;
     const side_taps = taps * num_groups;
@@ -8303,9 +10343,13 @@ fn applyGroupedConvCpu(
             var acc: f32 = 0.0;
             for (0..taps) |tap| {
                 if (tap <= pos) {
-                    const coeff = base_kernel[base_side + tap * hidden_size + c] + delta[delta_row + tap * num_groups + g];
+                    var coeff = base_kernel[base_side + tap * hidden_size + c] + delta[delta_row + tap * num_groups + g];
+                    if (tap == 0 and add_identity_tap0) coeff += 1.0;
                     acc += coeff * x[(t - tap) * hidden_size + c];
                 }
+            }
+            if (side == 1 and clamp_limit > 0.0) {
+                acc = std.math.clamp(acc, -clamp_limit, clamp_limit);
             }
             if (add_residual) {
                 out_row[c] += acc;
@@ -8402,11 +10446,31 @@ fn runTransformerBlock(
     const v_scale: f32 = extras.v_scale;
     const max_ctx_ring: usize = if (extras.max_ctx > 0) extras.max_ctx else ctx_len;
 
-    for (0..seq_len) |pos| {
-        const src = hiddens[pos * hidden_size ..][0..hidden_size];
-        const dst = norm_buf[pos * hidden_size ..][0..hidden_size];
-        @memcpy(dst, src);
-        applyRmsNormInPlace(dst, layer.in_norm_weight, rms_eps);
+    if (extras.use_hc) {
+        const ahc = layer.attn_hc orelse return error.InvalidWeights;
+        runHyperConnPreCpu(
+            ahc,
+            extras.hc_streams orelse return error.BufferTooSmall,
+            seq_len,
+            extras.hc_count,
+            hidden_size,
+            extras.hc_lowrank,
+            rms_eps,
+            extras.rmsnorm_unit_offset,
+            extras.hc_normed orelse return error.BufferTooSmall,
+            extras.hc_lowrank_u orelse return error.BufferTooSmall,
+            extras.hc_wmix orelse return error.BufferTooSmall,
+            norm_buf[0 .. seq_len * hidden_size],
+            extras.hc_inj orelse return error.BufferTooSmall,
+            scratch,
+        );
+    } else {
+        for (0..seq_len) |pos| {
+            const src = hiddens[pos * hidden_size ..][0..hidden_size];
+            const dst = norm_buf[pos * hidden_size ..][0..hidden_size];
+            @memcpy(dst, src);
+            applyRmsNormInPlaceEx(dst, layer.in_norm_weight, rms_eps, extras.rmsnorm_unit_offset);
+        }
     }
 
     var attn_in_buf: []const f32 = norm_buf[0 .. seq_len * hidden_size];
@@ -8441,21 +10505,29 @@ fn runTransformerBlock(
             0,
             ctmp[0 .. seq_len * hidden_size],
             false,
+            0.0,
+            !extras.conv_identity_folded,
         );
         attn_in_buf = ctmp[0 .. seq_len * hidden_size];
     }
 
+    const has_output_gate = (layer.output_gate_proj != null or layer.output_gate_bf16 != null or layer.output_gate_raw != null);
     for (0..seq_len) |pos| {
         const dst = attn_in_buf[pos * hidden_size ..][0..hidden_size];
         matVecLayer(layer.q_proj, layer.q_proj_bf16, layer.q_proj_raw, dst, q_dim, hidden_size, q_buf[pos * q_dim ..][0..q_dim], false, scratch);
         matVecLayer(layer.k_proj, layer.k_proj_bf16, layer.k_proj_raw, dst, kv_dim, hidden_size, k_buf[pos * kv_dim ..][0..kv_dim], false, scratch);
         matVecLayer(layer.v_proj, layer.v_proj_bf16, layer.v_proj_raw, dst, kv_dim, hidden_size, v_buf[pos * kv_dim ..][0..kv_dim], false, scratch);
+        if (has_output_gate) {
+            const ag = extras.attn_gate orelse return error.BufferTooSmall;
+            if (ag.len < seq_len * q_dim) return error.BufferTooSmall;
+            matVecLayer(layer.output_gate_proj orelse &.{}, layer.output_gate_bf16, layer.output_gate_raw, dst, q_dim, hidden_size, ag[pos * q_dim ..][0..q_dim], false, scratch);
+        }
 
         if (layer.q_norm_weight) |qn| {
-            applyHeadRmsNorm(q_buf[pos * q_dim ..][0..q_dim], num_heads, head_dim, qn, rms_eps);
+            applyHeadRmsNormEx(q_buf[pos * q_dim ..][0..q_dim], num_heads, head_dim, qn, rms_eps, extras.rmsnorm_unit_offset);
         }
         if (layer.k_norm_weight) |kn| {
-            applyHeadRmsNorm(k_buf[pos * kv_dim ..][0..kv_dim], num_kv_heads, head_dim, kn, rms_eps);
+            applyHeadRmsNormEx(k_buf[pos * kv_dim ..][0..kv_dim], num_kv_heads, head_dim, kn, rms_eps, extras.rmsnorm_unit_offset);
         }
         if (rope_theta > 0.0) {
             const tok_pos: u32 = anchor_pos + @as(u32, @intCast(pos));
@@ -8562,10 +10634,21 @@ fn runTransformerBlock(
             }
         }
 
-        // Residual connection (or buffered output for `DFlash2` `attn_conv.finish`).
+        // Optional pre-`o_proj` attention output gate: `attn_out *= sigmoid(output_gate_proj(attn_in))`.
+        if (has_output_gate) {
+            const ag_row = extras.attn_gate.?[q_pos * q_dim ..][0..q_dim];
+            for (0..q_dim) |d| {
+                out_row[d] *= sigmoidF32(ag_row[d]);
+            }
+        }
+
+        // Residual connection (or buffered output for `DFlash2` `attn_conv.finish` / `attn_hc.combine`).
         if (layer.attn_conv != null) {
             const ctmp = extras.conv_tmp.?;
             matVecLayer(layer.o_proj, layer.o_proj_bf16, layer.o_proj_raw, out_row, hidden_size, q_dim, ctmp[q_pos * hidden_size ..][0..hidden_size], false, scratch);
+        } else if (extras.use_hc) {
+            const sub_out = extras.hc_sub_out orelse return error.BufferTooSmall;
+            matVecLayer(layer.o_proj, layer.o_proj_bf16, layer.o_proj_raw, out_row, hidden_size, q_dim, sub_out[q_pos * hidden_size ..][0..hidden_size], false, scratch);
         } else {
             const h_row = hiddens[q_pos * hidden_size ..][0..hidden_size];
             matVecLayer(layer.o_proj, layer.o_proj_bf16, layer.o_proj_raw, out_row, hidden_size, q_dim, h_row, true, scratch);
@@ -8576,27 +10659,78 @@ fn runTransformerBlock(
         const cdelta = extras.conv_delta.?;
         const ng = hidden_size / ac.group_size;
         const proj_rows = 2 * @as(usize, ac.taps) * ng;
-        applyGroupedConvCpu(
-            ctmp[0 .. seq_len * hidden_size],
-            cdelta[0 .. seq_len * proj_rows],
-            ac.base_kernel,
+        if (extras.use_hc) {
+            const sub_out = extras.hc_sub_out orelse return error.BufferTooSmall;
+            applyGroupedConvCpu(
+                ctmp[0 .. seq_len * hidden_size],
+                cdelta[0 .. seq_len * proj_rows],
+                ac.base_kernel,
+                seq_len,
+                hidden_size,
+                if (extras.block_size > 0) extras.block_size else seq_len,
+                ac.taps,
+                ac.group_size,
+                1,
+                sub_out[0 .. seq_len * hidden_size],
+                false,
+                0.0,
+                !extras.conv_identity_folded,
+            );
+        } else {
+            applyGroupedConvCpu(
+                ctmp[0 .. seq_len * hidden_size],
+                cdelta[0 .. seq_len * proj_rows],
+                ac.base_kernel,
+                seq_len,
+                hidden_size,
+                if (extras.block_size > 0) extras.block_size else seq_len,
+                ac.taps,
+                ac.group_size,
+                1,
+                hiddens[0 .. seq_len * hidden_size],
+                true,
+                0.0,
+                !extras.conv_identity_folded,
+            );
+        }
+    }
+    if (extras.use_hc) {
+        runHyperConnPostCpu(
+            extras.hc_streams orelse return error.BufferTooSmall,
+            extras.hc_sub_out orelse return error.BufferTooSmall,
+            extras.hc_inj orelse return error.BufferTooSmall,
             seq_len,
+            extras.hc_count,
             hidden_size,
-            if (extras.block_size > 0) extras.block_size else seq_len,
-            ac.taps,
-            ac.group_size,
-            1,
-            hiddens[0 .. seq_len * hidden_size],
-            true,
         );
     }
 
-    // SwiGLU MLP + optional `DFlash2` `mlp_conv` + residual add across all block slots.
-    for (0..seq_len) |pos| {
-        const h_row = hiddens[pos * hidden_size ..][0..hidden_size];
-        const norm_row = norm_buf[pos * hidden_size ..][0..hidden_size];
-        @memcpy(norm_row, h_row);
-        applyRmsNormInPlace(norm_row, layer.post_norm_weight, rms_eps);
+    // SwiGLU MLP + optional `DFlash2` `mlp_conv` + clamp + `mlp_hc.combine` / residual add across all block slots.
+    if (extras.use_hc) {
+        const mhc = layer.mlp_hc orelse return error.InvalidWeights;
+        runHyperConnPreCpu(
+            mhc,
+            extras.hc_streams orelse return error.BufferTooSmall,
+            seq_len,
+            extras.hc_count,
+            hidden_size,
+            extras.hc_lowrank,
+            rms_eps,
+            extras.rmsnorm_unit_offset,
+            extras.hc_normed orelse return error.BufferTooSmall,
+            extras.hc_lowrank_u orelse return error.BufferTooSmall,
+            extras.hc_wmix orelse return error.BufferTooSmall,
+            norm_buf[0 .. seq_len * hidden_size],
+            extras.hc_inj orelse return error.BufferTooSmall,
+            scratch,
+        );
+    } else {
+        for (0..seq_len) |pos| {
+            const h_row = hiddens[pos * hidden_size ..][0..hidden_size];
+            const norm_row = norm_buf[pos * hidden_size ..][0..hidden_size];
+            @memcpy(norm_row, h_row);
+            applyRmsNormInPlaceEx(norm_row, layer.post_norm_weight, rms_eps, extras.rmsnorm_unit_offset);
+        }
     }
     var mlp_in_buf: []const f32 = norm_buf[0 .. seq_len * hidden_size];
     if (layer.mlp_conv) |mc| {
@@ -8630,6 +10764,8 @@ fn runTransformerBlock(
             0,
             ctmp[0 .. seq_len * hidden_size],
             false,
+            0.0,
+            !extras.conv_identity_folded,
         );
         mlp_in_buf = ctmp[0 .. seq_len * hidden_size];
     }
@@ -8645,26 +10781,62 @@ fn runTransformerBlock(
         const d_row = mlp_down[pos * hidden_size ..][0..hidden_size];
         matVecLayer(layer.mlp_down_proj, layer.mlp_down_bf16, layer.mlp_down_raw, g_row, hidden_size, intermediate_size, d_row, false, scratch);
         if (layer.mlp_conv == null) {
-            const h_row = hiddens[pos * hidden_size ..][0..hidden_size];
-            for (0..hidden_size) |d| h_row[d] += d_row[d];
+            if (extras.use_hc) {
+                const sub_out = extras.hc_sub_out orelse return error.BufferTooSmall;
+                @memcpy(sub_out[pos * hidden_size ..][0..hidden_size], d_row);
+            } else {
+                const h_row = hiddens[pos * hidden_size ..][0..hidden_size];
+                for (0..hidden_size) |d| h_row[d] += d_row[d];
+            }
         }
     }
     if (layer.mlp_conv) |mc| {
         const cdelta = extras.conv_delta.?;
         const ng = hidden_size / mc.group_size;
         const proj_rows = 2 * @as(usize, mc.taps) * ng;
-        applyGroupedConvCpu(
-            mlp_down[0 .. seq_len * hidden_size],
-            cdelta[0 .. seq_len * proj_rows],
-            mc.base_kernel,
+        if (extras.use_hc) {
+            const sub_out = extras.hc_sub_out orelse return error.BufferTooSmall;
+            applyGroupedConvCpu(
+                mlp_down[0 .. seq_len * hidden_size],
+                cdelta[0 .. seq_len * proj_rows],
+                mc.base_kernel,
+                seq_len,
+                hidden_size,
+                if (extras.block_size > 0) extras.block_size else seq_len,
+                mc.taps,
+                mc.group_size,
+                1,
+                sub_out[0 .. seq_len * hidden_size],
+                false,
+                extras.clip_mlp_output,
+                !extras.conv_identity_folded,
+            );
+        } else {
+            applyGroupedConvCpu(
+                mlp_down[0 .. seq_len * hidden_size],
+                cdelta[0 .. seq_len * proj_rows],
+                mc.base_kernel,
+                seq_len,
+                hidden_size,
+                if (extras.block_size > 0) extras.block_size else seq_len,
+                mc.taps,
+                mc.group_size,
+                1,
+                hiddens[0 .. seq_len * hidden_size],
+                true,
+                extras.clip_mlp_output,
+                !extras.conv_identity_folded,
+            );
+        }
+    }
+    if (extras.use_hc) {
+        runHyperConnPostCpu(
+            extras.hc_streams orelse return error.BufferTooSmall,
+            extras.hc_sub_out orelse return error.BufferTooSmall,
+            extras.hc_inj orelse return error.BufferTooSmall,
             seq_len,
+            extras.hc_count,
             hidden_size,
-            if (extras.block_size > 0) extras.block_size else seq_len,
-            mc.taps,
-            mc.group_size,
-            1,
-            hiddens[0 .. seq_len * hidden_size],
-            true,
         );
     }
 }
@@ -8938,7 +11110,7 @@ inline fn logProbOf(prob: f32) f32 {
     return if (prob > 1e-38) @log(prob) else -88.0;
 }
 
-fn applyRmsNormInPlace(vec: []f32, weight: ?[]const f32, eps: f32) void {
+fn applyRmsNormInPlaceEx(vec: []f32, weight: ?[]const f32, eps: f32, unit_offset: bool) void {
     var sum_sq: f64 = 0.0;
     for (vec) |x| {
         const xf: f64 = x;
@@ -8947,17 +11119,29 @@ fn applyRmsNormInPlace(vec: []f32, weight: ?[]const f32, eps: f32) void {
     const mean_sq: f64 = sum_sq / @as(f64, @floatFromInt(vec.len));
     const inv_rms: f32 = @floatCast(1.0 / @sqrt(mean_sq + @as(f64, eps)));
     if (weight) |w| {
-        for (vec, w) |*x, wi| x.* = x.* * inv_rms * wi;
+        if (unit_offset) {
+            for (vec, w) |*x, wi| x.* = x.* * inv_rms * (1.0 + wi);
+        } else {
+            for (vec, w) |*x, wi| x.* = x.* * inv_rms * wi;
+        }
     } else {
         for (vec) |*x| x.* *= inv_rms;
     }
 }
 
-fn applyHeadRmsNorm(vec: []f32, num_heads: u32, head_dim: u32, weight: []const f32, eps: f32) void {
+fn applyRmsNormInPlace(vec: []f32, weight: ?[]const f32, eps: f32) void {
+    applyRmsNormInPlaceEx(vec, weight, eps, false);
+}
+
+fn applyHeadRmsNormEx(vec: []f32, num_heads: u32, head_dim: u32, weight: []const f32, eps: f32, unit_offset: bool) void {
     const hd: usize = head_dim;
     for (0..num_heads) |hi| {
-        applyRmsNormInPlace(vec[hi * hd ..][0..hd], weight, eps);
+        applyRmsNormInPlaceEx(vec[hi * hd ..][0..hd], weight, eps, unit_offset);
     }
+}
+
+fn applyHeadRmsNorm(vec: []f32, num_heads: u32, head_dim: u32, weight: []const f32, eps: f32) void {
+    applyHeadRmsNormEx(vec, num_heads, head_dim, weight, eps, false);
 }
 
 fn matVecF32(mat: []const f32, vec: []const f32, rows: usize, cols: usize, out: []f32) void {
@@ -10673,6 +12857,8 @@ const TypedAmfItem = struct {
     name_len: usize = 0,
     blob: []u8,
     data_bytes: u64,
+    params_offset: u64 = 0,
+    params_bytes: u64 = 0,
     dtype: amf.DType,
     quant_bits: u8 = 0,
     group_size: u16 = 0,
@@ -10860,6 +13046,8 @@ fn assembleTypedAmf(allocator: std.mem.Allocator, items: []const TypedAmfItem) !
         e.quant_bits = it.quant_bits;
         e.group_size = it.group_size;
         e.data_bytes = it.data_bytes;
+        e.params_offset = it.params_offset;
+        e.params_bytes = it.params_bytes;
         e.blob_offset = next_off;
         e.blob_bytes = it.blob.len;
         e.blob_crc32 = std.hash.Crc32.hash(it.blob);
@@ -12961,7 +15149,7 @@ test "M9.14 DFlash2 fromJson RadixArk/Qwen4-35B-A3B-Dflash2 schema & nested rope
     const nested_causal_cfg = try DFlareConfig.fromJson(allocator, nested_causal_json, 2048, 248320);
     try std.testing.expect(nested_causal_cfg.attention_causal);
 
-    // 3. `use_gemma_norm = true` / `rmsnorm_unit_offset = true` is rejected cleanly instead of silently miscomputing.
+    // 3. `use_gemma_norm = true` / `rmsnorm_unit_offset = true` is supported cleanly for M9.20 `DFlash2-HC` / `DMTP`.
     const gemma_norm_json =
         \\{
         \\  "architectures": ["DFlash2DraftModel"],
@@ -12978,7 +15166,8 @@ test "M9.14 DFlash2 fromJson RadixArk/Qwen4-35B-A3B-Dflash2 schema & nested rope
         \\  }
         \\}
     ;
-    try std.testing.expectError(error.InvalidConfig, DFlareConfig.fromJson(allocator, gemma_norm_json, 2048, 248320));
+    const gemma_norm_cfg = try DFlareConfig.fromJson(allocator, gemma_norm_json, 2048, 248320);
+    try std.testing.expect(gemma_norm_cfg.rmsnorm_unit_offset);
 }
 
 test "M9.14 DFlash2 causal and left-SWA block GQA CPU==GPU parity and future-slot invariance" {
@@ -14627,5 +16816,833 @@ test "M2/S1 dflare_gpu.metal RoPE kernels match f64 reference at long positions 
                 try std.testing.expectEqual(ctx_v_in[ti * kv_dim + j], ctx_v_out[slot * kv_dim + j]);
             }
         }
+    }
+}
+
+fn pushTypedQ4Affine(
+    allocator: std.mem.Allocator,
+    items: *std.ArrayListUnmanaged(TypedAmfItem),
+    nm: []const u8,
+    vals: []const f32,
+    rows: u32,
+    cols: u32,
+    kind: amf.TensorKind,
+) !void {
+    std.debug.assert((cols % 64) == 0 and vals.len == @as(usize, rows) * cols);
+    const num_groups: usize = cols / 64;
+    const row_bytes: usize = cols / 2;
+    const data_bytes: usize = @as(usize, rows) * row_bytes;
+    const params_offset: usize = try alignUp64(data_bytes);
+    const params_bytes: usize = @as(usize, rows) * num_groups * 4;
+    const blob = try allocator.alloc(u8, try page.alignUp(@max(params_offset + params_bytes, page.APPLE_PAGE_SIZE)));
+    errdefer allocator.free(blob);
+    @memset(blob, 0);
+
+    for (0..rows) |r| {
+        for (0..num_groups) |g| {
+            const grp = vals[r * cols + g * 64 ..][0..64];
+            var min_v: f32 = grp[0];
+            var max_v: f32 = grp[0];
+            for (grp[1..]) |x| {
+                if (x < min_v) min_v = x;
+                if (x > max_v) max_v = x;
+            }
+            const raw_scale: f32 = if (max_v > min_v) (max_v - min_v) / 15.0 else 1.0 / 15.0;
+            const scale_f16: f16 = @floatCast(raw_scale);
+            const bias_f16: f16 = @floatCast(min_v);
+            const eff_scale: f32 = @floatCast(scale_f16);
+            const eff_bias: f32 = @floatCast(bias_f16);
+            const p_off = params_offset + (r * num_groups + g) * 4;
+            std.mem.writeInt(u16, blob[p_off..][0..2], @bitCast(scale_f16), .little);
+            std.mem.writeInt(u16, blob[p_off + 2 ..][0..2], @bitCast(bias_f16), .little);
+
+            const w_off = r * row_bytes + g * 32;
+            for (0..32) |i| {
+                const v0 = grp[2 * i + 0];
+                const v1 = grp[2 * i + 1];
+                const q0_f = if (eff_scale > 0.0) std.math.round((v0 - eff_bias) / eff_scale) else 0.0;
+                const q1_f = if (eff_scale > 0.0) std.math.round((v1 - eff_bias) / eff_scale) else 0.0;
+                const q0: u8 = @intFromFloat(std.math.clamp(q0_f, 0.0, 15.0));
+                const q1: u8 = @intFromFloat(std.math.clamp(q1_f, 0.0, 15.0));
+                blob[w_off + i] = q0 | (q1 << 4);
+            }
+        }
+    }
+    var it: TypedAmfItem = .{
+        .blob = blob,
+        .data_bytes = data_bytes,
+        .params_offset = params_offset,
+        .params_bytes = params_bytes,
+        .dtype = .q4_affine,
+        .quant_bits = 4,
+        .group_size = 64,
+        .shape = .{ rows, cols, 0, 0 },
+        .rank = 2,
+        .kind = kind,
+    };
+    @memcpy(it.name[0..nm.len], nm);
+    it.name_len = nm.len;
+    try items.append(allocator, it);
+}
+
+test "M9.20 DFlareConfig.fromJson parses full DMTP DFlash2-HC schema and validates invariants" {
+    const allocator = std.testing.allocator;
+    const dmtp_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "model_type": "qwen3",
+        \\  "draft_kind": "dflash2",
+        \\  "dflare_format": "dflash2",
+        \\  "dflash_version": 2,
+        \\  "hidden_size": 2048,
+        \\  "intermediate_size": 512,
+        \\  "num_hidden_layers": 5,
+        \\  "num_attention_heads": 16,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 256,
+        \\  "v_head_dim": 256,
+        \\  "vocab_size": 248320,
+        \\  "block_size": 8,
+        \\  "mask_token_id": 248280,
+        \\  "mask_mode": "consecutive",
+        \\  "target_layer_ids": [0, 10, 20, 30, 39],
+        \\  "target_hidden_source": "post_next_hc_mix",
+        \\  "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+        \\  "sliding_window": 2049,
+        \\  "swa_window_size": 2048,
+        \\  "is_causal": false,
+        \\  "attention_causal": false,
+        \\  "rope_theta": 10000000.0,
+        \\  "partial_rotary_factor": 0.25,
+        \\  "rope_dim": 64,
+        \\  "rms_norm_eps": 1e-06,
+        \\  "use_gemma_norm": true,
+        \\  "rmsnorm_unit_offset": true,
+        \\  "use_hc": true,
+        \\  "hc_count": 4,
+        \\  "hc_lowrank": 256,
+        \\  "has_final_layernorm": false,
+        \\  "use_attn_output_gate": true,
+        \\  "clip_mlp_output": 1000.0,
+        \\  "conv_kernel_size": 2,
+        \\  "conv_group_size": 16,
+        \\  "conv_base_kernel_identity_folded": true,
+        \\  "selector_rank": 256,
+        \\  "selector_top_k": 16,
+        \\  "output_multiplier": 1.0,
+        \\  "mtp": true,
+        \\  "mtp_prefix": true,
+        \\  "mtp_t1_residual": true,
+        \\  "mtp_t1_residual_rank": 256,
+        \\  "mtp_t1_residual_eps": 1e-06,
+        \\  "mtp_t1_residual_norm_zero_centered_gamma": false,
+        \\  "mtp_t1_input_slot": 1,
+        \\  "scored_query_slots": [1, 2, 3, 4, 5, 6]
+        \\}
+    ;
+    try std.testing.expectEqual(DraftKindDetected.dflare, detectDraftKindFromJson(dmtp_json).?);
+    const cfg = try DFlareConfig.fromJson(allocator, dmtp_json, 2048, 248320);
+    try std.testing.expectEqual(DFlareVariant.dflash2, cfg.variant);
+    try std.testing.expectEqual(@as(u8, 5), cfg.num_layers);
+    try std.testing.expectEqual(@as(u8, 8), cfg.block_size);
+    try std.testing.expectEqual(@as(u32, 0), cfg.markov_rank);
+    try std.testing.expectEqual(@as(u8, 5), cfg.num_target_taps);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 10, 20, 30, 39 }, cfg.target_layer_ids[0..5]);
+    try std.testing.expect(!cfg.attention_causal);
+    try std.testing.expect(cfg.rmsnorm_unit_offset);
+    try std.testing.expect(cfg.has_layer_sliding_windows);
+    for (0..4) |l| try std.testing.expectEqual(@as(u32, 2049), cfg.effectiveLayerSlidingWindow(l));
+    try std.testing.expectEqual(@as(u32, 0), cfg.effectiveLayerSlidingWindow(4));
+    try std.testing.expectEqual(@as(u32, 2049), cfg.maxSlidingWindow());
+    try std.testing.expectEqual(@as(u32, 64), cfg.effectiveRopeDim());
+    try std.testing.expect(cfg.use_hc);
+    try std.testing.expectEqual(@as(u8, 4), cfg.hc_count);
+    try std.testing.expectEqual(@as(u32, 256), cfg.hc_lowrank);
+    try std.testing.expect(!cfg.has_final_layernorm);
+    try std.testing.expect(cfg.use_attn_output_gate);
+    try std.testing.expectApproxEqAbs(@as(f32, 1000.0), cfg.clip_mlp_output, 1e-6);
+    try std.testing.expect(cfg.conv_base_kernel_identity_folded);
+    try std.testing.expectEqual(MaskMode.consecutive, cfg.mask_mode);
+    try std.testing.expectEqual(@as(?u32, 248280), cfg.mask_token_id);
+    try std.testing.expect(cfg.is_dmtp);
+    try std.testing.expect(cfg.mtp_t1_residual);
+    try std.testing.expectEqual(@as(u32, 256), cfg.mtp_t1_residual_rank);
+    try std.testing.expect(!cfg.mtp_t1_residual_norm_unit_offset);
+    try std.testing.expectEqual(@as(usize, 1), cfg.effectiveScoredQueryStart());
+    try std.testing.expectEqual(@as(usize, 6), cfg.effectiveScoredQueryCount());
+
+    // Reject out-of-range consecutive mask token ID (`mask_token_id + 6 >= vocab_size`).
+    var bad_cfg = cfg;
+    bad_cfg.mask_token_id = 248315;
+    try std.testing.expectError(error.InvalidConfig, bad_cfg.validate());
+
+    // Reject non-4 HC count when `use_hc = true`.
+    var bad_hc = cfg;
+    bad_hc.hc_count = 2;
+    try std.testing.expectError(error.InvalidConfig, bad_hc.validate());
+
+    // Reject non-contiguous `scored_query_slots`.
+    const bad_slots_json =
+        \\{
+        \\  "architectures": ["DFlash2DraftModel"],
+        \\  "num_hidden_layers": 2,
+        \\  "hidden_size": 64,
+        \\  "intermediate_size": 64,
+        \\  "num_attention_heads": 4,
+        \\  "num_key_value_heads": 2,
+        \\  "head_dim": 16,
+        \\  "block_size": 8,
+        \\  "scored_query_slots": [1, 3, 4]
+        \\}
+    ;
+    try std.testing.expectError(error.InvalidConfig, DFlareConfig.fromJson(allocator, bad_slots_json, 64, 128));
+}
+
+test "M9.20 DMTP DFlash2-HC CPU vs Metal GPU numerical parity (BF16 fused HC + Q4-all fused HC + Q4 selector)" {
+    const gpa = std.testing.allocator;
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    var borrowed_hybrid = try hybrid.HybridPipelines.init(device, library);
+    defer borrowed_hybrid.close();
+
+    const h: usize = 64;
+    const inter: usize = 64;
+    const nq: u32 = 4;
+    const nkv: u32 = 2;
+    const hd: u32 = 32;
+    const q_dim: usize = @as(usize, nq) * hd; // 128
+    const kv_dim: usize = @as(usize, nkv) * hd; // 64
+    const num_layers: u8 = 2;
+    const block_size: u8 = 8;
+    const taps: u8 = 2;
+    const hc_c: u8 = 4;
+    const hc_h: usize = @as(usize, hc_c) * h; // 256
+    const hc_lr: usize = 64;
+    const cond_r: usize = 64;
+    const sel_r: usize = 64;
+    const sel_k: u8 = 8;
+    const conv_taps: usize = 2;
+    const conv_gs: usize = 16;
+    const conv_ng: usize = h / conv_gs; // 4
+    const conv_proj_rows: usize = 2 * conv_taps * conv_ng; // 16
+    const vocab_size: usize = 64;
+    const mask_token_id: u32 = 50; // consecutive slots 2..7 -> 51..56 (< 64)
+
+    // Shared target `embed_tokens [vocab, H]` & `lm_head [vocab, H]` (f32 + GPU-wrapped).
+    const tok_embed_f32 = try gpa.alloc(f32, vocab_size * h);
+    defer gpa.free(tok_embed_f32);
+    fillDetWeight(tok_embed_f32, 0xD200_0001, 0.55);
+
+    const lm_head_f32 = try gpa.alloc(f32, vocab_size * h);
+    defer gpa.free(lm_head_f32);
+    fillDetWeight(lm_head_f32, 0xD200_0002, 0.40);
+
+    // Context history: 6 committed target positions (`[6, taps, H]`) so L0 `sliding_window=3`
+    // genuinely drops early context keys while L1 `full_attention` (`0`) keeps all 6!
+    const ctx_len: usize = 6;
+    const ctx_hist_f32 = try gpa.alloc(f32, ctx_len * taps * h);
+    defer gpa.free(ctx_hist_f32);
+    fillDetWeight(ctx_hist_f32, 0xD200_0003, 0.45);
+
+    // Wrap `ctx_hist_f16` + `h_mtp_f16` in a single 16 KiB WiredArena for GPU testing.
+    const ext_bytes = try page.alignUp(
+        (try alignUp64(ctx_len * taps * h * @sizeOf(f16))) +
+            (try alignUp64(h * @sizeOf(f16))) +
+            (try alignUp64(h * @sizeOf(f16))),
+    );
+    var ext_arena = try arena_mod.WiredArena.init(ext_bytes, try defaultWiredBudget());
+    defer ext_arena.deinit();
+    const ctx_ring_f16 = try allocArenaSlice(f16, &ext_arena, ctx_len * taps * h);
+    for (0..ctx_len * taps * h) |i| ctx_ring_f16[i] = @floatCast(ctx_hist_f32[i]);
+    const h_mtp_f16 = try allocArenaSlice(f16, &ext_arena, h);
+    const h_mtp_f32 = try gpa.alloc(f32, h);
+    defer gpa.free(h_mtp_f32);
+    fillDetWeight(h_mtp_f32, 0xD200_0004, 0.90);
+    for (0..h) |i| {
+        h_mtp_f16[i] = @floatCast(h_mtp_f32[i]);
+        h_mtp_f32[i] = @floatCast(h_mtp_f16[i]);
+    }
+    const h_mtp_alt_f16 = try allocArenaSlice(f16, &ext_arena, h);
+    const h_mtp_alt_f32 = try gpa.alloc(f32, h);
+    defer gpa.free(h_mtp_alt_f32);
+    fillDetWeight(h_mtp_alt_f32, 0xD200_9999, 0.90);
+    for (0..h) |i| {
+        h_mtp_alt_f16[i] = @floatCast(h_mtp_alt_f32[i]);
+        h_mtp_alt_f32[i] = @floatCast(h_mtp_alt_f16[i]);
+    }
+    const ext_buf = try metal.Buffer.wrap(device, ext_arena.bytes());
+    defer ext_buf.close();
+
+    // Register a CPU context history provider + tok_embed callback keyed on `&dual_ctx`.
+    const DualCtx = struct {
+        tok_tbl: []const f32,
+        ring: []const f32,
+        len: u32,
+        taps: usize,
+        h: usize,
+        fn readHist(ctx: *const anyopaque, out_len: *u32, out_epoch: *u64, pos: u32, tap_idx: usize, dst: []f32) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            out_len.* = self.len;
+            out_epoch.* = 42;
+            if (dst.len == 0) return true;
+            if (pos >= self.len or tap_idx >= self.taps or dst.len < self.h) return false;
+            const off = (@as(usize, pos) * self.taps + tap_idx) * self.h;
+            @memcpy(dst[0..self.h], self.ring[off..][0..self.h]);
+            return true;
+        }
+        fn readTok(ctx: ?*anyopaque, tok_id: u32, out_f32: []f32) Error!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+            const off = @as(usize, tok_id) * self.h;
+            if (off + self.h > self.tok_tbl.len) return error.TokenOutOfRange;
+            @memcpy(out_f32[0..self.h], self.tok_tbl[off..][0..self.h]);
+        }
+    };
+    var dual_ctx: DualCtx = .{
+        .tok_tbl = tok_embed_f32,
+        .ring = ctx_hist_f32,
+        .len = @intCast(ctx_len),
+        .taps = taps,
+        .h = h,
+    };
+    registerContextHistoryProvider(&dual_ctx, DualCtx.readHist);
+    defer unregisterContextHistoryProvider(&dual_ctx);
+
+    const ModeCase = struct {
+        use_q4_all: bool,
+        pass_borrowed_hybrid: bool,
+    };
+    const cases = [_]ModeCase{
+        .{ .use_q4_all = false, .pass_borrowed_hybrid = true }, // BF16 fused HC + BF16 selector + borrowed HybridPipelines
+        .{ .use_q4_all = true, .pass_borrowed_hybrid = false }, // Q4-all fused HC + Q4 codebooks + lazy owned HybridPipelines
+    };
+
+    for (cases, 0..) |case_cfg, ci| {
+        var items: std.ArrayListUnmanaged(TypedAmfItem) = .empty;
+        defer {
+            for (items.items) |it| gpa.free(it.blob);
+            items.deinit(gpa);
+        }
+
+        const pushLinear = struct {
+            fn call(
+                alloc: std.mem.Allocator,
+                list: *std.ArrayListUnmanaged(TypedAmfItem),
+                use_q4: bool,
+                nm: []const u8,
+                vals: []const f32,
+                rows: u32,
+                cols: u32,
+            ) !void {
+                if (use_q4) {
+                    try pushTypedQ4Affine(alloc, list, nm, vals, rows, cols, .dense);
+                } else {
+                    try pushTypedBf16(alloc, list, nm, vals, rows, cols, 2, .dense);
+                }
+            }
+        }.call;
+
+        const max_mat = @max(hc_h * hc_lr, @max(vocab_size * sel_r, @max(taps * h * h, q_dim * h)));
+        const tmp_w = try gpa.alloc(f32, max_mat);
+        defer gpa.free(tmp_w);
+
+        // ctx_projector: fc.weight [H, taps*H] + hidden_norm.weight [H] (GemmaRMSNorm: centered near 0!).
+        fillDetWeight(tmp_w[0 .. h * taps * h], 0x1001 + ci, 0.20);
+        try pushLinear(gpa, &items, case_cfg.use_q4_all, "fc.weight", tmp_w[0 .. h * taps * h], h, taps * h);
+        fillDetWeight(tmp_w[0..h], 0x1002 + ci, 0.25);
+        try pushTypedBf16(gpa, &items, "hidden_norm.weight", tmp_w[0..h], h, 0, 1, .norm);
+
+        // terminal hc_mixer
+        fillDetWeight(tmp_w[0..hc_h], 0x1010 + ci, 0.20);
+        try pushTypedBf16(gpa, &items, "hc_mixer.hc_norm.weight", tmp_w[0..hc_h], hc_h, 0, 1, .norm);
+        fillDetWeight(tmp_w[0 .. hc_lr * hc_h], 0x1011 + ci, 0.15);
+        try pushLinear(gpa, &items, case_cfg.use_q4_all, "hc_mixer.in_mix_dn.weight", tmp_w[0 .. hc_lr * hc_h], hc_lr, hc_h);
+        fillDetWeight(tmp_w[0 .. hc_h * hc_lr], 0x1012 + ci, 0.15);
+        try pushLinear(gpa, &items, case_cfg.use_q4_all, "hc_mixer.in_mix_up.weight", tmp_w[0 .. hc_h * hc_lr], hc_h, hc_lr);
+
+        // mtp_prefix_conditioner (standard RMSNorm `w`, NOT `1 + w`: use small weight ~0.18 so `(1+w)` vs `w` differs wildly!)
+        fillDetWeight(tmp_w[0..h], 0x1020 + ci, 0.18);
+        for (tmp_w[0..h]) |*v| v.* = @abs(v.*) + 0.05;
+        try pushTypedBf16(gpa, &items, "mtp_prefix_conditioner.norm.weight", tmp_w[0..h], h, 0, 1, .norm);
+        fillDetWeight(tmp_w[0 .. cond_r * h], 0x1021 + ci, 0.30);
+        try pushLinear(gpa, &items, case_cfg.use_q4_all, "mtp_prefix_conditioner.down_proj.weight", tmp_w[0 .. cond_r * h], cond_r, h);
+        fillDetWeight(tmp_w[0 .. h * cond_r], 0x1022 + ci, 0.30);
+        try pushLinear(gpa, &items, case_cfg.use_q4_all, "mtp_prefix_conditioner.proj.weight", tmp_w[0 .. h * cond_r], h, cond_r);
+
+        // 2 layers of DFlash2-HC
+        var nb: [64]u8 = undefined;
+        for (0..num_layers) |l| {
+            const ls: u64 = 0x2000 + @as(u64, l) * 0x100 + ci;
+            fillDetWeight(tmp_w[0 .. q_dim * h], ls + 1, 0.20);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_proj.weight", .{l}), tmp_w[0 .. q_dim * h], q_dim, h);
+            fillDetWeight(tmp_w[0 .. kv_dim * h], ls + 2, 0.20);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_proj.weight", .{l}), tmp_w[0 .. kv_dim * h], kv_dim, h);
+            fillDetWeight(tmp_w[0 .. kv_dim * h], ls + 3, 0.20);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.v_proj.weight", .{l}), tmp_w[0 .. kv_dim * h], kv_dim, h);
+            fillDetWeight(tmp_w[0 .. h * q_dim], ls + 4, 0.20);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.o_proj.weight", .{l}), tmp_w[0 .. h * q_dim], h, q_dim);
+            fillDetWeight(tmp_w[0 .. q_dim * h], ls + 5, 0.25);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.output_gate_proj.weight", .{l}), tmp_w[0 .. q_dim * h], q_dim, h);
+            fillDetWeight(tmp_w[0..hd], ls + 6, 0.20);
+            try pushTypedBf16(gpa, &items, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.q_norm.weight", .{l}), tmp_w[0..hd], hd, 0, 1, .norm);
+            fillDetWeight(tmp_w[0..hd], ls + 7, 0.20);
+            try pushTypedBf16(gpa, &items, try std.fmt.bufPrint(&nb, "layers.{d}.self_attn.k_norm.weight", .{l}), tmp_w[0..hd], hd, 0, 1, .norm);
+
+            // attn_conv & mlp_conv (identity-folded base_kernel: tap 0 near 1.0, tap 1 near 0.12)
+            for (0..2) |side| {
+                for (0..conv_taps) |tap| {
+                    const base_off = (side * conv_taps + tap) * h;
+                    fillDetWeight(tmp_w[base_off..][0..h], ls + 10 + side * 2 + tap, 0.12);
+                    if (tap == 0) {
+                        for (tmp_w[base_off..][0..h]) |*v| v.* += 1.0;
+                    }
+                }
+            }
+            try pushTypedBf16(gpa, &items, try std.fmt.bufPrint(&nb, "layers.{d}.attn_conv.base_kernel", .{l}), tmp_w[0 .. 2 * conv_taps * h], 2 * conv_taps, h, 2, .dense);
+            fillDetWeight(tmp_w[0 .. conv_proj_rows * h], ls + 15, 0.15);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.attn_conv.kernel_projection.weight", .{l}), tmp_w[0 .. conv_proj_rows * h], conv_proj_rows, h);
+
+            for (0..2) |side| {
+                for (0..conv_taps) |tap| {
+                    const base_off = (side * conv_taps + tap) * h;
+                    fillDetWeight(tmp_w[base_off..][0..h], ls + 20 + side * 2 + tap, 0.12);
+                    if (tap == 0) {
+                        for (tmp_w[base_off..][0..h]) |*v| v.* += 1.0;
+                    }
+                }
+            }
+            try pushTypedBf16(gpa, &items, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.base_kernel", .{l}), tmp_w[0 .. 2 * conv_taps * h], 2 * conv_taps, h, 2, .dense);
+            fillDetWeight(tmp_w[0 .. conv_proj_rows * h], ls + 25, 0.15);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.mlp_conv.kernel_projection.weight", .{l}), tmp_w[0 .. conv_proj_rows * h], conv_proj_rows, h);
+
+            // MLP weights (sized so unclipped `mlp_down` reaches ~1.5-2.0 > `clip_mlp_output = 0.35`,
+            // genuinely exercising `dflash2_grouped_conv` clamping without extreme SwiGLU f16 overflow).
+            fillDetWeight(tmp_w[0 .. inter * h], ls + 30, 0.22);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.gate_proj.weight", .{l}), tmp_w[0 .. inter * h], inter, h);
+            fillDetWeight(tmp_w[0 .. inter * h], ls + 31, 0.22);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.up_proj.weight", .{l}), tmp_w[0 .. inter * h], inter, h);
+            fillDetWeight(tmp_w[0 .. h * inter], ls + 32, 0.25);
+            try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.mlp.down_proj.weight", .{l}), tmp_w[0 .. h * inter], h, inter);
+
+            // attn_hc & mlp_hc (compacted names <= 43 B; `blk_inj` matches `in_mix_dn` dtype for fused Stage1!)
+            for ([_][]const u8{ "attn_hc", "mlp_hc" }, 0..) |tag, ti| {
+                const hs = ls + 40 + ti * 10;
+                fillDetWeight(tmp_w[0..hc_h], hs + 1, 0.20);
+                try pushTypedBf16(gpa, &items, try std.fmt.bufPrint(&nb, "layers.{d}.{s}.hc_norm.weight", .{ l, tag }), tmp_w[0..hc_h], hc_h, 0, 1, .norm);
+                fillDetWeight(tmp_w[0 .. hc_lr * hc_h], hs + 2, 0.15);
+                try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.{s}.in_mix_dn.weight", .{ l, tag }), tmp_w[0 .. hc_lr * hc_h], hc_lr, hc_h);
+                fillDetWeight(tmp_w[0 .. hc_h * hc_lr], hs + 3, 0.15);
+                try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.{s}.in_mix_up.weight", .{ l, tag }), tmp_w[0 .. hc_h * hc_lr], hc_h, hc_lr);
+                fillDetWeight(tmp_w[0 .. hc_c * hc_h], hs + 4, 0.18);
+                try pushLinear(gpa, &items, case_cfg.use_q4_all, try std.fmt.bufPrint(&nb, "layers.{d}.{s}.blk_inj.weight", .{ l, tag }), tmp_w[0 .. hc_c * hc_h], hc_c, hc_h);
+            }
+        }
+
+        // candidate_selector (BF16 in case 0, Q4_AFFINE g=64 in case 1!)
+        fillDetWeight(tmp_w[0 .. sel_r * h], 0x3001 + ci, 0.25);
+        try pushLinear(gpa, &items, case_cfg.use_q4_all, "candidate_selector.hidden_projection.weight", tmp_w[0 .. sel_r * h], sel_r, h);
+        fillDetWeight(tmp_w[0 .. vocab_size * sel_r], 0x3002 + ci, 0.30);
+        try pushLinear(gpa, &items, case_cfg.use_q4_all, "candidate_selector.predecessor_codebook", tmp_w[0 .. vocab_size * sel_r], vocab_size, sel_r);
+        fillDetWeight(tmp_w[0 .. vocab_size * sel_r], 0x3003 + ci, 0.30);
+        try pushLinear(gpa, &items, case_cfg.use_q4_all, "candidate_selector.successor_codebook", tmp_w[0 .. vocab_size * sel_r], vocab_size, sel_r);
+
+        const amf_img = try assembleTypedAmf(gpa, items.items);
+        defer gpa.free(amf_img);
+
+        var tmp_dir = std.testing.tmpDir(.{});
+        defer tmp_dir.cleanup();
+        const fname = if (case_cfg.use_q4_all) "dmtp_q4.amf" else "dmtp_bf16.amf";
+        try tmp_dir.dir.writeFile(std.testing.io, .{ .sub_path = fname, .data = amf_img });
+        var p_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const p_len = try tmp_dir.dir.realPathFile(std.testing.io, fname, &p_buf);
+        p_buf[p_len] = 0;
+        const amf_path: [:0]const u8 = p_buf[0..p_len :0];
+
+        const cfg: DFlareConfig = .{
+            .variant = .dflash2,
+            .num_layers = num_layers,
+            .block_size = block_size,
+            .top_k_per_pos = 1,
+            .max_tree_nodes = 16,
+            .hidden_size = h,
+            .intermediate_size = inter,
+            .num_attention_heads = nq,
+            .num_key_value_heads = nkv,
+            .head_dim = hd,
+            .vocab_size = vocab_size,
+            .markov_rank = 0,
+            .num_target_taps = taps,
+            .rms_eps = 1e-6,
+            .rmsnorm_unit_offset = true,
+            .rope_theta = 10_000_000.0,
+            .rope_dim = 16,
+            .sliding_window = 3,
+            .has_layer_sliding_windows = true,
+            .layer_sliding_windows = .{ 3, 0, 0, 0, 0, 0, 0, 0 },
+            .attention_causal = false,
+            .mask_token_id = mask_token_id,
+            .mask_mode = .consecutive,
+            .dflash_version = 2,
+            .conv_kernel_size = conv_taps,
+            .conv_group_size = conv_gs,
+            .conv_base_kernel_identity_folded = true,
+            .use_hc = true,
+            .hc_count = hc_c,
+            .hc_lowrank = hc_lr,
+            .has_final_layernorm = false,
+            .use_attn_output_gate = true,
+            .clip_mlp_output = 0.35,
+            .is_dmtp = true,
+            .mtp_t1_residual = true,
+            .mtp_t1_residual_rank = cond_r,
+            .mtp_t1_residual_eps = 1e-6,
+            .mtp_t1_residual_norm_unit_offset = false,
+            .mtp_t1_input_slot = 1,
+            .scored_query_start = 1,
+            .scored_query_count = 6,
+            .selector_rank = sel_r,
+            .selector_top_k = sel_k,
+        };
+
+        const tok_hook: TokEmbedHook = .{ .callback = .{ .ctx = &dual_ctx, .read_fn = DualCtx.readTok } };
+        const lm_hook: LmHeadHook = .{ .dense_f32 = lm_head_f32 };
+
+        const b_cpu = try LoadedDFlareBundle.loadFromAmfFileWithHooks(gpa, amf_path, cfg, tok_hook, lm_hook, null);
+        defer b_cpu.deinit(gpa);
+        const b_gpu = try LoadedDFlareBundle.loadFromAmfFileWithHooks(gpa, amf_path, cfg, tok_hook, lm_hook, null);
+        defer b_gpu.deinit(gpa);
+
+        // Verify consecutive mask rows `E(mask_token_id + 1..6)` were pre-cached into `mask_embed [8, H]`.
+        try std.testing.expectEqual(block_size * h, b_cpu.proposer.weights.mask_embed.len);
+        for (2..block_size) |slot| {
+            const expected_tok = mask_token_id + @as(u32, @intCast(slot - 1));
+            try std.testing.expectEqualSlices(
+                f32,
+                tok_embed_f32[expected_tok * h ..][0..h],
+                b_cpu.proposer.weights.mask_embed[slot * h ..][0..h],
+            );
+        }
+
+        try b_gpu.proposer.attachGpu(.{
+            .device = device,
+            .library = library,
+            .hybrid_pipes = if (case_cfg.pass_borrowed_hybrid) &borrowed_hybrid else null,
+        });
+        try b_gpu.proposer.attachMtpBuffer(ext_buf);
+
+        // Verify Q4 codebook dtype binding in case 1 vs BF16 in case 0.
+        const sel_gpu = b_gpu.proposer.gpu_ctx.?.candidate_selector.?;
+        try std.testing.expectEqual(@as(u32, if (case_cfg.use_q4_all) 3 else 1), sel_gpu.pred_dtype);
+        try std.testing.expectEqual(@as(u32, if (case_cfg.use_q4_all) 3 else 1), sel_gpu.succ_dtype);
+
+        const anchor_tok: u32 = 7;
+        const t1_tok: u32 = 19;
+        const gpu_ctx_hist: GpuContextHistory = .{
+            .taps_ring = .{ .buffer = ext_buf, .offset = ext_arena.offsetOf(std.mem.sliceAsBytes(ctx_ring_f16).ptr) },
+            .dtype = .f16,
+            .cap = @intCast(ctx_len),
+            .len = @intCast(ctx_len),
+            .epoch = 42,
+        };
+        const h_mtp_bind: metal.BufferBinding = .{
+            .buffer = ext_buf,
+            .offset = ext_arena.offsetOf(std.mem.sliceAsBytes(h_mtp_f16).ptr),
+        };
+
+        var tree_cpu: tree_mod.DraftTree(16) = undefined;
+        const res_cpu = try b_cpu.proposer.proposeIntoDmtpCpu(16, .{
+            .anchor_token_id = anchor_tok,
+            .t1_token_id = t1_tok,
+            .t1_prob = 0.85,
+            .h_mtp_cpu = h_mtp_f32,
+        }, null, null, &tree_cpu);
+
+        var tree_gpu: tree_mod.DraftTree(16) = undefined;
+        const res_gpu = try b_gpu.proposer.proposeIntoDmtpGpu(16, .{
+            .anchor_token_id = anchor_tok,
+            .t1_token_id = t1_tok,
+            .t1_prob = 0.85,
+            .h_mtp_gpu = h_mtp_bind,
+            .target_ctx_hist_gpu = gpu_ctx_hist,
+        }, null, null, &tree_gpu);
+
+        // 1. Exact 8-node DMTP chain `[A, T1, T2..T7]` (slot 7 excluded from scored queries!).
+        try std.testing.expectEqual(@as(u16, 8), res_cpu.tree_nodes);
+        try std.testing.expectEqual(@as(u16, 8), res_gpu.tree_nodes);
+        try std.testing.expectEqual(@as(u16, 7), res_cpu.max_depth);
+        try std.testing.expectEqual(@as(u16, 7), res_gpu.max_depth);
+        try std.testing.expectEqual(anchor_tok, tree_gpu.nodes[0].token_id);
+        try std.testing.expectEqual(t1_tok, tree_gpu.nodes[1].token_id);
+
+        // 2. Hidden state numerical parity across ALL 8 slots (`<= 2e-2` f16 tolerance),
+        //    plus proof that `clip_mlp_output = 0.35` genuinely clamped > 0.35 MLP outputs.
+        var max_unclipped_mlp: f32 = 0.0;
+        for (b_cpu.workspace.mlp_down[0 .. block_size * h]) |mv| {
+            if (@abs(mv) > max_unclipped_mlp) max_unclipped_mlp = @abs(mv);
+        }
+        try std.testing.expect(max_unclipped_mlp > cfg.clip_mlp_output);
+
+        var max_hid_err: f32 = 0.0;
+        for (0..block_size * h) |i| {
+            const c_v = b_cpu.workspace.slot_hiddens[i];
+            const g_v: f32 = @floatCast(b_gpu.workspace.gpu_slot_hiddens_f16[i]);
+            const diff = @abs(c_v - g_v);
+            if (diff > max_hid_err) max_hid_err = diff;
+        }
+        try std.testing.expect(max_hid_err <= 2e-2);
+
+        // 3. CandidateSelector pairwise lattice score parity (`<= 2e-2`) + identical `[A, T1, T2..T7]` tokens!
+        const draft_slots: usize = 6;
+        for (0..draft_slots) |si| {
+            try std.testing.expectEqual(b_cpu.workspace.sel_cand_ids[si * sel_k], b_gpu.workspace.sel_cand_ids[si * sel_k]);
+        }
+        var max_score_err: f32 = 0.0;
+        for (0..draft_slots * sel_k * sel_k) |i| {
+            const c_s = b_cpu.workspace.sel_scores[i];
+            const g_s = b_gpu.workspace.sel_scores[i];
+            if (std.math.isFinite(c_s) and std.math.isFinite(g_s)) {
+                const diff = @abs(c_s - g_s);
+                if (diff > max_score_err) max_score_err = diff;
+            }
+        }
+        try std.testing.expect(max_score_err <= 2e-2);
+        for (0..8) |ni| {
+            try std.testing.expectEqual(tree_cpu.nodes[ni].token_id, tree_gpu.nodes[ni].token_id);
+        }
+
+        // 4. Verify `mtp_prefix_conditioner` genuinely affects slot 1 when `h_MTP` changes!
+        const slot1_before = try gpa.dupe(f16, b_gpu.workspace.gpu_slot_hiddens_f16[h .. 2 * h]);
+        defer gpa.free(slot1_before);
+        const h_mtp_alt_bind: metal.BufferBinding = .{
+            .buffer = ext_buf,
+            .offset = ext_arena.offsetOf(std.mem.sliceAsBytes(h_mtp_alt_f16).ptr),
+        };
+        var tree_alt: tree_mod.DraftTree(16) = undefined;
+        _ = try b_gpu.proposer.proposeIntoDmtpGpu(16, .{
+            .anchor_token_id = anchor_tok,
+            .t1_token_id = t1_tok,
+            .t1_prob = 0.85,
+            .h_mtp_gpu = h_mtp_alt_bind,
+            .target_ctx_hist_gpu = gpu_ctx_hist,
+        }, null, null, &tree_alt);
+        var cond_delta: f32 = 0.0;
+        for (0..h) |d| {
+            cond_delta = @max(cond_delta, @abs(@as(f32, @floatCast(slot1_before[d])) - @as(f32, @floatCast(b_gpu.workspace.gpu_slot_hiddens_f16[h + d]))));
+        }
+        try std.testing.expect(cond_delta > 1e-3);
+    }
+}
+
+test "M9.20 DMTP unfused HC fallback (F32) and conv_base_kernel_identity_folded=false CPU==GPU parity" {
+    const gpa = std.testing.allocator;
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+
+    const h: usize = 32;
+    const inter: usize = 32;
+    const nq: u32 = 2;
+    const nkv: u32 = 1;
+    const hd: u32 = 16;
+    const q_dim: usize = @as(usize, nq) * hd;
+    const kv_dim: usize = @as(usize, nkv) * hd;
+    const block_size: u8 = 8;
+    const hc_c: u8 = 4;
+    const hc_h: usize = @as(usize, hc_c) * h;
+    const hc_lr: usize = 16;
+    const cond_r: usize = 16;
+    const conv_taps: usize = 2;
+    const conv_gs: usize = 8;
+    const conv_ng: usize = h / conv_gs;
+    const conv_proj_rows: usize = 2 * conv_taps * conv_ng;
+    const vocab_size: usize = 48;
+
+    const cfg: DFlareConfig = .{
+        .variant = .dflash2,
+        .num_layers = 1,
+        .block_size = block_size,
+        .top_k_per_pos = 1,
+        .max_tree_nodes = 16,
+        .hidden_size = h,
+        .intermediate_size = inter,
+        .num_attention_heads = nq,
+        .num_key_value_heads = nkv,
+        .head_dim = hd,
+        .vocab_size = vocab_size,
+        .markov_rank = 0,
+        .num_target_taps = 1,
+        .rms_eps = 1e-6,
+        .rmsnorm_unit_offset = true,
+        .rope_theta = 10_000.0,
+        .rope_dim = 8,
+        .mask_token_id = 30,
+        .mask_mode = .consecutive,
+        .dflash_version = 2,
+        .conv_kernel_size = conv_taps,
+        .conv_group_size = conv_gs,
+        .conv_base_kernel_identity_folded = false,
+        .use_hc = true,
+        .hc_count = hc_c,
+        .hc_lowrank = hc_lr,
+        .has_final_layernorm = false,
+        .use_attn_output_gate = true,
+        .clip_mlp_output = 0.25,
+        .is_dmtp = true,
+        .mtp_t1_residual = true,
+        .mtp_t1_residual_rank = cond_r,
+        .mtp_t1_residual_eps = 1e-6,
+        .mtp_t1_residual_norm_unit_offset = false,
+        .scored_query_start = 1,
+        .scored_query_count = 6,
+    };
+
+    const allocDet = struct {
+        fn call(alloc: std.mem.Allocator, len: usize, seed: u64, scale: f32) ![]f32 {
+            const buf = try alloc.alloc(f32, len);
+            fillDetWeight(buf, seed, scale);
+            return buf;
+        }
+    }.call;
+
+    const tok_emb = try allocDet(gpa, vocab_size * h, 0x5001, 0.5);
+    defer gpa.free(tok_emb);
+    const lm_w = try allocDet(gpa, vocab_size * h, 0x5002, 0.4);
+    defer gpa.free(lm_w);
+    const fc_norm = try allocDet(gpa, h, 0x5003, 0.2);
+    defer gpa.free(fc_norm);
+
+    const q_w = try allocDet(gpa, q_dim * h, 0x5010, 0.25);
+    defer gpa.free(q_w);
+    const k_w = try allocDet(gpa, kv_dim * h, 0x5011, 0.25);
+    defer gpa.free(k_w);
+    const v_w = try allocDet(gpa, kv_dim * h, 0x5012, 0.25);
+    defer gpa.free(v_w);
+    const o_w = try allocDet(gpa, h * q_dim, 0x5013, 0.25);
+    defer gpa.free(o_w);
+    const og_w = try allocDet(gpa, q_dim * h, 0x5014, 0.30);
+    defer gpa.free(og_w);
+    const qn_w = try allocDet(gpa, hd, 0x5015, 0.20);
+    defer gpa.free(qn_w);
+    const kn_w = try allocDet(gpa, hd, 0x5016, 0.20);
+    defer gpa.free(kn_w);
+    const mg_w = try allocDet(gpa, inter * h, 0x5017, 0.50);
+    defer gpa.free(mg_w);
+    const mu_w = try allocDet(gpa, inter * h, 0x5018, 0.50);
+    defer gpa.free(mu_w);
+    const md_w = try allocDet(gpa, h * inter, 0x5019, 0.60);
+    defer gpa.free(md_w);
+
+    const ac_b = try allocDet(gpa, 2 * conv_taps * h, 0x5020, 0.15);
+    defer gpa.free(ac_b);
+    const ac_p = try allocDet(gpa, conv_proj_rows * h, 0x5021, 0.15);
+    defer gpa.free(ac_p);
+    const mc_b = try allocDet(gpa, 2 * conv_taps * h, 0x5022, 0.15);
+    defer gpa.free(mc_b);
+    const mc_p = try allocDet(gpa, conv_proj_rows * h, 0x5023, 0.15);
+    defer gpa.free(mc_p);
+
+    const ah_n = try allocDet(gpa, hc_h, 0x5030, 0.2);
+    defer gpa.free(ah_n);
+    const ah_dn = try allocDet(gpa, hc_lr * hc_h, 0x5031, 0.2);
+    defer gpa.free(ah_dn);
+    const ah_up = try allocDet(gpa, hc_h * hc_lr, 0x5032, 0.2);
+    defer gpa.free(ah_up);
+    const ah_inj = try allocDet(gpa, hc_c * hc_h, 0x5033, 0.2);
+    defer gpa.free(ah_inj);
+
+    const mh_n = try allocDet(gpa, hc_h, 0x5040, 0.2);
+    defer gpa.free(mh_n);
+    const mh_dn = try allocDet(gpa, hc_lr * hc_h, 0x5041, 0.2);
+    defer gpa.free(mh_dn);
+    const mh_up = try allocDet(gpa, hc_h * hc_lr, 0x5042, 0.2);
+    defer gpa.free(mh_up);
+    const mh_inj = try allocDet(gpa, hc_c * hc_h, 0x5043, 0.2);
+    defer gpa.free(mh_inj);
+
+    const mx_n = try allocDet(gpa, hc_h, 0x5050, 0.2);
+    defer gpa.free(mx_n);
+    const mx_dn = try allocDet(gpa, hc_lr * hc_h, 0x5051, 0.2);
+    defer gpa.free(mx_dn);
+    const mx_up = try allocDet(gpa, hc_h * hc_lr, 0x5052, 0.2);
+    defer gpa.free(mx_up);
+
+    const cn_w = try allocDet(gpa, h, 0x5060, 0.2);
+    defer gpa.free(cn_w);
+    const cd_w = try allocDet(gpa, cond_r * h, 0x5061, 0.3);
+    defer gpa.free(cd_w);
+    const cp_w = try allocDet(gpa, h * cond_r, 0x5062, 0.3);
+    defer gpa.free(cp_w);
+
+    const layers = [_]TransformerBlockWeights{.{
+        .q_proj = q_w,
+        .k_proj = k_w,
+        .v_proj = v_w,
+        .o_proj = o_w,
+        .output_gate_proj = og_w,
+        .q_norm_weight = qn_w,
+        .k_norm_weight = kn_w,
+        .mlp_gate_proj = mg_w,
+        .mlp_up_proj = mu_w,
+        .mlp_down_proj = md_w,
+        .attn_conv = .{ .base_kernel = ac_b, .kernel_proj = ac_p, .taps = conv_taps, .group_size = conv_gs },
+        .mlp_conv = .{ .base_kernel = mc_b, .kernel_proj = mc_p, .taps = conv_taps, .group_size = conv_gs },
+        .attn_hc = .{ .hc_norm = ah_n, .in_mix_dn = ah_dn, .in_mix_up = ah_up, .blk_inj = ah_inj },
+        .mlp_hc = .{ .hc_norm = mh_n, .in_mix_dn = mh_dn, .in_mix_up = mh_up, .blk_inj = mh_inj },
+    }};
+    const weights: DFlareWeights = .{
+        .target_fusion_norm = fc_norm,
+        .tok_embed = tok_emb,
+        .layers = &layers,
+        .hc_mixer = .{ .hc_norm = mx_n, .in_mix_dn = mx_dn, .in_mix_up = mx_up },
+        .mtp_prefix_conditioner = .{ .norm = cn_w, .down_proj = cd_w, .proj = cp_w, .rank = cond_r },
+        .lm_head = .{ .dense_f32 = lm_w },
+    };
+
+    var ws_cpu = try DFlareWorkspace.init(cfg, null);
+    defer ws_cpu.deinit();
+    var ws_gpu = try DFlareWorkspace.init(cfg, null);
+    defer ws_gpu.deinit();
+
+    var p_cpu = try DFlareProposer.init(gpa, cfg, weights, &ws_cpu);
+    defer p_cpu.deinit();
+    var p_gpu = try DFlareProposer.init(gpa, cfg, weights, &ws_gpu);
+    defer p_gpu.deinit();
+    try p_gpu.attachGpu(.{ .device = device, .library = library });
+
+    const tap0 = try allocDet(gpa, h, 0x5070, 0.5);
+    defer gpa.free(tap0);
+    const h_mtp = try allocDet(gpa, h, 0x5071, 0.8);
+    defer gpa.free(h_mtp);
+    const taps_slice = [_][]const f32{tap0};
+
+    var t_cpu: tree_mod.DraftTree(16) = undefined;
+    var t_gpu: tree_mod.DraftTree(16) = undefined;
+    const rc = try p_cpu.proposeIntoDmtp(16, .{
+        .anchor_token_id = 3,
+        .t1_token_id = 11,
+        .t1_prob = 0.9,
+        .h_mtp_cpu = h_mtp,
+        .target_taps_cpu = &taps_slice,
+    }, null, null, &t_cpu);
+    const rg = try p_gpu.proposeIntoDmtp(16, .{
+        .anchor_token_id = 3,
+        .t1_token_id = 11,
+        .t1_prob = 0.9,
+        .h_mtp_cpu = h_mtp,
+        .target_taps_cpu = &taps_slice,
+    }, null, null, &t_gpu);
+
+    try std.testing.expectEqual(@as(u16, 8), rc.tree_nodes);
+    try std.testing.expectEqual(@as(u16, 8), rg.tree_nodes);
+    var max_err: f32 = 0.0;
+    for (0..block_size * h) |i| {
+        const diff = @abs(ws_cpu.slot_hiddens[i] - @as(f32, @floatCast(ws_gpu.gpu_slot_hiddens_f16[i])));
+        if (diff > max_err) max_err = diff;
+    }
+    try std.testing.expect(max_err <= 2e-2);
+    for (0..8) |ni| {
+        try std.testing.expectEqual(t_cpu.nodes[ni].token_id, t_gpu.nodes[ni].token_id);
     }
 }

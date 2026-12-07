@@ -23,7 +23,7 @@ struct DFlareMixTapsParams {
     uint has_norm_w;
     uint write_f32;
     float rms_eps;
-    uint _pad0;
+    uint unit_offset; // 0 = w, 1 = (1 + w) (GemmaRMSNorm)
 };
 
 struct DFlareSeedBlockParams {
@@ -33,7 +33,7 @@ struct DFlareSeedBlockParams {
     uint mask_rows;
     uint anchor_is_f16;
     uint out_is_f32;
-    uint _pad1;
+    uint has_t1_slot; // 0 = legacy, 1 = DMTP slot 1 = t1_cond_f16[0..hidden_size)
     uint _pad2;
 };
 
@@ -44,7 +44,7 @@ struct DFlareRmsNormParams {
     uint has_weight;
     uint write_f32;
     float eps;
-    uint _pad0;
+    uint unit_offset; // 0 = w, 1 = (1 + w) (GemmaRMSNorm)
     uint _pad1;
 };
 
@@ -59,7 +59,7 @@ struct DFlareQkNormRopeParams {
     uint rope_dim; // 0 => full head_dim; >0 => partial NeoX RoPE over [0..rope_dim)
     float rms_eps;
     float rope_theta;
-    uint _pad1;
+    uint unit_offset; // 0 = w, 1 = (1 + w) (GemmaRMSNorm)
     uint _pad2;
 };
 
@@ -75,7 +75,7 @@ struct DFlareCtxKvStoreParams {
     float rms_eps;
     float rope_theta;
     uint rope_dim; // 0 => full head_dim; >0 => partial NeoX RoPE over [0..rope_dim)
-    uint _pad1;
+    uint unit_offset; // 0 = w, 1 = (1 + w) (GemmaRMSNorm)
 };
 
 struct DFlareBlockGqaParams {
@@ -228,8 +228,8 @@ struct DFlash2GroupedConvParams {
     uint side; // 0 = input prepare, 1 = output finish
     uint add_residual;
     uint res_out_is_f32;
-    uint _pad0;
-    uint _pad1;
+    float clamp_limit; // > 0.0f on side == 1 => clamp(acc, -clamp_limit, clamp_limit) before residual/store
+    uint add_identity_tap0; // 0 = base_kernel already has identity folded (default), 1 = add +1.0f to tap 0
     uint _pad2;
 };
 
@@ -250,8 +250,8 @@ struct DFlash2SelectorScoreParams {
     uint state_rank; // <= 512
     uint vocab_size;
     uint anchor_token_id;
-    uint pred_dtype; // 0 = f32, 1 = bf16, 2 = f16
-    uint succ_dtype; // 0 = f32, 1 = bf16, 2 = f16
+    uint pred_dtype; // 0 = f32, 1 = bf16, 2 = f16, 3 = q4_affine (group_size = 64)
+    uint succ_dtype; // 0 = f32, 1 = bf16, 2 = f16, 3 = q4_affine (group_size = 64)
     uint hidden_is_f32;
 };
 
@@ -547,7 +547,7 @@ kernel void dflare_mix_taps_rmsnorm(const device uchar *taps_raw [[buffer(0)]],
     for (uint d = tid; d < p.hidden_size; d += 256u) {
         const ulong out_idx = ulong(pos) * p.hidden_size + d;
         const float raw = (p.write_f32 != 0u) ? out_f32[out_idx] : float(out_f16[out_idx]);
-        const float w = (p.has_norm_w != 0u) ? norm_w[d] : 1.0f;
+        const float w = (p.has_norm_w != 0u) ? ((p.unit_offset != 0u) ? (1.0f + norm_w[d]) : norm_w[d]) : 1.0f;
         const float normed = raw * inv_rms * w;
         out_f16[out_idx] = half(normed);
         if (p.write_f32 != 0u) {
@@ -564,7 +564,8 @@ kernel void dflare_seed_block(const device uchar *anchor_raw [[buffer(0)]],
                               const device half *ctx_hidden_f16 [[buffer(1)]],
                               const device float *mask_embed_f32 [[buffer(2)]],
                               device uchar *out_slots_raw [[buffer(3)]],
-                              constant DFlareSeedBlockParams &p [[buffer(4)]],
+                              const device half *t1_cond_f16 [[buffer(4)]],
+                              constant DFlareSeedBlockParams &p [[buffer(5)]],
                               uint2 gid [[thread_position_in_grid]]) {
     const uint d = gid.x;
     const uint pos = gid.y;
@@ -577,6 +578,8 @@ kernel void dflare_seed_block(const device uchar *anchor_raw [[buffer(0)]],
             val = (p.anchor_is_f16 != 0u)
                 ? float(((const device half *)anchor_raw)[d])
                 : ((const device float *)anchor_raw)[d];
+        } else if (pos == 1u && p.has_t1_slot != 0u) {
+            val = float(t1_cond_f16[d]);
         } else {
             uint m_row = 0u;
             if (p.block_size > 1u && p.mask_rows == p.block_size - 1u) {
@@ -655,7 +658,7 @@ kernel void dflare_rmsnorm_rows(const device uchar *x_raw [[buffer(0)]],
     if (p.x_is_f32 != 0u) {
         const device float *xr = ((const device float *)x_raw) + row_base;
         for (uint i = tid; i < p.dim; i += 256u) {
-            const float w = (p.has_weight != 0u) ? w_f32[i] : 1.0f;
+            const float w = (p.has_weight != 0u) ? ((p.unit_offset != 0u) ? (1.0f + w_f32[i]) : w_f32[i]) : 1.0f;
             const float outv = xr[i] * inv_rms * w;
             y_f16[row_base + i] = half(outv);
             if (p.write_f32 != 0u) {
@@ -665,7 +668,7 @@ kernel void dflare_rmsnorm_rows(const device uchar *x_raw [[buffer(0)]],
     } else {
         const device half *xr = ((const device half *)x_raw) + row_base;
         for (uint i = tid; i < p.dim; i += 256u) {
-            const float w = (p.has_weight != 0u) ? w_f32[i] : 1.0f;
+            const float w = (p.has_weight != 0u) ? ((p.unit_offset != 0u) ? (1.0f + w_f32[i]) : w_f32[i]) : 1.0f;
             const float outv = float(xr[i]) * inv_rms * w;
             y_f16[row_base + i] = half(outv);
             if (p.write_f32 != 0u) {
@@ -682,6 +685,7 @@ static inline void dflare_head_norm_rope_tg(threadgroup float *tg_h,
                                             uint head_dim,
                                             uint rope_dim,
                                             uint apply_norm,
+                                            uint unit_offset,
                                             uint tok_pos,
                                             float rms_eps,
                                             float rope_theta,
@@ -712,7 +716,8 @@ static inline void dflare_head_norm_rope_tg(threadgroup float *tg_h,
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv_rms = sg_sums[0];
         for (uint d = tid; d < head_dim; d += 128u) {
-            tg_h[d] = tg_h[d] * inv_rms * norm_w[d];
+            const float w = (unit_offset != 0u) ? (1.0f + norm_w[d]) : norm_w[d];
+            tg_h[d] = tg_h[d] * inv_rms * w;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -780,6 +785,7 @@ kernel void dflare_qk_norm_rope(device half *q_f16 [[buffer(0)]],
         p.head_dim,
         p.rope_dim,
         apply_norm,
+        p.unit_offset,
         p.anchor_pos + seq_idx,
         p.rms_eps,
         p.rope_theta,
@@ -845,7 +851,8 @@ kernel void dflare_ctx_kv_norm_rope_store(const device half *k_in [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float inv_rms = sg_sums[0];
         for (uint d = tid; d < p.head_dim; d += 128u) {
-            tg_h[d] = tg_h[d] * inv_rms * kn_f32[d];
+            const float w = (p.unit_offset != 0u) ? (1.0f + kn_f32[d]) : kn_f32[d];
+            tg_h[d] = tg_h[d] * inv_rms * w;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2697,10 +2704,16 @@ kernel void dflash2_grouped_conv(const device half *x_f16 [[buffer(0)]],
     float acc = 0.0f;
     for (uint tap = 0u; tap < p.taps; tap++) {
         if (tap <= pos) {
-            const float coeff = base_f32[base_side + ulong(tap) * p.hidden_size + c] +
-                                float(delta_f16[delta_row + ulong(tap) * p.num_groups + g]);
+            float coeff = base_f32[base_side + ulong(tap) * p.hidden_size + c] +
+                          float(delta_f16[delta_row + ulong(tap) * p.num_groups + g]);
+            if (tap == 0u && p.add_identity_tap0 != 0u) {
+                coeff += 1.0f;
+            }
             acc = fma(coeff, float(x_f16[ulong(t - tap) * p.hidden_size + c]), acc);
         }
+    }
+    if (p.side == 1u && p.clamp_limit > 0.0f) {
+        acc = clamp(acc, -p.clamp_limit, p.clamp_limit);
     }
     const ulong out_idx = ulong(t) * p.hidden_size + c;
     if (p.add_residual != 0u) {
@@ -2861,13 +2874,22 @@ kernel void dflash2_topk_unary_logits(const device uchar *logits_raw [[buffer(0)
     }
 }
 
-static inline float dflash2_load_cb_elem(const device uchar *raw, ulong idx, uint dtype) {
+static inline float dflash2_load_cb_elem(const device uchar *raw,
+                                         const device half2 *sb,
+                                         ulong idx,
+                                         uint dtype) {
     if (dtype == 0u) {
         return ((const device float *)raw)[idx];
     } else if (dtype == 1u) {
         return float(((const device bfloat *)raw)[idx]);
+    } else if (dtype == 2u) {
+        return float(((const device half *)raw)[idx]);
     }
-    return float(((const device half *)raw)[idx]);
+    // dtype == 3u: q4_affine (group_size = 64, state_rank % 64 == 0).
+    const uchar b = raw[idx >> 1];
+    const uint q = (b >> ((uint(idx) & 1u) * 4u)) & 0xFu;
+    const half2 s = sb[idx >> 6];
+    return fma(float(q), float(s.x), float(s.y));
 }
 
 // ---------------------------------------------------------------------------
@@ -2881,7 +2903,9 @@ kernel void dflash2_selector_score_edges(const device uchar *pred_cb_raw [[buffe
                                          const device uint *cand_ids [[buffer(3)]],
                                          const device float *unary_logits [[buffer(4)]],
                                          device float *out_scores [[buffer(5)]],
-                                         constant DFlash2SelectorScoreParams &p [[buffer(6)]],
+                                         const device half2 *pred_sb [[buffer(6)]],
+                                         const device half2 *succ_sb [[buffer(7)]],
+                                         constant DFlash2SelectorScoreParams &p [[buffer(8)]],
                                          uint2 tg_pos [[threadgroup_position_in_grid]],
                                          uint tid [[thread_index_in_threadgroup]],
                                          uint sg_id [[simdgroup_index_in_threadgroup]],
@@ -2899,7 +2923,7 @@ kernel void dflash2_selector_score_edges(const device uchar *pred_cb_raw [[buffe
     const ulong hid_row = ulong(slot) * p.state_rank;
 
     for (uint r = tid; r < p.state_rank; r += 128u) {
-        const float pv = pred_valid ? dflash2_load_cb_elem(pred_cb_raw, pred_row + r, p.pred_dtype) : 0.0f;
+        const float pv = pred_valid ? dflash2_load_cb_elem(pred_cb_raw, pred_sb, pred_row + r, p.pred_dtype) : 0.0f;
         const float hv = (p.hidden_is_f32 != 0u)
                              ? ((const device float *)hidden_raw)[hid_row + r]
                              : float(((const device half *)hidden_raw)[hid_row + r]);
@@ -2916,7 +2940,7 @@ kernel void dflash2_selector_score_edges(const device uchar *pred_cb_raw [[buffe
         if (cand_valid) {
             const ulong succ_row = ulong(cand_tok) * p.state_rank;
             for (uint r = lane; r < p.state_rank; r += 32u) {
-                dot = fma(tg_ph[r], dflash2_load_cb_elem(succ_cb_raw, succ_row + r, p.succ_dtype), dot);
+                dot = fma(tg_ph[r], dflash2_load_cb_elem(succ_cb_raw, succ_sb, succ_row + r, p.succ_dtype), dot);
             }
         }
         const float total_dot = simd_sum(dot);
