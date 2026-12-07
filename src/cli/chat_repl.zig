@@ -58,7 +58,7 @@ pub const HELP_TEXT: []const u8 =
     \\  -c, --config <path>             Explicit config.json override (W18)
     \\  -k, --tokenizer <path>          Explicit tokenizer.json override (W18)
     \\  -L, --lora <name>=<path.amlora> Load and activate first runtime LoRA adapter (W19/W30)
-    \\  -D, --disk-prefix-cache <dir>   Enable R10 F_NOCACHE persistent prefix cache
+    \\  -D, --disk-prefix-cache <dir>   Reserved for R10 persistent prefix cache (fails closed until M9.22 runtime wiring)
     \\  -W, --wired-cap-mib <n>         Override wired memory budget ceiling in MiB
     \\  -s, --system <prompt>           System prompt (default: "You are a helpful assistant.")
     \\  -n, --max-tokens <n>            Max generated tokens per turn (default: 1024)

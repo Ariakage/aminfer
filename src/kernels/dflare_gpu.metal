@@ -721,9 +721,10 @@ static inline void dflare_head_norm_rope_tg(threadgroup float *tg_h,
     if (rope_theta > 0.0f && eff_rope >= 2u) {
         const uint half_rot = eff_rope >> 1;
         const float inv_rot = 2.0f / float(eff_rope);
+        const float log_theta = log(rope_theta);
         const float pos_f = float(tok_pos);
         for (uint i = tid; i < half_rot; i += 128u) {
-            const float freq = 1.0f / pow(rope_theta, float(i) * inv_rot);
+            const float freq = exp(-log_theta * (float(i) * inv_rot));
             const float angle = pos_f * freq;
             float c_val;
             const float s_val = sincos(angle, c_val);
@@ -853,10 +854,11 @@ kernel void dflare_ctx_kv_norm_rope_store(const device half *k_in [[buffer(0)]],
     if (p.rope_theta > 0.0f && eff_rope >= 2u) {
         const uint half_rot = eff_rope >> 1;
         const float inv_rot = 2.0f / float(eff_rope);
+        const float log_theta = log(p.rope_theta);
         const uint rope_pos = (p.rope_zero_pos != 0u) ? 0u : (p.start_pos + pos_idx);
         const float pos_f = float(rope_pos);
         for (uint i = tid; i < half_rot; i += 128u) {
-            const float freq = 1.0f / pow(p.rope_theta, float(i) * inv_rot);
+            const float freq = exp(-log_theta * (float(i) * inv_rot));
             const float angle = pos_f * freq;
             float c_val;
             const float s_val = sincos(angle, c_val);
@@ -1961,9 +1963,10 @@ kernel void mtp_tree_qk_norm_rope_vscale(device half *q_f16 [[buffer(0)]],
     if (p.rope_theta > 0.0f && eff_rope >= 2u) {
         const uint half_rot = eff_rope >> 1;
         const float inv_rot = 2.0f / float(eff_rope);
+        const float log_theta = log(p.rope_theta);
         const float pos_f = float(tok_pos);
         for (uint i = tid; i < half_rot; i += 128u) {
-            const float freq = 1.0f / pow(p.rope_theta, float(i) * inv_rot);
+            const float freq = exp(-log_theta * (float(i) * inv_rot));
             const float angle = pos_f * freq;
             float c_val;
             const float s_val = sincos(angle, c_val);
@@ -2280,9 +2283,10 @@ kernel void mtp_mla_prep_rope_kv(device half *q_f16 [[buffer(0)]],
         if (p.rope_theta > 0.0f) {
             const uint half_rot = p.qk_rope_head_dim >> 1;
             const float inv_rot = 2.0f / float(p.qk_rope_head_dim);
+            const float log_theta = log(p.rope_theta);
             const float pos_f = float(positions_u32[node]);
             for (uint i = tid; i < half_rot; i += 128u) {
-                const float freq = 1.0f / pow(p.rope_theta, float(i) * inv_rot);
+                const float freq = exp(-log_theta * (float(i) * inv_rot));
                 const float angle = pos_f * freq;
                 float c_val;
                 const float s_val = sincos(angle, c_val);

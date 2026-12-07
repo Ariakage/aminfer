@@ -166,7 +166,9 @@ _AMF_GGUF_QUANT_BITS: dict[DType, int] = {
 
 _FORK_SIGNATURES = ("stq1_0", "vq-gguf", "vq_gguf", "exl3", "exllama3")
 
-# Verbatim IQ lookup tables extracted from `src/quant/formats.zig` (`33792 B` = 256+512+1024 u64 + 256+512 u32 + 2048 u64).
+# Verbatim IQ lookup tables extracted from `src/quant/formats.zig` (derived from
+# upstream GGML `ggml-common.h`, MIT License — see `THIRD_PARTY_NOTICES.md`;
+# `33792 B` = 256+512+1024 u64 + 256+512 u32 + 2048 u64).
 _IQ_TABLES_B64 = (
     'eNrVWzuzKjmvtYpNAQUUCYmrCMlMSLz//7/ylS0tWRL0nHl8yd2Mx3TT7YeeS5LP8Sh/Tfta442mfT3Wrw+09GDTvh71hfxik77y'
     'F7ndwoANfcO1DFi15YFrTRNg4BYHXq3h+xy4+sHdBHU8Me+1MGHDxA07a1VfaTpG03H0ujW/wIaFNiy4yf06tzIer55SdRCoyjLa'

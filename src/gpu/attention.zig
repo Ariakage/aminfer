@@ -5520,6 +5520,17 @@ test "ami_qknorm_rope_kv_write with bf16 QK-norm weights writes RGBA16Float KV t
     try verifyQkNormRopeKvWriteCaseDType(.bf16, 40, 8, 128, 17, false, 10_000.0);
 }
 
+test "M2/S1 ami_qknorm_rope_kv_write matches f64 RoPE reference at long positions 4095, 32767, 131071" {
+    try verifyQkNormRopeKvWriteCase(32, 4, 128, 4095, true, 1_000_000.0);
+    try verifyQkNormRopeKvWriteCase(32, 4, 128, 32767, true, 1_000_000.0);
+    try verifyQkNormRopeKvWriteCase(32, 4, 128, 131071, true, 1_000_000.0);
+    try verifyQkNormRopeKvWriteCaseDType(.bf16, 16, 4, 128, 131071, true, 1_000_000.0);
+    try verifyQkNormRopeKvWriteCase(4, 2, 64, 32767, true, 1_000_000.0);
+    try verifyQkNormRopeKvWriteCase(4, 2, 64, 131071, true, 10_000_000.0);
+    try verifyQkNormRopeKvWriteCase(8, 2, 128, 4095, false, 10_000.0);
+    try verifyQkNormRopeKvWriteCase(8, 2, 128, 32767, false, 10_000.0);
+}
+
 fn verifyGqaDecodeCase(
     num_q_heads: u32,
     num_kv_heads: u32,

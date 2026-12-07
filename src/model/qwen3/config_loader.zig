@@ -170,6 +170,7 @@ pub const ModelConfig = struct {
     pub const ConfigError = error{
         InvalidJson,
         UnsupportedArchitecture,
+        UnsupportedRopeScaling,
         InvalidConfig,
         OutOfMemory,
     };
@@ -315,9 +316,37 @@ pub const ModelConfig = struct {
         }
 
         var mrope_section: ?hybrid.MropeSection = null;
-        if (obj.get("rope_scaling")) |rs_val| {
-            if (rs_val == .object) {
-                if (rs_val.object.get("mrope_section")) |ms_val| {
+        var rope_params_theta: ?f32 = null;
+        const rope_objs = [_]?std.json.Value{ obj.get("rope_parameters"), obj.get("rope_scaling") };
+        for (rope_objs) |rs_opt| {
+            if (rs_opt) |rs_val| {
+                if (rs_val == .null) continue;
+                if (rs_val != .object) return error.InvalidJson;
+                const rs = rs_val.object;
+
+                // Validate `rope_type` (transformers v5) and legacy `type` (v4).
+                // Qwen3Model only implements standard unscaled RoPE (with optional
+                // 3D `mrope_section`); fail closed on YaRN, linear, dynamic, llama3, etc.
+                for ([_][]const u8{ "rope_type", "type" }) |key| {
+                    if (rs.get(key)) |rv| {
+                        if (rv == .null) continue;
+                        if (rv != .string) return error.InvalidJson;
+                        if (!std.mem.eql(u8, rv.string, "default") and !std.mem.eql(u8, rv.string, "mrope")) {
+                            return error.UnsupportedRopeScaling;
+                        }
+                    }
+                }
+                if (rs.get("factor")) |fv| {
+                    if (fv != .null) {
+                        const f = jsonOptF32(rs, "factor") orelse return error.InvalidJson;
+                        if (!std.math.isFinite(f)) return error.InvalidConfig;
+                        if (@abs(f - 1.0) > 1e-6) return error.UnsupportedRopeScaling;
+                    }
+                }
+                if (jsonOptF32(rs, "rope_theta")) |rt| {
+                    rope_params_theta = rt;
+                }
+                if (rs.get("mrope_section")) |ms_val| {
                     if (ms_val == .array and ms_val.array.items.len == 3) {
                         var sec: [3]u32 = undefined;
                         var ok = true;
@@ -356,7 +385,7 @@ pub const ModelConfig = struct {
             .num_experts_per_tok = jsonOptU32(obj, "num_experts_per_tok") orelse 0,
             .norm_topk_prob = jsonOptBool(obj, "norm_topk_prob") orelse true,
             .rms_norm_eps = jsonOptF32(obj, "rms_norm_eps") orelse 1e-6,
-            .rope_theta = jsonOptF32(obj, "rope_theta") orelse 1_000_000.0,
+            .rope_theta = jsonOptF32(obj, "rope_theta") orelse rope_params_theta orelse 1_000_000.0,
             .max_position_embeddings = jsonOptU32(obj, "max_position_embeddings") orelse 32768,
             .tie_word_embeddings = jsonOptBool(obj, "tie_word_embeddings") orelse false,
             .bos_token_id = jsonOptTokenId(obj, "bos_token_id"),

@@ -979,6 +979,23 @@ fn validateNonGraphAneFlags(ane_admit_ranks_explicit: bool, ane_policy_explicit:
     if (ane_policy_explicit) return error.UnsupportedAnePolicy;
 }
 
+/// H2 fail-closed guard (`M9.18.1`): `R10` `DiskPrefixCache` is implemented as
+/// a standalone library + `bench-m75` harness, but is not yet wired into
+/// `serve`/`chat` (`Qwen3BatchRuntime` / `GraphBatchRuntime`) execution. Refuse
+/// `--disk-prefix-cache` / `-D` upfront rather than silently ignoring it until
+/// `M9.22` completes runtime wiring.
+fn validateDiskPrefixCacheFlag(disk_prefix_cache_dir: ?[]const u8) error{DiskPrefixCacheNotWired}!void {
+    if (disk_prefix_cache_dir != null) {
+        if (!@import("builtin").is_test) {
+            std.debug.print(
+                "error: --disk-prefix-cache (-D) is not yet wired into serve/chat runtime execution (R10 library + bench-m75 only; scheduled for M9.22)\n",
+                .{},
+            );
+        }
+        return error.DiskPrefixCacheNotWired;
+    }
+}
+
 fn readFileAllocPosix(allocator: std.mem.Allocator, path: [:0]const u8, max_bytes: usize) ![]u8 {
     const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) return error.FileOpenFailed;
@@ -9510,6 +9527,7 @@ fn runServeGraph(
     tok_bytes: []const u8,
     out: *Io.Writer,
 ) !void {
+    try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
     var gcfg = try aminfer.graph.GraphConfig.fromJson(allocator, cfg_bytes);
     defer gcfg.deinit(allocator);
 
@@ -10092,6 +10110,7 @@ fn validateServeBindPolicy(host_ipv4: [4]u8, cli: ServeCliArgs) !void {
 
 fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
     const cli = try parseServeArgs(raw_args);
+    try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
     const host_ipv4 = try aminfer.server.parseIpv4(cli.host);
     try validateServeBindPolicy(host_ipv4, cli);
 
@@ -10339,25 +10358,6 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
             _ = try lora_reg_storage.loadAdapterFromFile(allocator, ls.name, ls.path);
         }
         model.attachLoraRegistry(lora_reg_ptr);
-    }
-
-    var disk_prefix_storage: aminfer.prefix_cache.DiskPrefixCache = undefined;
-    var disk_prefix_ptr: ?*aminfer.prefix_cache.DiskPrefixCache = null;
-    defer if (disk_prefix_ptr) |dp| dp.deinit(allocator);
-    if (cli.disk_prefix_cache_dir) |dpc_dir| {
-        const kv_bytes_per_layer: usize = @as(usize, aminfer.prefix_cache.DEFAULT_BLOCK_TOKENS) *
-            @as(usize, cfg.num_key_value_heads) * @as(usize, cfg.head_dim) * 2;
-        const max_kv_art = @max(@as(usize, aminfer.page.APPLE_PAGE_SIZE), kv_bytes_per_layer * @as(usize, cfg.num_hidden_layers));
-        disk_prefix_storage = try aminfer.prefix_cache.DiskPrefixCache.init(allocator, .{
-            .cache_dir = dpc_dir,
-            .amf_header_crc32 = meta.amf_header_crc32,
-            .amf_dir_crc32 = meta.amf_dir_crc32,
-            .max_tokens_per_artifact = aminfer.prefix_cache.DEFAULT_BLOCK_TOKENS,
-            .max_kv_bytes_per_artifact = max_kv_art,
-            .max_gdn_bytes_per_artifact = 0,
-            .enable_async_worker = true,
-        });
-        disk_prefix_ptr = &disk_prefix_storage;
     }
 
     var model_mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER;
@@ -12086,6 +12086,7 @@ fn runChatGraph(
     cfg_bytes: []const u8,
     tok_bytes: []const u8,
 ) !void {
+    try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
     var gcfg = try aminfer.graph.GraphConfig.fromJson(allocator, cfg_bytes);
     defer gcfg.deinit(allocator);
 
@@ -12312,6 +12313,7 @@ fn runChat(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !void {
         try aminfer.tui.writeAllFd(1, aminfer.chat_repl.HELP_TEXT);
         return;
     }
+    try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
     const amf_path = cli.model_path orelse return error.MissingRequiredFlag;
 
     var meta = try resolveConfigAndTokenizerAlloc(allocator, amf_path, cli.config_path, cli.tokenizer_path);
@@ -12362,25 +12364,6 @@ fn runChat(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !void {
         }
         model.attachLoraRegistry(lora_reg_ptr);
         model.setActiveLoraSlot(active_lora_slot);
-    }
-
-    var disk_prefix_storage: aminfer.prefix_cache.DiskPrefixCache = undefined;
-    var disk_prefix_ptr: ?*aminfer.prefix_cache.DiskPrefixCache = null;
-    defer if (disk_prefix_ptr) |dp| dp.deinit(allocator);
-    if (cli.disk_prefix_cache_dir) |dpc_dir| {
-        const kv_bytes_per_layer: usize = @as(usize, aminfer.prefix_cache.DEFAULT_BLOCK_TOKENS) *
-            @as(usize, cfg.num_key_value_heads) * @as(usize, cfg.head_dim) * 2;
-        const max_kv_art = @max(@as(usize, aminfer.page.APPLE_PAGE_SIZE), kv_bytes_per_layer * @as(usize, cfg.num_hidden_layers));
-        disk_prefix_storage = try aminfer.prefix_cache.DiskPrefixCache.init(allocator, .{
-            .cache_dir = dpc_dir,
-            .amf_header_crc32 = meta.amf_header_crc32,
-            .amf_dir_crc32 = meta.amf_dir_crc32,
-            .max_tokens_per_artifact = aminfer.prefix_cache.DEFAULT_BLOCK_TOKENS,
-            .max_kv_bytes_per_artifact = max_kv_art,
-            .max_gdn_bytes_per_artifact = 0,
-            .enable_async_worker = true,
-        });
-        disk_prefix_ptr = &disk_prefix_storage;
     }
 
     var batch_rt = try aminfer.qwen3.Qwen3BatchRuntime.init(allocator, &model, .{
@@ -16694,4 +16677,43 @@ test "M9.15 --no-two-stage-moe, --no-g18-fusion CLI parsing, wiring, and two-sta
         try std.testing.expect(std.mem.indexOf(u8, bench_out, "graph_bench.phase.two_stage_moe_overlaps  0\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, bench_out, "graph_bench.phase.two_stage_moe_wait_us   0.0\n") != null);
     }
+}
+
+test "M9.18.1 H2 serve and chat fail closed on --disk-prefix-cache across qwen3 and graph paths" {
+    const alloc = std.testing.allocator;
+    try validateDiskPrefixCacheFlag(null);
+    try std.testing.expectError(error.DiskPrefixCacheNotWired, validateDiskPrefixCacheFlag("/tmp/aminfer_dpc"));
+
+    var sink_aw: Io.Writer.Allocating = .init(alloc);
+    defer sink_aw.deinit();
+
+    // `runServe` and `runChat` fail closed before model loading on both `--disk-prefix-cache` and `-D`.
+    try std.testing.expectError(
+        error.DiskPrefixCacheNotWired,
+        runServe(alloc, &.{ "-m", "nonexistent.amf", "--disk-prefix-cache", "/tmp/aminfer_dpc" }, &sink_aw.writer),
+    );
+    try std.testing.expectError(
+        error.DiskPrefixCacheNotWired,
+        runServe(alloc, &.{ "-m", "nonexistent.amf", "-D", "/tmp/aminfer_dpc" }, &sink_aw.writer),
+    );
+    try std.testing.expectError(
+        error.DiskPrefixCacheNotWired,
+        runChat(alloc, &.{ "-m", "nonexistent.amf", "--disk-prefix-cache", "/tmp/aminfer_dpc" }),
+    );
+    try std.testing.expectError(
+        error.DiskPrefixCacheNotWired,
+        runChat(alloc, &.{ "-m", "nonexistent.amf", "-D", "/tmp/aminfer_dpc" }),
+    );
+
+    // Direct `runServeGraph` and `runChatGraph` entrypoints also fail closed.
+    const srv_cli = try parseServeArgs(&.{ "-m", "nonexistent.amf", "--disk-prefix-cache", "/tmp/aminfer_dpc" });
+    try std.testing.expectError(
+        error.DiskPrefixCacheNotWired,
+        runServeGraph(alloc, srv_cli, .{ 127, 0, 0, 1 }, "{}", "{}", &sink_aw.writer),
+    );
+    const chat_cli = try parseChatCliArgs(&.{ "-m", "nonexistent.amf", "-D", "/tmp/aminfer_dpc" });
+    try std.testing.expectError(
+        error.DiskPrefixCacheNotWired,
+        runChatGraph(alloc, chat_cli, "nonexistent.amf", "{}", "{}"),
+    );
 }

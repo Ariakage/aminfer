@@ -1662,7 +1662,9 @@ pub const DiskPrefixCache = struct {
             .reloads_rejected_corrupt = 0,
             .bytes_read = 0,
         };
-        errdefer cache.deinit(allocator);
+        // Only stop workers and destroy pthread sync primitives here; per-field
+        // errdefers above own freeing reload_scratch, staging slots, and state.
+        errdefer cache.stopWorkersAndDestroySync();
 
         if (cfg.enable_async_worker) {
             cache.worker_thread = try std.Thread.spawn(.{}, workerMain, .{state});
@@ -1677,7 +1679,7 @@ pub const DiskPrefixCache = struct {
         return cache;
     }
 
-    pub fn deinit(self: *DiskPrefixCache, allocator: std.mem.Allocator) void {
+    fn stopWorkersAndDestroySync(self: *DiskPrefixCache) void {
         const st = self.state;
         if (self.worker_thread) |th| {
             _ = std.c.pthread_mutex_lock(&st.mutex);
@@ -1691,6 +1693,11 @@ pub const DiskPrefixCache = struct {
         _ = std.c.pthread_cond_destroy(&st.done_cond);
         _ = std.c.pthread_cond_destroy(&st.work_cond);
         _ = std.c.pthread_mutex_destroy(&st.mutex);
+    }
+
+    pub fn deinit(self: *DiskPrefixCache, allocator: std.mem.Allocator) void {
+        const st = self.state;
+        self.stopWorkersAndDestroySync();
 
         allocator.free(self.reload_scratch);
         for (st.slots) |slot| allocator.free(slot.buf);
@@ -3680,5 +3687,46 @@ test "M6 DiskPrefixCache.spillSync safely reserves staging slot under concurrent
                 try std.testing.expect(std.mem.allEqual(u8, &kv_out, @intCast((r * 13 + 5) & 0xFF)));
             }
         }
+    }
+}
+
+test "H1 DiskPrefixCache.init worker QoS failure cleans up without double-free or leak" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/h1_bad_qos", .{tmp.sub_path});
+
+    // `.unspecified` is a valid QosClass tag rejected by `qos.setCurrentThreadQos`
+    // inside the spawned worker thread, exercising the post-spawn `worker_init_err`
+    // errdefer path (worker join + pthread destroy + single-free of all allocations).
+    try std.testing.expectError(error.InvalidArgument, DiskPrefixCache.init(gpa, .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = 0x1122_3344,
+        .amf_dir_crc32 = 0x5566_7788,
+        .max_tokens_per_artifact = 16,
+        .max_kv_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+        .max_gdn_bytes_per_artifact = 0,
+        .max_pending_spills = 2,
+        .write_chunk_bytes = page.APPLE_PAGE_SIZE,
+        .worker_qos = .unspecified,
+        .enable_async_worker = true,
+    }));
+
+    // Verify pre-spawn allocation failures also unwind cleanly with zero leaks.
+    for (0..5) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        try std.testing.expectError(error.OutOfMemory, DiskPrefixCache.init(fa.allocator(), .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = 0x1122_3344,
+            .amf_dir_crc32 = 0x5566_7788,
+            .max_tokens_per_artifact = 16,
+            .max_kv_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+            .max_gdn_bytes_per_artifact = 0,
+            .max_pending_spills = 2,
+            .write_chunk_bytes = page.APPLE_PAGE_SIZE,
+            .enable_async_worker = true,
+        }));
     }
 }

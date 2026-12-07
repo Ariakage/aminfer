@@ -554,6 +554,7 @@ kernel void ami_gqa_decode_attn_split(const device half *q [[buffer(0)]],
                 }
 
                 if (active_q) {
+                    // Keep num_splits > 1u guard (034492f): preserves bit-exact T=0 decode vs tree_verify FP32 accumulation parity at seq_len <= 128.
                     if (p.num_splits > 1u && n_tok == 8u) {
                         float s0 = simd_sum(dot(q_vec, float4(tg_k[buf][0u * 32u + lane]))) * scale_log2e;
                         float s1 = simd_sum(dot(q_vec, float4(tg_k[buf][1u * 32u + lane]))) * scale_log2e;
@@ -567,7 +568,7 @@ kernel void ami_gqa_decode_attn_split(const device half *q [[buffer(0)]],
                         float tile_m = max(max(max(s0, s1), max(s2, s3)),
                                            max(max(s4, s5), max(s6, s7)));
                         float m_new = max(m_val, tile_m);
-                        float alpha = exp2(m_val - m_new);
+                        float alpha = (l_val > 0.0f) ? exp2(m_val - m_new) : 0.0f;
                         float p0 = exp2(s0 - m_new);
                         float p1 = exp2(s1 - m_new);
                         float p2 = exp2(s2 - m_new);
@@ -592,7 +593,7 @@ kernel void ami_gqa_decode_attn_split(const device half *q [[buffer(0)]],
                         for (uint k = 0u; k < n_tok; k++) {
                             const float score = simd_sum(dot(q_vec, float4(tg_k[buf][k * 32u + lane]))) * scale_log2e;
                             const float m_new = max(m_val, score);
-                            const float alpha = exp2(m_val - m_new);
+                            const float alpha = (l_val > 0.0f) ? exp2(m_val - m_new) : 0.0f;
                             const float prob = exp2(score - m_new);
                             l_val = fma(l_val, alpha, prob);
                             acc = fma(acc, float4(alpha), prob * float4(tg_v[buf][k * 32u + lane]));
@@ -682,7 +683,7 @@ kernel void ami_gqa_decode_attn_split(const device half *q [[buffer(0)]],
                         float tile_m = max(max(max(s0, s1), max(s2, s3)),
                                            max(max(s4, s5), max(s6, s7)));
                         float m_new = max(m_val, tile_m);
-                        float alpha = exp2(m_val - m_new);
+                        float alpha = (l_val > 0.0f) ? exp2(m_val - m_new) : 0.0f;
                         float p0 = exp2(s0 - m_new);
                         float p1 = exp2(s1 - m_new);
                         float p2 = exp2(s2 - m_new);
@@ -711,7 +712,7 @@ kernel void ami_gqa_decode_attn_split(const device half *q [[buffer(0)]],
                             const float score = half_simd_sum(dot(q_vec, k4)) * scale_log2e;
                             if (valid) {
                                 const float m_new = max(m_val, score);
-                                const float alpha = exp2(m_val - m_new);
+                                const float alpha = (l_val > 0.0f) ? exp2(m_val - m_new) : 0.0f;
                                 const float prob = exp2(score - m_new);
                                 l_val = fma(l_val, alpha, prob);
                                 acc = fma(acc, float4(alpha), prob * float4(tg_v[buf][k * 16u + col]));
@@ -920,7 +921,7 @@ kernel void ami_spike_s1_token_major(const device half *q [[buffer(0)]],
             float tile_m = max(max(max(s0, s1), max(s2, s3)),
                                max(max(s4, s5), max(s6, s7)));
             float m_new = max(m_val, tile_m);
-            float alpha = exp2(m_val - m_new);
+            float alpha = (l_val > 0.0f) ? exp2(m_val - m_new) : 0.0f;
             float p0 = exp2(s0 - m_new);
             float p1 = exp2(s1 - m_new);
             float p2 = exp2(s2 - m_new);
@@ -1378,6 +1379,7 @@ kernel void ami_gqa_tree_verify_attn_split(const device half *q [[buffer(0)]],
                     }
 
                     if (active_q) {
+                        // Keep num_splits > 1u guard (034492f): preserves bit-exact T=0 decode vs tree_verify FP32 accumulation parity at seq_len <= 128.
                         if (p.num_splits > 1u && n_tok == 8u) {
                             float s0 = simd_sum(dot(q_vec, float4(tg_k[buf][0u * 32u + lane]))) * scale_log2e;
                             float s1 = simd_sum(dot(q_vec, float4(tg_k[buf][1u * 32u + lane]))) * scale_log2e;

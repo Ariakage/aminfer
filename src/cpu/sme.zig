@@ -2480,7 +2480,9 @@ pub const SmeDispatcher = struct {
             .a_pack_scratch = a_pack_scratch,
             .x_sums_scratch = x_sums_scratch,
         };
-        errdefer self.deinit();
+        // Only stop workers and destroy pthread sync primitives here; per-field
+        // errdefers above own freeing scratch buffers and state.
+        errdefer self.stopWorkersAndDestroySync();
 
         for (0..bg_count) |i| {
             self.threads[i] = try std.Thread.spawn(.{}, workerMain, .{ state, i });
@@ -2502,7 +2504,7 @@ pub const SmeDispatcher = struct {
         return self;
     }
 
-    pub fn deinit(self: *SmeDispatcher) void {
+    fn stopWorkersAndDestroySync(self: *SmeDispatcher) void {
         const state = self.state;
         _ = std.c.pthread_mutex_lock(&state.wake_mutex);
         state.shutdown.store(true, .release);
@@ -2512,10 +2514,16 @@ pub const SmeDispatcher = struct {
         for (0..self.bg_spawned) |i| {
             self.threads[i].join();
         }
+        self.bg_spawned = 0;
         _ = std.c.pthread_cond_destroy(&state.init_cond);
         _ = std.c.pthread_mutex_destroy(&state.init_mutex);
         _ = std.c.pthread_cond_destroy(&state.wake_cond);
         _ = std.c.pthread_mutex_destroy(&state.wake_mutex);
+    }
+
+    pub fn deinit(self: *SmeDispatcher) void {
+        const state = self.state;
+        self.stopWorkersAndDestroySync();
 
         self.allocator.free(self.x_sums_scratch);
         self.allocator.free(self.a_pack_scratch);

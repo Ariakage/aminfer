@@ -345,7 +345,8 @@ pub fn f32ToE2m1(val: f32) u4 {
 }
 
 // ============================================================================
-// Upstream GGML IQ Codebook Tables (from `ggml-common.h`)
+// Upstream GGML IQ Codebook Tables (from `ggml-common.h`, MIT License — see
+// `THIRD_PARTY_NOTICES.md`)
 // ============================================================================
 
 pub const kmask_iq2xs = [8]u8{

@@ -301,6 +301,7 @@ pub const GraphLoadError = error{
     TensorShapeMismatch,
     UnsupportedDType,
     UnsupportedOperatorAxis,
+    UnsupportedRopeScaling,
     InvalidJson,
     InvalidConfig,
     NonZeroLoopZeroAlpha,

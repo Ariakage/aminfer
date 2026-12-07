@@ -2022,7 +2022,7 @@ fn mapAmfResolveError(err: amf_mod.ResolveMetadataError) Status {
 fn mapQwen3ConfigError(err: qwen3.ModelConfig.ConfigError) Status {
     const status: Status = switch (err) {
         error.InvalidJson, error.InvalidConfig => AMI_SDK_ERR_FORMAT,
-        error.UnsupportedArchitecture => AMI_SDK_ERR_UNSUPPORTED,
+        error.UnsupportedArchitecture, error.UnsupportedRopeScaling => AMI_SDK_ERR_UNSUPPORTED,
         error.OutOfMemory => AMI_SDK_ERR_OUT_OF_MEMORY,
     };
     return failFmt(status, "aminfer config error: {s}", .{@errorName(err)});
@@ -2031,7 +2031,7 @@ fn mapQwen3ConfigError(err: qwen3.ModelConfig.ConfigError) Status {
 fn mapGraphConfigError(err: graph.GraphConfig.ConfigError) Status {
     const status: Status = switch (err) {
         error.InvalidJson, error.InvalidConfig => AMI_SDK_ERR_FORMAT,
-        error.UnsupportedOperatorAxis => AMI_SDK_ERR_UNSUPPORTED,
+        error.UnsupportedOperatorAxis, error.UnsupportedRopeScaling => AMI_SDK_ERR_UNSUPPORTED,
         error.OutOfMemory => AMI_SDK_ERR_OUT_OF_MEMORY,
     };
     return failFmt(status, "aminfer graph config error: {s}", .{@errorName(err)});
@@ -2128,6 +2128,7 @@ fn mapRuntimeError(err: anytype) Status {
         error.Unsupported,
         error.UnsupportedArchitecture,
         error.UnsupportedOperatorAxis,
+        error.UnsupportedRopeScaling,
         error.VisionWeightsMissing,
         => AMI_SDK_ERR_UNSUPPORTED,
         error.Timeout,

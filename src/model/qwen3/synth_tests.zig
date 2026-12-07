@@ -147,6 +147,39 @@ test "ModelConfig.fromJson parses MLX quantized and HF unquantized BF16/FP16 con
     try std.testing.expectError(error.InvalidJson, ModelConfig.fromJson(gpa, "{broken"));
 }
 
+test "M1 ModelConfig.fromJson fails closed on unsupported rope_scaling and rope_parameters types" {
+    const gpa = std.testing.allocator;
+    const base_prefix =
+        \\{"model_type":"qwen3","vocab_size":512,"hidden_size":256,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"intermediate_size":512,
+    ;
+
+    // Supported: null, default, mrope, and rope_parameters default with rope_theta.
+    {
+        const cfg_null = try ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":null}");
+        try std.testing.expectEqual(@as(f32, 1_000_000.0), cfg_null.rope_theta);
+
+        const cfg_def = try ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"factor\":1.0}}");
+        try std.testing.expectEqual(@as(f32, 1_000_000.0), cfg_def.rope_theta);
+
+        const cfg_mrope = try ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"type\":\"mrope\",\"mrope_section\":[11,11,10]}}");
+        try std.testing.expectEqual([3]u32{ 11, 11, 10 }, cfg_mrope.mrope_section.?.section);
+
+        const cfg_rp = try ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":5000000.0}}");
+        try std.testing.expectEqual(@as(f32, 5_000_000.0), cfg_rp.rope_theta);
+    }
+
+    // Unsupported scaling types and non-unit factors must fail closed.
+    try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0}}"));
+    try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"type\":\"linear\",\"factor\":2.0}}"));
+    try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":\"dynamic\",\"factor\":2.0}}"));
+    try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":\"llama3\",\"factor\":8.0}}"));
+    try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0}}"));
+    try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"factor\":4.0}}"));
+    try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"factor\":4.0}}"));
+    try std.testing.expectError(error.InvalidJson, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":123}"));
+    try std.testing.expectError(error.InvalidJson, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":42}}"));
+}
+
 const SyntheticRecord = struct {
     name: []const u8,
     kind: amf.TensorKind,

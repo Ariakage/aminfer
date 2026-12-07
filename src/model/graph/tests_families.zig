@@ -2753,6 +2753,36 @@ test "L6 F12.3 F14 F22 GraphConfig rejects bits 256 and NaN params, GraphModel r
     ;
     try std.testing.expectError(error.InvalidConfig, GraphConfig.fromJson(allocator, bad_gs_json));
 
+    // M1: Strict fail-closed `rope_type`/`type` validation in `GraphConfig.fromJson`.
+    {
+        const g_prefix =
+            \\{"model_type":"qwen3","vocab_size":64,"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":32,"intermediate_size":64,
+        ;
+
+        // Supported: `default`, `mrope`, `yarn`, and `null`.
+        var g_def = try GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":8000000.0}}");
+        defer g_def.deinit(allocator);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), g_def.yarn.factor, 1e-6);
+
+        var g_yarn = try GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"yarn\",\"type\":\"yarn\",\"factor\":4.0,\"mscale\":1.2,\"beta_fast\":32.0,\"beta_slow\":1.0,\"original_max_position_embeddings\":32768}}");
+        defer g_yarn.deinit(allocator);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), g_yarn.yarn.factor, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.2), g_yarn.yarn.mscale.?, 1e-6);
+        try std.testing.expectEqual(@as(u32, 32768), g_yarn.yarn.original_max_pos);
+
+        var g_null = try GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":null}");
+        defer g_null.deinit(allocator);
+
+        // Unsupported scaling types must fail closed instead of silently becoming YaRN.
+        try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"linear\",\"factor\":4.0}}"));
+        try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"type\":\"dynamic\",\"factor\":2.0}}"));
+        try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_parameters\":{\"rope_type\":\"llama3\",\"factor\":8.0}}"));
+        try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"factor\":4.0}}"));
+        try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"factor\":4.0}}"));
+        try std.testing.expectError(error.InvalidConfig, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"type\":\"yarn\",\"factor\":4.0}}"));
+        try std.testing.expectError(error.InvalidJson, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_parameters\":\"linear\"}"));
+    }
+
     // L6: `GraphConfig.validate` must reject NaN / non-positive `rms_norm_eps` and `rope_theta`.
     var bundle = try buildSynthLoopDenseTestBundle(allocator, .single_pass, 1, false, false);
     defer bundle.deinit(allocator);

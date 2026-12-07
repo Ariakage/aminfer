@@ -921,7 +921,9 @@ pub const EcorePreadPool = struct {
             .active_ops = 0,
             .buffered = buffered,
         };
-        errdefer pool.deinit(allocator);
+        // Only stop workers and destroy pthread sync primitives here; per-field
+        // errdefers above own freeing buffered, comp_slots, req_slots, and state.
+        errdefer pool.stopWorkersAndDestroySync();
 
         for (0..config.worker_count) |i| {
             pool.threads[i] = try std.Thread.spawn(.{}, workerMain, .{ state, i });
@@ -942,9 +944,7 @@ pub const EcorePreadPool = struct {
         return pool;
     }
 
-    /// Signals workers to exit cleanly after finishing any already-queued
-    /// reads, joins every worker thread, and frees startup storage.
-    pub fn deinit(self: *EcorePreadPool, allocator: std.mem.Allocator) void {
+    fn stopWorkersAndDestroySync(self: *EcorePreadPool) void {
         const state = self.state;
         _ = std.c.pthread_mutex_lock(&state.work_mutex);
         state.shutdown.store(true, .release);
@@ -955,10 +955,6 @@ pub const EcorePreadPool = struct {
             self.threads[i].join();
         }
         self.spawned = 0;
-        self.active_ops = 0;
-        self.buf_head = 0;
-        self.buf_tail = 0;
-        self.buf_count = 0;
 
         _ = std.c.pthread_cond_destroy(&state.init_cond);
         _ = std.c.pthread_mutex_destroy(&state.init_mutex);
@@ -966,6 +962,17 @@ pub const EcorePreadPool = struct {
         _ = std.c.pthread_mutex_destroy(&state.comp_mutex);
         _ = std.c.pthread_cond_destroy(&state.work_cond);
         _ = std.c.pthread_mutex_destroy(&state.work_mutex);
+    }
+
+    /// Signals workers to exit cleanly after finishing any already-queued
+    /// reads, joins every worker thread, and frees startup storage.
+    pub fn deinit(self: *EcorePreadPool, allocator: std.mem.Allocator) void {
+        const state = self.state;
+        self.stopWorkersAndDestroySync();
+        self.active_ops = 0;
+        self.buf_head = 0;
+        self.buf_tail = 0;
+        self.buf_count = 0;
 
         allocator.free(self.buffered);
         self.buffered = &.{};

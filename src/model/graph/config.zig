@@ -515,6 +515,7 @@ pub const GraphConfig = struct {
         InvalidJson,
         InvalidConfig,
         UnsupportedOperatorAxis,
+        UnsupportedRopeScaling,
         OutOfMemory,
     };
 
@@ -1463,24 +1464,76 @@ pub const GraphConfig = struct {
         const rope_objs = [_]?std.json.Value{ obj.get("rope_parameters"), obj.get("rope_scaling") };
         for (rope_objs) |rs_opt| {
             if (rs_opt) |rs_val| {
-                if (rs_val == .object) {
-                    const rs = rs_val.object;
-                    if (jsonF32(rs, "partial_rotary_factor")) |prf| partial_rotary_factor = prf;
-                    if (jsonF32(rs, "factor")) |f| yarn.factor = f;
+                if (rs_val == .null) continue;
+                if (rs_val != .object) return error.InvalidJson;
+                const rs = rs_val.object;
+
+                // Validate `rope_type` (transformers v5) and legacy `type` (v4).
+                // GraphModel supports standard unscaled RoPE (`default`, `mrope`)
+                // and YaRN (`yarn`); fail closed on `linear`, `dynamic`, `llama3`, etc.
+                var rope_type_str: ?[]const u8 = null;
+                if (rs.get("rope_type")) |rv| {
+                    if (rv != .null) {
+                        if (rv != .string) return error.InvalidJson;
+                        rope_type_str = rv.string;
+                    }
+                }
+                var legacy_type_str: ?[]const u8 = null;
+                if (rs.get("type")) |tv| {
+                    if (tv != .null) {
+                        if (tv != .string) return error.InvalidJson;
+                        legacy_type_str = tv.string;
+                    }
+                }
+                for ([_]?[]const u8{ rope_type_str, legacy_type_str }) |rt_opt| {
+                    if (rt_opt) |rt| {
+                        if (!std.mem.eql(u8, rt, "default") and
+                            !std.mem.eql(u8, rt, "mrope") and
+                            !std.mem.eql(u8, rt, "yarn"))
+                        {
+                            return error.UnsupportedRopeScaling;
+                        }
+                    }
+                }
+                if (rope_type_str != null and legacy_type_str != null) {
+                    const rt_yarn = std.mem.eql(u8, rope_type_str.?, "yarn");
+                    const lt_yarn = std.mem.eql(u8, legacy_type_str.?, "yarn");
+                    if (rt_yarn != lt_yarn) return error.InvalidConfig;
+                }
+                const is_yarn = if (rope_type_str orelse legacy_type_str) |rt|
+                    std.mem.eql(u8, rt, "yarn")
+                else
+                    false;
+
+                if (jsonF32(rs, "partial_rotary_factor")) |prf| partial_rotary_factor = prf;
+                if (is_yarn) {
+                    if (rs.get("factor")) |fv| {
+                        if (fv != .null) {
+                            const f = jsonF32(rs, "factor") orelse return error.InvalidJson;
+                            if (!std.math.isFinite(f) or f <= 0.0) return error.InvalidConfig;
+                            yarn.factor = f;
+                        }
+                    }
                     if (jsonF32(rs, "mscale")) |m| yarn.mscale = m;
                     if (jsonF32(rs, "beta_fast")) |bf| yarn.beta_fast = bf;
                     if (jsonF32(rs, "beta_slow")) |bs| yarn.beta_slow = bs;
                     if (jsonU32(rs, "original_max_position_embeddings")) |omp| yarn.original_max_pos = omp;
-                    if (jsonBool(rs, "mrope_interleaved")) |mi| mrope_interleaved = mi;
-                    if (rs.get("mrope_section")) |ms_val| {
-                        if (ms_val == .array and ms_val.array.items.len == 3) {
-                            mrope_sec = .{ .section = .{
-                                jsonItemU32(ms_val.array.items[0]) orelse 11,
-                                jsonItemU32(ms_val.array.items[1]) orelse 11,
-                                jsonItemU32(ms_val.array.items[2]) orelse 10,
-                            } };
-                            has_explicit_mrope_sec = true;
-                        }
+                } else if (rs.get("factor")) |fv| {
+                    if (fv != .null) {
+                        const f = jsonF32(rs, "factor") orelse return error.InvalidJson;
+                        if (!std.math.isFinite(f)) return error.InvalidConfig;
+                        if (@abs(f - 1.0) > 1e-6) return error.UnsupportedRopeScaling;
+                    }
+                }
+                if (jsonBool(rs, "mrope_interleaved")) |mi| mrope_interleaved = mi;
+                if (rs.get("mrope_section")) |ms_val| {
+                    if (ms_val == .array and ms_val.array.items.len == 3) {
+                        mrope_sec = .{ .section = .{
+                            jsonItemU32(ms_val.array.items[0]) orelse 11,
+                            jsonItemU32(ms_val.array.items[1]) orelse 11,
+                            jsonItemU32(ms_val.array.items[2]) orelse 10,
+                        } };
+                        has_explicit_mrope_sec = true;
                     }
                 }
             }

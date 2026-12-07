@@ -181,7 +181,8 @@ static inline float qf_e4m3_to_f32(uchar b) {
     return as_type<float>(as_type<uint>(mag) | ((uint(b) & 0x80u) << 24));
 }
 
-// Unsigned/scale E4M3 -> f32 (0x7F / 0xFF -> 0.0f, matching ggml_ue4m3_to_fp32).
+// Unsigned/scale E4M3 -> f32 (0x7F / 0xFF -> 0.0f, matching ggml_ue4m3_to_fp32;
+// see `THIRD_PARTY_NOTICES.md` for upstream GGML MIT notice).
 static inline float qf_e4m3_scale_to_f32(uchar b) {
     const uint ax = uint(b) & 0x7Fu;
     if (ax == 0u || ax == 0x7Fu) {
@@ -295,7 +296,8 @@ static inline uchar qf_f32_to_e2m1(float x) {
     return neg ? uchar(mag | 0x8u) : mag;
 }
 
-// IQ4_NL 16-entry non-linear LUT (exact match to ggml kvalues_iq4nl).
+// IQ4_NL 16-entry non-linear LUT (exact match to ggml kvalues_iq4nl; MIT
+// License — see `THIRD_PARTY_NOTICES.md`).
 constant constexpr int QF_KVALUES_IQ4NL[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113,
@@ -2249,7 +2251,7 @@ kernel void ami_qf_gguf_k_moe_down_proj(const device half *inter [[buffer(0)]],
 
 struct IqCodebookSmem {
     alignas(16) uint32_t grid32[2048]; // 8,192 B (direct 32-bit reads, 16-byte aligned for uint4 staging)
-    uint8_t signs[128];                // 128 B (ksigns_iq2xs)
+    uint8_t signs[128];                // 128 B (ksigns_iq2xs; see THIRD_PARTY_NOTICES.md)
 };
 
 static_assert(sizeof(IqCodebookSmem) == 8320u, "IqCodebookSmem must fit within 16 KiB");
