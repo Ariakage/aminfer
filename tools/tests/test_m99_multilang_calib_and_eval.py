@@ -497,6 +497,14 @@ class TestM99MultilangCalibAndEval(unittest.TestCase):
         self.assertEqual(strip_thinking_blocks(raw_think), "```python\ndef expr_eval(s):\n    return 1.0\n```")
         self.assertEqual(extract_code_block(raw_think, "python"), "def expr_eval(s):\n    return 1.0")
         self.assertEqual(extract_code_block("reasoning...\n</think>\nSELECT 1;", "sql"), "SELECT 1;")
+        self.assertEqual(
+            extract_code_block("export function f() { return 1; }\n<|endoftext|>", "typescript"),
+            "export function f() { return 1; }",
+        )
+        self.assertEqual(
+            extract_code_block("fn main() {}\n<|im_end|><|endoftext|>\n", "rust"),
+            "fn main() {}",
+        )
 
         # 2. Verify all 10 real local compilers/interpreters pass via CLI `--self-test` in < 15s!
         self.assertEqual(len(MULTILANG_EVAL_TASKS), 10)

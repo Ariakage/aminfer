@@ -952,9 +952,15 @@ def strip_thinking_blocks(text: str) -> str:
     return cleaned.strip()
 
 
+_TRAILING_EOS_RE = re.compile(
+    r"(?:\s*(?:<\|endoftext\|>|<\|im_end\|>|<\|eot_id\|>|<｜end▁of▁sentence｜>))+\s*$",
+    flags=re.DOTALL,
+)
+
+
 def extract_code_block(text: str, language: str) -> str:
-    """Extract code for `language` after stripping `<think>...</think>` blocks."""
-    cleaned = strip_thinking_blocks(text)
+    """Extract code for `language` after stripping `<think>...</think>` blocks and trailing EOS markers."""
+    cleaned = _TRAILING_EOS_RE.sub("", strip_thinking_blocks(text)).strip()
     aliases = _LANG_ALIASES.get(language.lower(), (language.lower(),))
     fenced = list(
         re.finditer(
@@ -965,14 +971,14 @@ def extract_code_block(text: str, language: str) -> str:
     )
     if fenced:
         lang_matches = [
-            m.group(2).strip()
+            _TRAILING_EOS_RE.sub("", m.group(2)).strip()
             for m in fenced
             if m.group(1).strip().lower() in aliases
         ]
         if lang_matches:
             return lang_matches[-1]
-        return fenced[-1].group(2).strip()
-    return cleaned.strip()
+        return _TRAILING_EOS_RE.sub("", fenced[-1].group(2)).strip()
+    return cleaned
 
 
 def parse_vm_stat_swapouts() -> int | None:
