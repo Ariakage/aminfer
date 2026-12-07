@@ -218,6 +218,10 @@ _FC_HC_Q4: tuple[FunctionConstant, ...] = (
     FunctionConstant(9, "u32", 64),
     FunctionConstant(10, "bool", False),
 )
+_FC_HC_STAGE1_Q4: tuple[FunctionConstant, ...] = (
+    *_FC_HC_Q4,
+    FunctionConstant(11, "uint", 1),
+)
 _FC_Q4_G64: tuple[FunctionConstant, ...] = (
     FunctionConstant(0, "u32", 4),
     FunctionConstant(1, "u32", 64),
@@ -234,7 +238,7 @@ DEFAULT_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
         label="ami_qwen4_hc_stage1_batch",
         metal_file="src/kernels/hybrid_ops.metal",
         kernel_name="ami_qwen4_hc_stage1_batch",
-        function_constants=_FC_HC_Q4,
+        function_constants=_FC_HC_STAGE1_Q4,
         max_spill_bytes=0,
     ),
     KernelSpec(
@@ -255,7 +259,7 @@ DEFAULT_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
         label="ami_qwen4_hc_stage1_gemv",
         metal_file="src/kernels/hybrid_ops.metal",
         kernel_name="ami_qwen4_hc_stage1_gemv",
-        function_constants=_FC_HC_Q4,
+        function_constants=_FC_HC_STAGE1_Q4,
         max_spill_bytes=0,
     ),
     KernelSpec(

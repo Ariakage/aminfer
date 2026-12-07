@@ -332,12 +332,19 @@ class AgxMetadataParserTests(unittest.TestCase):
 class AgxCliAndGateTests(unittest.TestCase):
     def test_manifest_covers_19_baseline_kernels(self) -> None:
         self.assertEqual(len(DEFAULT_KERNEL_MANIFEST), 19)
-        labels = [spec.label for spec in DEFAULT_KERNEL_MANIFEST]
-        self.assertEqual(len(set(labels)), 19)
-        self.assertIn("ami_qwen4_hc_stage1_batch", labels)
-        self.assertIn("ami_moe_gate_up_swiglu", labels)
-        self.assertIn("ami_qwen4_hc_stage2_batch", labels)
-        self.assertIn("dflash2_grouped_conv", labels)
+        specs = {spec.label: spec for spec in DEFAULT_KERNEL_MANIFEST}
+        self.assertEqual(len(specs), 19)
+        self.assertIn("ami_qwen4_hc_stage1_batch", specs)
+        self.assertIn("ami_moe_gate_up_swiglu", specs)
+        self.assertIn("ami_qwen4_hc_stage2_batch", specs)
+        self.assertIn("dflash2_grouped_conv", specs)
+        fc11_bf16 = FunctionConstant(11, "uint", 1)
+        for stage1_label in ("ami_qwen4_hc_stage1_batch", "ami_qwen4_hc_stage1_gemv"):
+            self.assertIn(fc11_bf16, specs[stage1_label].function_constants)
+        for stage2_label in ("ami_qwen4_hc_stage2_batch", "qwen4_hc_stage2_gemv_q4"):
+            self.assertNotIn(
+                11, [fc.index for fc in specs[stage2_label].function_constants]
+            )
 
     def test_parse_arches_and_kernel_filter(self) -> None:
         self.assertEqual(parse_arches(None), ("applegpu_g16g",))
@@ -594,33 +601,43 @@ class LiveMetalToolchainAgxTests(unittest.TestCase):
                     "applegpu_g16g",
                     "--repo-root",
                     str(REPO_ROOT),
-                    "--report-only",
                     "--json",
                 ]
             )
         self.assertEqual(rc, 0)
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["checked_count"], 19)
+        self.assertEqual(payload["passed_count"], 19)
+        self.assertEqual(payload["failed_count"], 0)
         self.assertEqual(payload["exit_code"], 0)
-        self.assertFalse(payload["all_passed"])
+        self.assertTrue(payload["all_passed"])
 
         by_label = {row["label"]: row for row in payload["results"]}
         self.assertEqual(len(by_label), 19)
-        expected_spills = {
-            "ami_qwen4_hc_stage1_batch": 224,
-            "ami_moe_gate_up_swiglu": 96,
-            "ami_qwen4_hc_stage2_batch": 16,
-        }
         for label, row in by_label.items():
-            self.assertGreater(row["gpr"], 0)
-            self.assertGreater(row["text_bytes"], 0)
-            if label in expected_spills:
-                self.assertEqual(row["stack_spill_bytes"], expected_spills[label])
-                self.assertEqual(row["ti_spill_bytes"], 32)
-                self.assertFalse(row["passed"])
-            else:
-                self.assertEqual(row["stack_spill_bytes"], 0, msg=label)
-                self.assertTrue(row["passed"], msg=label)
+            self.assertGreater(row["gpr"], 0, msg=label)
+            self.assertLessEqual(row["gpr"], 96, msg=label)
+            self.assertGreater(row["text_bytes"], 0, msg=label)
+            self.assertEqual(row["stack_spill_bytes"], 0, msg=label)
+            self.assertTrue(row["passed"], msg=label)
+
+        for watched in (
+            "ami_qwen4_hc_stage1_batch",
+            "ami_moe_gate_up_swiglu",
+            "ami_qwen4_hc_stage2_batch",
+            "ami_qwen4_hc_stage1_gemv",
+            "ami_moe_down_proj",
+        ):
+            self.assertIn(watched, by_label)
+            self.assertEqual(by_label[watched]["stack_spill_bytes"], 0, msg=watched)
+            self.assertLessEqual(by_label[watched]["gpr"], 96, msg=watched)
+            self.assertTrue(by_label[watched]["passed"], msg=watched)
+
+        for stage1_label in ("ami_qwen4_hc_stage1_batch", "ami_qwen4_hc_stage1_gemv"):
+            self.assertIn(
+                {"index": 11, "kind": "uint", "value": 1},
+                by_label[stage1_label]["function_constants"],
+            )
 
 
 if __name__ == "__main__":
