@@ -188,7 +188,7 @@ const usage =
     \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
     \\                    [--no-two-stage-moe] [--no-g18-fusion]
     \\                    [-A|--no-ane-predictor] [-n|--max-tokens N] [-e|--ignore-eos] [-V|--no-verify-crc]
-    \\  serve             start the zero-allocation kqueue HTTP/SSE inference server (C7, C8, C14, C15, C18, C21, C22, C28, W19, W24, R10)
+    \\  serve             start the zero-allocation kqueue HTTP/SSE inference server (C7, C8, C14, C15, C18, C21, C22, C28, W19, W24)
     \\                    [-ABEhMNPSV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>]
     \\                    [-H|--host 127.0.0.1] [-p|--port 8080] [-u|--unix-socket <path>] [-a|--api-key <secret>]
     \\                    [--allow-public-no-auth] [--allow-any-host] [--cors-allow-origin <origin|none>] [--max-media-bytes N]

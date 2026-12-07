@@ -176,8 +176,13 @@ test "M1 ModelConfig.fromJson fails closed on unsupported rope_scaling and rope_
     try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0}}"));
     try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"factor\":4.0}}"));
     try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"factor\":4.0}}"));
+    try std.testing.expectError(error.UnsupportedRopeScaling, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_parameters\":{\"full_attention\":{\"rope_type\":\"linear\",\"factor\":8.0},\"sliding_attention\":{\"rope_type\":\"default\"}}}"));
+    try std.testing.expectError(error.InvalidConfig, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"factor\":-2.0}}"));
+    try std.testing.expectError(error.InvalidConfig, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"factor\":0.0}}"));
     try std.testing.expectError(error.InvalidJson, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":123}"));
     try std.testing.expectError(error.InvalidJson, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"rope_type\":42}}"));
+    try std.testing.expectError(error.InvalidJson, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_scaling\":{\"factor\":\"bad\"}}"));
+    try std.testing.expectError(error.InvalidJson, ModelConfig.fromJson(gpa, base_prefix ++ "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":\"bad\"}}"));
 }
 
 const SyntheticRecord = struct {

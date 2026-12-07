@@ -324,6 +324,15 @@ pub const ModelConfig = struct {
                 if (rs_val != .object) return error.InvalidJson;
                 const rs = rs_val.object;
 
+                // Fail closed on transformers v5 per-layer-type nested `rope_parameters`
+                // dicts (e.g. `{"full_attention": {...}, "sliding_attention": {...}}`).
+                {
+                    var it = rs.iterator();
+                    while (it.next()) |entry| {
+                        if (entry.value_ptr.* == .object) return error.UnsupportedRopeScaling;
+                    }
+                }
+
                 // Validate `rope_type` (transformers v5) and legacy `type` (v4).
                 // Qwen3Model only implements standard unscaled RoPE (with optional
                 // 3D `mrope_section`); fail closed on YaRN, linear, dynamic, llama3, etc.
@@ -339,12 +348,15 @@ pub const ModelConfig = struct {
                 if (rs.get("factor")) |fv| {
                     if (fv != .null) {
                         const f = jsonOptF32(rs, "factor") orelse return error.InvalidJson;
-                        if (!std.math.isFinite(f)) return error.InvalidConfig;
+                        if (!std.math.isFinite(f) or f <= 0.0) return error.InvalidConfig;
                         if (@abs(f - 1.0) > 1e-6) return error.UnsupportedRopeScaling;
                     }
                 }
-                if (jsonOptF32(rs, "rope_theta")) |rt| {
-                    rope_params_theta = rt;
+                if (rs.get("rope_theta")) |rtv| {
+                    if (rtv != .null) {
+                        const rt = jsonOptF32(rs, "rope_theta") orelse return error.InvalidJson;
+                        rope_params_theta = rt;
+                    }
                 }
                 if (rs.get("mrope_section")) |ms_val| {
                     if (ms_val == .array and ms_val.array.items.len == 3) {

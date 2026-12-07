@@ -1206,7 +1206,9 @@ pub inline fn ue8m0ToF32(e: u8) f32 {
     return @bitCast(bits);
 }
 
-/// Upstream `ggml` `iq2xxs_grid[256]` (8 x `u8` magnitudes in `{8, 25, 43}`).
+/// Upstream `ggml` `iq2xxs_grid[256]` (8 x `u8` magnitudes in `{8, 25, 43}`;
+/// MIT License — see `THIRD_PARTY_NOTICES.md`, along with `KSIGNS_IQ2XS` and
+/// `KMASK_IQ2XS` below).
 pub const IQ2XXS_GRID: [256]u64 = .{
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
@@ -2428,7 +2430,21 @@ pub const SmeDispatcher = struct {
     a_pack_scratch: []align(SVL_BYTES) u16,
     x_sums_scratch: []align(SVL_BYTES) f32,
 
+    const InitFault = union(enum) {
+        none,
+        fail_spawn_at: usize,
+        inject_worker_err: usize,
+    };
+
     pub fn init(allocator: std.mem.Allocator, config: DispatcherConfig) (Error || sysinfo.Error || std.Thread.SpawnError)!SmeDispatcher {
+        return initWithFault(allocator, config, .none);
+    }
+
+    fn initWithFault(
+        allocator: std.mem.Allocator,
+        config: DispatcherConfig,
+        comptime fault: InitFault,
+    ) (Error || sysinfo.Error || std.Thread.SpawnError)!SmeDispatcher {
         const caps = config.caps_override orelse try SmeCaps.probe();
         const tpc: usize = if (config.threads_per_cluster > 0)
             config.threads_per_cluster
@@ -2485,6 +2501,10 @@ pub const SmeDispatcher = struct {
         errdefer self.stopWorkersAndDestroySync();
 
         for (0..bg_count) |i| {
+            switch (comptime fault) {
+                .fail_spawn_at => |fail_i| if (i == fail_i) return error.SystemResources,
+                else => {},
+            }
             self.threads[i] = try std.Thread.spawn(.{}, workerMain, .{ state, i });
             self.bg_spawned += 1;
         }
@@ -2496,6 +2516,12 @@ pub const SmeDispatcher = struct {
             }
             _ = std.c.pthread_mutex_unlock(&state.init_mutex);
 
+            switch (comptime fault) {
+                .inject_worker_err => |err_i| if (err_i < bg_count) {
+                    state.worker_errors[err_i] = error.InvalidArgument;
+                },
+                else => {},
+            }
             for (0..bg_count) |i| {
                 if (state.worker_errors[i] != null) return error.WorkerInitFailed;
             }
@@ -7685,4 +7711,29 @@ test "F22.3: SmeLinearWeight.fromAmfEntry rejects invalid dtype and QuantParamKi
     @memset(nvfp4_blob, 0);
     const e_nvfp4_lut16 = makeEntryRawPk(.nvfp4_g16, @backingInt(amf.QuantParamKind.lut16_codebook), nvfp4_bytes);
     try std.testing.expectError(error.InvalidQuantParamKind, SmeLinearWeight.fromAmfEntry(&e_nvfp4_lut16, nvfp4_blob, null));
+}
+
+test "H1 SmeDispatcher.init allocation, partial-spawn, and worker-init failures clean up without double-free or leak" {
+    const gpa = std.testing.allocator;
+    const cfg: DispatcherConfig = .{
+        .total_threads = 4,
+        .a_pack_u16_cap = 32 * GROUP_SIZE,
+        .x_sums_f32_cap = 16,
+    };
+
+    // Pre-spawn allocations: SharedPoolState, a_pack_scratch, x_sums_scratch.
+    for (0..3) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        try std.testing.expectError(error.OutOfMemory, SmeDispatcher.init(fa.allocator(), cfg));
+    }
+
+    // Zero-spawned failure before any worker thread exists.
+    try std.testing.expectError(error.SystemResources, SmeDispatcher.initWithFault(gpa, cfg, .{ .fail_spawn_at = 0 }));
+
+    // Partial-spawn failure (1 of 3 background workers spawned) exercises live
+    // worker shutdown/join, pthread destroy, and single-free of all buffers.
+    try std.testing.expectError(error.SystemResources, SmeDispatcher.initWithFault(gpa, cfg, .{ .fail_spawn_at = 1 }));
+
+    // Post-handshake worker init error unwinds all spawned workers cleanly.
+    try std.testing.expectError(error.WorkerInitFailed, SmeDispatcher.initWithFault(gpa, cfg, .{ .inject_worker_err = 0 }));
 }

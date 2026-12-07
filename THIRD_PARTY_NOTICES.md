@@ -14,6 +14,8 @@ original licenses and copyright notices below.
   - `src/quant/formats.zig`: IQ quantization codebook and sign tables
     (`kmask_iq2xs`, `ksigns_iq2xs`, `iq2xxs_grid`, `iq2xs_grid`, `iq2s_grid`,
     `iq3xxs_grid`, `iq3s_grid`, `kvalues_iq4nl`, `iq1s_grid`)
+  - `src/cpu/sme.zig`: CPU/SME2 `IQ2_XXS` codebook and sign tables
+    (`IQ2XXS_GRID`, `KSIGNS_IQ2XS`, `KMASK_IQ2XS`)
   - `tools/src/aminfer_tools/gguf.py`: compressed IQ codebook copy
     (`_IQ_TABLES_B64`) and GGUF/GGML quantization block definitions
   - `src/kernels/quant_formats.metal`: `QF_KVALUES_IQ4NL` (`kvalues_iq4nl`),

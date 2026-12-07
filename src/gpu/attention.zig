@@ -5529,6 +5529,12 @@ test "M2/S1 ami_qknorm_rope_kv_write matches f64 RoPE reference at long position
     try verifyQkNormRopeKvWriteCase(4, 2, 64, 131071, true, 10_000_000.0);
     try verifyQkNormRopeKvWriteCase(8, 2, 128, 4095, false, 10_000.0);
     try verifyQkNormRopeKvWriteCase(8, 2, 128, 32767, false, 10_000.0);
+
+    // Also verify `ami_tree_qknorm_rope` against the exact `f64` reference at long positions.
+    try verifyTreeQkNormRopeCase(.f16, 4, 16, 4, 128, 4095, true, 1_000_000.0);
+    try verifyTreeQkNormRopeCase(.bf16, 4, 16, 4, 128, 32767, true, 1_000_000.0);
+    try verifyTreeQkNormRopeCase(.bf16, 4, 16, 4, 128, 131071, true, 1_000_000.0);
+    try verifyTreeQkNormRopeCase(.f16, 4, 4, 2, 64, 131071, true, 10_000_000.0);
 }
 
 fn verifyGqaDecodeCase(

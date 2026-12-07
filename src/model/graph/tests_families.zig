@@ -2779,8 +2779,29 @@ test "L6 F12.3 F14 F22 GraphConfig rejects bits 256 and NaN params, GraphModel r
         try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_parameters\":{\"rope_type\":\"llama3\",\"factor\":8.0}}"));
         try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"factor\":4.0}}"));
         try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"factor\":4.0}}"));
+        try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_parameters\":{\"full_attention\":{\"rope_type\":\"linear\",\"factor\":8.0},\"sliding_attention\":{\"rope_type\":\"default\"}}}"));
         try std.testing.expectError(error.InvalidConfig, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"type\":\"yarn\",\"factor\":4.0}}"));
+        try std.testing.expectError(error.InvalidConfig, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0},\"rope_scaling\":{\"rope_type\":\"default\"}}"));
+        try std.testing.expectError(error.InvalidConfig, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"default\",\"factor\":-1.0}}"));
+        try std.testing.expectError(error.InvalidConfig, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"beta_fast\":0.0}}"));
+        try std.testing.expectError(error.InvalidConfig, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":0}}"));
+        try std.testing.expectError(error.InvalidJson, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_scaling\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"mscale\":\"bad\"}}"));
+        try std.testing.expectError(error.InvalidJson, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_parameters\":{\"rope_type\":\"default\",\"rope_theta\":\"bad\"}}"));
         try std.testing.expectError(error.InvalidJson, GraphConfig.fromJson(allocator, g_prefix ++ "\"rope_parameters\":\"linear\"}"));
+
+        // Nested VLM `text_config` must still validate outer root `rope_scaling`/`rope_parameters`.
+        const vlm_outer_bad =
+            \\{"model_type":"qwen3_5","text_config":{"vocab_size":64,"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":32,"intermediate_size":64,"layer_types":["full_attention"]},"rope_scaling":{"rope_type":"linear","factor":4.0}}
+        ;
+        try std.testing.expectError(error.UnsupportedRopeScaling, GraphConfig.fromJson(allocator, vlm_outer_bad));
+
+        const vlm_outer_yarn =
+            \\{"model_type":"qwen3_5","text_config":{"vocab_size":64,"hidden_size":64,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":2,"head_dim":32,"intermediate_size":64,"layer_types":["full_attention"]},"rope_parameters":{"rope_type":"yarn","factor":4.0,"rope_theta":5000000.0}}
+        ;
+        var g_vlm = try GraphConfig.fromJson(allocator, vlm_outer_yarn);
+        defer g_vlm.deinit(allocator);
+        try std.testing.expectApproxEqAbs(@as(f32, 4.0), g_vlm.yarn.factor, 1e-6);
+        try std.testing.expectApproxEqAbs(@as(f32, 5_000_000.0), g_vlm.rope_theta, 1.0);
     }
 
     // L6: `GraphConfig.validate` must reject NaN / non-positive `rms_norm_eps` and `rope_theta`.

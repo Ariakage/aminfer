@@ -868,7 +868,21 @@ pub const EcorePreadPool = struct {
     buf_count: usize = 0,
     next_sync_tag: u64 = 0xEC04_0000_0000_0001,
 
+    const InitFault = union(enum) {
+        none,
+        fail_spawn_at: usize,
+        inject_worker_err: usize,
+    };
+
     pub fn init(allocator: std.mem.Allocator, config: EcorePoolConfig) EcorePoolError!EcorePreadPool {
+        return initWithFault(allocator, config, .none);
+    }
+
+    fn initWithFault(
+        allocator: std.mem.Allocator,
+        config: EcorePoolConfig,
+        comptime fault: InitFault,
+    ) EcorePoolError!EcorePreadPool {
         if (config.max_inflight == 0 or config.max_inflight > MAX_INFLIGHT) return error.InvalidArgument;
         if (config.worker_count == 0 or config.worker_count > MAX_WORKERS) return error.InvalidArgument;
         switch (config.qos_class) {
@@ -926,6 +940,10 @@ pub const EcorePreadPool = struct {
         errdefer pool.stopWorkersAndDestroySync();
 
         for (0..config.worker_count) |i| {
+            switch (comptime fault) {
+                .fail_spawn_at => |fail_i| if (i == fail_i) return error.SystemResources,
+                else => {},
+            }
             pool.threads[i] = try std.Thread.spawn(.{}, workerMain, .{ state, i });
             pool.spawned += 1;
         }
@@ -937,6 +955,12 @@ pub const EcorePreadPool = struct {
         }
         _ = std.c.pthread_mutex_unlock(&state.init_mutex);
 
+        switch (comptime fault) {
+            .inject_worker_err => |err_i| if (err_i < config.worker_count) {
+                state.worker_errors[err_i] = error.InvalidArgument;
+            },
+            else => {},
+        }
         for (0..config.worker_count) |i| {
             if (state.worker_errors[i]) |err| return err;
         }
@@ -2532,4 +2556,29 @@ test "P1.2 kqueue_aio clamps max_inflight to kern.aioprocmax while ecore_pread h
     defer pread_reader.deinit(gpa);
     try std.testing.expectEqual(IoBackend.ecore_pread, pread_reader.activeBackend());
     try std.testing.expectEqual(MAX_INFLIGHT, pread_reader.maxInflight());
+}
+
+test "H1 EcorePreadPool.init allocation, partial-spawn, and worker-init failures clean up without double-free or leak" {
+    const gpa = std.testing.allocator;
+    const cfg: EcorePoolConfig = .{
+        .max_inflight = 8,
+        .worker_count = 2,
+        .qos_class = .utility,
+    };
+
+    // Pre-spawn allocations: State, req_slots, comp_slots, buffered.
+    for (0..4) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        try std.testing.expectError(error.OutOfMemory, EcorePreadPool.init(fa.allocator(), cfg));
+    }
+
+    // Zero-spawned failure before any worker thread exists.
+    try std.testing.expectError(error.SystemResources, EcorePreadPool.initWithFault(gpa, cfg, .{ .fail_spawn_at = 0 }));
+
+    // Partial-spawn failure (1 of 2 workers spawned) exercises live worker
+    // shutdown/join, pthread destroy, and single-free of all allocations.
+    try std.testing.expectError(error.SystemResources, EcorePreadPool.initWithFault(gpa, cfg, .{ .fail_spawn_at = 1 }));
+
+    // Post-handshake worker init error unwinds all spawned workers cleanly.
+    try std.testing.expectError(error.InvalidArgument, EcorePreadPool.initWithFault(gpa, cfg, .{ .inject_worker_err = 0 }));
 }

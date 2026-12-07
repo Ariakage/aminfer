@@ -14423,3 +14423,209 @@ test "M9.14 DFlash2 and DFlash GPU f32 residual stream massive-activation (>100k
         }
     }
 }
+
+test "M2/S1 dflare_gpu.metal RoPE kernels match f64 reference at long positions 4095, 32767, 131071" {
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const qk_pipe = try metal.Pipeline.init(device, library, "dflare_qk_norm_rope");
+    defer qk_pipe.close();
+    const ctx_pipe = try metal.Pipeline.init(device, library, "dflare_ctx_kv_norm_rope_store");
+    defer ctx_pipe.close();
+
+    var compute = try metal.Compute.init(device);
+    defer compute.close();
+
+    const Case = struct {
+        pos: u32,
+        head_dim: u32,
+        rope_dim: u32,
+        theta: f32,
+    };
+    const cases = [_]Case{
+        .{ .pos = 4095, .head_dim = 128, .rope_dim = 128, .theta = 1_000_000.0 },
+        .{ .pos = 32767, .head_dim = 128, .rope_dim = 128, .theta = 1_000_000.0 },
+        .{ .pos = 131071, .head_dim = 128, .rope_dim = 128, .theta = 1_000_000.0 },
+        .{ .pos = 131071, .head_dim = 128, .rope_dim = 64, .theta = 10_000_000.0 },
+    };
+
+    const num_q_heads: u32 = 4;
+    const num_kv_heads: u32 = 2;
+    const seq_len: u32 = 2;
+    const max_ctx: u32 = 8;
+    const rms_eps: f32 = 1e-6;
+
+    const refHeadF64 = struct {
+        fn run(src: []const f16, norm_w: []const f32, out: []f32, rope_dim: u32, pos: u32, eps: f32, theta: f32) void {
+            const d = src.len;
+            var sum_sq: f64 = 0.0;
+            for (src) |v| {
+                const fv: f64 = @floatCast(v);
+                sum_sq += fv * fv;
+            }
+            const inv_rms: f64 = 1.0 / @sqrt(sum_sq / @as(f64, @floatFromInt(d)) + @as(f64, eps));
+            for (0..d) |i| {
+                out[i] = @floatCast(@as(f64, @floatCast(src[i])) * inv_rms * @as(f64, norm_w[i]));
+            }
+            const eff_rope: usize = if (rope_dim > 0 and rope_dim <= d) rope_dim else d;
+            const half_rot = eff_rope / 2;
+            const log_theta: f64 = @log(@as(f64, theta));
+            const pos_f: f64 = @floatFromInt(pos);
+            for (0..half_rot) |i| {
+                const freq: f64 = @exp(-log_theta * (@as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(eff_rope))));
+                const angle: f64 = pos_f * freq;
+                const c: f64 = @cos(angle);
+                const s: f64 = @sin(angle);
+                const x0: f64 = out[i];
+                const x1: f64 = out[i + half_rot];
+                out[i] = @floatCast(x0 * c - x1 * s);
+                out[i + half_rot] = @floatCast(x0 * s + x1 * c);
+            }
+        }
+    }.run;
+
+    const cap = try page.alignUp(2 * page.APPLE_PAGE_SIZE);
+    var arena = try arena_mod.WiredArena.init(cap, testBudget(cap + page.APPLE_PAGE_SIZE));
+    defer arena.deinit();
+
+    const max_hd: usize = 128;
+    const q_raw = try arena.allocAligned(amf.align64(seq_len * num_q_heads * max_hd * @sizeOf(f16)), 64);
+    const k_raw = try arena.allocAligned(amf.align64(seq_len * num_kv_heads * max_hd * @sizeOf(f16)), 64);
+    const ctx_k_in_raw = try arena.allocAligned(amf.align64(seq_len * num_kv_heads * max_hd * @sizeOf(f16)), 64);
+    const ctx_v_in_raw = try arena.allocAligned(amf.align64(seq_len * num_kv_heads * max_hd * @sizeOf(f16)), 64);
+    const ctx_k_out_raw = try arena.allocAligned(amf.align64(max_ctx * num_kv_heads * max_hd * @sizeOf(f16)), 64);
+    const ctx_v_out_raw = try arena.allocAligned(amf.align64(max_ctx * num_kv_heads * max_hd * @sizeOf(f16)), 64);
+    const qn_raw = try arena.allocAligned(amf.align64(max_hd * @sizeOf(f32)), 64);
+    const kn_raw = try arena.allocAligned(amf.align64(max_hd * @sizeOf(f32)), 64);
+
+    const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer gpu_buf.close();
+    try compute.makeResident(&.{gpu_buf});
+
+    const q_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_raw));
+    const k_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, k_raw));
+    const ctx_k_in: []f16 = @alignCast(std.mem.bytesAsSlice(f16, ctx_k_in_raw));
+    const ctx_v_in: []f16 = @alignCast(std.mem.bytesAsSlice(f16, ctx_v_in_raw));
+    const ctx_k_out: []f16 = @alignCast(std.mem.bytesAsSlice(f16, ctx_k_out_raw));
+    const ctx_v_out: []f16 = @alignCast(std.mem.bytesAsSlice(f16, ctx_v_out_raw));
+    const qn_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, qn_raw));
+    const kn_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, kn_raw));
+
+    var q_ref_buf: [seq_len * num_q_heads * max_hd]f32 = undefined;
+    var k_ref_buf: [seq_len * num_kv_heads * max_hd]f32 = undefined;
+
+    for (cases) |c| {
+        const hd: usize = c.head_dim;
+        const q_elems = @as(usize, seq_len) * num_q_heads * hd;
+        const kv_elems = @as(usize, seq_len) * num_kv_heads * hd;
+
+        for (0..q_elems) |i| {
+            const v: i32 = @as(i32, @intCast((i * 13 + 3) % 29)) - 14;
+            q_f16[i] = @floatCast(@as(f32, @floatFromInt(v)) * 0.125);
+        }
+        for (0..kv_elems) |i| {
+            const v: i32 = @as(i32, @intCast((i * 17 + 5) % 27)) - 13;
+            k_f16[i] = @floatCast(@as(f32, @floatFromInt(v)) * 0.125);
+            ctx_k_in[i] = k_f16[i];
+            ctx_v_in[i] = @floatCast(@as(f32, @floatFromInt(@as(i32, @intCast((i * 23 + 7) % 31)) - 15)) * 0.0625);
+        }
+        for (0..hd) |i| {
+            qn_f32[i] = 0.75 + 0.04 * @as(f32, @floatFromInt(i % 13));
+            kn_f32[i] = 0.60 + 0.05 * @as(f32, @floatFromInt(i % 11));
+        }
+        @memset(ctx_k_out, 0);
+        @memset(ctx_v_out, 0);
+
+        for (0..seq_len) |ti| {
+            const tok_pos = c.pos + @as(u32, @intCast(ti));
+            for (0..num_q_heads) |h| {
+                const off = (ti * num_q_heads + h) * hd;
+                refHeadF64(q_f16[off .. off + hd], qn_f32[0..hd], q_ref_buf[off .. off + hd], c.rope_dim, tok_pos, rms_eps, c.theta);
+            }
+            for (0..num_kv_heads) |h| {
+                const off = (ti * num_kv_heads + h) * hd;
+                refHeadF64(k_f16[off .. off + hd], kn_f32[0..hd], k_ref_buf[off .. off + hd], c.rope_dim, tok_pos, rms_eps, c.theta);
+            }
+        }
+
+        const qp: DFlareQkNormRopeParams = .{
+            .seq_len = seq_len,
+            .num_q_heads = num_q_heads,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = c.head_dim,
+            .anchor_pos = c.pos,
+            .has_q_norm = 1,
+            .has_k_norm = 1,
+            .rope_dim = c.rope_dim,
+            .rms_eps = rms_eps,
+            .rope_theta = c.theta,
+        };
+        const sp: DFlareCtxKvStoreParams = .{
+            .num_pos = seq_len,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = c.head_dim,
+            .start_pos = c.pos,
+            .max_ctx = max_ctx,
+            .layer_elem_off = 0,
+            .has_k_norm = 1,
+            .rope_zero_pos = 0,
+            .rms_eps = rms_eps,
+            .rope_theta = c.theta,
+            .rope_dim = c.rope_dim,
+        };
+
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try frame.encodeThreadgroups(
+            qk_pipe,
+            &.{
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) },
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(k_raw.ptr) },
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(qn_raw.ptr) },
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(kn_raw.ptr) },
+            },
+            std.mem.asBytes(&qp),
+            .{ num_q_heads + num_kv_heads, seq_len, 1 },
+            .{ 128, 1, 1 },
+            false,
+        );
+        try frame.encodeThreadgroups(
+            ctx_pipe,
+            &.{
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(ctx_k_in_raw.ptr) },
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(ctx_v_in_raw.ptr) },
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(kn_raw.ptr) },
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(ctx_k_out_raw.ptr) },
+                .{ .buffer = gpu_buf, .offset = arena.offsetOf(ctx_v_out_raw.ptr) },
+            },
+            std.mem.asBytes(&sp),
+            .{ num_kv_heads, seq_len, 1 },
+            .{ 128, 1, 1 },
+            false,
+        );
+        const sig = try frame.commit();
+        try compute.wait(sig, 5000);
+
+        for (0..q_elems) |i| {
+            const got: f32 = @floatCast(q_f16[i]);
+            const expected = q_ref_buf[i];
+            try std.testing.expectApproxEqAbs(expected, got, @max(0.01, @abs(expected) * 0.01));
+        }
+        for (0..kv_elems) |i| {
+            const got: f32 = @floatCast(k_f16[i]);
+            const expected = k_ref_buf[i];
+            try std.testing.expectApproxEqAbs(expected, got, @max(0.01, @abs(expected) * 0.01));
+        }
+        const kv_dim = @as(usize, num_kv_heads) * hd;
+        for (0..seq_len) |ti| {
+            const slot = (c.pos + @as(u32, @intCast(ti))) % max_ctx;
+            for (0..kv_dim) |j| {
+                const got_k: f32 = @floatCast(ctx_k_out[slot * kv_dim + j]);
+                const exp_k = k_ref_buf[ti * kv_dim + j];
+                try std.testing.expectApproxEqAbs(exp_k, got_k, @max(0.01, @abs(exp_k) * 0.01));
+                try std.testing.expectEqual(ctx_v_in[ti * kv_dim + j], ctx_v_out[slot * kv_dim + j]);
+            }
+        }
+    }
+}
