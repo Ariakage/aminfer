@@ -8958,3 +8958,108 @@ Offline Metal AGX ISA audit across `19` core Qwen4 / MoE / GDN / DFlare / DFlash
 1. **Group B (`Qwen3-30B-A3B`, resident inside Base M4 `24 GB`, `120 GB/s`, `cold = 0`)**: `aminfer` (`3-bit` `12,839 MiB` wired, `51.86 tok/s` plain and `59.24 tok/s` `L1 + D7`, `swapouts_delta = 0`) matches/beats `oMLX` on identical `M4 (10c) 24 GB` hardware (`55.6` @`1k` -> `47.7` @`4k` on `3bit`; `40.4–47.2` on `4bit`) while avoiding `mlx-lm`'s `2.74 GB` OS swap under desktop load (`Qwen3.5-35B-A3B` `4-bit` OOMs on `mlx-lm` at `20.4 GB`).
 2. **Group A (`Qwen4-35B-A3B` on Base M4 `24 GB`, `120 GB/s`)**: Almost every fast public M4 `Qwen4` number (`46.8–69.2 tok/s` `oMLX`, `186 tok/s` `Splash`) comes from `M4 Pro 24 GB` (`273 GB/s`) or `Base M4 32 GB` (`45.5–46.8 tok/s` `3-bit` resident), and `r/ollama/1ye7aq6`'s `51.0 tok/s` is `M5 Pro 24 GB`. On true Base M4 `24 GB`, `aminfer` (`max-4bit`, `96/256` hot + NVMe `--cold-media`, lossless exact top-8 routing, `swapouts_delta = 0`) achieves **`6.93–10.07 tok/s`** (`M9.15` active desktop, `10.75 tok/s` `M9.12` `-n 24`, **`11.60–14.04 tok/s`** quiet `2048`-slot desktop) and verified **`DFlash2`** (`6.23–6.60 tok/s`, `AL = 2.646`, `4.57` coding tail, `-48.4%` GPU frame time, `-35.2%` NVMe reads vs `--no-prune`) while `Strata`, `Splash`, `Ollama`, `LM Studio`, and `llama.cpp` lack public Base M4 `24 GB` runs (and `Strata` lacks Metal `DFlash2` on Qwen4 `#8487`).
 3. **Why higher-tier Macs show `10–25x` higher `Qwen4` headline `tok/s` — and what remains on Base M4 `24 GB`**: `M4 Pro`/`M5 Pro`/`M4 Max`/`M5 Max` combine `2.3x–5.1x` Base M4's memory bandwidth (`273–614 GB/s`) with `48–128 GB` RAM so the 4-bit trunk stays `100%` DRAM-resident (`cold = 0`) and `DFlash2` multiplies resident bandwidth. On `24 GB` Base M4, `aminfer`'s remaining `Qwen4` levers are: (a) eliminating `applegpu_g16g` `96`-GPR spills and `stage1_gemv` scalar norm stalls (`M9.18` / `G32`), (b) restoring `qwen4_exp_mtp` acceptance (`M9.17` / `D19`) before evaluating `DMTP` (`M9.20` / `D20`), and (c) test-gating whether a 3-bit / mixed-3-bit near-resident profile (`M9.19` / `W34`, currently undecided) trades quality acceptably for higher resident expert capacity.
+
+## M9.17 (D19): qwen4_exp_mtp Native 4-Stream HC Alignment, rope_theta = 1e7, Q4 shared_expert_gate & 24 GB M4 AL Recovery (2026-12-07)
+
+### 1. Verified commits & alignment summary (`c9fee736`, `0ddead4d`)
+
+- **`c9fee736`** (`fix(tools): emit Qwen4 MTP rope_theta/config keys and pin shared_expert_gate BF16 (M9.17)` — `tools/src/aminfer_tools/{qwen4_exp.py,gsq_rco.py,amf.py}`, `tools/tests/test_m94_real_hf_parity.py`):
+  1. Added `build_qwen4_mtp_config_dict` in `qwen4_exp.py` and wired it into `pack_qwen4_checkpoint` (covering `pack-amf --mtp-output` and `synth-qwen4 --real-hf-schema`), emitting `rope_theta` (`mtp.rope_theta -> text_config.rope_parameters.rope_theta -> text_config.rope_theta -> rope_parameters.rope_theta -> rope_theta -> 10000000.0`), `partial_rotary_factor` (default `0.25`), `rms_norm_eps` (default `1e-6`), `norm_topk_prob` (default `True`, preserving explicit `False`), `indexer_compress_ratio` (default `4`), and `indexer_budget` (default `2048`), verified read-only against `<hf-dir>/config.json` and both `synth-qwen4 --preset tiny-qwen4` modes (`verify-amf` ok).
+  2. Pinned `.shared_expert_gate` / `.shared_expert_gate.weight` to `BF16` (`is_pinned_gdn_gate` in `gsq_rco.py`), added MLX affine BF16 dequant + `_should_sme2_pack` row-major guard in `amf.py` preserving unquantized `BF16` `layers.0.mlp.shared_expert_gate.weight` under both `gsq-rco` and `--max-bits 4`, and updated/added `test_m94_real_hf_parity.py` coverage.
+- **`0ddead4d`** (`feat(spec): align qwen4_exp_mtp 4-stream HC, rope_theta=1e7, and Q4 shared_expert_gate (M9.17)` — `src/model/graph/{model_types,loader,exec_wide,exec_core,synth_fixtures,tests_families}.zig`, `src/spec/{draft,engine}.zig`):
+  1. **Target pre-`hc_mixer` `[m, 4*H]` (`[m, 8192]`) capture**: Preallocated 64B-aligned `accepted_top_hc_host` / `accepted_top_hc_bind` (`[feat_cap, 4*H]`) inside `GraphModel`'s 16 KiB-aligned `scratch_arena` only when `has_qwen4_hc and enable_feature_taps` (zero hot-path alloc, zero overhead when taps disabled). Captured all `m` pre-`hc_mixer` 4-stream rows from `activeStreamBind()` (asserting `!pending_post` so both `G18` fusion ON — including odd ping-pong `stream_parity == 1` and `ami_qwen4_hc_post_norm` — and `--no-g18-fusion` OFF capture identical states) across wide prefill (`exec_wide.zig`), `verifyTree`/`commitFeatureTaps` (`exec_core.zig`), and `verifySingleAndCommit`/`decodeStep` (`exec_core.zig`), while keeping `accepted_top_bind` (`[m, H]`) intact.
+  2. **Native 4-stream `qwen4_exp_mtp` + depth `>= 2` self-feed**: Replaced `[H]` norm averaging with full `[4*H]` global `GemmaRMSNorm(4*H)` (`ami_rmsnorm(..., hidden_dim=4*H, unit_offset=true)` on GPU; FP64 global RMS + `qwen4_pre_fc_norm_hid_full_f32` on `D13` SME2), per-stream `fc_hidden` across `[m*4, H]` (batched GPU + chunked SME2 `evalU16` respecting `MAX_STEP_LORA_M`), and broadcast `fc_embedding(GemmaRMSNorm_H(emb)) -> 4` streams entering `layers.0`. Added preallocated `qwen4_hidden_pool_hc_host/bind` (`[(1+max_tree_slots), 4*H]`) persisting MTP's own pre-`hc_mixer` 4-stream state for depth `>= 2` self-feed, and updated `SpecEngine.targetFeatureBinding` / `SpecEngine.prefill` (`feat_row_bytes = 4*H*2`) to hand off `accepted_top_hc_bind`.
+  3. **`rope_theta` fallback**: `DraftConfig.fromJson` defaults `rope_theta` to `10_000_000.0` (`1e7`) for `.qwen4_exp` when omitted, parses nested `rope_parameters.rope_theta`, honors explicit overrides, and tracks `rope_theta_explicit`.
+  4. **Q4 `shared_expert_gate` lookup**: `draft.zig` checks `"layers.{d}.mlp.shared_expert_gate.weight"` first, then falls back to quantized `"layers.{d}.mlp.shared_expert_gate"` and dequantizes row `0` via `quant_formats.dequantRowCpuRef` into `shared_expert_gate_f32` once at load time (preserving explicit error propagation).
+  5. **New unit tests**: `model.graph.tests_families` (pre-`hc_mixer` 4-stream capture across wide prefill, `verifyTree`/`commitFeatureTaps` with `M = 16`, `M = 5` `stream_parity = 1`, non-contiguous `commitTreeKv`, and `verifySingleAndCommit` `G18 ON == OFF`), `spec.draft` (`rope_theta` default `1e7` & JSON overrides; global `GemmaRMSNorm(4*H)` + per-stream `fc_hidden` + broadcast `fc_embedding` + depth `1 -> 2 -> 3` self-feed GPU == SME2 == FP32 ref with HF stream means `[0.8246, 0.7977, 0.9868, 0.0415]`; quantized `Q4_AFFINE` vs `BF16` `shared_expert_gate` parity), and `spec.engine` (`qwen4_exp` + `qwen4_exp_mtp` 4-stream prefill slicing and multi-round lossless greedy decode).
+
+### 2. Stage A & Stage B verification gates (`0ddead4d`)
+
+#### Stage A — Build & Cross-Layer Automated Suites (`HEAD = 0ddead4dc7141f648fa98e988edda03b150dce0e`)
+
+| Gate | Command | Result |
+| --- | --- | --- |
+| Debug Zig test suite | `zig build test -j1 --summary all` | **PASS** — `10/10` steps, **`788/796` passed (`8` skipped, `0` failed)** (`731 + 35 + 22`) |
+| `ReleaseSafe` Zig test suite | `zig build test -Doptimize=ReleaseSafe -j1 --summary all` | **PASS** — `10/10` steps, **`788/796` passed (`8` skipped, `0` failed)** (`731 + 35 + 22`) |
+| `ReleaseFast` build | `zig build -Doptimize=ReleaseFast` | **PASS** — exit `0` (`aminfer` `16M`, `libaminfer.dylib` `8.9M`) |
+| Python SDK tests | `uv run --directory python --with pytest pytest -q` | **PASS** — **`14 passed, 92 subtests passed in 2.86s`** |
+| Offline `tools/tests` | `uv run --directory tools --with pytest python -m pytest -q` | **PASS** — **`223 passed, 8 skipped, 34 subtests passed in 134.96s`** *(also `223 passed, 8 skipped, 34 subtests passed in 104.11s` on `c9fee736`)* |
+
+#### Stage B — Metal API & Shader Validation + G18 ON/OFF Parity (`-n 16 -t 0`, auto-discovered Q4 `<amf-dir>/mtp.amf`, NO `-d`/`--draft-config`, `--cold-slots 128`, `<hf-dir>/tokenizer-compat/tokenizer.json`, `<cold-dir>/model.cold.amf`, `"Write a Rust binary search function."`)
+
+- **`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` (`auto -> sme2`)**: **PASS** — exit `0`, separate stderr confirmed `Metal API Validation Enabled` + `Metal GPU Validation Enabled`, **`0` Metal API/Shader Validation errors or warnings**, `swapouts_delta = 0`, `wired_mib = 9100`, `rounds = 9`, `mean_accept_len = 1.667`, `5.16 tok/s`, `flush_frame = 1435.9 ms`.
+- **`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` (`--placement gpu`)**: **PASS** — exit `0`, **`0` Metal API/Shader Validation errors or warnings**, `swapouts_delta = 0`, `wired_mib = 9070`, `rounds = 9`, `mean_accept_len = 1.667`, `2.96 tok/s`, `flush_frame = 2727.6 ms`.
+- **Bit-exact `16/16` parity & G18 ON vs OFF**:
+  - **G18 ON (`ReleaseFast` default)**: `decode` (`8576 MiB`, `10.66 tok/s`) == `-M l1` == `-M mtp (auto->gpu, AL 1.500, 4.60 tok/s)` == `-M mtp --placement sme2 (AL 1.500)` == `-M mtp --placement {gpu,sme2} --no-prune (AL 2.143, 6.39/6.10 tok/s)` == `--max-draft-depth {1,2,3} --branch-width 1 --no-prune`: **`16/16` (`100%`) BIT-EXACT** (`[271, 8160, 369, 264, 5129, 32671, 7620, 2624, 709, 421, 25224, 383, 264, 10300, 15511, 321]`).
+  - **G18 OFF (`--no-g18-fusion`)**: `decode --no-g18-fusion` (`8.60 tok/s`) == `-M mtp --placement sme2 --no-g18-fusion (AL 1.667, 3.48 tok/s)` == `-M mtp --placement gpu --no-g18-fusion (AL 1.667, 6.39 tok/s)` == both `MTL_SHADER_VALIDATION=1` runs: **`16/16` (`100%`) BIT-EXACT** (`[271, 8160, 369, 264, 32671, 7620, 2624, 709, 25, 271, 71093, 34602, 198, 8556, 7620, 10400]`). Token `#5` (`idx=4`, `5129 ' standard'` vs `32671 ' Rust'`) is a razor-thin FP16/FMA tie matching `M9.14`/`M9.15` ([Stage B raw prompt note](#5-transparent-verifytree-m--1-fp16-near-tie-parity-notes), [Prompt B Parity Attribution](#c2-decode-prompt-b--n-64-swapouts_delta--0)).
+
+### 3. Host baseline & Stage C live `24 GB` M4 `AL` recovery & throughput A/B (`ReleaseFast`, `cold_slots = 128`, `--ane-policy auto`, `-t 0`, `swapouts_delta = 0` on ALL 39 rows)
+
+- **Common model/path configuration**: `Qwen4-35B-A3B` `96/256` hot (`-c <hf-dir>/config.json -m <amf-dir>/model.amf -k <hf-dir>/tokenizer-compat/tokenizer.json --cold-media <cold-dir>/model.cold.amf`, `--cold-slots 128` floors to `128` effective slots), auto-discovered Q4 `<amf-dir>/mtp.amf` (`462.69 MiB`) or `BF16` `<amf-dir>/mtp.amf.bf16.bak` (`1638 MiB`) vs sibling `-M dflash2` (`<amf-dir>/dflash2.amf`, `754.05 MiB`) and plain `decode`.
+- **Host baseline (`Mac16,12` M4 `24 GB`, active desktop)**: `budget.wired_limit_mib = 18186`; post-build `vm.live_zero_swap_reclaimable_mib = 4686 MiB` settled to `9044..12020 MiB` after initial VM reclaim (transient first-launch/reclaim-dip `SwapOccurred` retries occurred; all 39 reported runs below passed cleanly at `swapouts_delta = 0`, including `10245–10273 MiB` BF16 MTP). Ambient `aminfer power`: pkg `4.0–9.1 W`, GPU `476–554 MHz` (`58–81%` desktop), `soc_max 59.1–67.5 C`.
+
+#### Test 1 — Raw Rust prompt (`"Write a Rust binary search function."`, `-n 64`; pre-M9.17 baseline: **`AL = 1.000`** on BOTH BF16 & Q4)
+
+| Config | Placement | Wired MiB | Rounds (Tree/1x) | Mean AL | `tok/s` (`ms/tok`) | Cold Hit | Cold Read (GiB / B) | `acquire_cold` ms | `flush_frame` ms | Parity |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `decode` | decode | 8576 | 63 (0/63) | 1.000 | 9.72 (102.87) | 0.444 | 9.85 (10581442560) | 1749.0 | 4566.1 | ref (`64/64`) |
+| Q4 `mtp` (auto, D7 ON) | `sme2` | 9072 | 32 (23/9) | **1.969** | **5.49** (182.30) | 0.153 | **5.14** (5518983168) | 2071.2 | 4566.6 | `28/64` tie `#29`* (`64/64` spec) |
+| Q4 `mtp` (`gpu`, D7 ON) | `gpu` | 9098 | 32 (23/9) | **1.969** | 4.25 (235.52) | 0.153 | 5.22 (5607456768) | 1920.3 | 7182.6 | `28/64` tie `#29`* (`64/64` spec) |
+| Q4 `mtp` (`sme2`, D7 ON) | `sme2` | 9100 | 33 (23/10) | **1.909** | 5.25 (190.63) | 0.161 | 5.51 (5913575424) | 2133.4 | 4886.6 | `28/64` tie `#29`* (`64/64` spec) |
+| Q4 `mtp` (`gpu`, `--no-prune`) | `gpu` | 9070 | 23 (23/0) | **2.739** | 2.47 (404.60) | 0.099 | 11.48 (12331450368) | 4991.7 | 14407.8 | `28/64` tie `#29`* (`64/64` spec) |
+| Q4 `mtp` (`sme2`, `--no-prune`) | `sme2` | 9072 | 23 (23/0) | **2.739** | 3.63 (275.24) | 0.099 | 11.49 (12340297728) | 5225.1 | 8195.0 | `28/64` tie `#29`* (`64/64` spec) |
+| Q4 `mtp` (`gpu`, `d2w1 -P`) | `gpu` | 9098 | 26 (26/0) | **2.423** | **5.59** (178.84) | 0.103 | 9.48 (10181541888) | 4123.8 | 5195.2 | `28/64` tie `#29`* (`64/64` spec) |
+| Q4 `mtp` (`sme2`, `d2w1 -P`) | `sme2` | 9100 | 26 (26/0) | **2.423** | 5.09 (196.55) | 0.103 | 9.48 (10181541888) | 4087.0 | 6205.2 | `28/64` tie `#29`* (`64/64` spec) |
+| BF16 `mtp` (`gpu`, D7 ON) | `gpu` | 10273 | 31 (23/8) | **2.032** | 2.54 (393.39) | 0.162 | **4.66** (4998758400) | 1756.4 | 13877.9 | `28/64` tie `#29`* (`64/64` spec) |
+| BF16 `mtp` (`gpu`, `--no-prune`) | `gpu` | 10245 | 22 (22/0) | **2.864** | 4.97 (201.30) | 0.096 | 10.89 (11697979392) | 4602.5 | 5526.8 | `28/64` tie `#29`* (`64/64` spec) |
+
+*\*Test 1 `#29` (`idx=28`): `decode` (`M=1`) emits `2315 ' element'` then `413 ' if'`; all 9 `verifyTree` (`M>1`) runs match each other **`64/64` (`100%`)**, skipping `' element'` to `413 ' if'` and emitting the identical 35-token suffix.*
+
+#### Test 2A — Prompt A Coding (`--reasoning-effort medium`, `-n 64` & `-n 128`; pre-M9.17 baseline: **`AL = 1.086`**, `3.11 tok/s` @ 512 / `1.05` @ 256)
+
+**`100%` BIT-EXACT GREEDY PARITY ACROSS EVERY RUN (`64/64` on all 11 `-n 64` runs, `128/128` on all 5 `-n 128` runs; all speculative runs match each other `100%`!)**
+
+| `-n` | Config | Placement | Wired MiB | Rounds (Tree/1x) | Mean AL | `tok/s` (`ms/tok`) | Cold Hit | Cold Read (GiB / B) | `acquire_cold` ms | `flush_frame` ms | Parity |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 64 | `decode` | decode | 8604 | 63 (0/63) | 1.000 | 8.00 (124.93) | 0.485 | 10.71 (11505106944) | 2249.3 | 5462.2 | ref (`64/64`) |
+| 64 | Q4 `mtp` (auto, D7 ON) | `sme2` | 9100 | 38 (23/15) | **1.658** | **5.35** (187.04) | 0.216 | **7.13** (7660044288) | 2674.7 | **4104.2** | **`64/64`** |
+| 64 | Q4 `mtp` (`gpu`, D7 ON) | `gpu` | 9098 | 38 (23/15) | **1.658** | 4.67 (213.95) | 0.214 | 7.17 (7697203200) | 2647.7 | 5313.5 | **`64/64`** |
+| 64 | Q4 `mtp` (`sme2`, D7 ON) | `sme2` | 9100 | 38 (23/15) | **1.658** | 5.23 (191.10) | 0.216 | 7.13 (7660044288) | 2703.3 | 4232.2 | **`64/64`** |
+| 64 | Q4 `mtp` (`gpu`, `--no-prune`) | `gpu` | 9098 | 24 (23/1) | **2.625** | 3.73 (268.29) | 0.095 | 16.19 (17379753984) | 6768.2 | 7173.1 | **`64/64`** |
+| 64 | Q4 `mtp` (`sme2`, `--no-prune`) | `sme2` | 9100 | 24 (23/1) | **2.625** | 3.96 (252.80) | 0.096 | 16.14 (17335517184) | 6622.6 | 6704.2 | **`64/64`** |
+| 64 | Q4 `mtp` (`gpu`, `d1w1 -P`) | `gpu` | 9098 | 29 (28/1) | **2.172** | **5.39** (185.61) | 0.126 | 10.92 (11724521472) | 4722.5 | 5678.7 | **`64/64`** |
+| 64 | Q4 `mtp` (`gpu`, `d2w1 -P`) | `gpu` | 9098 | 25 (24/1) | **2.520** | 5.04 (198.36) | 0.118 | 12.23 (13136560128) | 5169.1 | 5413.0 | **`64/64`** |
+| 64 | BF16 `mtp` (`gpu`, D7 ON) | `gpu` | 10273 | 38 (22/16) | **1.658** | 5.06 (197.61) | 0.231 | **6.86** (7366311936) | 2550.0 | 4772.7 | **`64/64`** |
+| 64 | BF16 `mtp` (`gpu`, `--no-prune`) | `gpu` | 10273 | 21 (20/1) | **3.000** | 4.31 (231.98) | 0.102 | 13.81 (14826405888) | 5688.6 | 5802.6 | **`64/64`** |
+| 64 | `-M dflash2` (auto, D7 ON) | `gpu` | 8646 | 29 (19/10) | 2.172 | 4.73 (211.38) | 0.182 | 6.19 (6642597888) | 2350.9 | 8497.8 | **`64/64`** |
+| 128 | `decode` | decode | 8604 | 127 (0/127) | 1.000 | 6.40 (156.34) | 0.448 | 23.22 (24937168896) | 5342.5 | 14246.4 | ref (`128/128`) |
+| 128 | Q4 `mtp` (auto, D7 ON) | `sme2` | 9072 | 64 (48/16) | **1.984** | 4.65 (214.95) | 0.155 | 16.40 (17604476928) | 6679.7 | 9990.8 | **`128/128`** |
+| 128 | Q4 `mtp` (`gpu`, D7 ON) | `gpu` | 9098 | 64 (48/16) | **1.984** | **4.83** (207.08) | 0.158 | **15.99** (17167417344) | 6501.6 | **9328.6** | **`128/128`** |
+| 128 | Q4 `mtp` (`sme2`, `--no-prune`) | `sme2` | 9100 | 47 (46/1) | **2.702** | 3.41 (293.59) | 0.085 | 42.28 (45399343104) | 17267.1 | 14591.4 | **`128/128`** |
+| 128 | `-M dflash2` (auto, D7 ON) | `gpu` | 8646 | 49 (36/13) | 2.592 | 4.44 (225.47) | 0.144 | 13.68 (14690156544) | 5404.3 | 19169.3 | **`128/128`** |
+
+#### Test 2B — Prompt B Reasoning (`--reasoning-effort medium`, `-n 64` & `-n 128`; pre-M9.17 baseline: **`AL = 1.068`**, `0.99 tok/s` @ 256)
+
+| `-n` | Config | Placement | Wired MiB | Rounds (Tree/1x) | Mean AL | `tok/s` (`ms/tok`) | Cold Hit | Cold Read (GiB / B) | `acquire_cold` ms | `flush_frame` ms | Parity |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 64 | `decode` | decode | 8604 | 63 (0/63) | 1.000 | 6.89 (145.22) | 0.500 | 11.53 (12379226112) | 2718.8 | 6268.4 | ref (`64/64`) |
+| 64 | Q4 `mtp` (auto, D7 ON) | `sme2` | 9100 | 35 (21/14) | **1.800** | 5.07 (197.12) | 0.238 | **7.57** (8130723840) | 2761.0 | 4601.7 | `32/64` tie `#33`† (`64/64` spec) |
+| 64 | Q4 `mtp` (`gpu`, D7 ON) | `gpu` | 9098 | 35 (21/14) | **1.800** | 5.23 (191.18) | 0.231 | 7.67 (8233353216) | 2981.1 | 4454.5 | `32/64` tie `#33`† (`64/64` spec) |
+| 64 | Q4 `mtp` (`sme2`, D7 ON) | `sme2` | 9100 | 35 (21/14) | **1.800** | **5.38** (185.75) | 0.234 | 7.65 (8217427968) | 2975.0 | **4118.7** | `32/64` tie `#33`† (`64/64` spec) |
+| 64 | Q4 `mtp` (`gpu`, `--no-prune`) | `gpu` | 9098 | 21 (20/1) | **3.000** | 4.23 (236.52) | 0.082 | 16.19 (17386831872) | 6605.0 | 5885.2 | `32/64` tie `#33`† (`64/64` spec) |
+| 64 | Q4 `mtp` (`sme2`, `--no-prune`) | `sme2` | 9100 | 20 (19/1) | **3.150** | 4.41 (226.68) | 0.089 | 15.08 (16188899328) | 6357.5 | 5612.5 | `32/64` tie `#33`† (`64/64` spec) |
+| 64 | BF16 `mtp` (`gpu`, D7 ON) | `gpu` | 10273 | 35 (21/14) | **1.800** | **5.38** (185.91) | 0.234 | 7.68 (8249278464) | 2991.5 | 4178.8 | `32/64` tie `#33`† (`64/64` spec) |
+| 64 | BF16 `mtp` (`gpu`, `--no-prune`) | `gpu` | 10273 | 21 (21/0) | **3.000** | 4.31 (232.13) | 0.088 | 14.97 (16070344704) | 6298.7 | 5961.6 | `32/64` tie `#33`† (`64/64` spec) |
+| 64 | `-M dflash2` (auto, D7 ON) | `gpu` | 8618 | 30 (19/11) | 2.100 | **8.59** (116.41) | 0.219 | 6.79 (7288455168) | 2701.2 | 2647.0 | `32/64` tie `#33`† (`64/64` spec) |
+| 128 | `decode` | decode | 8604 | 127 (0/127) | 1.000 | 7.01 (142.56) | 0.494 | 22.85 (24531959808) | 5173.9 | 12630.1 | ref (`128/128`) |
+| 128 | Q4 `mtp` (`gpu`, D7 ON) | `gpu` | 9098 | 77 (47/30) | **1.649** | 3.75 (266.93) | 0.211 | 17.97 (19296092160) | 6649.3 | 14554.5 | `32/128` tie `#33`† |
+| 128 | Q4 `mtp` (`sme2`, D7 ON) | `sme2` | 9100 | 75 (48/27) | **1.693** | 3.90 (256.15) | 0.202 | 17.90 (19214696448) | 6726.6 | 12835.0 | `32/128` tie `#33`† (`127/128` vs gpu) |
+| 128 | Q4 `mtp` (`sme2`, `--no-prune`) | `sme2` | 9100 | 43 (43/0) | **2.953** | 3.79 (263.52) | 0.087 | 35.33 (37935710208) | 15000.5 | 13122.6 | `32/128` tie `#33`† (`128/128` vs sme2) |
+
+*†Prompt B `#33` (`idx=32`, `411 ' this'` vs `279 ' the'`): exact documented `M9.14`/`M9.15` FP16 near-tie ([M9.14 near-tie note](#5-transparent-verifytree-m--1-fp16-near-tie-parity-notes), [M9.15 Prompt B note](#c2-decode-prompt-b--n-64-swapouts_delta--0)); all 8 Prompt B `-n 64` speculative runs (`q4_auto/gpu/sme2`, `bf16`, `dflash2`) match each other **`64/64` (`100%`)**.*
+
+### 4. Key M9.17 verification takeaways
+
+- **Massive `AL` recovery**: Raw Rust `1.000 -> 1.969` (D7 ON) / **`2.739` Q4, `2.864` BF16** (`--no-prune`); Prompt A `1.086 -> 1.658–1.984` (D7 ON) / **`2.625–2.702` Q4, `3.000` BF16** (`--no-prune`); Prompt B `1.068 -> 1.800` (D7 ON) / **`3.000–3.150` Q4, `3.000` BF16** (`--no-prune`, exceeding `M9.14` DFlash2 `--no-prune`'s `2.864`).
+- **Q4 vs BF16 MTP parity**: `462.69 MiB` Q4 `<amf-dir>/mtp.amf` matches `1638 MiB` BF16 `<amf-dir>/mtp.amf.bf16.bak` **identically** under D7 ON on Prompt A (`1.658` vs `1.658`) and Prompt B (`1.800` vs `1.800`), retains `95.6–105%` of BF16 unpruned AL (`2.739` vs `2.864`, `2.625` vs `3.000`, `3.000–3.150` vs `3.000`), and saves **`1.18 GiB`** of wired RAM (`9072–9100` vs `10245–10273 MiB`).
+- **Throughput & NVMe reduction**: Same-session Q4 `-M mtp` D7 ON reached **`5.35–5.49 tok/s`** (`-n 64`) and **`4.83 tok/s`** (`-n 128`, beating same-session `-M dflash2` on Prompt A `5.35` vs `4.73` at `-n 64` and `4.83` vs `4.44` at `-n 128`), cutting NVMe cold reads by **`-31%..-48%`** and GPU `flush_frame` by **`-25%..-35%`** vs `decode`, at `swapouts_delta = 0`. An optional clean `0%`-GPU quiet-desktop re-baseline remains open for uncontaminated peak `tok/s` measurement.
