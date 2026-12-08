@@ -38,8 +38,22 @@ re-measures these facts from the repository.
 ## Bandwidth and compute
 
 - **One memory system.** CPU, GPU and ANE share the unified LPDDR memory
-  (120 GB/s on M4 per Apple's specification). Every engine's weight traffic
-  counts against the same budget.
+  (120 GB/s nominal on M4 per Apple's specification; empirical M4 GPU STREAM
+  bandwidth saturates near `~100 GB/s`, `~83%–85%` of nominal per
+  arXiv 2502.05317, so `M9.21` reports both `100` and `120 GB/s` denominators,
+  [ADR-0033](../decisions/0033-cross-report-audit-serial-prefix-reuse-and-eval-additions.md)).
+  Every engine's weight traffic counts against the same budget.
+- **`Apple9` (M4) FP8 and `matmul2d` caveat.** On `Apple9` (`M4`), Metal 4
+  `fp8` `matmul2d` is shader-emulated rather than native matrix hardware
+  (`~0.94×` `fp16` throughput per arXiv 2606.12765 *Rigel*), so `FP8`/`MXFP8`
+  saves memory footprint and DRAM bandwidth only and does not accelerate GPU
+  compute. `aminfer` therefore gates `mpp::tensor_ops::matmul2d` (`NAX`)
+  strictly to `Apple10+` (`M5+`, `src/kernels/nax_tensorops.metal:5-6`,
+  [ADR-0021](../decisions/0021-multi-generation-apple-silicon-and-nax-tensorops.md),
+  Spike S8) and runs `FP8`/`MXFP8` on `M4` via register dequantization into
+  `fp16` / `simdgroup_matrix` (`src/kernels/quant_formats.metal:862-865`,
+  [ADR-0024](../decisions/0024-quantized-format-parity-and-inkling2-hy4-adaptation.md),
+  [ADR-0033](../decisions/0033-cross-report-audit-serial-prefix-reuse-and-eval-additions.md)).
 - **ANE memory behaviour.** The ANE's on-chip SRAM is megabyte-scale: a 2 MB
   working-set threshold was measured on M1, and an M4 benchmark places a
   throughput cliff near 32 MB. A 0.5B-class draft model (≈ 300 MB at 4 bits)
@@ -91,3 +105,9 @@ re-measures these facts from the repository.
 - maderix, *Inside the M4 Apple Neural Engine, Part 2: ANE Benchmarks* — SRAM
   cliff, int8 vs fp16 throughput:
   <https://maderix.substack.com/p/inside-the-m4-apple-neural-engine-615>
+- *Production-Grade LLM Inference on Apple Silicon* (arXiv 2502.05317) —
+  empirical M4 GPU STREAM bandwidth ceiling (`~100 GB/s` vs `120 GB/s` spec):
+  <https://arxiv.org/abs/2502.05317>
+- *Rigel* (arXiv 2606.12765) — `Apple9` (M4) `FP8` `matmul2d` shader emulation
+  (`~0.94×` `fp16` throughput):
+  <https://arxiv.org/abs/2606.12765>
