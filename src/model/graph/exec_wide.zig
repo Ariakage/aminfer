@@ -3004,7 +3004,12 @@ pub fn execWideColdMoeFfn(
         };
         if (single_ok) {
             crt.pending_frame_pins = true;
-            try self.encodeMoEFfnOnlyDispatch(frame, layer, ffn_args, false);
+            // All active routed experts for layer `l` are pinned inside unified
+            // `layer.expert_weights_buf` (shard 0), so `G30` short-suffix SRAM-MMA
+            // can execute directly over the pre-routed CSR schedule (`ADR-0032` D2).
+            var single_ffn_args = ffn_args;
+            single_ffn_args.allow_short_suffix_mma_skip_routing = true;
+            try self.encodeMoEFfnOnlyDispatch(frame, layer, single_ffn_args, false);
             return;
         }
     }
@@ -3080,12 +3085,238 @@ pub fn execWideColdMoeFfn(
             }
         }
 
+        // Every expert in this class-safe sub-window is pinned inside unified
+        // `layer.expert_weights_buf` (shard 0) and writes disjoint `(tok, k)` rows
+        // into `ws_ptr.down_out`, keeping multi-window fallback bit-identical to
+        // single-window cold-pinned `G30` and all-hot wide prefill.
+        var win_ffn_args = ffn_args;
+        win_ffn_args.allow_short_suffix_mma_skip_routing = true;
         if (u_end < orig_num_u) {
-            try self.encodeMoERoutedDownOnlyDispatch(frame, layer, ffn_args, false);
+            try self.encodeMoERoutedDownOnlyDispatch(frame, layer, win_ffn_args, false);
             try self.flushAndReopenWideFrame(frame);
         } else {
-            try self.encodeMoEFfnOnlyDispatch(frame, layer, ffn_args, false);
+            try self.encodeMoEFfnOnlyDispatch(frame, layer, win_ffn_args, false);
         }
         u_start = u_end;
+    }
+}
+
+test "M9.20.1 D2: single-window cold-pinned wide prefill unlocks G30 SRAM-MMA with bit-exact multi-window fallback" {
+    const synth_fixtures_mod = @import("synth_fixtures.zig");
+    const allocator = std.testing.allocator;
+    const tmp_dir = try synth_fixtures_mod.makeTestTempDir(allocator, "m9201_d2_cold_wide_g30");
+    defer {
+        synth_fixtures_mod.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    // Part A: Homogeneous Q4 affine (`24` experts, `20` cold, `top_k = 4`, `M = 32` -> G30 eligible).
+    {
+        var bundle_hot = try synth_fixtures_mod.buildSynthQwen4Bundle(allocator, .{
+            .hidden_size = 64,
+            .vocab_size = 128,
+            .moe_inter = 64,
+            .shared_inter = 64,
+            .num_experts = 24,
+            .top_k = 4,
+            .cold_experts_per_layer = 0,
+            .max_loops = 1,
+            .use_q4_experts = true,
+        });
+        defer bundle_hot.deinit(allocator);
+
+        var bundle_cold = try synth_fixtures_mod.buildSynthQwen4Bundle(allocator, .{
+            .hidden_size = 64,
+            .vocab_size = 128,
+            .moe_inter = 64,
+            .shared_inter = 64,
+            .num_experts = 24,
+            .top_k = 4,
+            .cold_experts_per_layer = 20,
+            .max_loops = 1,
+            .use_q4_experts = true,
+            .tmp_dir = tmp_dir,
+        });
+        defer {
+            if (bundle_cold.amf_file_path) |p| synth_fixtures_mod.removeTestFile(p);
+            bundle_cold.deinit(allocator);
+        }
+
+        var m_hot = try GraphModel.loadFromBytes(allocator, bundle_hot.amf_bytes, bundle_hot.cfg, .{
+            .max_seq_len = 128,
+            .max_tree_nodes = 32,
+            .gpu_prefill_mode = .wide,
+            .wide_prefill_chunk_tokens = 64,
+            .startup_canary = false,
+        });
+        defer m_hot.deinit(allocator);
+
+        var m_single = try GraphModel.loadFromFile(allocator, bundle_cold.amf_file_path.?, bundle_cold.cfg, .{
+            .max_seq_len = 128,
+            .max_tree_nodes = 32,
+            .gpu_prefill_mode = .wide,
+            .wide_prefill_chunk_tokens = 64,
+            .cold_slot_count = 32,
+            .startup_canary = false,
+        });
+        defer m_single.deinit(allocator);
+
+        var m_ref = try GraphModel.loadFromFile(allocator, bundle_cold.amf_file_path.?, bundle_cold.cfg, .{
+            .max_seq_len = 128,
+            .max_tree_nodes = 32,
+            .gpu_prefill_mode = .wide,
+            .wide_prefill_chunk_tokens = 64,
+            .cold_slot_count = 32,
+            .startup_canary = false,
+        });
+        defer m_ref.deinit(allocator);
+        m_ref.setShortSuffixMmaEnabled(false);
+
+        // Tight slot pool (`6` slots < `20` cold experts) forces multi-window fallback.
+        var m_multi = try GraphModel.loadFromFile(allocator, bundle_cold.amf_file_path.?, bundle_cold.cfg, .{
+            .max_seq_len = 128,
+            .max_tree_nodes = 1,
+            .gpu_prefill_mode = .wide,
+            .wide_prefill_chunk_tokens = 64,
+            .cold_slot_count = 6,
+            .startup_canary = false,
+        });
+        defer m_multi.deinit(allocator);
+
+        m_hot.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles = 0;
+        m_single.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles = 0;
+        m_ref.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles = 0;
+        m_multi.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles = 0;
+
+        var prompt: [32]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast((i * 11 + 3) % bundle_cold.cfg.vocab_size);
+
+        const t_hot = try m_hot.prefillChunk(&prompt, 0, true);
+        const t_single = try m_single.prefillChunk(&prompt, 0, true);
+        const t_ref = try m_ref.prefillChunk(&prompt, 0, true);
+        const t_multi = try m_multi.prefillChunk(&prompt, 0, true);
+
+        // G30 actually executed on all-hot, single-window cold, and multi-window cold; skipped on disabled ref!
+        try std.testing.expect(m_hot.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles > 0);
+        try std.testing.expect(m_single.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles > 0);
+        try std.testing.expect(m_multi.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles > 0);
+        try std.testing.expectEqual(@as(u32, 0), m_ref.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles);
+
+        try std.testing.expectEqual(t_hot, t_single);
+        try std.testing.expectEqual(t_hot, t_ref);
+        try std.testing.expectEqual(t_hot, t_multi);
+
+        // Zero leaked pins across all cold paths.
+        for ([_]*GraphModel{ &m_single, &m_ref, &m_multi }) |cm| {
+            try std.testing.expect(!cm.cold_rt.?.pending_frame_pins);
+            try std.testing.expectEqual(@as(usize, 0), cm.cold_rt.?.expert_cache.pinned_slot_count);
+        }
+
+        const v = bundle_cold.cfg.vocab_size;
+        const l_hot = m_hot.readLastLogitsF16();
+        const l_single = m_single.readLastLogitsF16();
+        const l_ref = m_ref.readLastLogitsF16();
+        const l_multi = m_multi.readLastLogitsF16();
+        var f_single: [128]f32 = undefined;
+        var f_ref: [128]f32 = undefined;
+        for (0..v) |i| {
+            // Single-window cold-pinned G30 matches all-hot G30 AND multi-window cold G30 bit-for-bit (`0 ULP`)!
+            try std.testing.expectEqual(@as(u16, @bitCast(l_hot[i])), @as(u16, @bitCast(l_single[i])));
+            try std.testing.expectEqual(@as(u16, @bitCast(l_single[i])), @as(u16, @bitCast(l_multi[i])));
+            f_single[i] = @floatCast(l_single[i]);
+            f_ref[i] = @floatCast(l_ref[i]);
+        }
+        try std.testing.expect(synth_fixtures_mod.cosSimF32(f_single[0..v], f_ref[0..v]) >= 0.9999);
+    }
+
+    // Part B: Mixed-3bit heterogeneous (`q3_affine` + `q4_affine` + `q6_affine`) cold wide prefill.
+    {
+        var b_cold = try synth_fixtures_mod.buildSynthQwen4Bundle(allocator, .{
+            .hidden_size = 256,
+            .vocab_size = 128,
+            .num_attention_heads = 4,
+            .num_key_value_heads = 2,
+            .head_dim = 64,
+            .gdn_kh = 4,
+            .gdn_vh = 4,
+            .gdn_kd = 64,
+            .gdn_vd = 64,
+            .moe_inter = 256,
+            .shared_inter = 256,
+            .num_experts = 12,
+            .top_k = 2,
+            .cold_experts_per_layer = 10,
+            .max_loops = 1,
+            .mixed_q3_q4_q6_experts = true,
+            .tmp_dir = tmp_dir,
+        });
+        defer {
+            if (b_cold.amf_file_path) |p| synth_fixtures_mod.removeTestFile(p);
+            b_cold.deinit(allocator);
+        }
+
+        var m_single = try GraphModel.loadFromFile(allocator, b_cold.amf_file_path.?, b_cold.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 4,
+            .gpu_prefill_mode = .wide,
+            .wide_prefill_chunk_tokens = 64,
+            .cold_slot_count = 36,
+            .startup_canary = false,
+        });
+        defer m_single.deinit(allocator);
+
+        var m_ref = try GraphModel.loadFromFile(allocator, b_cold.amf_file_path.?, b_cold.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 4,
+            .gpu_prefill_mode = .wide,
+            .wide_prefill_chunk_tokens = 64,
+            .cold_slot_count = 36,
+            .startup_canary = false,
+        });
+        defer m_ref.deinit(allocator);
+        m_ref.setShortSuffixMmaEnabled(false);
+
+        var m_multi = try GraphModel.loadFromFile(allocator, b_cold.amf_file_path.?, b_cold.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 1,
+            .gpu_prefill_mode = .wide,
+            .wide_prefill_chunk_tokens = 64,
+            .cold_slot_count = 8,
+            .startup_canary = false,
+        });
+        defer m_multi.deinit(allocator);
+
+        m_single.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles = 0;
+        m_ref.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles = 0;
+
+        var prompt: [32]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast((i * 7 + 5) % b_cold.cfg.vocab_size);
+
+        const t_single = try m_single.prefillChunk(&prompt, 0, true);
+        const t_ref = try m_ref.prefillChunk(&prompt, 0, true);
+        const t_multi = try m_multi.prefillChunk(&prompt, 0, true);
+
+        try std.testing.expect(m_single.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles > 0);
+        try std.testing.expectEqual(@as(u32, 0), m_ref.wp_moe_ws.?.short_suffix_worklist_hdr.total_tiles);
+        try std.testing.expectEqual(t_single, t_ref);
+        try std.testing.expectEqual(t_single, t_multi);
+
+        const v = b_cold.cfg.vocab_size;
+        const l_single = m_single.readLastLogitsF16();
+        const l_ref = m_ref.readLastLogitsF16();
+        const l_multi = m_multi.readLastLogitsF16();
+        var f_single: [128]f32 = undefined;
+        var f_ref: [128]f32 = undefined;
+        for (0..v) |i| {
+            try std.testing.expectEqual(@as(u16, @bitCast(l_single[i])), @as(u16, @bitCast(l_multi[i])));
+            f_single[i] = @floatCast(l_single[i]);
+            f_ref[i] = @floatCast(l_ref[i]);
+        }
+        try std.testing.expect(synth_fixtures_mod.cosSimF32(f_single[0..v], f_ref[0..v]) >= 0.9999);
+
+        for ([_]*GraphModel{ &m_single, &m_ref, &m_multi }) |cm| {
+            try std.testing.expect(!cm.cold_rt.?.pending_frame_pins);
+            try std.testing.expectEqual(@as(usize, 0), cm.cold_rt.?.expert_cache.pinned_slot_count);
+        }
     }
 }

@@ -3224,6 +3224,61 @@ static inline void ss_dequant_affine_row8(uint qw,
     *(threadgroup half4 *)(dst_row + w_col8 * 8u + 4u) = half4(w1);
 }
 
+static inline void ss_load_affine_tile_row(const device uchar *qw_tile,
+                                           const device half2 *sb_tile,
+                                           uint r,
+                                           uint valid_rows,
+                                           uint g,
+                                           uint qw_row_stride,
+                                           uint sb_row_stride,
+                                           uint qw_col_off,
+                                           thread uint &out_qw,
+                                           thread half2 &out_sb) {
+    if (r >= valid_rows) {
+        out_qw = 0u;
+        out_sb = half2(0.0h);
+        return;
+    }
+    out_sb = sb_tile[r * sb_row_stride + g];
+    const uint off = r * qw_row_stride + qw_col_off;
+    if (SHORT_SUFFIX_FMT == 0u) {
+        // q4_affine: 32 bytes / group, 4 bytes / 8 elems.
+        out_qw = *(const device uint32_t *)(qw_tile + off);
+    } else if (SHORT_SUFFIX_FMT == 1u) {
+        // q3_affine: 24 bytes / group, 3 bytes / 8 elems.
+        const device uchar *p3 = qw_tile + off;
+        out_qw = uint(p3[0]) | (uint(p3[1]) << 8) | (uint(p3[2]) << 16);
+    } else {
+        // q2_affine: 16 bytes / group, 2 bytes / 8 elems.
+        out_qw = uint(*(const device uint16_t *)(qw_tile + off));
+    }
+}
+
+static inline void ss_load_dequant_affine_tile4(const device uchar *qw_tile,
+                                                const device half2 *sb_tile,
+                                                uint valid_rows,
+                                                uint g,
+                                                uint qw_row_stride,
+                                                uint sb_row_stride,
+                                                uint w_row0,
+                                                uint w_col8,
+                                                threadgroup half *W_smem) {
+    constexpr uint W_PAD = 72u;
+    const uint grp_bytes = (SHORT_SUFFIX_FMT == 0u) ? 32u : ((SHORT_SUFFIX_FMT == 1u) ? 24u : 16u);
+    const uint elem_bytes = (SHORT_SUFFIX_FMT == 0u) ? 4u : ((SHORT_SUFFIX_FMT == 1u) ? 3u : 2u);
+    const uint qw_col_off = g * grp_bytes + w_col8 * elem_bytes;
+    uint q0, q1, q2, q3;
+    half2 s0, s1, s2, s3;
+    ss_load_affine_tile_row(qw_tile, sb_tile, w_row0 +  0u, valid_rows, g, qw_row_stride, sb_row_stride, qw_col_off, q0, s0);
+    ss_load_affine_tile_row(qw_tile, sb_tile, w_row0 + 16u, valid_rows, g, qw_row_stride, sb_row_stride, qw_col_off, q1, s1);
+    ss_load_affine_tile_row(qw_tile, sb_tile, w_row0 + 32u, valid_rows, g, qw_row_stride, sb_row_stride, qw_col_off, q2, s2);
+    ss_load_affine_tile_row(qw_tile, sb_tile, w_row0 + 48u, valid_rows, g, qw_row_stride, sb_row_stride, qw_col_off, q3, s3);
+    ss_dequant_affine_row8(q0, s0, (w_row0 +  0u) < valid_rows, W_smem + (w_row0 +  0u) * W_PAD, w_col8);
+    ss_dequant_affine_row8(q1, s1, (w_row0 + 16u) < valid_rows, W_smem + (w_row0 + 16u) * W_PAD, w_col8);
+    ss_dequant_affine_row8(q2, s2, (w_row0 + 32u) < valid_rows, W_smem + (w_row0 + 32u) * W_PAD, w_col8);
+    ss_dequant_affine_row8(q3, s3, (w_row0 + 48u) < valid_rows, W_smem + (w_row0 + 48u) * W_PAD, w_col8);
+}
+
 static inline void ss_dequant_iq3_xxs_row8(const device uchar *qw_base,
                                            ulong row_idx,
                                            bool valid,
@@ -3321,33 +3376,25 @@ kernel void ami_moe_short_suffix_gate_up_mma(const device half *x [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const ExpertWeights ew = expert_table[wt.expert_id];
-    const device uchar *gate_qw = weights_base + ew.gate_qweight_offset;
-    const device half2 *gate_sb = (const device half2 *)(weights_base + ew.gate_sb_offset);
-    const device uchar *up_qw = (p.pair_interleaved != 0u) ? gate_qw : (weights_base + ew.up_qweight_offset);
-    const device half2 *up_sb = (p.pair_interleaved != 0u) ? gate_sb : (const device half2 *)(weights_base + ew.up_sb_offset);
+    const uint row_step = (p.pair_interleaved != 0u) ? 2u : 1u;
+    const ulong qw_tile_off = ulong(n_base) * ulong(row_step) * ulong(p.row_bytes);
+    const ulong sb_tile_off = ulong(n_base) * ulong(row_step) * ulong(p.num_groups);
+    const device uchar *gate_qw_tile = weights_base + ew.gate_qweight_offset + qw_tile_off;
+    const device half2 *gate_sb_tile = (const device half2 *)(weights_base + ew.gate_sb_offset) + sb_tile_off;
+    const device uchar *up_qw_tile = (p.pair_interleaved != 0u)
+        ? (gate_qw_tile + ulong(p.row_bytes))
+        : (weights_base + ew.up_qweight_offset + ulong(n_base) * ulong(p.row_bytes));
+    const device half2 *up_sb_tile = (p.pair_interleaved != 0u)
+        ? (gate_sb_tile + ulong(p.num_groups))
+        : ((const device half2 *)(weights_base + ew.up_sb_offset) + ulong(n_base) * ulong(p.num_groups));
+    const uint qw_row_stride = row_step * p.row_bytes;
+    const uint sb_row_stride = row_step * p.num_groups;
+    const uint valid_rows = min(64u, p.intermediate_size - n_base);
 
     const uint w_row0 = tid >> 3;  // 0..15
     const uint w_col8 = tid & 7u;  // 0..7
-    const uint r0 = w_row0 + 0u;
-    const uint r1 = w_row0 + 16u;
-    const uint r2 = w_row0 + 32u;
-    const uint r3 = w_row0 + 48u;
-    const bool v0 = (n_base + r0) < p.intermediate_size;
-    const bool v1 = (n_base + r1) < p.intermediate_size;
-    const bool v2 = (n_base + r2) < p.intermediate_size;
-    const bool v3 = (n_base + r3) < p.intermediate_size;
-
-    const ulong gr0 = (p.pair_interleaved != 0u) ? (ulong(n_base + r0) * 2ul) : ulong(n_base + r0);
-    const ulong gr1 = (p.pair_interleaved != 0u) ? (ulong(n_base + r1) * 2ul) : ulong(n_base + r1);
-    const ulong gr2 = (p.pair_interleaved != 0u) ? (ulong(n_base + r2) * 2ul) : ulong(n_base + r2);
-    const ulong gr3 = (p.pair_interleaved != 0u) ? (ulong(n_base + r3) * 2ul) : ulong(n_base + r3);
-    const ulong ur0 = (p.pair_interleaved != 0u) ? (gr0 + 1ul) : ulong(n_base + r0);
-    const ulong ur1 = (p.pair_interleaved != 0u) ? (gr1 + 1ul) : ulong(n_base + r1);
-    const ulong ur2 = (p.pair_interleaved != 0u) ? (gr2 + 1ul) : ulong(n_base + r2);
-    const ulong ur3 = (p.pair_interleaved != 0u) ? (gr3 + 1ul) : ulong(n_base + r3);
-
-    const uint x_row = tid >> 3;
-    const uint x_col8 = tid & 7u;
+    const uint x_row = w_row0;
+    const uint x_col8 = w_col8;
     const bool x_valid = (x_row < pair_cnt);
     const device half *x_row_ptr = x + ulong(tile_toks[x_row]) * p.hidden_size;
 
@@ -3376,10 +3423,11 @@ kernel void ami_moe_short_suffix_gate_up_mma(const device half *x [[buffer(0)]],
                     *(threadgroup half4 *)(X_smem + x_row * X_PAD + x_col8 * 8u + 4u) = half4(0.0h);
                 }
                 // Dequantize W_gate[64, 64] into W_smem
-                ss_dequant_iq3_xxs_row8(gate_qw, gr0, v0, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r0 * W_PAD);
-                ss_dequant_iq3_xxs_row8(gate_qw, gr1, v1, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r1 * W_PAD);
-                ss_dequant_iq3_xxs_row8(gate_qw, gr2, v2, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r2 * W_PAD);
-                ss_dequant_iq3_xxs_row8(gate_qw, gr3, v3, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r3 * W_PAD);
+                #pragma clang loop unroll(disable)
+                for (uint i = 0u; i < 4u; i++) {
+                    const uint r = w_row0 + i * 16u;
+                    ss_dequant_iq3_xxs_row8(gate_qw_tile, ulong(r) * ulong(row_step), r < valid_rows, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r * W_PAD);
+                }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 #pragma clang loop unroll(full)
@@ -3398,10 +3446,11 @@ kernel void ami_moe_short_suffix_gate_up_mma(const device half *x [[buffer(0)]],
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 // Dequantize W_up[64, 64] into W_smem (X_smem stays hot)
-                ss_dequant_iq3_xxs_row8(up_qw, ur0, v0, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r0 * W_PAD);
-                ss_dequant_iq3_xxs_row8(up_qw, ur1, v1, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r1 * W_PAD);
-                ss_dequant_iq3_xxs_row8(up_qw, ur2, v2, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r2 * W_PAD);
-                ss_dequant_iq3_xxs_row8(up_qw, ur3, v3, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r3 * W_PAD);
+                #pragma clang loop unroll(disable)
+                for (uint i = 0u; i < 4u; i++) {
+                    const uint r = w_row0 + i * 16u;
+                    ss_dequant_iq3_xxs_row8(up_qw_tile, ulong(r) * ulong(row_step), r < valid_rows, sb, p.row_bytes, sub64, w_col8, iq3_grid, iq3_signs, W_smem + r * W_PAD);
+                }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
                 #pragma clang loop unroll(full)
@@ -3421,16 +3470,9 @@ kernel void ami_moe_short_suffix_gate_up_mma(const device half *x [[buffer(0)]],
             }
         }
     } else {
-        // Affine group-64 formats (q4_affine / q3_affine / q2_affine) with next-block register prefetch.
-        uint pq0 = 0u, pq1 = 0u, pq2 = 0u, pq3 = 0u;
-        half2 ps0 = half2(0.0h), ps1 = half2(0.0h), ps2 = half2(0.0h), ps3 = half2(0.0h);
-        if (p.num_groups > 0u) {
-            ss_load_affine_row8(gate_qw, gate_sb, gr0, v0, 0u, p.num_groups, p.row_bytes, w_col8, pq0, ps0);
-            ss_load_affine_row8(gate_qw, gate_sb, gr1, v1, 0u, p.num_groups, p.row_bytes, w_col8, pq1, ps1);
-            ss_load_affine_row8(gate_qw, gate_sb, gr2, v2, 0u, p.num_groups, p.row_bytes, w_col8, pq2, ps2);
-            ss_load_affine_row8(gate_qw, gate_sb, gr3, v3, 0u, p.num_groups, p.row_bytes, w_col8, pq3, ps3);
-        }
-
+        // Affine group-64 formats (q4_affine / q3_affine / q2_affine):
+        // uniform tile bases + within-phase 4-row parallel load/dequant keep live GPRs
+        // well below M4's 96-GPR ceiling (0 B stack spill on applegpu_g16g & g13g).
         for (uint g = 0u; g < p.num_groups; g++) {
             const uint k_base = g * 64u;
             if (x_valid) {
@@ -3442,17 +3484,8 @@ kernel void ami_moe_short_suffix_gate_up_mma(const device half *x [[buffer(0)]],
                 *(threadgroup half4 *)(X_smem + x_row * X_PAD + x_col8 * 8u + 4u) = half4(0.0h);
             }
 
-            // Dequantize prefetched gate block into W_smem
-            ss_dequant_affine_row8(pq0, ps0, v0, W_smem + r0 * W_PAD, w_col8);
-            ss_dequant_affine_row8(pq1, ps1, v1, W_smem + r1 * W_PAD, w_col8);
-            ss_dequant_affine_row8(pq2, ps2, v2, W_smem + r2 * W_PAD, w_col8);
-            ss_dequant_affine_row8(pq3, ps3, v3, W_smem + r3 * W_PAD, w_col8);
-
-            // Prefetch up block for group `g` into registers
-            ss_load_affine_row8(up_qw, up_sb, ur0, v0, g, p.num_groups, p.row_bytes, w_col8, pq0, ps0);
-            ss_load_affine_row8(up_qw, up_sb, ur1, v1, g, p.num_groups, p.row_bytes, w_col8, pq1, ps1);
-            ss_load_affine_row8(up_qw, up_sb, ur2, v2, g, p.num_groups, p.row_bytes, w_col8, pq2, ps2);
-            ss_load_affine_row8(up_qw, up_sb, ur3, v3, g, p.num_groups, p.row_bytes, w_col8, pq3, ps3);
+            // Parallel 4-row load + dequant of gate block into W_smem
+            ss_load_dequant_affine_tile4(gate_qw_tile, gate_sb_tile, valid_rows, g, qw_row_stride, sb_row_stride, w_row0, w_col8, W_smem);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma clang loop unroll(full)
@@ -3470,20 +3503,8 @@ kernel void ami_moe_short_suffix_gate_up_mma(const device half *x [[buffer(0)]],
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            // Dequantize prefetched up block into W_smem (X_smem remains hot)
-            ss_dequant_affine_row8(pq0, ps0, v0, W_smem + r0 * W_PAD, w_col8);
-            ss_dequant_affine_row8(pq1, ps1, v1, W_smem + r1 * W_PAD, w_col8);
-            ss_dequant_affine_row8(pq2, ps2, v2, W_smem + r2 * W_PAD, w_col8);
-            ss_dequant_affine_row8(pq3, ps3, v3, W_smem + r3 * W_PAD, w_col8);
-
-            // Prefetch next K-group's gate block into registers
-            if (g + 1u < p.num_groups) {
-                const uint gn = g + 1u;
-                ss_load_affine_row8(gate_qw, gate_sb, gr0, v0, gn, p.num_groups, p.row_bytes, w_col8, pq0, ps0);
-                ss_load_affine_row8(gate_qw, gate_sb, gr1, v1, gn, p.num_groups, p.row_bytes, w_col8, pq1, ps1);
-                ss_load_affine_row8(gate_qw, gate_sb, gr2, v2, gn, p.num_groups, p.row_bytes, w_col8, pq2, ps2);
-                ss_load_affine_row8(gate_qw, gate_sb, gr3, v3, gn, p.num_groups, p.row_bytes, w_col8, pq3, ps3);
-            }
+            // Parallel 4-row load + dequant of up block into W_smem (X_smem remains hot)
+            ss_load_dequant_affine_tile4(up_qw_tile, up_sb_tile, valid_rows, g, qw_row_stride, sb_row_stride, w_row0, w_col8, W_smem);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             #pragma clang loop unroll(full)

@@ -231,6 +231,10 @@ _FC_QUAD_Q4: tuple[FunctionConstant, ...] = (
     FunctionConstant(1, "u32", 64),
     FunctionConstant(2, "bool", False),
 )
+_FC_SS_Q4: tuple[FunctionConstant, ...] = (FunctionConstant(8, "u32", 0),)
+_FC_SS_Q3: tuple[FunctionConstant, ...] = (FunctionConstant(8, "u32", 1),)
+_FC_SS_Q2: tuple[FunctionConstant, ...] = (FunctionConstant(8, "u32", 2),)
+_FC_SS_IQ3: tuple[FunctionConstant, ...] = (FunctionConstant(8, "u32", 3),)
 
 # 19 hot kernels from the 2026-12-07 AGX audit (`docs/benchmarks/results.md:8789-8818`).
 DEFAULT_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
@@ -375,7 +379,7 @@ DEFAULT_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
     ),
 )
 
-VALID_AGX_SUITES: tuple[str, ...] = ("baseline", "dmtp", "all")
+VALID_AGX_SUITES: tuple[str, ...] = ("baseline", "dmtp", "g30", "all")
 
 # M9.20 DMTP / DFlash2-HC GPU kernels in `src/kernels/dflare_gpu.metal` (kept separate
 # from `DEFAULT_KERNEL_MANIFEST` so the 19-kernel / 38/38 baseline gate remains unchanged).
@@ -452,18 +456,88 @@ DMTP_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
     ),
 )
 
+# G30 short-suffix SRAM-MMA MoE prefill kernels (`src/kernels/moe_ffn.metal`,
+# `function_constant(8)` in `{0: q4_affine, 1: q3_affine, 2: q2_affine, 3: iq3_xxs}`).
+# Kept in a dedicated manifest alongside `DMTP_KERNEL_MANIFEST` so the 19-kernel
+# baseline suite stays unchanged while `--suite g30` and `--suite all` gate all 8
+# specializations permanently at 0 B spill across `applegpu_g16g` & `applegpu_g13g`.
+G30_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
+    KernelSpec(
+        label="moe_ss_gu_q4",
+        metal_file="src/kernels/moe_ffn.metal",
+        kernel_name="ami_moe_short_suffix_gate_up_mma",
+        function_constants=_FC_SS_Q4,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="moe_ss_gu_q3",
+        metal_file="src/kernels/moe_ffn.metal",
+        kernel_name="ami_moe_short_suffix_gate_up_mma",
+        function_constants=_FC_SS_Q3,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="moe_ss_gu_q2",
+        metal_file="src/kernels/moe_ffn.metal",
+        kernel_name="ami_moe_short_suffix_gate_up_mma",
+        function_constants=_FC_SS_Q2,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="moe_ss_gu_iq3",
+        metal_file="src/kernels/moe_ffn.metal",
+        kernel_name="ami_moe_short_suffix_gate_up_mma",
+        function_constants=_FC_SS_IQ3,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="moe_ss_dn_q4",
+        metal_file="src/kernels/moe_ffn.metal",
+        kernel_name="ami_moe_short_suffix_down_mma",
+        function_constants=_FC_SS_Q4,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="moe_ss_dn_q3",
+        metal_file="src/kernels/moe_ffn.metal",
+        kernel_name="ami_moe_short_suffix_down_mma",
+        function_constants=_FC_SS_Q3,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="moe_ss_dn_q2",
+        metal_file="src/kernels/moe_ffn.metal",
+        kernel_name="ami_moe_short_suffix_down_mma",
+        function_constants=_FC_SS_Q2,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="moe_ss_dn_iq3",
+        metal_file="src/kernels/moe_ffn.metal",
+        kernel_name="ami_moe_short_suffix_down_mma",
+        function_constants=_FC_SS_IQ3,
+        max_spill_bytes=0,
+    ),
+)
+
 
 def resolve_kernel_manifest(suite: str = "baseline") -> tuple[KernelSpec, ...]:
-    """Return kernel manifest for `baseline` (19 kernels), `dmtp` (10 kernels), or `all`."""
+    """Return kernel manifest for `baseline` (19), `dmtp` (10), `g30` (8), or `all`."""
     key = suite.strip().lower()
     if key == "baseline":
         return DEFAULT_KERNEL_MANIFEST
     if key == "dmtp":
         return DMTP_KERNEL_MANIFEST
+    if key == "g30":
+        return G30_KERNEL_MANIFEST
     if key == "all":
         seen = {spec.label for spec in DEFAULT_KERNEL_MANIFEST}
-        extra = tuple(spec for spec in DMTP_KERNEL_MANIFEST if spec.label not in seen)
-        return DEFAULT_KERNEL_MANIFEST + extra
+        extra: list[KernelSpec] = []
+        for spec in (*DMTP_KERNEL_MANIFEST, *G30_KERNEL_MANIFEST):
+            if spec.label not in seen:
+                seen.add(spec.label)
+                extra.append(spec)
+        return DEFAULT_KERNEL_MANIFEST + tuple(extra)
     raise ValueError(f"unsupported AGX kernel suite {suite!r}; expected one of {VALID_AGX_SUITES}")
 
 

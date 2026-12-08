@@ -12,7 +12,9 @@ from unittest import mock
 
 from aminfer_tools.agx_check import (
     DEFAULT_KERNEL_MANIFEST,
+    G30_KERNEL_MANIFEST,
     SCHEMA_VERSION,
+    VALID_AGX_SUITES,
     AgxCheckError,
     AgxKernelMetrics,
     AgxMetadataError,
@@ -24,6 +26,7 @@ from aminfer_tools.agx_check import (
     parse_arches,
     parse_macho64_sections,
     parse_metal_tt_macho,
+    resolve_kernel_manifest,
     run_agx_register_check,
     select_kernels,
 )
@@ -346,6 +349,40 @@ class AgxCliAndGateTests(unittest.TestCase):
                 11, [fc.index for fc in specs[stage2_label].function_constants]
             )
 
+    def test_g30_manifest_and_all_suite_cover_all_8_short_suffix_kernels(self) -> None:
+        self.assertIn("g30", VALID_AGX_SUITES)
+        self.assertEqual(len(G30_KERNEL_MANIFEST), 8)
+        self.assertEqual(resolve_kernel_manifest("g30"), G30_KERNEL_MANIFEST)
+        self.assertEqual(resolve_kernel_manifest("baseline"), DEFAULT_KERNEL_MANIFEST)
+
+        expected = {
+            "moe_ss_gu_q4": ("ami_moe_short_suffix_gate_up_mma", 0),
+            "moe_ss_gu_q3": ("ami_moe_short_suffix_gate_up_mma", 1),
+            "moe_ss_gu_q2": ("ami_moe_short_suffix_gate_up_mma", 2),
+            "moe_ss_gu_iq3": ("ami_moe_short_suffix_gate_up_mma", 3),
+            "moe_ss_dn_q4": ("ami_moe_short_suffix_down_mma", 0),
+            "moe_ss_dn_q3": ("ami_moe_short_suffix_down_mma", 1),
+            "moe_ss_dn_q2": ("ami_moe_short_suffix_down_mma", 2),
+            "moe_ss_dn_iq3": ("ami_moe_short_suffix_down_mma", 3),
+        }
+        g30_by_label = {spec.label: spec for spec in G30_KERNEL_MANIFEST}
+        self.assertEqual(set(g30_by_label.keys()), set(expected.keys()))
+        for label, (kname, fmt_idx) in expected.items():
+            spec = g30_by_label[label]
+            self.assertEqual(spec.metal_file, "src/kernels/moe_ffn.metal")
+            self.assertEqual(spec.kernel_name, kname)
+            self.assertEqual(spec.max_spill_bytes, 0)
+            self.assertEqual(
+                spec.function_constants,
+                (FunctionConstant(8, "u32", fmt_idx),),
+            )
+
+        all_specs = resolve_kernel_manifest("all")
+        all_labels = {spec.label for spec in all_specs}
+        self.assertEqual(len(all_specs), len(all_labels))
+        self.assertTrue(set(expected.keys()).issubset(all_labels))
+        self.assertEqual(len(all_specs), 35)
+
     def test_parse_arches_and_kernel_filter(self) -> None:
         self.assertEqual(parse_arches(None), ("applegpu_g16g",))
         self.assertEqual(
@@ -638,6 +675,35 @@ class LiveMetalToolchainAgxTests(unittest.TestCase):
                 {"index": 11, "kind": "uint", "value": 1},
                 by_label[stage1_label]["function_constants"],
             )
+
+    def test_live_g30_suite_zero_spill_on_g16g_and_g13g(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli_main(
+                [
+                    "check-agx-registers",
+                    "--suite",
+                    "g30",
+                    "--arch",
+                    "applegpu_g16g,applegpu_g13g",
+                    "--repo-root",
+                    str(REPO_ROOT),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["checked_count"], 16)
+        self.assertEqual(payload["passed_count"], 16)
+        self.assertEqual(payload["failed_count"], 0)
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertTrue(payload["all_passed"])
+        for row in payload["results"]:
+            self.assertEqual(row["stack_spill_bytes"], 0, msg=row["label"])
+            self.assertLessEqual(row["threadgroup_mem_bytes"], 16384, msg=row["label"])
+            if row["arch"] == "applegpu_g16g":
+                self.assertLessEqual(row["gpr"], 96, msg=row["label"])
+            self.assertTrue(row["passed"], msg=row["label"])
 
 
 if __name__ == "__main__":

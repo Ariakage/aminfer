@@ -4536,6 +4536,7 @@ pub fn encodeMoELayerDispatch(
     barrier_before: bool,
 ) moe.EncodeError!void {
     var resolved_args = args;
+    resolved_args.allow_short_suffix_mma = resolved_args.allow_short_suffix_mma and self.enable_short_suffix_mma;
     if (resolved_args.swiglu_limit == 0.0) {
         resolved_args.swiglu_limit = self.config.swiglu_limit;
     }
@@ -4918,25 +4919,79 @@ pub fn encodeMoERoutedDownOnlyDispatch(
 ) moe.EncodeError!void {
     var base = args;
     base.skip_routing = true;
+    base.allow_short_suffix_mma = base.allow_short_suffix_mma and self.enable_short_suffix_mma;
     if (base.swiglu_limit == 0.0) {
         base.swiglu_limit = self.config.swiglu_limit;
     }
+    const is_sigmoid_router = self.config.moe_scoring_sigmoid or self.config.moe_scoring_sqrtsoftplus or layer.router_bias != null;
+    const ss_eligible_base = !is_sigmoid_router and moe.isShortSuffixMmaEligibleForArgs(base);
     const use_bkt = layer.is_hetero_moe and layer.expert_dtypes_binding != null;
     const qf_ptr: ?*const quant_formats.QuantFormatPipelines = if (self.qf_pipes) |*qfp| qfp else null;
     const act_b: ?metal.BufferBinding = if (self.act_quant_buf) |ab| .{ .buffer = ab, .offset = 0 } else null;
     const ws = base.workspace;
     const wb = base.workspace_buf;
 
-    // 1. GateUpSwiglu
+    // 0. Fast G30 short-suffix SRAM-MMA path for pinned wide-prefill sub-windows:
+    //    matches single-window G30 tile execution bit-for-bit on affine group-64 buckets.
+    var ss_bucket_mask: [moe.NUM_SCHEME_BUCKETS]bool = @splat(false);
+    var any_ss_bucket = false;
+    var any_non_ss_bucket = false;
     if (use_bkt) {
-        var first_gu = true;
         for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
             const cap = layer.expert_scheme_counts[s_idx];
             if (cap == 0) continue;
             const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
             if (ws.bucketHeader(scheme).num_unique_experts == 0) continue;
             const desc = layer.expert_scheme_descs[s_idx];
-            try self.encodeOneBucketGateUpAfterRoute(frame, base, desc, scheme, cap, false, qf_ptr, act_b, if (first_gu) barrier_before else false);
+            if (ss_eligible_base and moe.shortSuffixAffineFormatsForDesc(desc, self.act_quant_policy, base.hidden_size, base.intermediate_size) != null) {
+                ss_bucket_mask[s_idx] = true;
+                any_ss_bucket = true;
+            } else {
+                any_non_ss_bucket = true;
+            }
+        }
+        if (any_ss_bucket) {
+            var first_ss = true;
+            for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+                if (!ss_bucket_mask[s_idx]) continue;
+                const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
+                const desc = layer.expert_scheme_descs[s_idx];
+                const fmts = moe.shortSuffixAffineFormatsForDesc(desc, self.act_quant_policy, base.hidden_size, base.intermediate_size) orelse unreachable;
+                try self.moe_pipes.encodeMoEShortSuffixMma(frame, .{
+                    .base = base,
+                    .gate_up_format = fmts.gate_up,
+                    .down_format = fmts.down,
+                    .scheme_bucket = scheme,
+                    .skip_reduce = true,
+                }, if (first_ss) barrier_before else true);
+                first_ss = false;
+            }
+            if (!any_non_ss_bucket) return;
+        }
+    } else if (ss_eligible_base) {
+        const desc = layer.expert_scheme_descs[0];
+        if (moe.shortSuffixAffineFormatsForDesc(desc, self.act_quant_policy, base.hidden_size, base.intermediate_size)) |fmts| {
+            try self.moe_pipes.encodeMoEShortSuffixMma(frame, .{
+                .base = base,
+                .gate_up_format = fmts.gate_up,
+                .down_format = fmts.down,
+                .skip_reduce = true,
+            }, barrier_before);
+            return;
+        }
+    }
+
+    // 1. GateUpSwiglu (non-G30 buckets or fallback)
+    if (use_bkt) {
+        var first_gu = true;
+        for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+            const cap = layer.expert_scheme_counts[s_idx];
+            if (cap == 0 or ss_bucket_mask[s_idx]) continue;
+            const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
+            if (ws.bucketHeader(scheme).num_unique_experts == 0) continue;
+            const desc = layer.expert_scheme_descs[s_idx];
+            const gu_b = if (first_gu) (if (any_ss_bucket) true else barrier_before) else false;
+            try self.encodeOneBucketGateUpAfterRoute(frame, base, desc, scheme, cap, false, qf_ptr, act_b, gu_b);
             first_gu = false;
         }
     } else {
@@ -4950,7 +5005,7 @@ pub fn encodeMoERoutedDownOnlyDispatch(
         var first_dn = true;
         for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
             const cap = layer.expert_scheme_counts[s_idx];
-            if (cap == 0) continue;
+            if (cap == 0 or ss_bucket_mask[s_idx]) continue;
             const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
             if (ws.bucketHeader(scheme).num_unique_experts == 0) continue;
             const desc = layer.expert_scheme_descs[s_idx];
