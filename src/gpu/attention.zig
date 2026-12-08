@@ -1057,13 +1057,38 @@ pub const CausalPrefillAttnArgs = struct {
 };
 
 /// Chooses the split-KV partition count for FlashDecoding on Apple Silicon.
+///
+/// Tuned empirically on 10-core Apple M4 (`M9.20.1` `D3-splits`, `ADR-0032`):
+/// each 256-thread (`8 KiB` TG-mem) `ami_gqa_decode_attn_split` threadgroup
+/// fills a 40-TG resident wave across 10 GPU cores (`4 TGs/core`).
+/// - Preserves `num_splits == 1` for `seq_len <= 128` (required by the `B1`
+///   `034492f` `decode` vs `tree_verify` bit-exactness guard in `kv_attention.metal`).
+/// - Keeps `target_tgs = 32` for `129 <= seq_len < 1024` so short contexts avoid
+///   uneven 8-token tail loops and excess `partial_o` reduction traffic.
+/// - Targets one full 40-TG resident wave (`target_tgs = 40`) for `seq_len >= 1024`
+///   instead of the legacy `128` TGs + `chunks` floor (which over-partitioned
+///   `seq_len = 1024..8192` into 16–64 tiny splits and inflated reduction overhead).
+/// - At `seq_len >= 32768` with small effective KV grid width (`<= 4`), steps up
+///   to two full resident waves (`target_tgs = 80`, capped at `20` splits unless
+///   the single-wave 40-TG split count is already higher) to hide cross-chunk DRAM
+///   tail latency without paying 64-split reduction overhead.
+/// - Enforces `>= 2` splits whenever `seq_len > 128` and `max_splits >= 2` so
+///   wide KV head counts (`>= 32`) still engage the 8-token unrolled fast path.
+///
+/// Callers with `gqa_ratio > 8` (`q_groups_per_kv > 1`) should pass
+/// `num_kv_heads * q_groups_per_kv` (the split kernel's X grid dimension) so
+/// total threadgroups stay aligned to the 40-TG wave boundary.
 pub fn chooseNumSplits(num_kv_heads: u32, seq_len: u32, chunk_tokens: u32, max_splits: u32) u32 {
     if (max_splits <= 1 or seq_len <= 128 or num_kv_heads == 0 or chunk_tokens == 0) return 1;
     const max_by_seq: u32 = @max(@as(u32, 1), seq_len / 64);
-    const chunks: u32 = (seq_len + chunk_tokens - 1) / chunk_tokens;
-    const target_tgs: u32 = if (seq_len >= 1024) 128 else 32;
-    const target_splits: u32 = @max((target_tgs + num_kv_heads - 1) / num_kv_heads, chunks);
-    return @min(max_splits, @min(max_by_seq, @max(target_splits, 1)));
+    const base_tgs: u32 = if (seq_len >= 1024) 40 else 32;
+    const base_splits: u32 = (base_tgs - 1) / num_kv_heads + 1;
+    const wave_splits: u32 = if (seq_len >= 32768 and num_kv_heads <= 4)
+        @max(base_splits, @min(@as(u32, 20), (80 - 1) / num_kv_heads + 1))
+    else
+        base_splits;
+    const target_splits: u32 = @max(@as(u32, 2), wave_splits);
+    return @min(max_splits, @min(max_by_seq, target_splits));
 }
 
 /// Chooses the split-KV partition count for tree verification prefix KV.
@@ -1718,7 +1743,7 @@ pub const AttentionPipelines = struct {
         const gqa_ratio = args.num_q_heads / args.num_kv_heads;
         const q_groups_per_kv = (gqa_ratio + 7) / 8;
         const num_splits: u32 = if (args.scratch != null)
-            chooseNumSplits(args.num_kv_heads, args.seq_len, args.chunk_tokens, @min(args.max_splits, MAX_SPLITS))
+            chooseNumSplits(args.num_kv_heads * q_groups_per_kv, args.seq_len, args.chunk_tokens, @min(args.max_splits, MAX_SPLITS))
         else
             1;
         const scale: f32 = args.scale orelse (1.0 / @sqrt(@as(f32, @floatFromInt(args.head_dim))));
@@ -2101,7 +2126,7 @@ pub const AttentionPipelines = struct {
         const gqa_ratio = args.num_q_heads / args.num_kv_heads;
         const q_groups_per_kv = (gqa_ratio + 7) / 8;
         const num_splits: u32 = if (args.scratch != null)
-            chooseNumSplits(args.num_kv_heads, args.seq_len, args.chunk_tokens, @min(args.max_splits, MAX_SPLITS))
+            chooseNumSplits(args.num_kv_heads * q_groups_per_kv, args.seq_len, args.chunk_tokens, @min(args.max_splits, MAX_SPLITS))
         else
             1;
         const scale: f32 = args.scale orelse (1.0 / @sqrt(@as(f32, @floatFromInt(args.head_dim))));
@@ -2380,7 +2405,7 @@ pub const AttentionPipelines = struct {
         const gqa_ratio = args.num_q_heads / args.num_kv_heads;
         const q_groups_per_kv = (gqa_ratio + 7) / 8;
         const num_splits: u32 = if (args.scratch != null)
-            chooseNumSplits(args.num_kv_heads, args.max_seq_len, args.chunk_tokens, @min(args.max_splits, MAX_SPLITS))
+            chooseNumSplits(args.num_kv_heads * q_groups_per_kv, args.max_seq_len, args.chunk_tokens, @min(args.max_splits, MAX_SPLITS))
         else
             1;
         const scale: f32 = args.scale orelse (1.0 / @sqrt(@as(f32, @floatFromInt(args.head_dim))));
@@ -3809,7 +3834,9 @@ pub fn runGqaBench(allocator: std.mem.Allocator, config: GqaBenchConfig) BenchEr
             return error.InvalidConfig;
         }
         const num_chunks: u32 = (case.seq_len + case.chunk_tokens - 1) / case.chunk_tokens;
-        const num_splits: u32 = chooseNumSplits(case.num_kv_heads, case.seq_len, case.chunk_tokens, MAX_SPLITS);
+        const gqa_ratio: u32 = case.num_q_heads / case.num_kv_heads;
+        const q_groups_per_kv: u32 = (gqa_ratio + 7) / 8;
+        const num_splits: u32 = chooseNumSplits(case.num_kv_heads * q_groups_per_kv, case.seq_len, case.chunk_tokens, MAX_SPLITS);
         const kv_bytes_per_ctx: u64 =
             @as(u64, case.seq_len) * 2 * case.num_kv_heads * case.head_dim * @sizeOf(f16);
         const tile_pair_bytes: usize =
@@ -8572,4 +8599,252 @@ test "G30 Spike S8: NAX banded 1024-SWA prefill descriptor layout, Apple10+ gati
         try std.testing.expect(std.math.isFinite(ga));
         try std.testing.expectApproxEqAbs(gv, ga, 3e-3);
     }
+}
+
+test "M9.20.1 D3-splits: chooseNumSplits 10-core M4 wave-aligned schedule, B1 guard, and bounds" {
+    // B1 invariant: seq_len <= 128 and degenerate inputs must stay single-split.
+    for ([_]u32{ 0, 1, 2, 4, 8, 16, 32 }) |kv| {
+        for ([_]u32{ 0, 1, 64, 127, 128 }) |seq| {
+            try std.testing.expectEqual(@as(u32, 1), chooseNumSplits(kv, seq, DEFAULT_CHUNK_TOKENS, MAX_SPLITS));
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 1), chooseNumSplits(0, 4096, DEFAULT_CHUNK_TOKENS, MAX_SPLITS));
+    try std.testing.expectEqual(@as(u32, 1), chooseNumSplits(4, 4096, 0, MAX_SPLITS));
+    try std.testing.expectEqual(@as(u32, 1), chooseNumSplits(4, 4096, DEFAULT_CHUNK_TOKENS, 0));
+    try std.testing.expectEqual(@as(u32, 1), chooseNumSplits(4, 4096, DEFAULT_CHUNK_TOKENS, 1));
+
+    // Exact tuned 10-core M4 schedule across (effective_kv_tgs, seq_len) regimes.
+    const ExpectRow = struct {
+        kv: u32,
+        seq: u32,
+        expected: u32,
+    };
+    const cases = [_]ExpectRow{
+        // kv = 1 (MQA)
+        .{ .kv = 1, .seq = 256, .expected = 4 },
+        .{ .kv = 1, .seq = 512, .expected = 8 },
+        .{ .kv = 1, .seq = 1024, .expected = 16 },
+        .{ .kv = 1, .seq = 2048, .expected = 32 },
+        .{ .kv = 1, .seq = 4096, .expected = 40 },
+        .{ .kv = 1, .seq = 16384, .expected = 40 },
+        .{ .kv = 1, .seq = 32768, .expected = 40 },
+        // kv = 2 (e.g. Q=16, KV=2, q_groups_per_kv=1)
+        .{ .kv = 2, .seq = 256, .expected = 4 },
+        .{ .kv = 2, .seq = 512, .expected = 8 },
+        .{ .kv = 2, .seq = 1024, .expected = 16 },
+        .{ .kv = 2, .seq = 2048, .expected = 20 },
+        .{ .kv = 2, .seq = 4096, .expected = 20 },
+        .{ .kv = 2, .seq = 8192, .expected = 20 },
+        .{ .kv = 2, .seq = 16384, .expected = 20 },
+        .{ .kv = 2, .seq = 32768, .expected = 20 },
+        // kv = 4 (e.g. Qwen3-30B-A3B Q=32/KV=4, or Q=32/KV=2 with q_groups_per_kv=2)
+        .{ .kv = 4, .seq = 256, .expected = 4 },
+        .{ .kv = 4, .seq = 512, .expected = 8 },
+        .{ .kv = 4, .seq = 1024, .expected = 10 },
+        .{ .kv = 4, .seq = 2048, .expected = 10 },
+        .{ .kv = 4, .seq = 4096, .expected = 10 },
+        .{ .kv = 4, .seq = 8192, .expected = 10 },
+        .{ .kv = 4, .seq = 16384, .expected = 10 },
+        .{ .kv = 4, .seq = 32768, .expected = 20 },
+        // kv = 8 (e.g. Qwen3-0.6B/8B/14B)
+        .{ .kv = 8, .seq = 256, .expected = 4 },
+        .{ .kv = 8, .seq = 512, .expected = 4 },
+        .{ .kv = 8, .seq = 1024, .expected = 5 },
+        .{ .kv = 8, .seq = 2048, .expected = 5 },
+        .{ .kv = 8, .seq = 4096, .expected = 5 },
+        .{ .kv = 8, .seq = 8192, .expected = 5 },
+        .{ .kv = 8, .seq = 16384, .expected = 5 },
+        .{ .kv = 8, .seq = 32768, .expected = 5 },
+        // kv = 16
+        .{ .kv = 16, .seq = 256, .expected = 2 },
+        .{ .kv = 16, .seq = 512, .expected = 2 },
+        .{ .kv = 16, .seq = 1024, .expected = 3 },
+        .{ .kv = 16, .seq = 4096, .expected = 3 },
+        .{ .kv = 16, .seq = 32768, .expected = 3 },
+        // wide KV heads (>= 32) stay at >= 2 splits for seq > 128 to keep 8-token fast path
+        .{ .kv = 32, .seq = 512, .expected = 2 },
+        .{ .kv = 32, .seq = 4096, .expected = 2 },
+        .{ .kv = 64, .seq = 4096, .expected = 2 },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.expected, chooseNumSplits(c.kv, c.seq, 512, MAX_SPLITS));
+        try std.testing.expectEqual(c.expected, chooseNumSplits(c.kv, c.seq, 256, MAX_SPLITS));
+    }
+
+    // Overflow safety on maxInt(u32) KV heads and strict max_splits clamping.
+    try std.testing.expectEqual(@as(u32, 2), chooseNumSplits(std.math.maxInt(u32), 4096, 512, MAX_SPLITS));
+    for ([_]u32{ 2, 3, 4, 7, 16, MAX_SPLITS }) |cap| {
+        for ([_]u32{ 2, 4, 8, 16 }) |kv| {
+            for ([_]u32{ 129, 512, 2048, 8192, 32768 }) |seq| {
+                const s = chooseNumSplits(kv, seq, 512, cap);
+                try std.testing.expect(s >= 2 and s <= cap);
+            }
+        }
+    }
+
+    // Monotonicity in seq_len and non-increasing scaling in num_kv_heads.
+    const seq_grid = [_]u32{ 128, 129, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536 };
+    const kv_grid = [_]u32{ 1, 2, 4, 8, 16, 32, 64 };
+    for (kv_grid) |kv| {
+        var prev: u32 = 1;
+        for (seq_grid) |seq| {
+            const cur = chooseNumSplits(kv, seq, 512, MAX_SPLITS);
+            try std.testing.expect(cur >= prev);
+            prev = cur;
+        }
+    }
+    for (seq_grid) |seq| {
+        var prev: u32 = MAX_SPLITS;
+        for (kv_grid) |kv| {
+            const cur = chooseNumSplits(kv, seq, 512, MAX_SPLITS);
+            try std.testing.expect(cur <= prev);
+            prev = cur;
+        }
+    }
+}
+
+fn verifySplitVsUnsplitParity(
+    device: metal.Device,
+    pipes: AttentionPipelines,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    chunk_tokens: u32,
+    seq_lens: []const u32,
+) !void {
+    const gpa = std.testing.allocator;
+    var max_seq: u32 = 0;
+    for (seq_lens) |s| max_seq = @max(max_seq, s);
+    const num_chunks: u32 = (max_seq + chunk_tokens - 1) / chunk_tokens;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim)));
+
+    const total_tiles: usize = @as(usize, num_chunks) * 2;
+    const tiles = try gpa.alloc(metal.KvTile, total_tiles);
+    defer gpa.free(tiles);
+    var created: usize = 0;
+    var resident = false;
+
+    const q_bytes = amf.align64(@as(usize, num_q_heads) * head_dim * @sizeOf(f16));
+    const out_bytes = q_bytes;
+    const tbl_bytes = amf.align64(@as(usize, num_chunks) * @sizeOf(KvTilePair));
+    const scratch_layout = gqaScratchLayout(num_q_heads, head_dim, MAX_SPLITS);
+    const cap = try page.alignUp(q_bytes + out_bytes * 2 + tbl_bytes + scratch_layout.total_bytes + 4 * page.APPLE_PAGE_SIZE);
+    var arena = try arena_mod.WiredArena.init(cap, testBudget(cap));
+    defer arena.deinit();
+
+    const q_raw = try arena.allocAligned(q_bytes, 64);
+    const out_unsplit_raw = try arena.allocAligned(out_bytes, 64);
+    const out_split_raw = try arena.allocAligned(out_bytes, 64);
+    const tbl_raw = try arena.allocAligned(tbl_bytes, 64);
+    const scratch_raw = try arena.allocAligned(scratch_layout.total_bytes, 64);
+
+    const q_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_raw[0 .. @as(usize, num_q_heads) * head_dim * @sizeOf(f16)]));
+    for (q_f16, 0..) |*v, i| {
+        const c: i32 = @as(i32, @intCast((i * 11 + 5) % 19)) - 9;
+        v.* = @floatCast(@as(f32, @floatFromInt(c)) * 0.0625);
+    }
+
+    const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer gpu_buf.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+    try compute.makeResident(&.{gpu_buf});
+
+    defer {
+        if (resident) {
+            compute.removeTilesResident(tiles[0..created]) catch |err| {
+                std.debug.panic("removeTilesResident failed during cleanup: {}", .{err});
+            };
+        }
+        for (0..created) |i| tiles[i].close();
+    }
+    for (0..total_tiles) |i| {
+        tiles[i] = try metal.KvTile.init(device, head_dim, num_kv_heads * chunk_tokens, .{});
+        created += 1;
+        try fillTileDeterministic(tiles[i], i * 7 + 3);
+    }
+    try compute.makeTilesResident(tiles);
+    resident = true;
+
+    const tbl_slice: []KvTilePair = @alignCast(std.mem.bytesAsSlice(
+        KvTilePair,
+        tbl_raw[0 .. @as(usize, num_chunks) * @sizeOf(KvTilePair)],
+    ));
+    for (0..num_chunks) |c_idx| {
+        tbl_slice[c_idx] = KvTilePair.fromTiles(tiles[c_idx * 2], tiles[c_idx * 2 + 1], .rgba16f);
+    }
+
+    const q_bind = metal.BufferBinding{ .buffer = gpu_buf, .offset = arena.offsetOf(q_raw.ptr) };
+    const tbl_bind = metal.BufferBinding{ .buffer = gpu_buf, .offset = arena.offsetOf(tbl_raw.ptr) };
+    const out_u_bind = metal.BufferBinding{ .buffer = gpu_buf, .offset = arena.offsetOf(out_unsplit_raw.ptr) };
+    const out_s_bind = metal.BufferBinding{ .buffer = gpu_buf, .offset = arena.offsetOf(out_split_raw.ptr) };
+    const scratch_bind = metal.BufferBinding{ .buffer = gpu_buf, .offset = arena.offsetOf(scratch_raw.ptr) };
+    const elem_count: usize = @as(usize, num_q_heads) * head_dim;
+    const out_u: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, out_unsplit_raw[0 .. elem_count * @sizeOf(f16)]));
+    const out_s: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, out_split_raw[0 .. elem_count * @sizeOf(f16)]));
+
+    for (seq_lens) |seq_len| {
+        @memset(out_unsplit_raw, 0);
+        @memset(out_split_raw, 0);
+        var frame = try compute.beginFrame(10_000);
+        errdefer frame.abort();
+        try pipes.encodeGqaDecodeAttn(&frame, .{
+            .q = q_bind,
+            .kv_tiles = tbl_bind,
+            .out = out_u_bind,
+            .scratch = null,
+            .num_q_heads = num_q_heads,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = head_dim,
+            .seq_len = seq_len,
+            .chunk_tokens = chunk_tokens,
+            .scale = scale,
+        }, false);
+        try pipes.encodeGqaDecodeAttn(&frame, .{
+            .q = q_bind,
+            .kv_tiles = tbl_bind,
+            .out = out_s_bind,
+            .scratch = scratch_bind,
+            .num_q_heads = num_q_heads,
+            .num_kv_heads = num_kv_heads,
+            .head_dim = head_dim,
+            .seq_len = seq_len,
+            .chunk_tokens = chunk_tokens,
+            .scale = scale,
+        }, true);
+        const sig = try frame.commit();
+        try compute.wait(sig, 10_000);
+
+        for (0..elem_count) |i| {
+            const u_val: f32 = @floatCast(out_u[i]);
+            const s_val: f32 = @floatCast(out_s[i]);
+            try std.testing.expect(std.math.isFinite(s_val));
+            if (seq_len <= 128) {
+                try std.testing.expectEqual(@as(u16, @bitCast(out_u[i])), @as(u16, @bitCast(out_s[i])));
+            } else {
+                try std.testing.expectApproxEqAbs(u_val, s_val, 1e-3);
+            }
+        }
+    }
+}
+
+test "M9.20.1 D3-splits: tuned split-KV decode matches unsplit (<= 1e-3) and CPU fp32 reference across 128..32768" {
+    // CPU fp32 reference checks across tuned split regimes (including 16:1 GQA q_groups_per_kv = 2).
+    try verifyGqaDecodeCase(16, 2, 128, 1024, true);
+    try verifyGqaDecodeCase(32, 2, 128, 2048, true);
+    try verifyGqaDecodeCase(32, 4, 128, 2048, true);
+    try verifyGqaDecodeCase(32, 8, 128, 2048, true);
+
+    // GPU split-vs-unsplit parity across full 128..32768 context sweep and chunk sizes.
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try AttentionPipelines.init(device, library);
+    defer pipes.close();
+
+    try verifySplitVsUnsplitParity(device, pipes, 32, 4, 128, 512, &.{ 128, 512, 1024, 2048, 4096, 8192, 16384, 32768 });
+    try verifySplitVsUnsplitParity(device, pipes, 32, 2, 128, 512, &.{ 128, 1024, 4096 });
+    try verifySplitVsUnsplitParity(device, pipes, 32, 8, 128, 512, &.{ 128, 1024, 4096 });
+    try verifySplitVsUnsplitParity(device, pipes, 32, 4, 128, 256, &.{ 128, 1024, 2048 });
 }
