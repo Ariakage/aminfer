@@ -9529,3 +9529,171 @@ Following user disk cleanup (`15 GiB` internal NVMe free), a temporary `4.92 GiB
 3. **Why `mixed-3bit` DMTP jumps `+33%..+109%` over `max-4bit` DMTP yet stays below `mixed-3bit` plain `decode` on `24 GB` M4**: moving DMTP onto `mixed-3bit` (`160/256` hot) boosts `Q4-all + 1207-mixed3` `D7=ON` throughput to **`13.10–14.98 tok/s`** (`+59.6%` Prompt A `-n 64`, `+60.9%` Prompt A `-n 128`, `+33.1%` Raw Rust — edging standalone `dflash2` `12.43 tok/s` by `+5.4%`, and **`+108.9%`** Prompt B), beats `mixed-3bit` `1207 MTP` by **`+43.8%..+49.8%`**, slashes cold NVMe reads by **`-58.7%..-72.9%`** vs `mixed-3bit` `decode` (`11.62 -> 4.36 GiB` on Prompt A `-n 128`, `6.05 -> 1.64 GiB` on Prompt B), and cuts Target GPU `flush_frame` by **`-31.5%..-41.7%`**. However, because `mixed-3bit` plain `decode` already runs at **`16.29–18.91 tok/s`** (`52.9–61.4 ms/tok`, `cold_hit = 0.59–0.68`), each speculative round's `~50–70 ms` Stage-1 MTP + Stage-2 DFlash2-HC + `D7` pruning overhead exceeds the `1.1–1.9 s` saved on Target verify. Operational rule on `24 GB` M4: use **`max-4bit` + `-M dmtp`/`-M dflash2`** for best quality with speculative speedup (`+6%..+19%` over `max-4bit` `decode`), and **`mixed-3bit` plain `decode`** for peak raw throughput (`16.3–18.9 tok/s`), enabling `-M dmtp`/`-M dflash2` on `mixed-3bit` when minimizing SSD read wear (`-59%..-73%`) or at longer contexts where Target decode slows down.
 4. **Intermittent sustained-load thermal/GPU-clock `flush_frame_us` plateau & active-desktop headroom**: during back-to-back 100%-GPU runs on M4, occasional runs hit a ~3–4x GPU `flush_frame_us` jump (`8–20 s` vs `1.6–5.0 s`) with flat `acquire_cold_us` (transient thermal/GPU-clock throttling). On `mixed-3bit` (`10.48–11.61 GiB` wired), 2/39 initial active-desktop tries hit fail-closed `SwapOccurred` (`raw_rust_64` `dflash2 D7=ON` re-verified cleanly at `swap = 0`), confirming `~11.1–11.6 GiB` operates near the `24 GB` active-desktop zero-swap envelope.
 5. **Near-tie parity footnotes**: single-token argmax boundary flips (`pos 79–80 / 89 / 101 / 116–117` on `max-4bit` Prompt A `-n 128`, `#28 / #15` on `max-4bit` Raw Rust, `#32 / #58` on `max-4bit` Prompt B, and `#41 / #46 / #72` on `mixed-3bit`) match the previously documented `M9.14`/`M9.15`/`M9.17`/`M9.19` `FP16`/batch-vs-1x ties under lossless target verification.
+
+## M9.20.1 (C34, G33): O(V) top_p, ARMv8 HW crc32x & Parallel F_NOCACHE Load, G30 M4 Zero-Spill MoE Prefill, and 10-Core M4 KV Split Tuning (2026-12-08)
+
+Measured on the `24 GB` Base Apple M4 (`Mac16,12`, `10`-core Metal 4 GPU, `ReleaseFast`, `swapouts_delta = 0`) across `181cdf9..d650a76` per [ADR-0032](../decisions/0032-m920-followup-perf-optimization-and-scheduling.md), keeping `--kv-retire-q8-after-chunks = 0` (lossless `fp16` KV default) and `src/kernels/kv_attention.metal:558` (`B1`) untouched.
+
+### 1. Landed Commits & Unified Verification Gate (`HEAD = d650a76`)
+
+- **Landed commits (`181cdf9..d650a76`)**:
+  - **`549e0eb`** (`perf(sampling): replace O(V log V) top_p sort with zero-alloc O(V) selection`, `src/spec/sampling.zig`): replaced full-vocab `sortCandidatesDesc` (`O(V log V)`) in `sampleToken` with `selectTopPNucleus` (`stepScoreRadixTask`, `stepTieIdRadixTask`, `americanFlagScatter`) using depth-first 8-bit MSB American Flag radix partitioning, cumulative-mass pruning (`target_mass * 1e-8 + 1e-12` safety margin + `sp = 0` gap guard + exact ULP-boundary fallback), fixed `[2048]RadixTask` stack (`0 B` heap alloc inside `SamplerScratch`), exact ascending `token_id` tie-breaking, `@max(keep_n, 1)` clamping, and single-pass gather + `@exp` probability weighting when `top_k == 0 or top_k >= vocab_size`.
+  - **`59c804b`** (`perf(amf): add ARMv8 hw crc32x, parallel F_NOCACHE load, and GraphModel -V plumbing`, `src/format/amf.zig`, `src/model/graph/{model_types,loader}.zig`, `src/main.zig`): replaced software byte-table `std.hash.Crc32` in `src/format/amf.zig` with ARMv8 `FEAT_CRC32` `amf.Crc32` (`crc32x`/`crc32w`/`crc32h`/`crc32b`, 8-byte alignment prefix, 64 B unrolled loop, odd tail, clean non-`aarch64`/`.crc` fallback), added zero-alloc `amf.LoadTimings` and coalesced (`4 MiB`) + bounded static-array (`DEFAULT_LOAD_WORKERS = 4`, `MAX_LOAD_WORKERS = 8`) `F_NOCACHE` `pread` with LIFO `defer` join-before-`pthread_mutex_destroy` teardown in `AmfFile.loadBlobSpecs` / `loadWiredWithOptions`, and plumbed `GraphLoadOptions.verify_crcs` (`true` by default; header/directory CRCs remain unconditionally fail-closed) through all 4 `GraphModel.loadFromFile` CLI sites (`decode`, `spec-decode`, `serve`, `chat`), `LoadedCpuMoeStore`, `AmfSource.loadIntoArenaOpt`, and `loadStepLoraAdapters` (`bench-decode` in `src/bench/runner.zig` retains default `verify_crcs = true` while benefiting from `amf.Crc32` + `4T` coalesced `F_NOCACHE` loading).
+  - **`f35637d`** (`perf(moe): eliminate G30 M4 stack spill and wire hetero/cold short-suffix MMA`, `src/kernels/moe_ffn.metal`, `src/gpu/moe.zig`, `src/model/graph/{exec_core,exec_wide}.zig`, `tools/src/aminfer_tools/agx_check.py`, `tools/tests/test_agx_check.py`): rewrote `ami_moe_short_suffix_gate_up_mma` weight addressing with uniform tile base pointers (`gate_qw_tile`, `gate_sb_tile`, `up_qw_tile`, `up_sb_tile`, uniform `valid_rows = min(64u, p.intermediate_size - n_base)`) + compact 32-bit tile-local offsets + within-phase 4-row parallel load/dequant (`ss_load_dequant_affine_tile4`), eliminating the `80 B` `applegpu_g16g` stack spill across `q4`/`q3`/`q2`; added `G30_KERNEL_MANIFEST` (`8` `moe_ss_{gu,dn}_{q4,q3,q2,iq3}` specializations at `max_spill_bytes = 0`, `--suite g30|all`) to `agx_check.py`; fixed the latent 4-arg `encodeRoutingBucketed` call in `encodeMoEShortSuffixMmaHetero` with float-bucket `error.InvalidArgument` guard and wired G30 into `encodeMoELayerHetero` and affine-only buckets of `encodeMoELayerMultiFormat`; and unlocked G30 SRAM-MMA in `execWideColdMoeFfn` single-window pinned cold wide prefill (`Path 5a`) + aligned class-safe multi-window fallback (`Path 5b` via `encodeMoERoutedDownOnlyDispatch`).
+  - **`d650a76`** (`perf(attention): tune chooseNumSplits for 10-core Apple M4 decode`, `src/gpu/attention.zig`): retuned `chooseNumSplits` for the 10-core M4's 40-TG resident wave (`4 TGs/core x 10 cores`) — keeping `num_splits == 1` for `seq_len <= 128` (`B1` parity), `base_tgs = 32` for `129 <= seq_len < 1024`, `base_tgs = 40` (removing the `chunks` floor) for `seq_len >= 1024`, stepping effective KV widths `<= 4` to `80` TGs (2 waves, capped at `20` splits unless `base_splits` is higher) at `seq_len >= 32768`, enforcing `>= 2` splits for `seq_len > 128` when `max_splits >= 2`, and passing `num_kv_heads * q_groups_per_kv` across all 4 decode call sites (`encodeGqaDecodeAttn`, `encodeGqaTieredDecodeAttn`, `encodeBatchGqaDecodeAttn`, `runGqaBench`).
+- **Unified integrated verification suite (`HEAD = d650a76`)**:
+  - `zig fmt --check build.zig build.zig.zon src`: **PASS** (`0` `catch {}`, `0` `MAP_SHARED`, `0` hardcoded local paths added in `181cdf9..d650a76`).
+  - `zig build` (Debug) & `zig build -Doptimize=ReleaseFast`: **PASS**.
+  - `zig build test -j1 --summary all` (Debug): **PASS** — `10/10` steps, **`820/828` passed (`8` skipped)** (`754 pass, 8 skip` root + `41 pass` CLI + `25 pass` SDK).
+  - `zig build test -Doptimize=ReleaseSafe -j1 --summary all`: **PASS** — `10/10` steps, **`820/828` passed (`8` skipped)** (`754 pass, 8 skip` root + `41 pass` CLI + `25 pass` SDK).
+  - `uv run --directory tools aminfer-tools check-agx-registers --suite all --arch applegpu_g16g,applegpu_g13g`: **PASS** — **`70/70` passed (`0 B` spill)** (`35` unique kernels across `applegpu_g16g` & `applegpu_g13g`).
+  - `uv run --directory tools python -m unittest discover -s tests`: **PASS** — **`253` tests in `158.322s`, `OK (skipped=8)`**.
+  - `uv run --directory python python -m unittest discover -s tests`: **PASS** — **`15/15` tests in `1.805s`, `OK`**.
+  - **Stage B (`MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./zig-out/bin/aminfer bench-m98`)**: **PASS** — `0` Metal API/GPU validation errors, `short_suffix_min_cos_sim = 1.000000`, `short_suffix_iq3_cos_sim = 1.000000`, `split_kv_cos_sim = 1.000000`, `swapouts_delta = 0`, `all_passed = true`.
+  - **Stage C (Live `ReleaseFast` on `24 GB` M4, `swapouts_delta = 0`)**:
+    - `Qwen4-35B-A3B` (`max-4bit`, `prompt_tokens = 56`, `-t 0`, `-n 12`): verified vs `-V` I/O+CRC delta **`+8.17 ms / +0.095%`**, **`100%` bit-identical `token_ids = [271, 760, 3134, 16067, 264, 7309, 32237, 11, 3238, 11258, 5757, 14246]`** across verified `--cold-slots 128`, `-V --cold-slots 128` (multi-window `Path 5b`), and `-V --cold-slots 256` (single-window `Path 5a`), and `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` clean (`0` errors, `swapouts_delta = 0`).
+    - Hetero `GSQ-RCO v2` (`inkling-2-mini-gsq-rco-v2.amf`, `prompt_tokens = 61`, `-t 0`, `-n 16`; `Qwen3-30B-A3B-gsq-rco-v2.amf` not staged locally): `wide` `G30` prefill `1189.353 ms`, `11,349,835,776 B` across `3206` coalesced reads (`4` workers), `swapouts_delta = 0`, and `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` clean (`0` Metal errors, `swapouts_delta = 0`, bit-identical prefix `[68014, 54756, 25, 168355]`).
+
+### 2. `B2` (`C34`): Zero-Alloc `O(V)` `top_p` Nucleus Selection (`549e0eb`)
+
+Measured in `ReleaseFast` (`top_k = 0, min_p = 0, top_p = 0.95, T = 0.80, f16`, `alloc_delta = 0 B`, `100%` bit-for-bit same-seed token parity vs reference `sortCandidatesDesc`; plus `14/14` `zig test src/spec/sampling.zig` Debug & `ReleaseSafe` unit parity across `V = 64, 4096, 151936`, exact ties, boundary `cum >= target_mass`, `min_tokens_to_keep >= 1`, `top_p` in `{0.01, 0.5, 0.9, 0.95, 0.99, 0.999999, 1.0}`, `NaN`/`Inf`/extreme logits, and `malloc_zone_statistics` `0 B` heap alloc):
+
+#### 2A. Standalone Quiet-CPU Runs (Median `ms/tok`, `50` Iters, `alloc_delta = 0 B`)
+
+| Vocab `V` | Distribution | Before (`sortCandidatesDesc`) | After (`selectTopPNucleus`) | Speedup |
+| ---: | --- | ---: | ---: | ---: |
+| `151,936` | `peaked_llm` | `13.0927 ms/tok` | `1.2600 ms/tok` | **`10.39x`** |
+| `151,936` | `flat_uniform` | `13.4335 ms/tok` | `5.7099 ms/tok` | **`2.35x`** |
+| `151,936` | `quantized_ties` | `8.4157 ms/tok` | `3.0716 ms/tok` | **`2.74x`** |
+| `248,320` | `peaked_llm` | `21.5689 ms/tok` | `1.8163 ms/tok` | **`11.88x`** |
+| `248,320` | `flat_uniform` | `22.1324 ms/tok` | `10.2534 ms/tok` | **`2.16x`** |
+| `248,320` | `quantized_ties` | `13.6968 ms/tok` | `5.1627 ms/tok` | **`2.65x`** |
+
+#### 2B. Paired ABAB vs `HEAD` (`181cdf9`) Under Concurrent Peer Builds (`40` Iters, `alloc_delta = 0 B`, `100%` Token Parity)
+
+| Vocab `V` | Distribution | Baseline Median (Min) | After Median (Min) | Speedup (Med / Min) |
+| ---: | --- | ---: | ---: | ---: |
+| `151,936` | `peaked_llm` | `23.9791 ms` (`22.6384`) | `2.0581 ms` (`1.7322`) | **`11.65x`** / `13.07x` |
+| `151,936` | `flat_uniform` | `24.2591 ms` (`21.9543`) | `10.9472 ms` (`9.7110`) | **`2.22x`** / `2.26x` |
+| `151,936` | `quantized_ties` | `16.2147 ms` (`14.4462`) | `6.1386 ms` (`5.4275`) | **`2.64x`** / `2.66x` |
+| `151,936` | `all_equal` | `1.9717 ms` (`1.6666`) | `1.5678 ms` (`1.2644`) | **`1.26x`** / `1.32x` |
+| `248,320` | `peaked_llm` | `40.8378 ms` (`37.5698`) | `3.5341 ms` (`3.1885`) | **`11.56x`** / `11.78x` |
+| `248,320` | `flat_uniform` | `40.7409 ms` (`37.2518`) | `20.0050 ms` (`18.1709`) | **`2.04x`** / `2.05x` |
+| `248,320` | `quantized_ties` | `26.4133 ms` (`23.9232`) | `10.1512 ms` (`9.3471`) | **`2.60x`** / `2.56x` |
+| `248,320` | `all_equal` | `4.0698 ms` (`3.2267`) | `3.2531 ms` (`2.4907`) | **`1.25x`** / `1.30x` |
+
+### 3. `B5` (`C34`): ARMv8 HW `crc32x`, Parallel/Coalesced `F_NOCACHE` Load & `GraphModel` `-V` (`59c804b` & `d650a76`)
+
+All runs in `ReleaseFast` on Apple M4 with `swapouts_delta = 0` (`amf.Crc32` verified bit-for-bit identical to `std.hash.Crc32` across lengths `0..65536`, unaligned start offsets `0..15`, odd tails `1..15 B`, and prime-chunk streaming updates):
+
+- **CRC-32 IEEE Microbenchmark (`128 MiB`, 1 thread, `hw=true`, bit-exact `0x64cd87be`)**: `std.hash.Crc32` (SW byte-table) `257.330 ms` (`0.52 GB/s`) -> `amf.Crc32` (ARMv8 HW `crc32x`) **`12.713 ms` (`10.56 GB/s`, `20.24x` speedup)**.
+- **Internal NVMe `F_NOCACHE` Sweep (`512 MiB` synth `.amf`, `449.0 MiB` wired, `291` wired blobs + `8` cold gaps, `open = 0.088 ms`, `mlock = 15.856 ms`, `swapouts_delta = 0`)**:
+  - `1T` uncoalesced + SW `std.hash.Crc32` (BEFORE): `959.21 ms` (`pread = 32.50 ms`, `crc = 926.70 ms`, `0.49 GB/s`).
+  - `1T` uncoalesced + HW CRC: `77.16 ms` (`pread = 31.70 ms`, `crc = 45.46 ms`, `6.10 GB/s`).
+  - `4T 4MiB` default + HW CRC (`130` spans): **`25.62 ms`** (`pread = 13.36 ms`, `crc = 12.26 ms`, `18.38 GB/s`, **`37.4x` faster**; beats old `1T -V` `32.78 ms`).
+  - `4T 4MiB -V` (`verify_crcs=off`): `18.25 ms` (`25.80 GB/s`).
+- **External USB 10 Gbps SSD — Real Models (`<models>/amf/`)**:
+
+| Workload | Mode / Run | Total (`ms`) | Open (`ms`) | Mlock (`ms`) | Pread (`ms`) | CRC (`ms`) | Setup (`ms`) | I/O+CRC / Speedup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `MiMo-V2.6-Distill-Qwen-9B` (`4270.6 MiB` `loadWired`, `483` weights) | BEFORE (`1T` uncoalesced + SW CRC) | `13,766.89` | - | - | `4,629.94` | `9,136.93` | - | `0.33 GB/s` |
+| `MiMo-V2.6-Distill-Qwen-9B` (`4270.6 MiB` `loadWired`, `316` spans) | AFTER (`4T 4MiB` + HW CRC) | **`4,487.28`** | - | - | - | - | - | **`1.00 GB/s` (`3.07x` faster; beats `1T` `5125`, `2T` `4622`, `6T` `4567`, `8T` `4565 ms`)** |
+| `MiMo-V2.6-Distill-Qwen-9B` (`aminfer decode`, `4473 MiB` wired) | Verified (`verify_crcs=on`) | `5,910.00` | `0.83` | `955.39` | `4,251.06` | `246.57` | `456.16` | `4,497.63 ms` |
+| `MiMo-V2.6-Distill-Qwen-9B` (`aminfer decode`, `4473 MiB` wired) | `-V` (`verify_crcs=off`) | `5,293.71` | `0.96` | `422.05` | `4,486.92` | `0.00` | `383.77` | `+10.7 ms / +0.24%` verified-vs-`-V` I/O delta |
+| `Qwen4-35B-A3B` (`max-4bit`, B5 `-A --cold-slots 64`, `8027.0 MiB` wired, `3068` spans) | Verified (`verify_crcs=on`) | `11,160.45` | `8.26` | `1,773.88` | `8,229.45` | `394.29` | `754.56` | `8,623.75 ms` (`0.98 GB/s`) |
+| `Qwen4-35B-A3B` (`max-4bit`, B5 `-V -A`, `8027.0 MiB` wired) | `-V` (`verify_crcs=off`) | `9,870.85` | `7.93` | `845.14` | `8,614.92` | `0.00` | `402.85` | `+8.8 ms / +0.10%` verified-vs-`-V` I/O delta (vs ~`16.2 s` SW CRC pre-B5) |
+| `Qwen4-35B-A3B` (`max-4bit`, Stage C `d650a76`, `8,416,870,400 B`, `3068` spans) | Verified (`verify_crcs=on`, `4` workers) | `10,673.377` | `6.753` | `791.255` | `8,410.767` | `207.918` | `1,256.685` | `8,618.685 ms` (`prefill = 2,258.082 ms`) |
+| `Qwen4-35B-A3B` (`max-4bit`, Stage C `d650a76`) | `-V` (`verify_crcs=off`) | `9,431.484` | `6.612` | `361.055` | `8,610.517` | `0.000` | `453.301` | **`+8.17 ms / +0.095%`** verified-vs-`-V` I/O+CRC delta (`prefill = 2,143.367 ms`) |
+
+### 4. `D2` (`G33`): `G30` M4 Zero-Spill MoE Prefill, Hetero Wiring & Cold Single-Window Unlock (`f35637d` & `d650a76`)
+
+#### 4A. Offline Metal AGX Disassembly (`xcrun metal-tt`, `-std=metal4.0 -Wall -Werror -Wframe-larger-than=0`)
+
+`uv run --directory tools aminfer-tools check-agx-registers --suite all --arch applegpu_g16g,applegpu_g13g` passes **`70/70` checks (`0 B` spill)** across `35` unique kernels (including all `8` `G30_KERNEL_MANIFEST` short-suffix specializations):
+
+| Arch | Kernel | Before GPR / Spill / TG / Text | After GPR / Spill / TG / Text |
+| --- | --- | --- | --- |
+| `applegpu_g16g` | `moe_ss_gu_q4` | `96` / **`80 B`** / `11584 B` / `15624 B` | **`76`** / **`0 B`** / `11584 B` / `12996 B` |
+| `applegpu_g16g` | `moe_ss_gu_q3` | `96` / **`80 B`** / `11584 B` / `16274 B` | **`78`** / **`0 B`** / `11584 B` / `13480 B` |
+| `applegpu_g16g` | `moe_ss_gu_q2` | `96` / **`80 B`** / `11584 B` / `15718 B` | **`82`** / **`0 B`** / `11584 B` / `13004 B` |
+| `applegpu_g16g` | `moe_ss_gu_iq3` | `91` / `0 B` / `12736 B` / `16478 B` | **`69`** / **`0 B`** / `12736 B` / `11564 B` |
+| `applegpu_g16g` | `moe_ss_dn_{q4,q3,q2,iq3}` | `78,78,80,51` / `0 B` / `11520,12672 B` | `78,78,80,51` / **`0 B`** / `11520,12672 B` |
+| `applegpu_g13g` | `moe_ss_gu_q4` | `124` / `0 B` / `11584 B` / `13782 B` | **`84`** / **`0 B`** / `11584 B` / `12458 B` |
+| `applegpu_g13g` | `moe_ss_gu_q3` | `124` / `0 B` / `11584 B` / `14030 B` | **`88`** / **`0 B`** / `11584 B` / `12526 B` |
+| `applegpu_g13g` | `moe_ss_gu_q2` | `124` / `0 B` / `11584 B` / `13720 B` | **`84`** / **`0 B`** / `11584 B` / `12448 B` |
+| `applegpu_g13g` | `moe_ss_gu_iq3` | `96` / `0 B` / `12736 B` / `14942 B` | **`76`** / **`0 B`** / `12736 B` / `10914 B` |
+| `applegpu_g13g` | `moe_ss_dn_{q4,q3,q2,iq3}` | `68,68,68,44` / `0 B` / `11520,12672 B` | `68,68,68,44` / **`0 B`** / `11520,12672 B` |
+
+#### 4B. `bench-m98` Before/After & Live Stage B/C Cold/Hetero Parity
+
+- **Warm M4 `bench-m98` (`ReleaseFast`, D2 before vs after)**:
+  - Before (`80 B` spill): `M=32` `583.63 us` (`1.500x` vs `875.68 us`), `M=128` `1044.02 us` (`1.933x` vs `2017.65 us`), `cos_sim = 1.000000`.
+  - After (`0 B` spill): `M=32` **`267.37 us`** (`1.712x` vs `457.67 us`), `M=128` **`365.35 us`** (`1.783x` vs `651.56 us`), `short_suffix_min_cos_sim = 1.000000`, `short_suffix_iq3_cos_sim = 1.000000`, `all_passed = true`.
+- **Unified Stage B (`d650a76`, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./zig-out/bin/aminfer bench-m98`)**: `0` Metal API/GPU validation errors, `short_suffix_min_cos_sim = 1.000000`, `short_suffix_iq3_cos_sim = 1.000000`, `split_kv_cos_sim = 1.000000`, `swapouts_delta = 0`, `all_passed = true` (uninstrumented `ReleaseFast` at `d650a76`: `M=32` `511.92 us` `2.241x`, `M=128` `1725.15 us` `1.191x`).
+- **Stage C cold-pinned `G30` (`Qwen4-35B-A3B` `max-4bit`, `prompt_tokens = 56`, `-t 0`, `-n 12`)**: `token_ids = [271, 760, 3134, 16067, 264, 7309, 32237, 11, 3238, 11258, 5757, 14246]` **100% bit-identical** across verified `--cold-slots 128`, `-V --cold-slots 128` (multi-window `Path 5b`), and `-V --cold-slots 256` (single-window `Path 5a`); live `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` passed with `0` Metal API/GPU errors and `swapouts_delta = 0`.
+- **Stage C hetero `GSQ-RCO v2` (`inkling-2-mini-gsq-rco-v2.amf`, `prompt_tokens = 61`, `-t 0`, `-n 16`; `Qwen3-30B-A3B-gsq-rco-v2.amf` not staged locally)**: `wide` `G30` prefill `1189.353 ms`, `11,349,835,776 B` across `3206` coalesced reads (`4` workers), `swapouts_delta = 0`, and live `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` passed with `0` Metal errors, `swapouts_delta = 0`, and bit-identical prefix `[68014, 54756, 25, 168355]`.
+
+### 5. `D3-splits` (`G33`): 10-Core M4 `chooseNumSplits` KV Split Tuning (`d650a76`)
+
+Measured on `10`-core Apple M4 (`Mac16,12`, Metal 4, `ReleaseFast`, `9`-trial interleaved single-CB ABAB, `64 MiB` rotated IOSurface KV banks, `swapouts_delta = 0`):
+- **Wave quantization & guards**: each `256`-thread (`8 KiB` TG-mem) `ami_gqa_decode_attn_split` TG fills a **40-TG resident wave (`4 TGs/core x 10 cores`)**. Legacy `target_tgs = 128` + `@max(..., chunks)` over-partitioned `1K–8K` into `16–64` tiny splits (`1.6+` waves), while `num_splits == 1` at `seq > 128` is `1.7x–3.2x` slower because `kv_attention.metal:558` (`B1`) enters the 8-token unrolled softmax loop only when `num_splits > 1`. `--kv-retire-q8-after-chunks = 0` (lossless `fp16` KV default) and `B1` (`seq_len <= 128` `num_splits == 1`) remain untouched.
+- **Aggregate geomean latency reduction**: **`-9.70%`** overall (`56` cases, `42W/11T/3L`), **`-14.77%`** at `1K–8K` (`seq_len = 1024..8192`, `32` cases: **`31W/1T/0L`, `0.0%` worst regression**), **`-4.09%`** at `16K–32K` (`D128_C512`, `12` cases), and **`0.0%`** at `512`, with split-vs-unsplit `max_diff = 0.00e0` at `seq <= 1024` and **`max_diff <= 3.05e-5`** (1 fp16 ULP, `<< 1e-3`) at `2048..32768`.
+
+| Shape | `seq_len` | Before splits | After splits | Before (`us`) | After (`us`) | Delta |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Q16_KV2_D128_C512` | `512` | `8` | `8` | `23.72` | `23.72` | `+0.0%` |
+| `Q16_KV2_D128_C512` | `1024` | `16` | `16` | `24.84` | `24.84` | `+0.0%` |
+| `Q16_KV2_D128_C512` | `2048` | `32` | `20` | `46.76` | `38.47` | `-17.7%` |
+| `Q16_KV2_D128_C512` | `4096` | `64` | `20` | `87.18` | `64.25` | `-26.3%` |
+| `Q16_KV2_D128_C512` | `8192` | `64` | `20` | `138.94` | `115.71` | `-16.7%` |
+| `Q16_KV2_D128_C512` | `16384` | `64` | `20` | `250.17` | `211.20` | `-15.6%` |
+| `Q16_KV2_D128_C512` | `32768` | `64` | `20` | `448.13` | `439.42` | `-1.9%` |
+| `Q32_KV2_D128_C512` | `512` | `8` | `8` | `27.35` | `27.35` | `+0.0%` |
+| `Q32_KV2_D128_C512` | `1024` | `16` | `10` | `45.76` | `41.92` | `-8.4%` |
+| `Q32_KV2_D128_C512` | `2048` | `32` | `10` | `86.00` | `68.99` | `-19.8%` |
+| `Q32_KV2_D128_C512` | `4096` | `64` | `10` | `187.62` | `139.35` | `-25.7%` |
+| `Q32_KV2_D128_C512` | `8192` | `64` | `10` | `354.47` | `301.32` | `-15.0%` |
+| `Q32_KV2_D128_C512` | `16384` | `64` | `10` | `800.43` | `763.80` | `-4.6%` |
+| `Q32_KV2_D128_C512` | `32768` | `64` | `20` | `1274.08` | `1258.07` | `-1.3%` |
+| `Q32_KV4_D128_C512` | `512` | `8` | `8` | `47.92` | `47.92` | `+0.0%` |
+| `Q32_KV4_D128_C512` | `1024` | `16` | `10` | `63.91` | `56.42` | `-11.7%` |
+| `Q32_KV4_D128_C512` | `2048` | `32` | `10` | `105.87` | `82.63` | `-22.0%` |
+| `Q32_KV4_D128_C512` | `4096` | `32` | `10` | `160.39` | `135.15` | `-15.7%` |
+| `Q32_KV4_D128_C512` | `8192` | `32` | `10` | `271.51` | `257.04` | `-5.3%` |
+| `Q32_KV4_D128_C512` | `16384` | `32` | `10` | `521.70` | `542.99` | `+4.1%` |
+| `Q32_KV4_D128_C512` | `32768` | `64` | `20` | `1322.78` | `1272.69` | `-3.8%` |
+| `Q32_KV8_D128_C512` | `512` | `4` | `4` | `67.36` | `67.36` | `+0.0%` |
+| `Q32_KV8_D128_C512` | `1024` | `16` | `5` | `98.88` | `80.41` | `-18.7%` |
+| `Q32_KV8_D128_C512` | `2048` | `16` | `5` | `137.27` | `114.97` | `-16.2%` |
+| `Q32_KV8_D128_C512` | `4096` | `16` | `5` | `230.97` | `209.76` | `-9.2%` |
+| `Q32_KV8_D128_C512` | `8192` | `16` | `5` | `445.30` | `418.33` | `-6.1%` |
+| `Q32_KV8_D128_C512` | `16384` | `32` | `5` | `1186.99` | `1181.19` | `-0.5%` |
+| `Q32_KV8_D128_C512` | `32768` | `64` | `5` | `2029.32` | `2104.17` | `+3.7%` |
+| `Q16_KV8_D128_C512` | `512` | `4` | `4` | `58.52` | `58.52` | `+0.0%` |
+| `Q16_KV8_D128_C512` | `1024` | `16` | `5` | `94.40` | `73.77` | `-21.9%` |
+| `Q16_KV8_D128_C512` | `2048` | `16` | `5` | `141.36` | `113.51` | `-19.7%` |
+| `Q16_KV8_D128_C512` | `4096` | `16` | `5` | `246.46` | `219.33` | `-11.0%` |
+| `Q16_KV8_D128_C512` | `8192` | `16` | `5` | `460.43` | `413.14` | `-10.3%` |
+| `Q16_KV8_D128_C512` | `16384` | `32` | `5` | `1012.36` | `906.97` | `-10.4%` |
+| `Q16_KV8_D128_C512` | `32768` | `64` | `5` | `2214.77` | `2148.51` | `-3.0%` |
+| `Q32_KV16_D128_C512` | `512` | `2` | `2` | `81.16` | `81.16` | `+0.0%` |
+| `Q32_KV16_D128_C512` | `1024` | `8` | `3` | `144.67` | `126.79` | `-12.4%` |
+| `Q32_KV16_D128_C512` | `2048` | `8` | `3` | `256.24` | `227.29` | `-11.3%` |
+| `Q32_KV16_D128_C512` | `4096` | `8` | `3` | `502.83` | `407.29` | `-19.0%` |
+| `Q32_KV16_D128_C512` | `8192` | `16` | `3` | `1161.02` | `1100.65` | `-5.2%` |
+| `Q32_KV16_D128_C512` | `16384` | `32` | `3` | `2273.21` | `2102.88` | `-7.5%` |
+| `Q32_KV16_D128_C512` | `32768` | `64` | `3` | `4356.73` | `4071.15` | `-6.6%` |
+| `Q32_KV4_D128_C256` | `512` | `8` | `8` | `58.15` | `58.15` | `+0.0%` |
+| `Q32_KV4_D128_C256` | `1024` | `16` | `10` | `76.70` | `65.56` | `-14.5%` |
+| `Q32_KV4_D128_C256` | `2048` | `32` | `10` | `117.63` | `99.10` | `-15.8%` |
+| `Q32_KV4_D128_C256` | `4096` | `32` | `10` | `185.42` | `159.51` | `-14.0%` |
+| `Q32_KV4_D128_C256` | `8192` | `32` | `10` | `297.93` | `288.64` | `-3.1%` |
+| `Q32_KV4_D128_C256` | `16384` | `64` | `10` | `666.48` | `637.85` | `-4.3%` |
+| `Q32_KV4_D128_C256` | `32768` | `64` | `20` | `1436.47` | `1438.14` | `+0.1%` |
+| `Q32_KV4_D64_C512` | `512` | `8` | `8` | `38.92` | `38.92` | `+0.0%` |
+| `Q32_KV4_D64_C512` | `1024` | `16` | `10` | `50.37` | `46.09` | `-8.5%` |
+| `Q32_KV4_D64_C512` | `2048` | `32` | `10` | `74.95` | `51.27` | `-31.6%` |
+| `Q32_KV4_D64_C512` | `4096` | `32` | `10` | `111.50` | `85.25` | `-23.5%` |
+| `Q32_KV4_D64_C512` | `8192` | `32` | `10` | `154.17` | `144.01` | `-6.6%` |
+| `Q32_KV4_D64_C512` | `16384` | `32` | `10` | `272.43` | `250.77` | `-8.0%` |
+| `Q32_KV4_D64_C512` | `32768` | `64` | `20` | `522.60` | `538.76` | `+3.1%` |
