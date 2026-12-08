@@ -11,6 +11,8 @@
 //! recorded explicitly into `TeardownCounters` (never silently discarded).
 
 const std = @import("std");
+const metal = @import("../bridge/metal.zig");
+const page = @import("../mem/page.zig");
 const attention = @import("../gpu/attention.zig");
 const prefix_cache_mod = @import("../mem/prefix_cache.zig");
 const lora = @import("lora.zig");
@@ -127,20 +129,141 @@ pub fn reclaimEvictedEntry(
     }
 }
 
+/// Optional hook invoked just before an LRU `PrefixCache` entry is evicted so
+/// `DiskPrefixCache` can evaluate SARIA spill while entry tokens and handles
+/// are still intact.
+pub const EvictSpillHook = struct {
+    ctx: *anyopaque,
+    on_before_evict: *const fn (ctx: *anyopaque, victim_id: u32) void,
+};
+
+pub const DISK_QUANT_PROFILE_GDN_ONLY: u16 = 0x0001;
+pub const DISK_QUANT_PROFILE_RETIRED_Q8: u16 = 0x0008;
+pub const DISK_QUANT_PROFILE_FP16_TILE: u16 = 0x0010;
+
+/// Resolves the `(amf_header_crc32, amf_dir_crc32)` checkpoint identity pair,
+/// falling back to deterministic config-derived hashes if a synthetic model
+/// was constructed without an `.amf` header.
+pub fn resolveDiskModelCrcPair(
+    amf_header_crc32: u32,
+    amf_dir_crc32: u32,
+    fallback_bytes: []const u8,
+) struct { header: u32, dir: u32 } {
+    if (amf_header_crc32 != 0 or amf_dir_crc32 != 0) {
+        return .{ .header = amf_header_crc32, .dir = amf_dir_crc32 };
+    }
+    const h0 = std.hash.Crc32.hash(fallback_bytes);
+    const h1 = std.hash.Crc32.hash("aminfer-fallback-dir") ^ (h0 *% 0x9e3779b1);
+    return .{
+        .header = if (h0 != 0) h0 else 1,
+        .dir = if (h1 != 0) h1 else 2,
+    };
+}
+
+/// Computes exact page-aligned `.amkvc` artifact byte footprint for SARIA
+/// daily write budget accounting (`E1`).
+pub fn computeDiskArtifactFootprint(
+    block_tokens: u32,
+    kv_bytes_per_artifact: usize,
+    gdn_bytes_per_artifact: usize,
+) error{Overflow}!u64 {
+    const tok_raw = std.math.mul(usize, block_tokens, @sizeOf(u32)) catch return error.Overflow;
+    const tok_blob = page.alignUp(tok_raw) catch return error.Overflow;
+    const kv_blob = if (kv_bytes_per_artifact > 0) page.alignUp(kv_bytes_per_artifact) catch return error.Overflow else 0;
+    const gdn_blob = if (gdn_bytes_per_artifact > 0) page.alignUp(gdn_bytes_per_artifact) catch return error.Overflow else 0;
+    const sum1 = std.math.add(usize, page.APPLE_PAGE_SIZE, tok_blob) catch return error.Overflow;
+    const sum2 = std.math.add(usize, sum1, kv_blob) catch return error.Overflow;
+    const total = std.math.add(usize, sum2, gdn_blob) catch return error.Overflow;
+    return @intCast(total);
+}
+
+fn copyKvTileRaw(
+    tile: metal.KvTile,
+    row_bytes: usize,
+    rows: u32,
+    buf: []u8,
+    is_read_from_tile: bool,
+) metal.Error!void {
+    const need = @as(usize, rows) * row_bytes;
+    if (buf.len < need) return error.InvalidArgument;
+    var guard = try tile.lock(is_read_from_tile);
+    defer guard.release();
+    if (guard.bytes_per_row == row_bytes and guard.bytes.len >= need) {
+        if (is_read_from_tile) {
+            @memcpy(buf[0..need], guard.bytes[0..need]);
+        } else {
+            @memcpy(guard.bytes[0..need], buf[0..need]);
+        }
+    } else {
+        if (guard.bytes_per_row < row_bytes or guard.bytes.len < @as(usize, rows) * guard.bytes_per_row) {
+            return error.InvalidArgument;
+        }
+        for (0..rows) |r| {
+            const tile_row = guard.bytes[r * guard.bytes_per_row ..][0..row_bytes];
+            const buf_row = buf[r * row_bytes ..][0..row_bytes];
+            if (is_read_from_tile) {
+                @memcpy(buf_row, tile_row);
+            } else {
+                @memcpy(tile_row, buf_row);
+            }
+        }
+    }
+    try guard.unlock();
+}
+
+/// Packs one `(K, V)` IOSurface `KvTilePair` into a contiguous `fp16_tile` byte buffer.
+pub fn packKvTilePair(
+    k_tile: metal.KvTile,
+    v_tile: metal.KvTile,
+    k_row_bytes: usize,
+    v_row_bytes: usize,
+    rows: u32,
+    dst: []u8,
+) metal.Error!void {
+    const k_bytes = @as(usize, rows) * k_row_bytes;
+    const v_bytes = @as(usize, rows) * v_row_bytes;
+    if (dst.len < k_bytes + v_bytes) return error.InvalidArgument;
+    try copyKvTileRaw(k_tile, k_row_bytes, rows, dst[0..k_bytes], true);
+    try copyKvTileRaw(v_tile, v_row_bytes, rows, dst[k_bytes .. k_bytes + v_bytes], true);
+}
+
+/// Unpacks one contiguous `fp16_tile` byte buffer into a `(K, V)` IOSurface `KvTilePair`.
+pub fn unpackKvTilePair(
+    k_tile: metal.KvTile,
+    v_tile: metal.KvTile,
+    k_row_bytes: usize,
+    v_row_bytes: usize,
+    rows: u32,
+    src: []const u8,
+) metal.Error!void {
+    const k_bytes = @as(usize, rows) * k_row_bytes;
+    const v_bytes = @as(usize, rows) * v_row_bytes;
+    if (src.len < k_bytes + v_bytes) return error.InvalidArgument;
+    try copyKvTileRaw(k_tile, k_row_bytes, rows, @constCast(src[0..k_bytes]), false);
+    try copyKvTileRaw(v_tile, v_row_bytes, rows, @constCast(src[k_bytes .. k_bytes + v_bytes]), false);
+}
+
 /// Acquire a free active KV chunk group, evicting unpinned LRU `PrefixCache`
-/// entries and reclaiming their backing tiles / retired slots / recurrent
+/// entries (invoking optional `before_evict` spill hook while victim metadata/tokens
+/// remain live) and reclaiming their backing tiles / retired slots / recurrent
 /// snapshots until a chunk group becomes available or no evictable entry exists.
-pub fn acquireChunkGroup(
+pub fn acquireChunkGroupWithSpill(
     pool: ChunkGroupFreePool,
     prefix_cache_opt: *?prefix_cache_mod.PrefixCache,
     scratch_evicted_handles: []prefix_cache_mod.KvBlockHandle,
     retired_pool_opt: anytype,
     snapshot_pool_opt: anytype,
     teardown: TeardownCounters,
+    before_evict: ?EvictSpillHook,
 ) ?u32 {
     if (pool.top.* == 0) {
         if (prefix_cache_opt.*) |*pc| {
             while (pool.top.* == 0) {
+                if (before_evict) |hook| {
+                    if (pc.peekLruEvictCandidate()) |victim_id| {
+                        hook.on_before_evict(hook.ctx, victim_id);
+                    }
+                }
                 const ev = pc.evictLru(scratch_evicted_handles) catch break;
                 reclaimEvictedEntry(
                     pool,
@@ -156,21 +279,50 @@ pub fn acquireChunkGroup(
     return pool.pop();
 }
 
+/// Acquire a free active KV chunk group, evicting unpinned LRU `PrefixCache`
+/// entries and reclaiming their backing tiles / retired slots / recurrent
+/// snapshots until a chunk group becomes available or no evictable entry exists.
+pub fn acquireChunkGroup(
+    pool: ChunkGroupFreePool,
+    prefix_cache_opt: *?prefix_cache_mod.PrefixCache,
+    scratch_evicted_handles: []prefix_cache_mod.KvBlockHandle,
+    retired_pool_opt: anytype,
+    snapshot_pool_opt: anytype,
+    teardown: TeardownCounters,
+) ?u32 {
+    return acquireChunkGroupWithSpill(
+        pool,
+        prefix_cache_opt,
+        scratch_evicted_handles,
+        retired_pool_opt,
+        snapshot_pool_opt,
+        teardown,
+        null,
+    );
+}
+
 /// Acquire a free recurrent (`GDN`) snapshot pool slot, evicting unpinned LRU
-/// `PrefixCache` entries until a snapshot slot is freed or eviction stops.
-pub fn acquireRecurrentSnapshotSlot(
+/// `PrefixCache` entries (invoking optional `before_evict` spill hook) until a
+/// snapshot slot is freed or eviction stops.
+pub fn acquireRecurrentSnapshotSlotWithSpill(
     snapshot_pool_opt: anytype,
     pool: ChunkGroupFreePool,
     prefix_cache_opt: *?prefix_cache_mod.PrefixCache,
     scratch_evicted_handles: []prefix_cache_mod.KvBlockHandle,
     retired_pool_opt: anytype,
     teardown: TeardownCounters,
+    before_evict: ?EvictSpillHook,
 ) ?u32 {
     if (@TypeOf(snapshot_pool_opt) == @TypeOf(null)) return null;
     var sp = &(snapshot_pool_opt.* orelse return null);
     if (sp.freeCount() == 0) {
         if (prefix_cache_opt.*) |*pc| {
             while (sp.freeCount() == 0) {
+                if (before_evict) |hook| {
+                    if (pc.peekLruEvictCandidate()) |victim_id| {
+                        hook.on_before_evict(hook.ctx, victim_id);
+                    }
+                }
                 const ev = pc.evictLru(scratch_evicted_handles) catch break;
                 reclaimEvictedEntry(
                     pool,
@@ -184,6 +336,55 @@ pub fn acquireRecurrentSnapshotSlot(
         }
     }
     return sp.acquireSlot() catch null;
+}
+
+/// Acquire a free recurrent (`GDN`) snapshot pool slot, evicting unpinned LRU
+/// `PrefixCache` entries until a snapshot slot is freed or eviction stops.
+pub fn acquireRecurrentSnapshotSlot(
+    snapshot_pool_opt: anytype,
+    pool: ChunkGroupFreePool,
+    prefix_cache_opt: *?prefix_cache_mod.PrefixCache,
+    scratch_evicted_handles: []prefix_cache_mod.KvBlockHandle,
+    retired_pool_opt: anytype,
+    teardown: TeardownCounters,
+) ?u32 {
+    return acquireRecurrentSnapshotSlotWithSpill(
+        snapshot_pool_opt,
+        pool,
+        prefix_cache_opt,
+        scratch_evicted_handles,
+        retired_pool_opt,
+        teardown,
+        null,
+    );
+}
+
+/// Evicts one unpinned LRU `PrefixCache` entry (calling `before_evict` first
+/// while victim tokens and handles remain live) and reclaims its storage.
+pub fn evictOneForSpill(
+    prefix_cache_opt: *?prefix_cache_mod.PrefixCache,
+    pool: ChunkGroupFreePool,
+    retired_pool_opt: anytype,
+    snapshot_pool_opt: anytype,
+    scratch_evicted_handles: []prefix_cache_mod.KvBlockHandle,
+    teardown: TeardownCounters,
+    before_evict: ?EvictSpillHook,
+) void {
+    const pc = &(prefix_cache_opt.* orelse return);
+    if (before_evict) |hook| {
+        if (pc.peekLruEvictCandidate()) |victim_id| {
+            hook.on_before_evict(hook.ctx, victim_id);
+        }
+    }
+    const ev = pc.evictLru(scratch_evicted_handles) catch return;
+    reclaimEvictedEntry(
+        pool,
+        retired_pool_opt,
+        snapshot_pool_opt,
+        ev,
+        scratch_evicted_handles,
+        teardown,
+    );
 }
 
 /// Unpin every `PrefixCache` full-block entry held by a batch slot and reset

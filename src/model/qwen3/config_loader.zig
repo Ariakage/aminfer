@@ -1218,6 +1218,10 @@ pub const Qwen3Model = struct {
     custom_step_embed_override: ?metal.BufferBinding = null,
     custom_step_mrope_override: ?CustomStepMropeOverride = null,
 
+    // M9.22 (`R10`): Loaded `.amf` checkpoint header + directory CRC-32 identity.
+    amf_header_crc32: u32 = 0,
+    amf_dir_crc32: u32 = 0,
+
     pub fn loadFromBytes(
         allocator: std.mem.Allocator,
         amf_bytes: []const u8,
@@ -3570,6 +3574,8 @@ fn loadCore(
         .act_quant_bytes = act_quant_bytes,
         .embed_dequant_f32 = embed_dequant_f32,
         .chat_template = loaded_chat_template,
+        .amf_header_crc32 = source.parsed().header.header_crc32,
+        .amf_dir_crc32 = source.parsed().header.directory_crc32,
     };
 }
 

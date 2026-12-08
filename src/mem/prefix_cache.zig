@@ -1049,6 +1049,44 @@ pub const PrefixCache = struct {
         return self.evictable_count;
     }
 
+    /// Returns the next LRU leaf candidate ID that `evictLru` would evict without mutating state.
+    pub fn peekLruEvictCandidate(self: *const PrefixCache) ?u32 {
+        const victim = if (self.evict_first_tail != NONE_ID) self.evict_first_tail else self.evict_tail;
+        return if (victim == NONE_ID) null else victim;
+    }
+
+    /// Returns `true` iff an identical full block `(parent_id, block_tokens)` is already resident.
+    pub fn hasFullBlock(self: *const PrefixCache, parent_id: u32, block_tokens: []const u32) bool {
+        if (block_tokens.len != self.spec.block_tokens) return false;
+        var parent_hash: u64 = 0;
+        if (parent_id != NONE_ID) {
+            if (parent_id >= self.spec.max_entries or !self.entries[parent_id].in_use) return false;
+            if (self.entries[parent_id].valid_tokens != self.spec.block_tokens) return false;
+            parent_hash = self.entries[parent_id].hash;
+        }
+        const h = hashBlock(parent_hash, block_tokens);
+        return self.findFullBlockByHash(parent_id, h, block_tokens) != null;
+    }
+
+    /// Returns `true` iff an identical partial tail block `(parent_id, tail_tokens)` is already resident.
+    pub fn hasTailBlock(self: *const PrefixCache, parent_id: u32, tail_tokens: []const u32) bool {
+        if (tail_tokens.len == 0 or tail_tokens.len >= self.spec.block_tokens) return false;
+        if (parent_id != NONE_ID) {
+            if (parent_id >= self.spec.max_entries or !self.entries[parent_id].in_use) return false;
+            if (self.entries[parent_id].valid_tokens != self.spec.block_tokens) return false;
+        }
+        const list_head = if (parent_id != NONE_ID) self.entries[parent_id].first_child else self.root_tail_head;
+        var cur = list_head;
+        while (cur != NONE_ID) : (cur = self.entries[cur].next_sibling) {
+            const e = &self.entries[cur];
+            if (e.valid_tokens == tail_tokens.len) {
+                const start = @as(usize, cur) * self.spec.block_tokens;
+                if (std.mem.eql(u32, self.tokens[start .. start + e.valid_tokens], tail_tokens)) return true;
+            }
+        }
+        return false;
+    }
+
     // -----------------------------------------------------------------------
     // GPU Copy-on-Write Tail & GDN Snapshot Helpers (`R8`)
     // -----------------------------------------------------------------------

@@ -5412,6 +5412,8 @@ pub fn loadInternal(
 
     out.* = .{
         .config = config,
+        .amf_header_crc32 = source.header().header_crc32,
+        .amf_dir_crc32 = source.header().directory_crc32,
         .configured_max_loops = effective_max_loops,
         .effective_max_loops = effective_max_loops,
         .enable_loop_early_exit = options.enable_loop_early_exit,

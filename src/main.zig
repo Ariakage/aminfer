@@ -196,7 +196,7 @@ const usage =
     \\                    [-H|--host 127.0.0.1] [-p|--port 8080] [-u|--unix-socket <path>] [-a|--api-key <secret>]
     \\                    [--allow-public-no-auth] [--allow-any-host] [--cors-allow-origin <origin|none>] [--max-media-bytes N]
     \\                    [--tls-cert <path>] [--tls-key <path>] [--tls-key-passphrase <secret>] [--tls-passphrase-env <ENV>]
-    \\                    [--model-id <id>] [-L|--lora <name>=<path.amlora>] [-D|--disk-prefix-cache <dir>]
+    \\                    [--model-id <id>] [-L|--lora <name>=<path.amlora>] [-D|--disk-prefix-cache <dir> (continuous batching)]
     \\                    [--vision-sidecar <path.amf>]
     \\                    [--max-seq-len N] [--max-conns N] [--max-active-requests N]
     \\                    [--max-response-bytes N] [--http-read-timeout-ms N]
@@ -1009,21 +1009,46 @@ fn validateNonGraphAneFlags(ane_admit_ranks_explicit: bool, ane_policy_explicit:
     if (ane_policy_explicit) return error.UnsupportedAnePolicy;
 }
 
-/// H2 fail-closed guard (`M9.18.1`): `R10` `DiskPrefixCache` is implemented as
-/// a standalone library + `bench-m75` harness, but is not yet wired into
-/// `serve`/`chat` (`Qwen3BatchRuntime` / `GraphBatchRuntime`) execution. Refuse
-/// `--disk-prefix-cache` / `-D` upfront rather than silently ignoring it until
-/// `M9.22` completes runtime wiring.
+/// H2 fail-closed guard (`M9.18.1` / `M9.22`): `R10` `DiskPrefixCache` is wired
+/// into continuous-batching `serve` (`Qwen3BatchRuntime` / `GraphBatchRuntime`).
+/// Refuse `--disk-prefix-cache` / `-D` upfront for `chat` and serial `serve`
+/// rather than silently ignoring it.
 fn validateDiskPrefixCacheFlag(disk_prefix_cache_dir: ?[]const u8) error{DiskPrefixCacheNotWired}!void {
     if (disk_prefix_cache_dir != null) {
         if (!@import("builtin").is_test) {
             std.debug.print(
-                "error: --disk-prefix-cache (-D) is not yet wired into serve/chat runtime execution (R10 library + bench-m75 only; scheduled for M9.22)\n",
+                "error: --disk-prefix-cache (-D) requires continuous batching in `serve` (not wired for `chat` or `serve --batch-mode serial`)\n",
                 .{},
             );
         }
         return error.DiskPrefixCacheNotWired;
     }
+}
+
+fn writeServeDiskPrefixStats(out: *Io.Writer, dps_opt: anytype) !void {
+    const dps = dps_opt orelse return;
+    try out.print(
+        \\serve.disk_prefix_spills_completed            {d}
+        \\serve.disk_prefix_reloads_hit                 {d}
+        \\serve.disk_prefix_reloads_miss                {d}
+        \\serve.disk_prefix_bytes_written               {d}
+        \\serve.disk_prefix_bytes_read                  {d}
+        \\serve.disk_prefix_spills_rejected_low_hits    {d}
+        \\serve.disk_prefix_spills_rejected_daily_budget {d}
+        \\serve.disk_prefix_dir_evictions               {d}
+        \\serve.disk_prefix_orphans_cleaned             {d}
+        \\
+    , .{
+        dps.spills_completed,
+        dps.reloads_hit,
+        dps.reloads_miss,
+        dps.bytes_written,
+        dps.bytes_read,
+        dps.spills_rejected_low_hits,
+        dps.spills_rejected_daily_budget,
+        dps.dir_evictions,
+        dps.orphans_cleaned,
+    });
 }
 
 fn readFileAllocPosix(allocator: std.mem.Allocator, path: [:0]const u8, max_bytes: usize) ![]u8 {
@@ -10620,7 +10645,9 @@ fn runServeGraph(
     tok_bytes: []const u8,
     out: *Io.Writer,
 ) !void {
-    try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
+    if (cli.batch_mode == .serial) {
+        try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
+    }
     var gcfg = try aminfer.graph.GraphConfig.fromJson(allocator, cfg_bytes);
     defer gcfg.deinit(allocator);
 
@@ -10656,6 +10683,13 @@ fn runServeGraph(
         use_spec,
         cli.max_active_requests,
     );
+    if (!use_continuous) {
+        try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
+    }
+    const eff_prefix_cache_chunks: u32 = if (use_continuous and cli.disk_prefix_cache_dir != null and cli.prefix_cache_chunks == 0)
+        8
+    else
+        cli.prefix_cache_chunks;
     const max_seq_len: u32 = @min(gcfg.max_position_embeddings, @max(@as(u32, 512), cli.max_seq_len));
     var gcfg_kv_layers: u32 = 0;
     for (gcfg.axes.layer_attention_kinds) |ak| {
@@ -10671,7 +10705,7 @@ fn runServeGraph(
             cli.max_active_requests_explicit,
             max_seq_len,
             cli.kv_retire_q8_after_chunks,
-            cli.prefix_cache_chunks,
+            eff_prefix_cache_chunks,
             gcfg_kv_layers,
         )
     else
@@ -11017,10 +11051,11 @@ fn runServeGraph(
     if (use_continuous) {
         batch_rt_storage = try aminfer.graph.GraphBatchRuntime.init(allocator, &model, .{
             .max_slots = @intCast(batch_slots),
-            .prefix_cache_chunks = cli.prefix_cache_chunks,
+            .prefix_cache_chunks = eff_prefix_cache_chunks,
             .budget_override = budget_override,
             .gpu_prefill_mode = cli.gpu_prefill_mode,
             .strict_live_ram = cli.strict_live_ram,
+            .disk_prefix_cache_dir = cli.disk_prefix_cache_dir,
         });
         batch_rt_ptr = &batch_rt_storage;
         batch_runner_storage = try BatchServeRunner.init(
@@ -11178,7 +11213,7 @@ fn runServeGraph(
         cli.decode_share,
         if (cli.adaptive_prefill_narrow) "on" else "off",
         if (cli.message_boundary_cache) "on" else "off",
-        if (use_continuous) cli.prefix_cache_chunks else 0,
+        if (use_continuous) eff_prefix_cache_chunks else 0,
         cli.kv_retire_q8_after_chunks,
         cli.ngram_pack_count,
         if (use_spec) mode.label() else "none",
@@ -11201,6 +11236,7 @@ fn runServeGraph(
     const vm_after = try aminfer.vmstat.Snapshot.capture();
     const st = srv.stats();
     const steady_hd = if (batch_runner_ptr) |br| br.steadyHeapDelta() else runner_ptr.?.steadyHeapDelta();
+    if (batch_rt_ptr) |br| br.flushDiskPrefixCache();
     const batch_stats_opt: ?aminfer.graph.GraphBatchStats = if (batch_rt_ptr) |br| br.stats() else null;
     try out.print(
         \\serve.status                     stopped
@@ -11281,6 +11317,9 @@ fn runServeGraph(
             });
         }
     }
+    if (batch_stats_opt) |bs| {
+        try writeServeDiskPrefixStats(out, bs.disk_prefix_stats);
+    }
     try out.flush();
     try aminfer.vmstat.checkNoSwap(vm_before, vm_after);
 }
@@ -11305,7 +11344,9 @@ fn validateServeBindPolicy(host_ipv4: [4]u8, cli: ServeCliArgs) !void {
 
 fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
     const cli = try parseServeArgs(raw_args);
-    try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
+    if (cli.batch_mode == .serial) {
+        try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
+    }
     const host_ipv4 = try aminfer.server.parseIpv4(cli.host);
     try validateServeBindPolicy(host_ipv4, cli);
 
@@ -11340,6 +11381,13 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         },
         .auto => (!use_spec and cli.max_active_requests > 1),
     };
+    if (!use_continuous) {
+        try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
+    }
+    const eff_prefix_cache_chunks: u32 = if (use_continuous and cli.disk_prefix_cache_dir != null and cli.prefix_cache_chunks == 0)
+        8
+    else
+        cli.prefix_cache_chunks;
     const max_seq_len: u32 = @min(cfg.max_position_embeddings, @max(@as(u32, 512), cli.max_seq_len));
     const raw_batch_slots: usize = if (use_continuous)
         @min(@max(cli.max_active_requests, 1), aminfer.batch_scheduler.MAX_BATCH_SLOTS)
@@ -11351,7 +11399,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
             cli.max_active_requests_explicit,
             max_seq_len,
             cli.kv_retire_q8_after_chunks,
-            cli.prefix_cache_chunks,
+            eff_prefix_cache_chunks,
             cfg.num_hidden_layers,
         )
     else
@@ -11585,11 +11633,12 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
     if (use_continuous) {
         batch_rt_storage = try aminfer.qwen3.Qwen3BatchRuntime.init(allocator, &model, .{
             .max_slots = @intCast(batch_slots),
-            .prefix_cache_chunks = cli.prefix_cache_chunks,
+            .prefix_cache_chunks = eff_prefix_cache_chunks,
             .kv_retire_q8_after_chunks = cli.kv_retire_q8_after_chunks,
             .budget_override = budget_override,
             .gpu_prefill_mode = cli.gpu_prefill_mode,
             .strict_live_ram = cli.strict_live_ram,
+            .disk_prefix_cache_dir = cli.disk_prefix_cache_dir,
         });
         batch_rt_storage.attachLoraRegistry(lora_reg_ptr);
         batch_rt_ptr = &batch_rt_storage;
@@ -11752,7 +11801,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         cli.decode_share,
         if (cli.adaptive_prefill_narrow) "on" else "off",
         if (cli.message_boundary_cache) "on" else "off",
-        if (use_continuous) cli.prefix_cache_chunks else 0,
+        if (use_continuous) eff_prefix_cache_chunks else 0,
         cli.kv_retire_q8_after_chunks,
         cli.ngram_pack_count,
         if (use_spec) mode.label() else "none",
@@ -11779,6 +11828,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
     const vm_after = try aminfer.vmstat.Snapshot.capture();
     const st = srv.stats();
     const steady_hd = if (batch_runner_ptr) |br| br.steadyHeapDelta() else runner_ptr.?.steadyHeapDelta();
+    if (batch_rt_ptr) |br| br.flushDiskPrefixCache();
     const batch_stats_opt: ?aminfer.qwen3.BatchRuntimeStats = if (batch_rt_ptr) |br| br.stats() else null;
     try out.print(
         \\serve.status                     stopped
@@ -11832,6 +11882,9 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
             se.stats.spec_gate_reprobes,
             if (se.stats.spec_gate_bypass_active) "yes" else "no",
         });
+    }
+    if (batch_stats_opt) |bs| {
+        try writeServeDiskPrefixStats(out, bs.disk_prefix_stats);
     }
     try out.flush();
     try aminfer.vmstat.checkNoSwap(vm_before, vm_after);
@@ -18200,7 +18253,7 @@ test "M9.15 --no-two-stage-moe, --no-g18-fusion CLI parsing, wiring, and two-sta
     }
 }
 
-test "M9.18.1 H2 serve and chat fail closed on --disk-prefix-cache across qwen3 and graph paths" {
+test "M9.18.1 / M9.22 H2 chat and serial serve fail closed on --disk-prefix-cache across qwen3 and graph paths" {
     const alloc = std.testing.allocator;
     try validateDiskPrefixCacheFlag(null);
     try std.testing.expectError(error.DiskPrefixCacheNotWired, validateDiskPrefixCacheFlag("/tmp/aminfer_dpc"));
@@ -18208,14 +18261,14 @@ test "M9.18.1 H2 serve and chat fail closed on --disk-prefix-cache across qwen3 
     var sink_aw: Io.Writer.Allocating = .init(alloc);
     defer sink_aw.deinit();
 
-    // `runServe` and `runChat` fail closed before model loading on both `--disk-prefix-cache` and `-D`.
+    // `runChat`, `runChatGraph`, and `serve --batch-mode serial` fail closed upfront on both `--disk-prefix-cache` and `-D`.
     try std.testing.expectError(
         error.DiskPrefixCacheNotWired,
-        runServe(alloc, &.{ "-m", "nonexistent.amf", "--disk-prefix-cache", "/tmp/aminfer_dpc" }, &sink_aw.writer),
+        runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "--disk-prefix-cache", "/tmp/aminfer_dpc" }, &sink_aw.writer),
     );
     try std.testing.expectError(
         error.DiskPrefixCacheNotWired,
-        runServe(alloc, &.{ "-m", "nonexistent.amf", "-D", "/tmp/aminfer_dpc" }, &sink_aw.writer),
+        runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "-D", "/tmp/aminfer_dpc" }, &sink_aw.writer),
     );
     try std.testing.expectError(
         error.DiskPrefixCacheNotWired,
@@ -18226,8 +18279,8 @@ test "M9.18.1 H2 serve and chat fail closed on --disk-prefix-cache across qwen3 
         runChat(alloc, &.{ "-m", "nonexistent.amf", "-D", "/tmp/aminfer_dpc" }),
     );
 
-    // Direct `runServeGraph` and `runChatGraph` entrypoints also fail closed.
-    const srv_cli = try parseServeArgs(&.{ "-m", "nonexistent.amf", "--disk-prefix-cache", "/tmp/aminfer_dpc" });
+    // Direct `runServeGraph` (serial) and `runChatGraph` entrypoints also fail closed.
+    const srv_cli = try parseServeArgs(&.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "--disk-prefix-cache", "/tmp/aminfer_dpc" });
     try std.testing.expectError(
         error.DiskPrefixCacheNotWired,
         runServeGraph(alloc, srv_cli, .{ 127, 0, 0, 1 }, "{}", "{}", &sink_aw.writer),
@@ -18236,6 +18289,12 @@ test "M9.18.1 H2 serve and chat fail closed on --disk-prefix-cache across qwen3 
     try std.testing.expectError(
         error.DiskPrefixCacheNotWired,
         runChatGraph(alloc, chat_cli, "nonexistent.amf", "{}", "{}"),
+    );
+
+    // Continuous `serve` accepts `-D` without failing closed (`OpenFailed` on nonexistent `.amf`).
+    try std.testing.expectError(
+        error.OpenFailed,
+        runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "continuous", "-D", "/tmp/aminfer_dpc" }, &sink_aw.writer),
     );
 }
 

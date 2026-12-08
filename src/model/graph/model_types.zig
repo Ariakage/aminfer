@@ -191,6 +191,8 @@ pub const GraphLoadOptions = struct {
 
     // M8.1 Multi-format Quantization (`G23`), Activation Quantization (`G24`), and ChatTemplate (`W24`)
     act_quant_policy: quant_formats.ActQuantPolicy = .none,
+    amf_header_crc32: u32 = 0,
+    amf_dir_crc32: u32 = 0,
     chat_template_json_path: ?[]const u8 = null,
 
     // M8.25 Zero-flush `Inkling 2` GPU controllers (`G29`) & loop-folded router trace (`W8`)
@@ -1363,6 +1365,8 @@ pub const GraphModel = struct {
     // M8.1 Multi-format Quantization (`G23`), Activation Quantization (`G24`), and ChatTemplate (`W24`)
     qf_pipes: ?quant_formats.QuantFormatPipelines = null,
     act_quant_policy: quant_formats.ActQuantPolicy = .none,
+    amf_header_crc32: u32 = 0,
+    amf_dir_crc32: u32 = 0,
     qf_tile_region: ?page.WiredRegion = null,
     qf_tile_buf: ?metal.Buffer = null,
     qf_tile_bytes: u64 = 0,
@@ -1553,6 +1557,13 @@ pub const GraphModel = struct {
             return switch (self) {
                 .bytes => |b| b.parsed.entries,
                 .file => |f| f.file.parsed.entries,
+            };
+        }
+
+        pub fn header(self: AmfSource) amf.Header {
+            return switch (self) {
+                .bytes => |b| b.parsed.header,
+                .file => |f| f.file.parsed.header,
             };
         }
 

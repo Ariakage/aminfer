@@ -46,6 +46,14 @@ pub const GraphBatchConfig = struct {
     /// per-step checkpoints (`0` = pre-draft base at `spec_base_pos`, `1..=max_spec_draft_width`
     /// via `recordSpeculativeBatchStep`) in `batch_arena` for zero-alloc partial-acceptance rollback.
     max_spec_draft_width: u32 = 0,
+    /// M9.22 (`R10`): Optional directory for NVMe `DiskPrefixCache` (`null` disables SSD prefix spill/reload).
+    disk_prefix_cache_dir: ?[]const u8 = null,
+    /// M9.22 (`R10` `L2`): Maximum `.amkvc` directory size in bytes before oldest-`mtime` eviction (`4 GiB` default).
+    disk_prefix_max_dir_bytes: u64 = 4 * 1024 * 1024 * 1024,
+    /// M9.22 (`R10` `L3`): SSD persistence durability mode (`.best_effort` default vs `.full_fsync`).
+    disk_prefix_durability: prefix_cache_mod.DurabilityMode = .best_effort,
+    /// M9.22 (`R10` `E1`): SARIA selective SSD spill admission policy.
+    disk_prefix_saria: prefix_cache_mod.SariaAdmissionConfig = .{},
 };
 
 pub const GraphBatchStats = struct {
@@ -66,6 +74,7 @@ pub const GraphBatchStats = struct {
     decode_batch_tokens: u64,
     total_wired_bytes: u64,
     live_admission: budget_mod.LiveAdmissionPlan,
+    disk_prefix_stats: ?prefix_cache_mod.DiskPrefixStats,
 };
 
 pub const GraphBatchError = error{
@@ -76,7 +85,7 @@ pub const GraphBatchError = error{
     OutOfMemory,
 } || sysinfo.Error || vmstat.Error || budget_mod.PlanError || arena_mod.WiredArena.InitError ||
     arena_mod.WiredArena.AllocError || metal.WrapError || metal.Error ||
-    hybrid.ArenaError || hybrid.GdnSnapshotPoolError || prefix_cache_mod.Error;
+    hybrid.ArenaError || hybrid.GdnSnapshotPoolError || prefix_cache_mod.Error || prefix_cache_mod.DiskPrefixError;
 
 const GRAPH_NONE_GROUP: u32 = batch_slot_common.NONE_GROUP;
 
@@ -196,6 +205,13 @@ pub const GraphBatchRuntime = struct {
     mla_row0_logits_scratch: []f16 = &.{},
 
     prefix_cache: ?prefix_cache_mod.PrefixCache,
+    disk_prefix_cache: ?prefix_cache_mod.DiskPrefixCache = null,
+    disk_kv_pack_buf: []align(page.APPLE_PAGE_SIZE) u8 = &.{},
+    disk_gdn_pack_buf: []align(page.APPLE_PAGE_SIZE) u8 = &.{},
+    disk_kv_bytes_per_layer: u32 = 0,
+    disk_gdn_bytes_per_artifact: usize = 0,
+    disk_estimated_artifact_bytes: u64 = 0,
+    last_disk_prefix_stats: ?prefix_cache_mod.DiskPrefixStats = null,
     slots: []GraphBatchSlotState,
     scratch_handles: []prefix_cache_mod.KvBlockHandle,
     scratch_evicted_handles: []prefix_cache_mod.KvBlockHandle,
@@ -818,6 +834,98 @@ pub const GraphBatchRuntime = struct {
         const p_res = try allocator.alloc(f32, model.config.vocab_size);
         errdefer allocator.free(p_res);
 
+        var disk_kv_pack_buf: []align(page.APPLE_PAGE_SIZE) u8 = &.{};
+        errdefer if (disk_kv_pack_buf.len > 0) allocator.free(disk_kv_pack_buf);
+        var disk_gdn_pack_buf: []align(page.APPLE_PAGE_SIZE) u8 = &.{};
+        errdefer if (disk_gdn_pack_buf.len > 0) allocator.free(disk_gdn_pack_buf);
+        var disk_kv_bytes_per_layer: u32 = 0;
+        var disk_gdn_bytes_per_artifact: usize = 0;
+        var disk_estimated_artifact_bytes: u64 = 0;
+        var disk_prefix_cache: ?prefix_cache_mod.DiskPrefixCache = null;
+        errdefer if (disk_prefix_cache) |*dpc| dpc.deinit(allocator);
+
+        if (cfg.disk_prefix_cache_dir) |cache_dir| {
+            if (eff_prefix_cache_chunks > 0 and (num_kv_layers > 0 or num_gdn_layers > 0)) {
+                if (num_kv_layers > 0) {
+                    var max_layer_bytes: u32 = 0;
+                    for (0..num_kv_layers) |ki| {
+                        const li = kv_idx_to_layer[ki];
+                        var k_hd: u32 = model.config.head_dim;
+                        var v_hd: u32 = model.config.head_dim;
+                        var kvh: u32 = model.config.num_key_value_heads;
+                        switch (model.layers[li].attn) {
+                            .swa => |swa| {
+                                k_hd = swa.k_head_dim;
+                                v_hd = swa.v_head_dim;
+                                kvh = swa.num_kv_heads;
+                            },
+                            .gqa => |gqa| {
+                                k_hd = gqa.k_head_dim;
+                                v_hd = gqa.v_head_dim;
+                            },
+                            else => {},
+                        }
+                        const lb = try prefix_cache_mod.DiskPrefixCache.fp16TilePairBytes(
+                            kvh,
+                            k_hd,
+                            v_hd,
+                            kv_chunk_tokens,
+                        );
+                        max_layer_bytes = @max(max_layer_bytes, lb);
+                    }
+                    disk_kv_bytes_per_layer = max_layer_bytes;
+                }
+                const total_kv_bytes: usize = std.math.mul(usize, num_kv_layers, disk_kv_bytes_per_layer) catch return error.Overflow;
+                if (total_kv_bytes > 0) {
+                    const aligned_kv = try page.alignUp(total_kv_bytes);
+                    disk_kv_pack_buf = try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), aligned_kv);
+                    @memset(disk_kv_pack_buf, 0);
+                }
+
+                if (gdn_snapshot_pool) |sp| {
+                    disk_gdn_bytes_per_artifact = std.math.add(usize, sp.state_slab_bytes, sp.conv_slab_bytes) catch return error.Overflow;
+                    if (disk_gdn_bytes_per_artifact > 0) {
+                        const aligned_gdn = try page.alignUp(disk_gdn_bytes_per_artifact);
+                        disk_gdn_pack_buf = try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), aligned_gdn);
+                        @memset(disk_gdn_pack_buf, 0);
+                    }
+                }
+
+                disk_estimated_artifact_bytes = try batch_slot_common.computeDiskArtifactFootprint(
+                    kv_chunk_tokens,
+                    total_kv_bytes,
+                    disk_gdn_bytes_per_artifact,
+                );
+                const cfg_fp = [_]u32{
+                    model.config.vocab_size,
+                    model.config.hidden_size,
+                    model.config.num_hidden_layers,
+                    model.config.num_attention_heads,
+                    model.config.num_key_value_heads,
+                    model.config.head_dim,
+                    model.config.linear_num_value_heads,
+                    model.config.linear_key_head_dim,
+                    model.config.linear_value_head_dim,
+                };
+                const crc_ids = batch_slot_common.resolveDiskModelCrcPair(
+                    model.amf_header_crc32,
+                    model.amf_dir_crc32,
+                    std.mem.sliceAsBytes(&cfg_fp),
+                );
+                disk_prefix_cache = try prefix_cache_mod.DiskPrefixCache.init(allocator, .{
+                    .cache_dir = cache_dir,
+                    .amf_header_crc32 = crc_ids.header,
+                    .amf_dir_crc32 = crc_ids.dir,
+                    .max_tokens_per_artifact = @max(prefix_cache_mod.DEFAULT_BLOCK_TOKENS, kv_chunk_tokens),
+                    .max_kv_bytes_per_artifact = total_kv_bytes,
+                    .max_gdn_bytes_per_artifact = disk_gdn_bytes_per_artifact,
+                    .max_dir_bytes = cfg.disk_prefix_max_dir_bytes,
+                    .durability = cfg.disk_prefix_durability,
+                    .saria = cfg.disk_prefix_saria,
+                });
+            }
+        }
+
         return .{
             .model = model,
             .max_slots = cfg.max_slots,
@@ -865,6 +973,12 @@ pub const GraphBatchRuntime = struct {
             .slot_mla_swa = slot_mla_swa,
             .mla_row0_logits_scratch = mla_row0_logits_scratch,
             .prefix_cache = prefix_cache,
+            .disk_prefix_cache = disk_prefix_cache,
+            .disk_kv_pack_buf = disk_kv_pack_buf,
+            .disk_gdn_pack_buf = disk_gdn_pack_buf,
+            .disk_kv_bytes_per_layer = disk_kv_bytes_per_layer,
+            .disk_gdn_bytes_per_artifact = disk_gdn_bytes_per_artifact,
+            .disk_estimated_artifact_bytes = disk_estimated_artifact_bytes,
             .slots = slots,
             .scratch_handles = scratch_handles,
             .scratch_evicted_handles = scratch_evicted_handles,
@@ -882,6 +996,21 @@ pub const GraphBatchRuntime = struct {
     }
 
     pub fn deinit(self: *GraphBatchRuntime, allocator: std.mem.Allocator) void {
+        self.flushDiskPrefixCacheOnShutdown();
+        if (self.disk_prefix_cache) |*dpc| {
+            dpc.flush();
+            self.last_disk_prefix_stats = dpc.stats();
+            dpc.deinit(allocator);
+            self.disk_prefix_cache = null;
+        }
+        if (self.disk_gdn_pack_buf.len > 0) {
+            allocator.free(self.disk_gdn_pack_buf);
+            self.disk_gdn_pack_buf = &.{};
+        }
+        if (self.disk_kv_pack_buf.len > 0) {
+            allocator.free(self.disk_kv_pack_buf);
+            self.disk_kv_pack_buf = &.{};
+        }
         for (self.slots) |*slot| self.unpinSlotLora(slot);
         if (self.slot_mla_swa.len > 0) allocator.free(self.slot_mla_swa);
         if (self.slot_csa2_sum.len > 0) allocator.free(self.slot_csa2_sum);
@@ -908,6 +1037,8 @@ pub const GraphBatchRuntime = struct {
         };
         self.batch_buf.close();
         self.batch_arena.deinit();
+        self.prefix_cache = null;
+        self.gdn_snapshot_pool = null;
         allocator.free(self.kv_idx_to_layer);
         allocator.free(self.layer_to_kv_idx);
     }
@@ -923,6 +1054,10 @@ pub const GraphBatchRuntime = struct {
         const b_hits: u64 = if (self.prefix_cache) |pc| pc.boundary_hits else 0;
         const ef_evicts: u64 = if (self.prefix_cache) |pc| pc.evict_first_evictions else 0;
         const gdn_act: u32 = if (self.gdn_snapshot_pool) |sp| sp.activeCount() else 0;
+        const dpc_stats: ?prefix_cache_mod.DiskPrefixStats = if (self.disk_prefix_cache) |*dpc|
+            dpc.stats()
+        else
+            self.last_disk_prefix_stats;
         return .{
             .max_slots = self.max_slots,
             .pool_chunk_groups = self.pool_chunk_groups,
@@ -941,6 +1076,7 @@ pub const GraphBatchRuntime = struct {
             .decode_batch_tokens = self.decode_batch_tokens,
             .total_wired_bytes = self.total_wired_bytes,
             .live_admission = self.live_admission,
+            .disk_prefix_stats = dpc_stats,
         };
     }
 
@@ -1138,6 +1274,321 @@ pub const GraphBatchRuntime = struct {
         };
     }
 
+    fn kvLayerGeometry(self: *const GraphBatchRuntime, kv_idx: usize) struct {
+        k_row_bytes: usize,
+        v_row_bytes: usize,
+        rows: u32,
+    } {
+        const li = self.kv_idx_to_layer[kv_idx];
+        var k_hd: u32 = self.model.config.head_dim;
+        var v_hd: u32 = self.model.config.head_dim;
+        var kvh: u32 = self.model.config.num_key_value_heads;
+        switch (self.model.layers[li].attn) {
+            .swa => |swa| {
+                k_hd = swa.k_head_dim;
+                v_hd = swa.v_head_dim;
+                kvh = swa.num_kv_heads;
+            },
+            .gqa => |gqa| {
+                k_hd = gqa.k_head_dim;
+                v_hd = gqa.v_head_dim;
+            },
+            else => {},
+        }
+        return .{
+            .k_row_bytes = @as(usize, k_hd) * @sizeOf(f16),
+            .v_row_bytes = @as(usize, v_hd) * @sizeOf(f16),
+            .rows = kvh * self.kv_chunk_tokens,
+        };
+    }
+
+    fn onBeforePrefixEvictCb(ctx: *anyopaque, victim_id: u32) void {
+        const self: *GraphBatchRuntime = @ptrCast(@alignCast(ctx));
+        self.maybeSpillLiveEntryToDisk(victim_id, false);
+    }
+
+    inline fn evictSpillHook(self: *GraphBatchRuntime) ?batch_slot_common.EvictSpillHook {
+        if (self.disk_prefix_cache == null) return null;
+        return .{ .ctx = self, .on_before_evict = onBeforePrefixEvictCb };
+    }
+
+    /// Flushes all SARIA-admitted unspilled full blocks synchronously and drains
+    /// the background `DiskPrefixCache` spill queue before reading final stats.
+    pub fn flushDiskPrefixCache(self: *GraphBatchRuntime) void {
+        self.flushDiskPrefixCacheOnShutdown();
+        if (self.disk_prefix_cache) |*dpc| {
+            dpc.flush();
+        }
+    }
+
+    fn flushDiskPrefixCacheOnShutdown(self: *GraphBatchRuntime) void {
+        if (self.disk_prefix_cache == null) return;
+        const pc = &(self.prefix_cache orelse return);
+        for (0..pc.spec.max_entries) |id| {
+            self.maybeSpillLiveEntryToDisk(@intCast(id), true);
+        }
+    }
+
+    fn maybeSpillLiveEntryToDisk(self: *GraphBatchRuntime, entry_id: u32, sync: bool) void {
+        var dpc = &(self.disk_prefix_cache orelse return);
+        var pc = &(self.prefix_cache orelse return);
+        const info = pc.entryInfo(entry_id) catch return;
+        if (info.spilled_to_disk or info.valid_tokens != pc.spec.block_tokens) return;
+        if (self.num_gdn_layers > 0 and info.gdn_snapshot_id == prefix_cache_mod.NO_SNAPSHOT) return;
+
+        const decision = dpc.shouldAdmitSpill(.{
+            .hit_count = info.hit_count,
+            .prefix_tokens = info.valid_tokens,
+            .evict_first = info.evict_first,
+            .already_spilled = info.spilled_to_disk,
+            .estimated_bytes = self.disk_estimated_artifact_bytes,
+        });
+        if (!decision.isAdmitted()) return;
+
+        const tokens = pc.entryTokens(entry_id) catch return;
+        const parent_hash = pc.entryParentHash(entry_id) catch return;
+
+        var kv_slice: []const u8 = &.{};
+        if (self.num_kv_layers > 0) {
+            const handles = pc.entryHandles(entry_id) catch return;
+            if (handles.len != self.num_kv_layers) return;
+            const total_kv_bytes: usize = @as(usize, self.num_kv_layers) * self.disk_kv_bytes_per_layer;
+            if (total_kv_bytes > self.disk_kv_pack_buf.len) return;
+            for (0..self.num_kv_layers) |ki| {
+                if (handles[ki].storage != .active_tile) return;
+                const pair = self.poolTilePair(handles[ki].pool_slot_id, @intCast(ki));
+                const geom = self.kvLayerGeometry(ki);
+                const layer_dst = self.disk_kv_pack_buf[ki * self.disk_kv_bytes_per_layer ..][0..self.disk_kv_bytes_per_layer];
+                batch_slot_common.packKvTilePair(
+                    pair.k,
+                    pair.v,
+                    geom.k_row_bytes,
+                    geom.v_row_bytes,
+                    geom.rows,
+                    layer_dst,
+                ) catch |err| {
+                    self.teardownCounters().record(err);
+                    return;
+                };
+            }
+            kv_slice = self.disk_kv_pack_buf[0..total_kv_bytes];
+        }
+
+        var gdn_slice: ?[]const u8 = null;
+        if (self.num_gdn_layers > 0) {
+            const sp = &(self.gdn_snapshot_pool orelse return);
+            if (info.gdn_snapshot_id >= sp.spec.max_snapshots or self.disk_gdn_bytes_per_artifact > self.disk_gdn_pack_buf.len) {
+                return;
+            }
+            const arena_bytes = self.batch_arena.bytes();
+            const st_off: usize = @intCast(sp.base_offset + @as(u64, info.gdn_snapshot_id) * sp.state_slab_bytes);
+            @memcpy(self.disk_gdn_pack_buf[0..sp.state_slab_bytes], arena_bytes[st_off..][0..sp.state_slab_bytes]);
+            if (sp.conv_slab_bytes > 0) {
+                const cv_off: usize = @intCast(sp.conv_base_offset + @as(u64, info.gdn_snapshot_id) * sp.conv_slab_bytes);
+                @memcpy(
+                    self.disk_gdn_pack_buf[sp.state_slab_bytes..][0..sp.conv_slab_bytes],
+                    arena_bytes[cv_off..][0..sp.conv_slab_bytes],
+                );
+            }
+            gdn_slice = self.disk_gdn_pack_buf[0..self.disk_gdn_bytes_per_artifact];
+        }
+
+        const kv_fmt: prefix_cache_mod.DiskKvFormat = if (self.num_kv_layers > 0) .fp16_tile else .none;
+        const q_tag: u16 = if (self.num_kv_layers > 0)
+            batch_slot_common.DISK_QUANT_PROFILE_FP16_TILE
+        else
+            batch_slot_common.DISK_QUANT_PROFILE_GDN_ONLY;
+        const payload: prefix_cache_mod.DiskSpillPayload = .{
+            .prefix_hash = info.hash,
+            .parent_hash = parent_hash,
+            .tokens = tokens,
+            .num_kv_layers = self.num_kv_layers,
+            .kv_format = kv_fmt,
+            .quant_profile_tag = q_tag,
+            .kv_bytes_per_layer = self.disk_kv_bytes_per_layer,
+            .kv_bytes = kv_slice,
+            .gdn_bytes = gdn_slice,
+        };
+        if (sync) {
+            dpc.spillSync(payload) catch |err| {
+                self.teardownCounters().record(err);
+                return;
+            };
+            pc.markSpilledToDisk(entry_id) catch |err| {
+                self.teardownCounters().record(err);
+            };
+        } else {
+            const queued = dpc.spillAsync(payload) catch |err| {
+                self.teardownCounters().record(err);
+                return;
+            };
+            if (queued) {
+                pc.markSpilledToDisk(entry_id) catch |err| {
+                    self.teardownCounters().record(err);
+                };
+            }
+        }
+    }
+
+    fn reloadMissingFullBlocksFromDisk(
+        self: *GraphBatchRuntime,
+        slot_id: u32,
+        prompt_tokens: []const u32,
+        match: *prefix_cache_mod.PrefixMatch,
+    ) void {
+        var dpc = &(self.disk_prefix_cache orelse return);
+        var pc = &(self.prefix_cache orelse return);
+        const slot = &self.slots[slot_id];
+        const bs = self.kv_chunk_tokens;
+        if (prompt_tokens.len <= 1 or (self.num_kv_layers == 0 and self.num_gdn_layers == 0)) return;
+        const limit_len = prompt_tokens.len - 1;
+
+        var parent_id: u32 = if (match.full_block_count > 0)
+            slot.pinned_full_ids[match.full_block_count - 1]
+        else
+            prefix_cache_mod.NONE_ID;
+        var parent_hash: u64 = if (parent_id != prefix_cache_mod.NONE_ID)
+            (pc.entryInfo(parent_id) catch return).hash
+        else
+            0;
+
+        const kv_fmt: prefix_cache_mod.DiskKvFormat = if (self.num_kv_layers > 0) .fp16_tile else .none;
+        const q_tag: u16 = if (self.num_kv_layers > 0)
+            batch_slot_common.DISK_QUANT_PROFILE_FP16_TILE
+        else
+            batch_slot_common.DISK_QUANT_PROFILE_GDN_ONLY;
+        const total_kv_bytes: usize = @as(usize, self.num_kv_layers) * self.disk_kv_bytes_per_layer;
+        const kv_dst: []u8 = if (total_kv_bytes > 0) self.disk_kv_pack_buf[0..total_kv_bytes] else &.{};
+        const gdn_dst: ?[]u8 = if (self.disk_gdn_bytes_per_artifact > 0)
+            self.disk_gdn_pack_buf[0..self.disk_gdn_bytes_per_artifact]
+        else
+            null;
+
+        while (match.full_block_count < self.max_chunks and (@as(usize, match.full_block_count) + 1) * bs <= limit_len) {
+            const c = match.full_block_count;
+            const tok_start: usize = @as(usize, c) * bs;
+            const chunk_tokens = prompt_tokens[tok_start .. tok_start + bs];
+            const chain_hash = prefix_cache_mod.hashBlock(parent_hash, chunk_tokens);
+
+            const hit_opt = dpc.reload(
+                chain_hash,
+                chunk_tokens,
+                kv_fmt,
+                q_tag,
+                kv_dst,
+                gdn_dst,
+            ) catch |err| {
+                self.teardownCounters().record(err);
+                break;
+            };
+            const hit = hit_opt orelse break;
+            if (self.num_gdn_layers > 0) {
+                if (!hit.has_gdn_snapshot or hit.gdn_bytes_loaded != self.disk_gdn_bytes_per_artifact) {
+                    break;
+                }
+            }
+
+            if (match.tail_entry_id != prefix_cache_mod.NONE_ID) {
+                batch_slot_common.releaseTailPinSafe(pc, match, self.teardownCounters());
+                match.tail_tokens = 0;
+            }
+
+            var gid: u32 = GRAPH_NONE_GROUP;
+            if (self.num_kv_layers > 0) {
+                gid = self.acquireChunkGroup() orelse break;
+                var unpack_ok = true;
+                for (0..self.num_kv_layers) |ki| {
+                    const pair = self.poolTilePair(gid, @intCast(ki));
+                    const geom = self.kvLayerGeometry(ki);
+                    const layer_src = kv_dst[ki * self.disk_kv_bytes_per_layer ..][0..self.disk_kv_bytes_per_layer];
+                    batch_slot_common.unpackKvTilePair(
+                        pair.k,
+                        pair.v,
+                        geom.k_row_bytes,
+                        geom.v_row_bytes,
+                        geom.rows,
+                        layer_src,
+                    ) catch |err| {
+                        self.teardownCounters().record(err);
+                        unpack_ok = false;
+                        break;
+                    };
+                    self.scratch_handles[ki] = prefix_cache_mod.KvBlockHandle.activeFromTiles(pair.k, pair.v, gid);
+                }
+                if (!unpack_ok) {
+                    self.releaseChunkGroup(gid);
+                    break;
+                }
+            } else {
+                self.scratch_handles[0] = .{ .k_tex_id = 0, .v_tex_id = 0, .pool_slot_id = 0, .storage = .active_tile };
+            }
+
+            var snap_id: u32 = prefix_cache_mod.NO_SNAPSHOT;
+            if (self.num_gdn_layers > 0) {
+                snap_id = self.acquireGdnSnapshotSlot() orelse {
+                    if (gid != GRAPH_NONE_GROUP) self.releaseChunkGroup(gid);
+                    break;
+                };
+                const sp = &(self.gdn_snapshot_pool.?);
+                const arena_bytes = self.batch_arena.bytes();
+                const st_off: usize = @intCast(sp.base_offset + @as(u64, snap_id) * sp.state_slab_bytes);
+                @memcpy(arena_bytes[st_off..][0..sp.state_slab_bytes], gdn_dst.?[0..sp.state_slab_bytes]);
+                if (sp.conv_slab_bytes > 0) {
+                    const cv_off: usize = @intCast(sp.conv_base_offset + @as(u64, snap_id) * sp.conv_slab_bytes);
+                    @memcpy(
+                        arena_bytes[cv_off..][0..sp.conv_slab_bytes],
+                        gdn_dst.?[sp.state_slab_bytes..][0..sp.conv_slab_bytes],
+                    );
+                }
+            }
+
+            if (pc.freeEntries() == 0 and !pc.hasFullBlock(parent_id, chunk_tokens)) {
+                batch_slot_common.evictOneForSpill(
+                    &self.prefix_cache,
+                    self.chunkPool(),
+                    null,
+                    &self.gdn_snapshot_pool,
+                    self.scratch_evicted_handles,
+                    self.teardownCounters(),
+                    self.evictSpillHook(),
+                );
+            }
+
+            const ins = pc.insertFullBlock(
+                parent_id,
+                chunk_tokens,
+                self.scratch_handles,
+                .{
+                    .gdn_snapshot_id = snap_id,
+                    .evict_if_full = true,
+                    .evicted_handles_out = self.scratch_evicted_handles,
+                    .pin_on_insert = true,
+                },
+            ) catch |err| {
+                self.teardownCounters().record(err);
+                if (gid != GRAPH_NONE_GROUP) self.releaseChunkGroup(gid);
+                self.releaseGdnSnapshotSafe(snap_id);
+                break;
+            };
+            if (ins.evicted) |ev| self.reclaimEvicted(ev, self.scratch_evicted_handles);
+            if (ins.already_existed) {
+                if (gid != GRAPH_NONE_GROUP) self.releaseChunkGroup(gid);
+                self.releaseGdnSnapshotSafe(snap_id);
+            }
+            pc.markSpilledToDisk(ins.entry_id) catch |err| {
+                self.teardownCounters().record(err);
+            };
+
+            const bound_info = pc.entryInfo(ins.entry_id) catch break;
+            slot.pinned_full_ids[match.full_block_count] = ins.entry_id;
+            match.full_block_count += 1;
+            match.matched_tokens = match.full_block_count * bs;
+            match.gdn_snapshot_id = bound_info.gdn_snapshot_id;
+            parent_id = ins.entry_id;
+            parent_hash = chain_hash;
+        }
+    }
+
     fn releaseChunkGroup(self: *GraphBatchRuntime, group_id: u32) void {
         self.chunkPool().release(group_id);
     }
@@ -1163,24 +1614,26 @@ pub const GraphBatchRuntime = struct {
 
     fn acquireChunkGroup(self: *GraphBatchRuntime) ?u32 {
         if (self.num_kv_layers == 0) return GRAPH_NONE_GROUP;
-        return batch_slot_common.acquireChunkGroup(
+        return batch_slot_common.acquireChunkGroupWithSpill(
             self.chunkPool(),
             &self.prefix_cache,
             self.scratch_evicted_handles,
             null,
             &self.gdn_snapshot_pool,
             self.teardownCounters(),
+            self.evictSpillHook(),
         );
     }
 
     fn acquireGdnSnapshotSlot(self: *GraphBatchRuntime) ?u32 {
-        return batch_slot_common.acquireRecurrentSnapshotSlot(
+        return batch_slot_common.acquireRecurrentSnapshotSlotWithSpill(
             &self.gdn_snapshot_pool,
             self.chunkPool(),
             &self.prefix_cache,
             self.scratch_evicted_handles,
             null,
             self.teardownCounters(),
+            self.evictSpillHook(),
         );
     }
 
@@ -1394,6 +1847,13 @@ pub const GraphBatchRuntime = struct {
             .require_gdn_snapshot = require_gdn,
         }) catch return .{ .matched_tokens = 0, .prefix_handle = handle };
 
+        if (self.disk_prefix_cache != null) {
+            for (slot.pinned_full_ids[0..match.full_block_count]) |eid| {
+                self.maybeSpillLiveEntryToDisk(eid, false);
+            }
+            self.reloadMissingFullBlocksFromDisk(slot_id, prompt_tokens, &match);
+        }
+
         if (match.matched_tokens == 0) {
             return .{ .matched_tokens = 0, .prefix_handle = handle };
         }
@@ -1556,9 +2016,21 @@ pub const GraphBatchRuntime = struct {
                 }
 
                 const tok_start: usize = @as(usize, c) * bs;
+                const blk_tokens = slot.prompt_tokens[tok_start .. tok_start + bs];
+                if (self.disk_prefix_cache != null and pc.freeEntries() == 0 and !pc.hasFullBlock(slot.last_cached_parent_id, blk_tokens)) {
+                    batch_slot_common.evictOneForSpill(
+                        &self.prefix_cache,
+                        self.chunkPool(),
+                        null,
+                        &self.gdn_snapshot_pool,
+                        self.scratch_evicted_handles,
+                        self.teardownCounters(),
+                        self.evictSpillHook(),
+                    );
+                }
                 const ins = pc.insertFullBlock(
                     slot.last_cached_parent_id,
-                    slot.prompt_tokens[tok_start .. tok_start + bs],
+                    blk_tokens,
                     self.scratch_handles,
                     .{
                         .gdn_snapshot_id = snap_id,
@@ -1634,10 +2106,22 @@ pub const GraphBatchRuntime = struct {
                 }
 
                 const tok_start: usize = @as(usize, tail_c) * bs;
+                const tail_tokens = slot.prompt_tokens[tok_start .. tok_start + tail_len];
+                if (self.disk_prefix_cache != null and pc.freeEntries() == 0 and !pc.hasTailBlock(slot.last_cached_parent_id, tail_tokens)) {
+                    batch_slot_common.evictOneForSpill(
+                        &self.prefix_cache,
+                        self.chunkPool(),
+                        null,
+                        &self.gdn_snapshot_pool,
+                        self.scratch_evicted_handles,
+                        self.teardownCounters(),
+                        self.evictSpillHook(),
+                    );
+                }
                 const ins_res = if (is_boundary_checkpoint)
                     pc.insertBoundaryCheckpoint(
                         slot.last_cached_parent_id,
-                        slot.prompt_tokens[tok_start .. tok_start + tail_len],
+                        tail_tokens,
                         self.scratch_handles,
                         .{
                             .gdn_snapshot_id = snap_id,
@@ -1650,7 +2134,7 @@ pub const GraphBatchRuntime = struct {
                 else
                     pc.insertTailBlock(
                         slot.last_cached_parent_id,
-                        slot.prompt_tokens[tok_start .. tok_start + tail_len],
+                        tail_tokens,
                         self.scratch_handles,
                         .{
                             .gdn_snapshot_id = snap_id,
@@ -3632,6 +4116,13 @@ pub const GraphBatchRuntime = struct {
         for (chunk.tokens) |tid| {
             if (tid >= self.model.config.vocab_size) return error.PrefillFailed;
         }
+        const cold_active = (self.model.cold_rt != null);
+        if (cold_active) {
+            if (self.disk_prefix_cache) |*dpc| dpc.enterDecodeCriticalRead();
+        }
+        defer if (cold_active) {
+            if (self.disk_prefix_cache) |*dpc| dpc.exitDecodeCriticalRead();
+        };
         const slot = &self.slots[chunk.slot_id];
         if (!slot.in_use) {
             self.resetSlotState(chunk.slot_id);
@@ -3752,6 +4243,13 @@ pub const GraphBatchRuntime = struct {
         if (b_usize == 0 or b_usize > self.max_slots or out_next_tokens.len < b_usize) {
             return error.InvalidState;
         }
+        const cold_active = (self.model.cold_rt != null);
+        if (cold_active) {
+            if (self.disk_prefix_cache) |*dpc| dpc.enterDecodeCriticalRead();
+        }
+        defer if (cold_active) {
+            if (self.disk_prefix_cache) |*dpc| dpc.exitDecodeCriticalRead();
+        };
         const b_u32: u32 = @intCast(b_usize);
         const model = self.model;
         const h = model.config.hidden_size;
@@ -5000,3 +5498,208 @@ pub const GraphBatchRuntime = struct {
         self.resetSlotState(slot_id);
     }
 };
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "M9.22 R10+E1 GraphBatchRuntime hybrid GDN+QSA DiskPrefixCache restart persistence and bit-exact parity" {
+    const gpa = std.testing.allocator;
+    const synth_fixtures = @import("synth_fixtures.zig");
+
+    var bundle = try synth_fixtures.buildSynthQwen4TestBundle(gpa, 8, 2, 0, 1, 0, null);
+    defer bundle.deinit(gpa);
+    bundle.cfg.qsa_window_size = 0;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/graph_dpc_restart", .{tmp.sub_path});
+
+    var prompt: [520]u32 = undefined;
+    for (&prompt, 0..) |*t, i| {
+        t.* = @intCast((i * 17 + 5) % bundle.cfg.vocab_size);
+    }
+    const gen_len: usize = 5;
+
+    const Helper = struct {
+        fn runGreedy(
+            alloc: std.mem.Allocator,
+            rt: *GraphBatchRuntime,
+            pr: []const u32,
+            out_tokens: *[gen_len]u32,
+            out_logits_bits: []u16,
+        ) !void {
+            var sched = try batch_sched.BatchScheduler.init(alloc, .{
+                .max_batch_size = 2,
+                .max_prefill_chunk_tokens = 1024,
+                .max_prompt_tokens = 1024,
+            });
+            defer sched.deinit(alloc);
+
+            const Ctx = struct {
+                tokens: *[gen_len]u32,
+                count: usize = 0,
+                fn onToken(ctx_ptr: *anyopaque, _: u16, _: u64, tid: u32, _: u32) bool {
+                    const self_c: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                    if (self_c.count < gen_len) {
+                        self_c.tokens[self_c.count] = tid;
+                        self_c.count += 1;
+                    }
+                    return true;
+                }
+            };
+            var ctx: Ctx = .{ .tokens = out_tokens };
+            const obs: batch_sched.StepObserver = .{
+                .ctx = &ctx,
+                .onTokenFn = Ctx.onToken,
+            };
+            const backend = rt.batchBackend();
+            _ = try sched.enqueue(pr, .{
+                .request_id = 1,
+                .user_tag = 0,
+                .max_tokens = gen_len,
+                .ignore_eos = true,
+            });
+            while (sched.activeSlotCount() > 0) {
+                _ = sched.step(backend, obs);
+            }
+            try std.testing.expectEqual(gen_len, ctx.count);
+            const row = rt.model.logits_host[0..rt.model.config.vocab_size];
+            for (row, 0..) |v, idx| {
+                out_logits_bits[idx] = @bitCast(v);
+            }
+        }
+    };
+
+    const cold_logits = try gpa.alloc(u16, bundle.cfg.vocab_size);
+    defer gpa.free(cold_logits);
+    const l1 = try gpa.alloc(u16, bundle.cfg.vocab_size);
+    defer gpa.free(l1);
+    const l2 = try gpa.alloc(u16, bundle.cfg.vocab_size);
+    defer gpa.free(l2);
+
+    var cold_tokens: [gen_len]u32 = undefined;
+    {
+        var cold_m = try GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 1024,
+            .max_tree_nodes = 16,
+        });
+        defer cold_m.deinit(gpa);
+        var cold_rt = try GraphBatchRuntime.init(gpa, &cold_m, .{
+            .max_slots = 2,
+            .prefix_cache_chunks = 0,
+        });
+        defer cold_rt.deinit(gpa);
+        try Helper.runGreedy(gpa, &cold_rt, &prompt, &cold_tokens, cold_logits);
+    }
+
+    // Runtime 1 prefills the >=512-token prompt twice so SARIA admits and persists KV + GDN snapshots.
+    {
+        var m1 = try GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 1024,
+            .max_tree_nodes = 16,
+        });
+        defer m1.deinit(gpa);
+        var rt1 = try GraphBatchRuntime.init(gpa, &m1, .{
+            .max_slots = 2,
+            .prefix_cache_chunks = 8,
+            .disk_prefix_cache_dir = cache_dir,
+        });
+        var t1: [gen_len]u32 = undefined;
+        try Helper.runGreedy(gpa, &rt1, &prompt, &t1, l1);
+        try Helper.runGreedy(gpa, &rt1, &prompt, &t1, l1);
+        try std.testing.expectEqualSlices(u32, &cold_tokens, &t1);
+        rt1.deinit(gpa);
+        const st1 = rt1.stats().disk_prefix_stats.?;
+        try std.testing.expect(st1.spills_completed >= 1);
+    }
+
+    // Fresh Runtime 2 reloads both QSA KV tiles and GDN recurrent/conv1d state with bit-exact parity.
+    {
+        var m2 = try GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 1024,
+            .max_tree_nodes = 16,
+        });
+        defer m2.deinit(gpa);
+        var rt2 = try GraphBatchRuntime.init(gpa, &m2, .{
+            .max_slots = 2,
+            .prefix_cache_chunks = 8,
+            .disk_prefix_cache_dir = cache_dir,
+        });
+        defer rt2.deinit(gpa);
+
+        var t2: [gen_len]u32 = undefined;
+        try Helper.runGreedy(gpa, &rt2, &prompt, &t2, l2);
+
+        const st2 = rt2.stats();
+        const dpc2 = st2.disk_prefix_stats.?;
+        try std.testing.expect(dpc2.reloads_hit >= 1);
+        try std.testing.expect(st2.prefix_hit_tokens >= 512);
+        try std.testing.expectEqualSlices(u32, &cold_tokens, &t2);
+        try std.testing.expectEqualSlices(u16, cold_logits, l2);
+    }
+}
+
+test "M9.22 R10+E1 GraphBatchRuntime SARIA rejects single-shot >=512-token prompt without SSD spill" {
+    const gpa = std.testing.allocator;
+    const synth_fixtures = @import("synth_fixtures.zig");
+
+    var bundle = try synth_fixtures.buildSynthQwen4TestBundle(gpa, 8, 2, 0, 1, 0, null);
+    defer bundle.deinit(gpa);
+    bundle.cfg.qsa_window_size = 0;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/graph_dpc_saria_reject", .{tmp.sub_path});
+
+    var prompt: [520]u32 = undefined;
+    for (&prompt, 0..) |*t, i| {
+        t.* = @intCast((i * 23 + 11) % bundle.cfg.vocab_size);
+    }
+
+    var m1 = try GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 1024,
+        .max_tree_nodes = 16,
+    });
+    defer m1.deinit(gpa);
+
+    var rt1 = try GraphBatchRuntime.init(gpa, &m1, .{
+        .max_slots = 2,
+        .prefix_cache_chunks = 8,
+        .disk_prefix_cache_dir = cache_dir,
+    });
+
+    var sched = try batch_sched.BatchScheduler.init(gpa, .{
+        .max_batch_size = 2,
+        .max_prefill_chunk_tokens = 1024,
+        .max_prompt_tokens = 1024,
+    });
+    defer sched.deinit(gpa);
+
+    const NoopObs = struct {
+        fn onToken(_: *anyopaque, _: u16, _: u64, _: u32, _: u32) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const obs: batch_sched.StepObserver = .{
+        .ctx = &dummy,
+        .onTokenFn = NoopObs.onToken,
+    };
+    _ = try sched.enqueue(&prompt, .{
+        .request_id = 1,
+        .user_tag = 0,
+        .max_tokens = 2,
+        .ignore_eos = true,
+    });
+    while (sched.activeSlotCount() > 0) {
+        _ = sched.step(rt1.batchBackend(), obs);
+    }
+
+    rt1.deinit(gpa);
+    const st1 = rt1.stats().disk_prefix_stats.?;
+    try std.testing.expectEqual(@as(u64, 0), st1.spills_completed);
+    try std.testing.expect(st1.spills_rejected_low_hits >= 1);
+}

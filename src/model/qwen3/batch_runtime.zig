@@ -46,6 +46,14 @@ pub const BatchRuntimeConfig = struct {
     live_safety_margin_bytes: u64 = budget_mod.DEFAULT_LIVE_SAFETY_MARGIN_BYTES,
     /// Optional synthetic live zero-swap RAM override for deterministic tests.
     live_reclaimable_override: ?u64 = null,
+    /// M9.22 (`R10`): Optional directory for NVMe `DiskPrefixCache` (`null` disables SSD prefix spill/reload).
+    disk_prefix_cache_dir: ?[]const u8 = null,
+    /// M9.22 (`R10` `L2`): Maximum `.amkvc` directory size in bytes before oldest-`mtime` eviction (`4 GiB` default).
+    disk_prefix_max_dir_bytes: u64 = 4 * 1024 * 1024 * 1024,
+    /// M9.22 (`R10` `L3`): SSD persistence durability mode (`.best_effort` default vs `.full_fsync`).
+    disk_prefix_durability: prefix_cache_mod.DurabilityMode = .best_effort,
+    /// M9.22 (`R10` `E1`): SARIA selective SSD spill admission policy.
+    disk_prefix_saria: prefix_cache_mod.SariaAdmissionConfig = .{},
 };
 
 pub const BatchRuntimeStats = struct {
@@ -65,6 +73,7 @@ pub const BatchRuntimeStats = struct {
     decode_batch_tokens: u64,
     total_wired_bytes: u64,
     live_admission: budget_mod.LiveAdmissionPlan,
+    disk_prefix_stats: ?prefix_cache_mod.DiskPrefixStats,
 };
 
 pub const BatchRuntimeError = error{
@@ -74,7 +83,7 @@ pub const BatchRuntimeError = error{
     OutOfMemory,
 } || sysinfo.Error || vmstat.Error || budget_mod.PlanError || arena_mod.WiredArena.InitError ||
     arena_mod.WiredArena.AllocError || metal.WrapError || metal.Error ||
-    attention.RetiredKvQ8PoolError || prefix_cache_mod.Error;
+    attention.RetiredKvQ8PoolError || prefix_cache_mod.Error || prefix_cache_mod.DiskPrefixError;
 
 const NONE_GROUP: u32 = batch_slot_common.NONE_GROUP;
 
@@ -153,6 +162,13 @@ pub const Qwen3BatchRuntime = struct {
     gqa_batch_scratch_bind: metal.BufferBinding,
     retired_pool: ?attention.RetiredKvQ8Pool,
     prefix_cache: ?prefix_cache_mod.PrefixCache,
+    disk_prefix_cache: ?prefix_cache_mod.DiskPrefixCache = null,
+    disk_kv_pack_buf: []align(page.APPLE_PAGE_SIZE) u8 = &.{},
+    disk_fp16_kv_bytes_per_layer: u32 = 0,
+    disk_q8_kv_bytes_per_layer: u32 = 0,
+    disk_estimated_fp16_artifact_bytes: u64 = 0,
+    disk_estimated_q8_artifact_bytes: u64 = 0,
+    last_disk_prefix_stats: ?prefix_cache_mod.DiskPrefixStats = null,
 
     slots: []BatchSlotState,
     scratch_handles: []prefix_cache_mod.KvBlockHandle,
@@ -509,6 +525,83 @@ pub const Qwen3BatchRuntime = struct {
         const p_res = try allocator.alloc(f32, model.config.vocab_size);
         errdefer allocator.free(p_res);
 
+        var disk_kv_pack_buf: []align(page.APPLE_PAGE_SIZE) u8 = &.{};
+        errdefer if (disk_kv_pack_buf.len > 0) allocator.free(disk_kv_pack_buf);
+        var disk_fp16_kv_bytes_per_layer: u32 = 0;
+        var disk_q8_kv_bytes_per_layer: u32 = 0;
+        var disk_estimated_fp16_artifact_bytes: u64 = 0;
+        var disk_estimated_q8_artifact_bytes: u64 = 0;
+        var disk_prefix_cache: ?prefix_cache_mod.DiskPrefixCache = null;
+        errdefer if (disk_prefix_cache) |*dpc| dpc.deinit(allocator);
+
+        if (cfg.disk_prefix_cache_dir) |cache_dir| {
+            if (eff_prefix_cache_chunks > 0) {
+                const n_kv_heads = model.config.num_key_value_heads;
+                const head_dim = model.config.head_dim;
+                disk_fp16_kv_bytes_per_layer = try prefix_cache_mod.DiskPrefixCache.fp16TilePairBytes(
+                    n_kv_heads,
+                    head_dim,
+                    head_dim,
+                    model.chunk_tokens,
+                );
+                const fp16_art_kv = try prefix_cache_mod.DiskPrefixCache.kvBytesPerArtifact(
+                    .fp16_tile,
+                    @intCast(num_layers),
+                    n_kv_heads,
+                    head_dim,
+                    model.chunk_tokens,
+                );
+                var max_kv_art: usize = fp16_art_kv;
+                disk_estimated_fp16_artifact_bytes = try batch_slot_common.computeDiskArtifactFootprint(
+                    model.chunk_tokens,
+                    fp16_art_kv,
+                    0,
+                );
+                if (retired_pool) |rpool| {
+                    disk_q8_kv_bytes_per_layer = try prefix_cache_mod.DiskPrefixCache.kvBytesPerLayer(
+                        .retired_q8,
+                        n_kv_heads,
+                        head_dim,
+                        model.chunk_tokens,
+                    );
+                    if (disk_q8_kv_bytes_per_layer != rpool.chunk_stride_bytes) {
+                        return error.InvalidConfig;
+                    }
+                    const q8_art_kv = try prefix_cache_mod.DiskPrefixCache.kvBytesPerArtifact(
+                        .retired_q8,
+                        @intCast(num_layers),
+                        n_kv_heads,
+                        head_dim,
+                        model.chunk_tokens,
+                    );
+                    max_kv_art = @max(max_kv_art, q8_art_kv);
+                    disk_estimated_q8_artifact_bytes = try batch_slot_common.computeDiskArtifactFootprint(
+                        model.chunk_tokens,
+                        q8_art_kv,
+                        0,
+                    );
+                }
+                const pack_bytes = try page.alignUp(max_kv_art);
+                disk_kv_pack_buf = try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), pack_bytes);
+                const crc_ids = batch_slot_common.resolveDiskModelCrcPair(
+                    model.amf_header_crc32,
+                    model.amf_dir_crc32,
+                    std.mem.asBytes(&model.config),
+                );
+                disk_prefix_cache = try prefix_cache_mod.DiskPrefixCache.init(allocator, .{
+                    .cache_dir = cache_dir,
+                    .amf_header_crc32 = crc_ids.header,
+                    .amf_dir_crc32 = crc_ids.dir,
+                    .max_tokens_per_artifact = @max(prefix_cache_mod.DEFAULT_BLOCK_TOKENS, model.chunk_tokens),
+                    .max_kv_bytes_per_artifact = max_kv_art,
+                    .max_gdn_bytes_per_artifact = 0,
+                    .max_dir_bytes = cfg.disk_prefix_max_dir_bytes,
+                    .durability = cfg.disk_prefix_durability,
+                    .saria = cfg.disk_prefix_saria,
+                });
+            }
+        }
+
         return .{
             .model = model,
             .max_slots = cfg.max_slots,
@@ -538,6 +631,12 @@ pub const Qwen3BatchRuntime = struct {
             .gqa_batch_scratch_bind = gqa_batch_scratch_bind,
             .retired_pool = retired_pool,
             .prefix_cache = prefix_cache,
+            .disk_prefix_cache = disk_prefix_cache,
+            .disk_kv_pack_buf = disk_kv_pack_buf,
+            .disk_fp16_kv_bytes_per_layer = disk_fp16_kv_bytes_per_layer,
+            .disk_q8_kv_bytes_per_layer = disk_q8_kv_bytes_per_layer,
+            .disk_estimated_fp16_artifact_bytes = disk_estimated_fp16_artifact_bytes,
+            .disk_estimated_q8_artifact_bytes = disk_estimated_q8_artifact_bytes,
             .slots = slots,
             .scratch_handles = scratch_handles,
             .scratch_evicted_handles = scratch_evicted_handles,
@@ -626,6 +725,17 @@ pub const Qwen3BatchRuntime = struct {
     }
 
     pub fn deinit(self: *Qwen3BatchRuntime, allocator: std.mem.Allocator) void {
+        self.flushDiskPrefixCacheOnShutdown();
+        if (self.disk_prefix_cache) |*dpc| {
+            dpc.flush();
+            self.last_disk_prefix_stats = dpc.stats();
+            dpc.deinit(allocator);
+            self.disk_prefix_cache = null;
+        }
+        if (self.disk_kv_pack_buf.len > 0) {
+            allocator.free(self.disk_kv_pack_buf);
+            self.disk_kv_pack_buf = &.{};
+        }
         for (self.slots) |*slot| self.unpinSlotLora(slot);
         allocator.free(self.p_res);
         allocator.free(self.scratch_evicted_handles);
@@ -642,6 +752,8 @@ pub const Qwen3BatchRuntime = struct {
         allocator.free(self.pool_tiles);
         self.batch_buf.close();
         self.batch_arena.deinit();
+        self.prefix_cache = null;
+        self.retired_pool = null;
     }
 
     pub fn totalWiredBytes(self: *const Qwen3BatchRuntime) u64 {
@@ -654,6 +766,10 @@ pub const Qwen3BatchRuntime = struct {
         const pc_pinned: u32 = if (self.prefix_cache) |pc| pc.pinnedEntries() else 0;
         const b_hits: u64 = if (self.prefix_cache) |pc| pc.boundary_hits else 0;
         const ef_evicts: u64 = if (self.prefix_cache) |pc| pc.evict_first_evictions else 0;
+        const dpc_stats: ?prefix_cache_mod.DiskPrefixStats = if (self.disk_prefix_cache) |*dpc|
+            dpc.stats()
+        else
+            self.last_disk_prefix_stats;
         return .{
             .max_slots = self.max_slots,
             .pool_chunk_groups = self.pool_chunk_groups,
@@ -671,6 +787,7 @@ pub const Qwen3BatchRuntime = struct {
             .decode_batch_tokens = self.decode_batch_tokens,
             .total_wired_bytes = self.total_wired_bytes,
             .live_admission = self.live_admission,
+            .disk_prefix_stats = dpc_stats,
         };
     }
 
@@ -763,6 +880,397 @@ pub const Qwen3BatchRuntime = struct {
         };
     }
 
+    fn onBeforePrefixEvictCb(ctx: *anyopaque, victim_id: u32) void {
+        const self: *Qwen3BatchRuntime = @ptrCast(@alignCast(ctx));
+        self.maybeSpillLiveEntryToDisk(victim_id, false);
+    }
+
+    inline fn evictSpillHook(self: *Qwen3BatchRuntime) ?batch_slot_common.EvictSpillHook {
+        if (self.disk_prefix_cache == null) return null;
+        return .{ .ctx = self, .on_before_evict = onBeforePrefixEvictCb };
+    }
+
+    /// Flushes all SARIA-admitted unspilled full blocks synchronously and drains
+    /// the background `DiskPrefixCache` spill queue before reading final stats.
+    pub fn flushDiskPrefixCache(self: *Qwen3BatchRuntime) void {
+        self.flushDiskPrefixCacheOnShutdown();
+        if (self.disk_prefix_cache) |*dpc| {
+            dpc.flush();
+        }
+    }
+
+    fn flushDiskPrefixCacheOnShutdown(self: *Qwen3BatchRuntime) void {
+        if (self.disk_prefix_cache == null) return;
+        const pc = &(self.prefix_cache orelse return);
+        for (0..pc.spec.max_entries) |id| {
+            self.maybeSpillLiveEntryToDisk(@intCast(id), true);
+        }
+    }
+
+    fn maybeSpillLiveEntryToDisk(self: *Qwen3BatchRuntime, entry_id: u32, sync: bool) void {
+        var dpc = &(self.disk_prefix_cache orelse return);
+        var pc = &(self.prefix_cache orelse return);
+        const info = pc.entryInfo(entry_id) catch return;
+        if (info.spilled_to_disk or info.valid_tokens != pc.spec.block_tokens) return;
+        const handles = pc.entryHandles(entry_id) catch return;
+        const num_layers = self.model.layers.len;
+        if (handles.len != num_layers or num_layers == 0) return;
+
+        const first_storage = handles[0].storage;
+        for (handles[1..]) |h| {
+            if (h.storage != first_storage) return;
+        }
+
+        const kv_fmt: prefix_cache_mod.DiskKvFormat = switch (first_storage) {
+            .active_tile => .fp16_tile,
+            .retired_q8 => if (self.retired_pool != null) .retired_q8 else return,
+        };
+        const kv_bpl: u32 = switch (kv_fmt) {
+            .fp16_tile => self.disk_fp16_kv_bytes_per_layer,
+            .retired_q8 => self.disk_q8_kv_bytes_per_layer,
+            else => return,
+        };
+        const q_tag: u16 = switch (kv_fmt) {
+            .fp16_tile => batch_slot_common.DISK_QUANT_PROFILE_FP16_TILE,
+            .retired_q8 => batch_slot_common.DISK_QUANT_PROFILE_RETIRED_Q8,
+            else => return,
+        };
+        const est_bytes: u64 = switch (kv_fmt) {
+            .fp16_tile => self.disk_estimated_fp16_artifact_bytes,
+            .retired_q8 => self.disk_estimated_q8_artifact_bytes,
+            else => return,
+        };
+        const total_kv_bytes: usize = @as(usize, num_layers) * kv_bpl;
+        if (total_kv_bytes > self.disk_kv_pack_buf.len) return;
+
+        const decision = dpc.shouldAdmitSpill(.{
+            .hit_count = info.hit_count,
+            .prefix_tokens = info.valid_tokens,
+            .evict_first = info.evict_first,
+            .already_spilled = info.spilled_to_disk,
+            .estimated_bytes = est_bytes,
+        });
+        if (!decision.isAdmitted()) return;
+
+        const tokens = pc.entryTokens(entry_id) catch return;
+        const parent_hash = pc.entryParentHash(entry_id) catch return;
+
+        switch (kv_fmt) {
+            .fp16_tile => {
+                const row_bytes: usize = @as(usize, self.model.config.head_dim) * @sizeOf(f16);
+                const rows: u32 = self.model.config.num_key_value_heads * self.model.chunk_tokens;
+                for (0..num_layers) |l| {
+                    const pair = self.poolTilePair(handles[l].pool_slot_id, l);
+                    batch_slot_common.packKvTilePair(
+                        pair.k,
+                        pair.v,
+                        row_bytes,
+                        row_bytes,
+                        rows,
+                        self.disk_kv_pack_buf[l * kv_bpl ..][0..kv_bpl],
+                    ) catch |err| {
+                        self.teardownCounters().record(err);
+                        return;
+                    };
+                }
+            },
+            .retired_q8 => {
+                const rpool = &(self.retired_pool.?);
+                const rdata = rpool.bytes();
+                for (0..num_layers) |l| {
+                    const off = rpool.chunkOffsetBytes(handles[l].pool_slot_id) catch |err| {
+                        self.teardownCounters().record(err);
+                        return;
+                    };
+                    @memcpy(
+                        self.disk_kv_pack_buf[l * kv_bpl ..][0..kv_bpl],
+                        rdata[@intCast(off)..][0..kv_bpl],
+                    );
+                }
+            },
+            else => return,
+        }
+
+        const payload: prefix_cache_mod.DiskSpillPayload = .{
+            .prefix_hash = info.hash,
+            .parent_hash = parent_hash,
+            .tokens = tokens,
+            .num_kv_layers = @intCast(num_layers),
+            .kv_format = kv_fmt,
+            .quant_profile_tag = q_tag,
+            .kv_bytes_per_layer = kv_bpl,
+            .kv_bytes = self.disk_kv_pack_buf[0..total_kv_bytes],
+            .gdn_bytes = null,
+        };
+        if (sync) {
+            dpc.spillSync(payload) catch |err| {
+                self.teardownCounters().record(err);
+                return;
+            };
+            pc.markSpilledToDisk(entry_id) catch |err| {
+                self.teardownCounters().record(err);
+            };
+        } else {
+            const queued = dpc.spillAsync(payload) catch |err| {
+                self.teardownCounters().record(err);
+                return;
+            };
+            if (queued) {
+                pc.markSpilledToDisk(entry_id) catch |err| {
+                    self.teardownCounters().record(err);
+                };
+            }
+        }
+    }
+
+    fn acquireRetiredSlotsForReload(self: *Qwen3BatchRuntime, dst_slots: []u32) bool {
+        var rpool = &(self.retired_pool orelse return false);
+        const need = dst_slots.len;
+        if (rpool.freeCount() < need) {
+            var pc = &(self.prefix_cache orelse return false);
+            while (rpool.freeCount() < need) {
+                if (pc.peekLruEvictCandidate()) |victim_id| {
+                    self.maybeSpillLiveEntryToDisk(victim_id, false);
+                }
+                const ev = pc.evictLru(self.scratch_evicted_handles) catch break;
+                self.reclaimEvictedHandles(self.scratch_evicted_handles);
+                _ = ev;
+            }
+        }
+        if (rpool.freeCount() < need) return false;
+        var acquired: usize = 0;
+        for (0..need) |i| {
+            dst_slots[i] = rpool.acquireSlot() catch |err| {
+                self.teardownCounters().record(err);
+                for (0..acquired) |j| {
+                    rpool.releaseSlot(dst_slots[j]) catch |rerr| {
+                        self.teardownCounters().record(rerr);
+                    };
+                }
+                return false;
+            };
+            acquired += 1;
+        }
+        return true;
+    }
+
+    fn reloadMissingFullBlocksFromDisk(
+        self: *Qwen3BatchRuntime,
+        slot_id: u32,
+        prompt_tokens: []const u32,
+        match: *prefix_cache_mod.PrefixMatch,
+        cap_full: usize,
+    ) void {
+        var dpc = &(self.disk_prefix_cache orelse return);
+        var pc = &(self.prefix_cache orelse return);
+        const slot = &self.slots[slot_id];
+        const bs = self.model.chunk_tokens;
+        const num_layers = self.model.layers.len;
+        if (num_layers == 0 or prompt_tokens.len <= 1) return;
+        const limit_len = prompt_tokens.len - 1;
+
+        var n_retired: u32 = 0;
+        var n_active: u32 = 0;
+        for (slot.pinned_full_ids[0..match.full_block_count]) |eid| {
+            const h0 = pc.entryHandle(eid, 0) catch return;
+            switch (h0.storage) {
+                .retired_q8 => n_retired += 1,
+                .active_tile => n_active += 1,
+            }
+        }
+
+        var parent_id: u32 = if (match.full_block_count > 0)
+            slot.pinned_full_ids[match.full_block_count - 1]
+        else
+            prefix_cache_mod.NONE_ID;
+        var parent_hash: u64 = if (parent_id != prefix_cache_mod.NONE_ID)
+            (pc.entryInfo(parent_id) catch return).hash
+        else
+            0;
+
+        const row_bytes: usize = @as(usize, self.model.config.head_dim) * @sizeOf(f16);
+        const rows: u32 = self.model.config.num_key_value_heads * bs;
+        const fp16_total = @as(usize, num_layers) * self.disk_fp16_kv_bytes_per_layer;
+        const q8_total = @as(usize, num_layers) * self.disk_q8_kv_bytes_per_layer;
+
+        while (match.full_block_count < cap_full and (@as(usize, match.full_block_count) + 1) * bs <= limit_len) {
+            const c = match.full_block_count;
+            const tok_start: usize = @as(usize, c) * bs;
+            const chunk_tokens = prompt_tokens[tok_start .. tok_start + bs];
+            const chain_hash = prefix_cache_mod.hashBlock(parent_hash, chunk_tokens);
+
+            var reloaded_fmt: ?prefix_cache_mod.DiskKvFormat = null;
+            if (n_active < self.active_per_slot and fp16_total <= self.disk_kv_pack_buf.len) {
+                if (dpc.reload(
+                    chain_hash,
+                    chunk_tokens,
+                    .fp16_tile,
+                    batch_slot_common.DISK_QUANT_PROFILE_FP16_TILE,
+                    self.disk_kv_pack_buf[0..fp16_total],
+                    null,
+                )) |hit_opt| {
+                    if (hit_opt != null) reloaded_fmt = .fp16_tile else break;
+                } else |err| switch (err) {
+                    error.FormatMismatch => {},
+                    else => {
+                        self.teardownCounters().record(err);
+                        break;
+                    },
+                }
+            }
+
+            if (reloaded_fmt == null and self.retired_pool != null and
+                n_active == 0 and n_retired < self.max_retired_per_slot and q8_total <= self.disk_kv_pack_buf.len)
+            {
+                if (dpc.reload(
+                    chain_hash,
+                    chunk_tokens,
+                    .retired_q8,
+                    batch_slot_common.DISK_QUANT_PROFILE_RETIRED_Q8,
+                    self.disk_kv_pack_buf[0..q8_total],
+                    null,
+                )) |hit_opt| {
+                    if (hit_opt != null) reloaded_fmt = .retired_q8 else break;
+                } else |err| {
+                    self.teardownCounters().record(err);
+                    break;
+                }
+            }
+
+            const fmt = reloaded_fmt orelse break;
+
+            if (match.tail_entry_id != prefix_cache_mod.NONE_ID) {
+                batch_slot_common.releaseTailPinSafe(pc, match, self.teardownCounters());
+                match.tail_tokens = 0;
+            }
+
+            var dup_gid: u32 = NONE_GROUP;
+            var retired_slots_buf: [512]u32 = undefined;
+            var retired_acquired: usize = 0;
+
+            switch (fmt) {
+                .fp16_tile => {
+                    const gid = self.acquireChunkGroup() orelse break;
+                    dup_gid = gid;
+                    var unpack_ok = true;
+                    for (0..num_layers) |l| {
+                        const pair = self.poolTilePair(gid, l);
+                        batch_slot_common.unpackKvTilePair(
+                            pair.k,
+                            pair.v,
+                            row_bytes,
+                            row_bytes,
+                            rows,
+                            self.disk_kv_pack_buf[l * self.disk_fp16_kv_bytes_per_layer ..][0..self.disk_fp16_kv_bytes_per_layer],
+                        ) catch |err| {
+                            self.teardownCounters().record(err);
+                            unpack_ok = false;
+                            break;
+                        };
+                        self.scratch_handles[l] = prefix_cache_mod.KvBlockHandle.activeFromTiles(pair.k, pair.v, gid);
+                    }
+                    if (!unpack_ok) {
+                        self.releaseChunkGroup(gid);
+                        break;
+                    }
+                },
+                .retired_q8 => {
+                    if (num_layers > retired_slots_buf.len) break;
+                    if (!self.acquireRetiredSlotsForReload(retired_slots_buf[0..num_layers])) break;
+                    retired_acquired = num_layers;
+                    var rpool = &(self.retired_pool.?);
+                    const rdata = rpool.bytes();
+                    var copy_ok = true;
+                    for (0..num_layers) |l| {
+                        const dst_slot = retired_slots_buf[l];
+                        const off = rpool.chunkOffsetBytes(dst_slot) catch |err| {
+                            self.teardownCounters().record(err);
+                            copy_ok = false;
+                            break;
+                        };
+                        @memcpy(
+                            rdata[@intCast(off)..][0..self.disk_q8_kv_bytes_per_layer],
+                            self.disk_kv_pack_buf[l * self.disk_q8_kv_bytes_per_layer ..][0..self.disk_q8_kv_bytes_per_layer],
+                        );
+                        self.scratch_handles[l] = prefix_cache_mod.KvBlockHandle.retiredQ8(dst_slot);
+                    }
+                    if (!copy_ok) {
+                        for (0..retired_acquired) |l| {
+                            rpool.releaseSlot(retired_slots_buf[l]) catch |err| {
+                                self.teardownCounters().record(err);
+                            };
+                        }
+                        break;
+                    }
+                },
+                else => break,
+            }
+
+            if (pc.freeEntries() == 0 and !pc.hasFullBlock(parent_id, chunk_tokens)) {
+                batch_slot_common.evictOneForSpill(
+                    &self.prefix_cache,
+                    self.chunkPool(),
+                    &self.retired_pool,
+                    null,
+                    self.scratch_evicted_handles,
+                    self.teardownCounters(),
+                    self.evictSpillHook(),
+                );
+            }
+
+            const ins = pc.insertFullBlock(
+                parent_id,
+                chunk_tokens,
+                self.scratch_handles,
+                .{
+                    .evict_if_full = true,
+                    .evicted_handles_out = self.scratch_evicted_handles,
+                    .pin_on_insert = true,
+                },
+            ) catch |err| {
+                self.teardownCounters().record(err);
+                if (dup_gid != NONE_GROUP) self.releaseChunkGroup(dup_gid);
+                if (retired_acquired > 0) {
+                    var rpool = &(self.retired_pool.?);
+                    for (0..retired_acquired) |l| {
+                        rpool.releaseSlot(retired_slots_buf[l]) catch |rerr| {
+                            self.teardownCounters().record(rerr);
+                        };
+                    }
+                }
+                break;
+            };
+            if (ins.evicted != null) {
+                self.reclaimEvictedHandles(self.scratch_evicted_handles);
+            }
+            if (ins.already_existed) {
+                if (dup_gid != NONE_GROUP) self.releaseChunkGroup(dup_gid);
+                if (retired_acquired > 0) {
+                    var rpool = &(self.retired_pool.?);
+                    for (0..retired_acquired) |l| {
+                        rpool.releaseSlot(retired_slots_buf[l]) catch |rerr| {
+                            self.teardownCounters().record(rerr);
+                        };
+                    }
+                }
+            }
+            pc.markSpilledToDisk(ins.entry_id) catch |err| {
+                self.teardownCounters().record(err);
+            };
+
+            const bound_h0 = pc.entryHandle(ins.entry_id, 0) catch break;
+            switch (bound_h0.storage) {
+                .active_tile => n_active += 1,
+                .retired_q8 => n_retired += 1,
+            }
+            slot.pinned_full_ids[match.full_block_count] = ins.entry_id;
+            match.full_block_count += 1;
+            match.matched_tokens = match.full_block_count * bs;
+            parent_id = ins.entry_id;
+            parent_hash = chain_hash;
+        }
+    }
+
     fn releaseChunkGroup(self: *Qwen3BatchRuntime, group_id: u32) void {
         self.chunkPool().release(group_id);
     }
@@ -779,13 +1287,14 @@ pub const Qwen3BatchRuntime = struct {
     }
 
     fn acquireChunkGroup(self: *Qwen3BatchRuntime) ?u32 {
-        return batch_slot_common.acquireChunkGroup(
+        return batch_slot_common.acquireChunkGroupWithSpill(
             self.chunkPool(),
             &self.prefix_cache,
             self.scratch_evicted_handles,
             &self.retired_pool,
             null,
             self.teardownCounters(),
+            self.evictSpillHook(),
         );
     }
 
@@ -1013,12 +1522,22 @@ pub const Qwen3BatchRuntime = struct {
             return .{ .matched_tokens = 0, .prefix_handle = handle };
         }
 
-        const cap_full: usize = @min(self.max_chunks, self.active_per_slot);
+        const cap_full: usize = if (self.retired_pool != null)
+            self.max_chunks
+        else
+            @min(self.max_chunks, self.active_per_slot);
         var match = pc.matchAndPin(prompt_tokens, slot.pinned_full_ids[0..cap_full], .{
             .max_match_tokens = prompt_tokens.len - 1,
             .allow_partial_tail = true,
             .require_gdn_snapshot = false,
         }) catch return .{ .matched_tokens = 0, .prefix_handle = handle };
+
+        if (self.disk_prefix_cache != null) {
+            for (slot.pinned_full_ids[0..match.full_block_count]) |eid| {
+                self.maybeSpillLiveEntryToDisk(eid, false);
+            }
+            self.reloadMissingFullBlocksFromDisk(slot_id, prompt_tokens, &match, cap_full);
+        }
 
         if (match.matched_tokens == 0) {
             return .{ .matched_tokens = 0, .prefix_handle = handle };
@@ -1138,9 +1657,21 @@ pub const Qwen3BatchRuntime = struct {
                     self.scratch_handles[l] = prefix_cache_mod.KvBlockHandle.activeFromTiles(pair.k, pair.v, gid);
                 }
                 const tok_start: usize = @as(usize, c) * bs;
+                const blk_tokens = slot.prompt_tokens[tok_start .. tok_start + bs];
+                if (self.disk_prefix_cache != null and pc.freeEntries() == 0 and !pc.hasFullBlock(slot.last_cached_parent_id, blk_tokens)) {
+                    batch_slot_common.evictOneForSpill(
+                        &self.prefix_cache,
+                        self.chunkPool(),
+                        &self.retired_pool,
+                        null,
+                        self.scratch_evicted_handles,
+                        self.teardownCounters(),
+                        self.evictSpillHook(),
+                    );
+                }
                 const ins = pc.insertFullBlock(
                     slot.last_cached_parent_id,
-                    slot.prompt_tokens[tok_start .. tok_start + bs],
+                    blk_tokens,
                     self.scratch_handles,
                     .{
                         .evict_if_full = true,
@@ -1195,10 +1726,22 @@ pub const Qwen3BatchRuntime = struct {
                             self.scratch_handles[l] = prefix_cache_mod.KvBlockHandle.activeFromTiles(pair.k, pair.v, snap_g);
                         }
                         const tok_start: usize = @as(usize, tail_c) * bs;
+                        const tail_tokens = slot.prompt_tokens[tok_start .. tok_start + tail_len];
+                        if (self.disk_prefix_cache != null and pc.freeEntries() == 0 and !pc.hasTailBlock(slot.last_cached_parent_id, tail_tokens)) {
+                            batch_slot_common.evictOneForSpill(
+                                &self.prefix_cache,
+                                self.chunkPool(),
+                                &self.retired_pool,
+                                null,
+                                self.scratch_evicted_handles,
+                                self.teardownCounters(),
+                                self.evictSpillHook(),
+                            );
+                        }
                         const ins_res = if (is_boundary_checkpoint)
                             pc.insertBoundaryCheckpoint(
                                 slot.last_cached_parent_id,
-                                slot.prompt_tokens[tok_start .. tok_start + tail_len],
+                                tail_tokens,
                                 self.scratch_handles,
                                 .{
                                     .evict_if_full = true,
@@ -1210,7 +1753,7 @@ pub const Qwen3BatchRuntime = struct {
                         else
                             pc.insertTailBlock(
                                 slot.last_cached_parent_id,
-                                slot.prompt_tokens[tok_start .. tok_start + tail_len],
+                                tail_tokens,
                                 self.scratch_handles,
                                 .{
                                     .evict_if_full = true,
@@ -2147,6 +2690,13 @@ pub const Qwen3BatchRuntime = struct {
         for (chunk.tokens) |tid| {
             if (tid >= self.model.config.vocab_size) return error.PrefillFailed;
         }
+        const cold_active = (self.model.cold_rt != null);
+        if (cold_active) {
+            if (self.disk_prefix_cache) |*dpc| dpc.enterDecodeCriticalRead();
+        }
+        defer if (cold_active) {
+            if (self.disk_prefix_cache) |*dpc| dpc.exitDecodeCriticalRead();
+        };
         const slot = &self.slots[chunk.slot_id];
         if (!slot.in_use) {
             self.resetSlotState(chunk.slot_id);
@@ -2220,6 +2770,13 @@ pub const Qwen3BatchRuntime = struct {
         if (b_usize == 0 or b_usize > self.max_slots or out_next_tokens.len < b_usize) {
             return error.InvalidState;
         }
+        const cold_active = (self.model.cold_rt != null);
+        if (cold_active) {
+            if (self.disk_prefix_cache) |*dpc| dpc.enterDecodeCriticalRead();
+        }
+        defer if (cold_active) {
+            if (self.disk_prefix_cache) |*dpc| dpc.exitDecodeCriticalRead();
+        };
         const b_u32: u32 = @intCast(b_usize);
         const model = self.model;
         const h = model.config.hidden_size;
@@ -2758,3 +3315,242 @@ pub const Qwen3BatchRuntime = struct {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+test "M9.22 R10+E1 Qwen3BatchRuntime DiskPrefixCache restart persistence and bit-exact parity" {
+    const gpa = std.testing.allocator;
+    const synth = @import("synth_tests.zig");
+
+    const cfg: config_loader.ModelConfig = .{
+        .arch = .qwen3_moe,
+        .quant_bits = .q4,
+        .group_size = 64,
+        .vocab_size = 128,
+        .hidden_size = 128,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .moe_intermediate_size = 128,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .norm_topk_prob = true,
+        .tie_word_embeddings = false,
+    };
+    const img = try synth.buildSyntheticAmfImageWithSpec(gpa, cfg, .{
+        .linear_dtype = .q4_affine,
+        .embed_dtype = .f16,
+        .norm_dtype = .f16,
+    }, 0x922_1001);
+    defer gpa.free(img);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/qwen3_dpc_restart", .{tmp.sub_path});
+
+    var prompt: [520]u32 = undefined;
+    for (&prompt, 0..) |*t, i| {
+        t.* = @intCast((i * 13 + 7) % cfg.vocab_size);
+    }
+    const gen_len: usize = 5;
+
+    const Helper = struct {
+        fn runGreedy(
+            alloc: std.mem.Allocator,
+            rt: *Qwen3BatchRuntime,
+            pr: []const u32,
+            out_tokens: *[gen_len]u32,
+            out_logits_bits: []u16,
+        ) !void {
+            var sched = try batch_sched.BatchScheduler.init(alloc, .{
+                .max_batch_size = 2,
+                .max_prefill_chunk_tokens = 1024,
+                .max_prompt_tokens = 1024,
+            });
+            defer sched.deinit(alloc);
+
+            const Ctx = struct {
+                tokens: *[gen_len]u32,
+                count: usize = 0,
+                fn onToken(ctx_ptr: *anyopaque, _: u16, _: u64, tid: u32, _: u32) bool {
+                    const self_c: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                    if (self_c.count < gen_len) {
+                        self_c.tokens[self_c.count] = tid;
+                        self_c.count += 1;
+                    }
+                    return true;
+                }
+            };
+            var ctx: Ctx = .{ .tokens = out_tokens };
+            const obs: batch_sched.StepObserver = .{
+                .ctx = &ctx,
+                .onTokenFn = Ctx.onToken,
+            };
+            const backend = rt.batchBackend();
+            _ = try sched.enqueue(pr, .{
+                .request_id = 1,
+                .user_tag = 0,
+                .max_tokens = gen_len,
+                .ignore_eos = true,
+            });
+            while (sched.activeSlotCount() > 0) {
+                _ = sched.step(backend, obs);
+            }
+            try std.testing.expectEqual(gen_len, ctx.count);
+            const row = rt.model.logits_host[0..rt.model.config.vocab_size];
+            for (row, 0..) |v, idx| {
+                out_logits_bits[idx] = @bitCast(v);
+            }
+        }
+    };
+
+    var cold_tokens: [gen_len]u32 = undefined;
+    var cold_logits: [cfg.vocab_size]u16 = undefined;
+    {
+        var cold_m = try Qwen3Model.loadFromBytes(gpa, img, cfg, .{
+            .max_seq_len = 1024,
+            .chunk_tokens = prefix_cache_mod.DEFAULT_BLOCK_TOKENS,
+            .max_tree_nodes = 16,
+        });
+        defer cold_m.deinit(gpa);
+        var cold_rt = try Qwen3BatchRuntime.init(gpa, &cold_m, .{
+            .max_slots = 2,
+            .prefix_cache_chunks = 0,
+        });
+        defer cold_rt.deinit(gpa);
+        try Helper.runGreedy(gpa, &cold_rt, &prompt, &cold_tokens, &cold_logits);
+    }
+
+    // Runtime 1 prefills the >=512-token prompt twice so SARIA admits (hit_count >= 1) and persists to SSD.
+    {
+        var m1 = try Qwen3Model.loadFromBytes(gpa, img, cfg, .{
+            .max_seq_len = 1024,
+            .chunk_tokens = prefix_cache_mod.DEFAULT_BLOCK_TOKENS,
+            .max_tree_nodes = 16,
+        });
+        defer m1.deinit(gpa);
+        var rt1 = try Qwen3BatchRuntime.init(gpa, &m1, .{
+            .max_slots = 2,
+            .prefix_cache_chunks = 8,
+            .disk_prefix_cache_dir = cache_dir,
+        });
+        var t1: [gen_len]u32 = undefined;
+        var l1: [cfg.vocab_size]u16 = undefined;
+        try Helper.runGreedy(gpa, &rt1, &prompt, &t1, &l1);
+        try Helper.runGreedy(gpa, &rt1, &prompt, &t1, &l1);
+        try std.testing.expectEqualSlices(u32, &cold_tokens, &t1);
+        rt1.deinit(gpa);
+        const st1 = rt1.stats().disk_prefix_stats.?;
+        try std.testing.expect(st1.spills_completed >= 1);
+    }
+
+    // Fresh Runtime 2 on the same temp dir reloads the 512-token prefix with bit-exact parity.
+    {
+        var m2 = try Qwen3Model.loadFromBytes(gpa, img, cfg, .{
+            .max_seq_len = 1024,
+            .chunk_tokens = prefix_cache_mod.DEFAULT_BLOCK_TOKENS,
+            .max_tree_nodes = 16,
+        });
+        defer m2.deinit(gpa);
+        var rt2 = try Qwen3BatchRuntime.init(gpa, &m2, .{
+            .max_slots = 2,
+            .prefix_cache_chunks = 8,
+            .disk_prefix_cache_dir = cache_dir,
+        });
+        defer rt2.deinit(gpa);
+
+        var t2: [gen_len]u32 = undefined;
+        var l2: [cfg.vocab_size]u16 = undefined;
+        try Helper.runGreedy(gpa, &rt2, &prompt, &t2, &l2);
+
+        const st2 = rt2.stats();
+        const dpc2 = st2.disk_prefix_stats.?;
+        try std.testing.expect(dpc2.reloads_hit >= 1);
+        try std.testing.expect(st2.prefix_hit_tokens >= 512);
+        try std.testing.expectEqualSlices(u32, &cold_tokens, &t2);
+        try std.testing.expectEqualSlices(u16, &cold_logits, &l2);
+    }
+}
+
+test "M9.22 R10+E1 Qwen3BatchRuntime SARIA rejects single-shot >=512-token prompt without SSD spill" {
+    const gpa = std.testing.allocator;
+    const synth = @import("synth_tests.zig");
+
+    const cfg: config_loader.ModelConfig = .{
+        .arch = .qwen3_moe,
+        .quant_bits = .q4,
+        .group_size = 64,
+        .vocab_size = 128,
+        .hidden_size = 128,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .moe_intermediate_size = 128,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .norm_topk_prob = true,
+        .tie_word_embeddings = false,
+    };
+    const img = try synth.buildSyntheticAmfImageWithSpec(gpa, cfg, .{
+        .linear_dtype = .q4_affine,
+        .embed_dtype = .f16,
+        .norm_dtype = .f16,
+    }, 0x922_1002);
+    defer gpa.free(img);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/qwen3_dpc_saria_reject", .{tmp.sub_path});
+
+    var prompt: [520]u32 = undefined;
+    for (&prompt, 0..) |*t, i| {
+        t.* = @intCast((i * 19 + 3) % cfg.vocab_size);
+    }
+
+    var m1 = try Qwen3Model.loadFromBytes(gpa, img, cfg, .{
+        .max_seq_len = 1024,
+        .chunk_tokens = prefix_cache_mod.DEFAULT_BLOCK_TOKENS,
+        .max_tree_nodes = 16,
+    });
+    defer m1.deinit(gpa);
+
+    var rt1 = try Qwen3BatchRuntime.init(gpa, &m1, .{
+        .max_slots = 2,
+        .prefix_cache_chunks = 8,
+        .disk_prefix_cache_dir = cache_dir,
+    });
+
+    var sched = try batch_sched.BatchScheduler.init(gpa, .{
+        .max_batch_size = 2,
+        .max_prefill_chunk_tokens = 1024,
+        .max_prompt_tokens = 1024,
+    });
+    defer sched.deinit(gpa);
+
+    const NoopObs = struct {
+        fn onToken(_: *anyopaque, _: u16, _: u64, _: u32, _: u32) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const obs: batch_sched.StepObserver = .{
+        .ctx = &dummy,
+        .onTokenFn = NoopObs.onToken,
+    };
+    _ = try sched.enqueue(&prompt, .{
+        .request_id = 1,
+        .user_tag = 0,
+        .max_tokens = 2,
+        .ignore_eos = true,
+    });
+    while (sched.activeSlotCount() > 0) {
+        _ = sched.step(rt1.batchBackend(), obs);
+    }
+
+    rt1.deinit(gpa);
+    const st1 = rt1.stats().disk_prefix_stats.?;
+    try std.testing.expectEqual(@as(u64, 0), st1.spills_completed);
+    try std.testing.expect(st1.spills_rejected_low_hits >= 1);
+}
