@@ -7745,6 +7745,81 @@ fn serveTokenBytesForSpec(ctx: ?*const anyopaque, token_id: u32) ?[]const u8 {
 /// `Tokenizer` into `server.Server`'s `EngineHandler` (`C7`, `C8`, `C18`, `C22`, `D11`, `W9`, `W19`, `G21`).
 const MAX_SERVE_VISION_FRAMES: usize = 32;
 
+fn resolveVerifiedBoundaryToken(
+    tok: *const aminfer.tokenizer.Tokenizer,
+    encode_scratch: *aminfer.tokenizer.EncodeScratch,
+    prompt: []const u8,
+    prompt_spans: ?[]const aminfer.chat_template.PromptSpan,
+    last_user_msg_byte_offset: ?usize,
+    prompt_ids: []const u32,
+    verify_buf: []u32,
+) ?u32 {
+    const b_off = last_user_msg_byte_offset orelse return null;
+    if (b_off == 0 or b_off >= prompt.len or prompt_ids.len > verify_buf.len) return null;
+    const prefix_ids = aminfer.chat_template.encodePromptSpansRangeWithScratch(
+        tok,
+        encode_scratch,
+        prompt,
+        prompt_spans,
+        0,
+        b_off,
+        verify_buf,
+    ) catch return null;
+    if (prefix_ids.len == 0 or prefix_ids.len >= prompt_ids.len) return null;
+    const suffix_ids = aminfer.chat_template.encodePromptSpansRangeWithScratch(
+        tok,
+        encode_scratch,
+        prompt,
+        prompt_spans,
+        b_off,
+        prompt.len,
+        verify_buf[prefix_ids.len..],
+    ) catch return null;
+    if (prefix_ids.len + suffix_ids.len != prompt_ids.len) return null;
+    if (!std.mem.eql(u32, verify_buf[0..prompt_ids.len], prompt_ids)) return null;
+    return @intCast(prefix_ids.len);
+}
+
+fn computeServeMediaDigest(items: []const aminfer.server.MediaAttachment) u64 {
+    if (items.len == 0) return 0;
+    var h: u64 = 0xcbf29ce484222325;
+    for (items) |item| {
+        const k_byte: u8 = switch (item.kind) {
+            .image => 1,
+            .video => 2,
+        };
+        h ^= k_byte;
+        h *%= 0x100000001b3;
+        for (item.data) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+        h ^= 0xff;
+        h *%= 0x100000001b3;
+    }
+    return if (h == 0) 1 else h;
+}
+
+fn computeChatAttachmentDigest(atts: []const aminfer.chat_repl.AttachmentView) u64 {
+    if (atts.len == 0) return 0;
+    var h: u64 = 0xcbf29ce484222325;
+    for (atts) |att| {
+        const k_byte: u8 = switch (att.kind) {
+            .image => 1,
+            .video => 2,
+        };
+        h ^= k_byte;
+        h *%= 0x100000001b3;
+        for (att.path) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+        h ^= 0xff;
+        h *%= 0x100000001b3;
+    }
+    return if (h == 0) 1 else h;
+}
+
 const ServeRunner = struct {
     allocator: std.mem.Allocator,
     target: ServeTarget,
@@ -7762,6 +7837,7 @@ const ServeRunner = struct {
     stop_token_count: usize,
     encode_scratch: aminfer.tokenizer.EncodeScratch,
     prompt_ids_buf: []u32,
+    boundary_verify_buf: []u32,
     p_res: []f32,
     sampler_cand_ids: []u32,
     grammar_mask: []u32,
@@ -7822,6 +7898,8 @@ const ServeRunner = struct {
         errdefer encode_scratch.deinit(allocator);
         const prompt_ids_buf = try allocator.alloc(u32, max_seq_len);
         errdefer allocator.free(prompt_ids_buf);
+        const boundary_verify_buf = try allocator.alloc(u32, max_seq_len);
+        errdefer allocator.free(boundary_verify_buf);
         const p_res = try allocator.alloc(f32, vocab_size);
         errdefer allocator.free(p_res);
         const sampler_cand_ids = try allocator.alloc(u32, vocab_size);
@@ -7912,6 +7990,7 @@ const ServeRunner = struct {
             .stop_token_count = stop_cnt,
             .encode_scratch = encode_scratch,
             .prompt_ids_buf = prompt_ids_buf,
+            .boundary_verify_buf = boundary_verify_buf,
             .p_res = p_res,
             .sampler_cand_ids = sampler_cand_ids,
             .grammar_mask = grammar_mask,
@@ -7958,6 +8037,7 @@ const ServeRunner = struct {
         allocator.free(self.grammar_mask);
         allocator.free(self.sampler_cand_ids);
         allocator.free(self.p_res);
+        allocator.free(self.boundary_verify_buf);
         allocator.free(self.prompt_ids_buf);
         self.encode_scratch.deinit(allocator);
     }
@@ -8451,6 +8531,7 @@ const ServeRunner = struct {
             stream.fail("multimodal vision prefill failed");
             return;
         };
+        g.setSerialPrefixMediaDigest(computeServeMediaDigest(job.mediaSlice()));
         const prompt_len_u32: u32 = mm.total_prompt_tokens;
         if (!stream.setPromptTokens(prompt_len_u32)) return;
         if (prompt_len_u32 + 1 >= self.max_seq_len or job.max_tokens == 0) {
@@ -8603,7 +8684,21 @@ const ServeRunner = struct {
             }
             defer eng.clearConstraints();
 
-            eng.reset();
+            const boundary_tok: ?u32 = if (self.target == .graph)
+                resolveVerifiedBoundaryToken(
+                    self.tok,
+                    &self.encode_scratch,
+                    job.prompt,
+                    job.prompt_spans,
+                    job.last_user_msg_byte_offset,
+                    prompt_ids,
+                    self.boundary_verify_buf,
+                )
+            else
+                null;
+            if (self.target != .graph) {
+                eng.reset();
+            }
             eng.setActiveNgramDomain(job.ngram_domain);
             eng.config.temperature = job.temperature;
             if (job.endpoint == .completions) {
@@ -8616,10 +8711,20 @@ const ServeRunner = struct {
                 eng.seedLoopCdStartInThink(job.starts_in_think);
             }
             const rng_opt: ?std.Random = if (job.temperature > 0.0) job.rng.random() else null;
-            const first_tok = eng.prefill(prompt_ids, rng_opt) catch {
-                stream.fail("speculative prefill failed");
-                return;
-            };
+            const first_tok = if (self.target == .graph)
+                eng.prefillIncrementalWithOptions(prompt_ids, rng_opt, .{
+                    .media_digest = 0,
+                    .boundary_snapshot_pos = boundary_tok,
+                    .save_end_snapshot_slot = 1,
+                }) catch {
+                    stream.fail("speculative prefill failed");
+                    return;
+                }
+            else
+                eng.prefill(prompt_ids, rng_opt) catch {
+                    stream.fail("speculative prefill failed");
+                    return;
+                };
             if (!stream.setPromptTokens(prompt_len_u32)) return;
 
             var stop_hb: aminfer.sampling.StopHoldback = .{};
@@ -8784,7 +8889,19 @@ const ServeRunner = struct {
                 };
             },
             .graph => |g| blk: {
-                g.resetKvCache();
+                const boundary_tok = resolveVerifiedBoundaryToken(
+                    self.tok,
+                    &self.encode_scratch,
+                    job.prompt,
+                    job.prompt_spans,
+                    job.last_user_msg_byte_offset,
+                    prompt_ids,
+                    self.boundary_verify_buf,
+                );
+                const prep = g.prepareSerialPrefix(prompt_ids, 0) catch {
+                    stream.fail("graph prefix prepare failed");
+                    return;
+                };
                 g.setLoopCdRowMaskOverride(null, lcd_mask_cb);
                 if (job.endpoint == .completions) {
                     if (job.prompt_token_ids != null) {
@@ -8795,10 +8912,30 @@ const ServeRunner = struct {
                 } else {
                     g.seedLoopCdStartInThink(job.starts_in_think);
                 }
-                break :blk g.prefillChunk(prompt_ids, 0, true) catch {
+                var cur_pos: usize = prep.start_pos;
+                if (boundary_tok) |b_tok| {
+                    const b_usize: usize = b_tok;
+                    if (b_usize > cur_pos and b_usize < prompt_ids.len) {
+                        _ = g.prefillChunk(prompt_ids[cur_pos..b_usize], @intCast(cur_pos), false) catch {
+                            stream.fail("graph prefill failed");
+                            return;
+                        };
+                        _ = g.saveSerialPrefixSnapshot(0) catch {
+                            stream.fail("graph snapshot save failed");
+                            return;
+                        };
+                        cur_pos = b_usize;
+                    }
+                }
+                const tok0 = g.prefillChunk(prompt_ids[cur_pos..], @intCast(cur_pos), true) catch {
                     stream.fail("graph prefill failed");
                     return;
                 };
+                _ = g.saveSerialPrefixSnapshot(1) catch {
+                    stream.fail("graph snapshot save failed");
+                    return;
+                };
+                break :blk tok0;
             },
         };
         const next_tok: u32 = if (use_constrained) blk: {
@@ -12404,6 +12541,7 @@ const GraphChatEngineRunner = struct {
     stop_token_count: usize,
     encode_scratch: aminfer.tokenizer.EncodeScratch,
     prompt_ids_buf: []u32,
+    boundary_verify_buf: []u32,
     p_res: []f32,
     sampler_cand_ids: []u32,
     penalty_tracker: *aminfer.sampling.DefaultPenaltyTracker,
@@ -12423,6 +12561,8 @@ const GraphChatEngineRunner = struct {
         errdefer encode_scratch.deinit(allocator);
         const prompt_ids_buf = try allocator.alloc(u32, max_seq_len);
         errdefer allocator.free(prompt_ids_buf);
+        const boundary_verify_buf = try allocator.alloc(u32, max_seq_len);
+        errdefer allocator.free(boundary_verify_buf);
         const v_cap = @max(@as(usize, 1), @as(usize, model.config.vocab_size));
         const p_res = try allocator.alloc(f32, v_cap);
         errdefer allocator.free(p_res);
@@ -12472,6 +12612,7 @@ const GraphChatEngineRunner = struct {
             .stop_token_count = stop_cnt,
             .encode_scratch = encode_scratch,
             .prompt_ids_buf = prompt_ids_buf,
+            .boundary_verify_buf = boundary_verify_buf,
             .p_res = p_res,
             .sampler_cand_ids = sampler_cand_ids,
             .penalty_tracker = penalty_tracker,
@@ -12482,6 +12623,7 @@ const GraphChatEngineRunner = struct {
         allocator.destroy(self.penalty_tracker);
         allocator.free(self.sampler_cand_ids);
         allocator.free(self.p_res);
+        allocator.free(self.boundary_verify_buf);
         allocator.free(self.prompt_ids_buf);
         self.encode_scratch.deinit(allocator);
     }
@@ -12505,7 +12647,11 @@ const GraphChatEngineRunner = struct {
 
     fn onClearCallback(ctx: *anyopaque) void {
         const self: *GraphChatEngineRunner = @ptrCast(@alignCast(ctx));
-        self.model.resetKvCache();
+        if (self.spec_eng) |eng| {
+            eng.reset();
+        } else {
+            self.model.resetKvCache();
+        }
     }
 
     const MAX_CHAT_MEDIA_FILE_BYTES: usize = 64 * 1024 * 1024;
@@ -12609,7 +12755,11 @@ const GraphChatEngineRunner = struct {
         const self: *GraphChatEngineRunner = @ptrCast(@alignCast(ctx));
         if (try handleChatLoraCommand(self.model.lora_registry, &self.active_lora_slot, arg, info_sink)) {
             self.model.setActiveLoraSlot(self.active_lora_slot);
-            self.model.resetKvCache();
+            if (self.spec_eng) |eng| {
+                eng.reset();
+            } else {
+                self.model.resetKvCache();
+            }
         }
     }
 
@@ -12639,6 +12789,7 @@ const GraphChatEngineRunner = struct {
         var req_rng = aminfer.rng.RequestRng.init(req.seed) catch return error.BackendFailed;
         var emitted: u32 = 0;
         var prompt_len_u32: u32 = 0;
+        var prefix_hit_tokens: u32 = 0;
 
         const active_atts = if (req.session_attachments.len > 0) req.session_attachments else req.attachments;
         if (active_atts.len > 0 and !self.model.hasVisionTower()) {
@@ -12731,6 +12882,7 @@ const GraphChatEngineRunner = struct {
                     .compute_logits = true,
                 },
             ) catch return error.BackendFailed;
+            self.model.setSerialPrefixMediaDigest(computeChatAttachmentDigest(active_atts));
 
             prompt_len_u32 = mm.total_prompt_tokens;
             if (prompt_len_u32 + 1 >= self.max_seq_len) return error.PromptTooLarge;
@@ -12797,9 +12949,17 @@ const GraphChatEngineRunner = struct {
             prompt_len_u32 = @intCast(prompt_ids.len);
             const room: u32 = self.max_seq_len - prompt_len_u32 - 1;
             const max_gen: u32 = @min(req.max_tokens, room);
+            const boundary_tok = resolveVerifiedBoundaryToken(
+                self.tok,
+                &self.encode_scratch,
+                req.chatml_prompt,
+                req.prompt_spans,
+                req.last_user_msg_byte_offset,
+                prompt_ids,
+                self.boundary_verify_buf,
+            );
 
             if (self.spec_eng) |eng| {
-                eng.reset();
                 eng.setLoopCdConfig(lcd_cfg) catch return error.BackendFailed;
                 if (use_constrained) {
                     var samp_p = sampling_params;
@@ -12824,7 +12984,12 @@ const GraphChatEngineRunner = struct {
                 eng.seedLoopCdStartInThink(req.starts_in_think);
                 eng.config.temperature = req.temperature;
                 const rng_opt: ?std.Random = if (use_constrained or req.temperature > 0.0) req_rng.random() else null;
-                const first_tok = eng.prefill(prompt_ids, rng_opt) catch return error.BackendFailed;
+                const first_tok = eng.prefillIncrementalWithOptions(prompt_ids, rng_opt, .{
+                    .media_digest = 0,
+                    .boundary_snapshot_pos = boundary_tok,
+                    .save_pre_last_snapshot_slot = 1,
+                }) catch return error.BackendFailed;
+                prefix_hit_tokens = @intCast(eng.stats.prefix_reused_tokens);
                 if (max_gen > 0 and !self.isStopToken(first_tok)) {
                     const p0 = self.tok.tokenBytes(first_tok) catch "";
                     if (!self.tok.isSpecialToken(first_tok) or self.chat_template.isStructuralControlToken(p0)) {
@@ -12852,15 +13017,48 @@ const GraphChatEngineRunner = struct {
                     }
                 }
             } else {
-                self.model.resetKvCache();
+                const prep = self.model.prepareSerialPrefix(prompt_ids, 0) catch return error.BackendFailed;
+                prefix_hit_tokens = prep.start_pos;
                 self.model.seedLoopCdStartInThink(req.starts_in_think);
                 const chunk_cap: usize = @max(@as(usize, 1), @as(usize, self.model.prefillChunkCap()));
-                var p_pos: usize = 0;
+                const bndry_pos_opt: ?usize = if (boundary_tok) |bt|
+                    (if (bt > prep.start_pos and bt < prompt_ids.len) @as(usize, bt) else null)
+                else
+                    null;
+                const pre_last_pos_opt: ?usize = if (prompt_ids.len >= 2) blk_pl: {
+                    const pl: usize = prompt_ids.len - 1;
+                    if (pl > prep.start_pos and (bndry_pos_opt == null or pl != bndry_pos_opt.?)) {
+                        break :blk_pl pl;
+                    }
+                    break :blk_pl null;
+                } else null;
+                var p_pos: usize = prep.start_pos;
                 var cur_tok: u32 = 0;
                 while (p_pos < prompt_ids.len) {
-                    const p_end = @min(prompt_ids.len, p_pos + chunk_cap);
+                    var p_end = @min(prompt_ids.len, p_pos + chunk_cap);
+                    var hit_bndry = false;
+                    var hit_pre_last = false;
+                    if (bndry_pos_opt) |bp| {
+                        if (bp > p_pos and p_end >= bp) {
+                            p_end = bp;
+                            hit_bndry = true;
+                        }
+                    }
+                    if (!hit_bndry) {
+                        if (pre_last_pos_opt) |pl| {
+                            if (pl > p_pos and p_end >= pl) {
+                                p_end = pl;
+                                hit_pre_last = true;
+                            }
+                        }
+                    }
                     const is_last = (p_end == prompt_ids.len);
                     cur_tok = self.model.prefillChunk(prompt_ids[p_pos..p_end], @intCast(p_pos), is_last) catch return error.BackendFailed;
+                    if (hit_bndry) {
+                        _ = self.model.saveSerialPrefixSnapshot(0) catch return error.BackendFailed;
+                    } else if (hit_pre_last) {
+                        _ = self.model.saveSerialPrefixSnapshot(1) catch return error.BackendFailed;
+                    }
                     p_pos = p_end;
                 }
                 const v_size: usize = @min(@as(usize, self.model.config.vocab_size), self.p_res.len);
@@ -12912,7 +13110,7 @@ const GraphChatEngineRunner = struct {
         return .{
             .prompt_tokens = prompt_len_u32,
             .generated_tokens = emitted,
-            .prefix_hit_tokens = 0,
+            .prefix_hit_tokens = prefix_hit_tokens,
             .ttft_ns = ttft_ns,
             .total_ns = t1 -| t0,
         };
@@ -18635,4 +18833,233 @@ test "M9.20.2 B3 CLI parsers enable spec gate by default and support --no-spec-g
     try std.testing.expect(dec_def.enable_spec_gate);
     const dec_off = try parseDecodeArgs(&.{ "-m", "m.amf", "-M", "dmtp", "--no-spec-gate" });
     try std.testing.expect(!dec_off.enable_spec_gate);
+}
+
+test "M9.23 R11 serial ServeRunner and GraphChatEngineRunner multi-turn prefix reuse, /retry, and /edit snapshot rollback" {
+    const alloc = std.testing.allocator;
+    const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
+    defer alloc.free(tok_json);
+    var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(alloc, tok_json);
+    defer tok.deinit(alloc);
+
+    var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+        .vocab_size = 264,
+        .mode = .native_recurrent,
+        .max_loops = 1,
+    });
+    defer bundle.deinit(alloc);
+
+    var gm = try aminfer.graph.GraphModel.loadFromBytes(alloc, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer gm.deinit(alloc);
+
+    var oracle = try aminfer.graph.GraphModel.loadFromBytes(alloc, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer oracle.deinit(alloc);
+
+    const tpl = aminfer.chat_template.ChatTemplate.fromTokenizer(&tok);
+
+    // Part A: Serial `ServeRunner` multi-turn Tier 1 LCP + shared-system Tier 2 snapshot restore.
+    {
+        var runner = try ServeRunner.init(alloc, .{ .graph = &gm }, null, null, &tok, tpl, 264, null, 257, 128);
+        defer runner.deinit(alloc);
+        var oracle_runner = try ServeRunner.init(alloc, .{ .graph = &oracle }, null, null, &tok, tpl, 264, null, 257, 128);
+        defer oracle_runner.deinit(alloc);
+
+        const srv = try aminfer.server.Server.init(alloc, .{
+            .port = 0,
+            .model_id = "m923-serial-serve",
+            .max_conns = 2,
+            .max_active_requests = 2,
+            .apply_qos = false,
+        });
+        defer srv.deinit(alloc);
+
+        const runOne = struct {
+            fn call(
+                r: *ServeRunner,
+                s: *aminfer.server.Server,
+                gen: u64,
+                prompt: []const u8,
+                bndry_off: ?usize,
+                out_buf: []u8,
+            ) ![]const u8 {
+                var rng = try aminfer.rng.RequestRng.init(7);
+                const spans = [_]aminfer.chat_template.PromptSpan{.{ .len = @intCast(prompt.len), .allow_special = false }};
+                s.slots[0].generation = gen;
+                s.slots[0].cancelled.store(false, .release);
+                var stream = aminfer.server.TokenStream{
+                    .server = s,
+                    .slot = &s.slots[0],
+                    .generation = gen,
+                    .defer_terminal = false,
+                };
+                const job: aminfer.server.InferenceJob = .{
+                    .slot_index = 0,
+                    .generation = gen,
+                    .request_id = gen,
+                    .endpoint = .chat_completions,
+                    .prompt = prompt,
+                    .prompt_spans = &spans,
+                    .last_user_msg_byte_offset = bndry_off,
+                    .rng = &rng,
+                    .seed_used = 7,
+                    .seed_source = .explicit,
+                    .max_tokens = 3,
+                    .temperature = 0.0,
+                    .stream = false,
+                    .ignore_eos = true,
+                    .enable_thinking = false,
+                };
+                r.generate(&job, &stream);
+                var len: usize = 0;
+                var saw_finish = false;
+                while (s.slots[0].token_ring.tryPop()) |ev| {
+                    switch (ev.kind) {
+                        .token_text => {
+                            const piece = ev.textSlice();
+                            if (len + piece.len > out_buf.len) return error.TestUnexpectedResult;
+                            @memcpy(out_buf[len .. len + piece.len], piece);
+                            len += piece.len;
+                        },
+                        .finished => saw_finish = true,
+                        .failed => return error.TestUnexpectedResult,
+                        else => {},
+                    }
+                }
+                if (!saw_finish) return error.TestUnexpectedResult;
+                return out_buf[0..len];
+            }
+        }.call;
+
+        const sys_prefix = "SYSTEM: concise helper.\n";
+        const req1 = "SYSTEM: concise helper.\nUSER: hello";
+        var out1_buf: [64]u8 = undefined;
+        const out1 = try runOne(&runner, srv, 1, req1, sys_prefix.len, &out1_buf);
+        try std.testing.expectEqual(@as(u64, 1), gm.serialPrefixStats().misses);
+        try std.testing.expect(gm.serialPrefixStats().snapshot_saves >= 2);
+
+        // Request 2: exact monotonic continuation extending `req1` + emitted tokens from Request 1.
+        // Build `req2` directly from `gm.token_history[0..gm.seq_len]` decoded text + new user suffix.
+        var req2_buf: [128]u8 = undefined;
+        var req2_len: usize = 0;
+        for (gm.token_history[0..gm.seq_len]) |tid| {
+            const tb = try tok.tokenBytes(tid);
+            @memcpy(req2_buf[req2_len .. req2_len + tb.len], tb);
+            req2_len += tb.len;
+        }
+        const follow_suffix = "\nUSER: follow up";
+        @memcpy(req2_buf[req2_len .. req2_len + follow_suffix.len], follow_suffix);
+        const req2 = req2_buf[0 .. req2_len + follow_suffix.len];
+        const expected_reused = gm.seq_len;
+
+        var out2_buf: [64]u8 = undefined;
+        var ref2_buf: [64]u8 = undefined;
+        const out2 = try runOne(&runner, srv, 2, req2, req2_len, &out2_buf);
+        oracle.resetKvCache();
+        const ref2 = try runOne(&oracle_runner, srv, 3, req2, null, &ref2_buf);
+        try std.testing.expectEqualStrings(ref2, out2);
+        try std.testing.expect(gm.serialPrefixStats().hits >= 1);
+        try std.testing.expect(gm.serialPrefixStats().reused_tokens >= expected_reused);
+        _ = out1;
+
+        // Request 3: interleaved session sharing only `sys_prefix` -> Tier 2 snapshot restore (slot 0)!
+        // First re-establish slot 0 at `sys_prefix` with req1, then send req3 sharing `sys_prefix`.
+        gm.resetKvCache();
+        _ = try runOne(&runner, srv, 4, req1, sys_prefix.len, &out1_buf);
+        const req3 = "SYSTEM: concise helper.\nUSER: different branch";
+        var out3_buf: [64]u8 = undefined;
+        var ref3_buf: [64]u8 = undefined;
+        const restores_before = gm.serialPrefixStats().snapshot_restores;
+        const out3 = try runOne(&runner, srv, 5, req3, sys_prefix.len, &out3_buf);
+        oracle.resetKvCache();
+        const ref3 = try runOne(&oracle_runner, srv, 6, req3, null, &ref3_buf);
+        try std.testing.expectEqualStrings(ref3, out3);
+        try std.testing.expectEqual(restores_before + 1, gm.serialPrefixStats().snapshot_restores);
+    }
+
+    // Part B: `GraphChatEngineRunner` end-to-end via `ChatSession` (Turn 0 -> /retry -> /edit -> /clear).
+    {
+        gm.resetKvCache();
+        gm.resetSerialPrefixStats();
+        var chat_runner = try GraphChatEngineRunner.init(alloc, &gm, null, &tok, tpl, 128);
+        defer chat_runner.deinit(alloc);
+
+        var chat_cfg = try aminfer.chat_repl.ChatConfig.parseArgs(&.{
+            "--system",
+            "Be brief.",
+            "--max-tokens",
+            "3",
+            "--temperature",
+            "0.0",
+        });
+        chat_cfg.chat_template = tpl;
+        var session = try aminfer.chat_repl.ChatSession.init(alloc, chat_cfg);
+        defer session.deinit(alloc);
+
+        const CapSink = struct {
+            buf: [4096]u8 = undefined,
+            len: usize = 0,
+            fn writeFn(ctx: *anyopaque, bytes: []const u8) error{WriteFailed}!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const take = @min(bytes.len, self.buf.len - self.len);
+                @memcpy(self.buf[self.len .. self.len + take], bytes[0..take]);
+                self.len += take;
+            }
+            fn sink(self: *@This()) aminfer.chat_repl.ByteSink {
+                return .{ .ctx = self, .writeFn = writeFn };
+            }
+            fn reset(self: *@This()) void {
+                self.len = 0;
+            }
+            fn written(self: *const @This()) []const u8 {
+                return self.buf[0..self.len];
+            }
+        };
+
+        var out_cap: CapSink = .{};
+        var info_cap: CapSink = .{};
+        const tr = chat_runner.turnRunner();
+
+        // Turn 0: saves system-boundary snapshot slot 0 and pre-last snapshot slot 1.
+        _ = try session.handleInteractiveLine("hello world", tr, out_cap.sink(), info_cap.sink());
+        const st_t0 = gm.serialPrefixStats();
+        try std.testing.expectEqual(@as(u64, 1), st_t0.misses);
+        try std.testing.expect(st_t0.snapshot_saves >= 2);
+        const t0_out = try alloc.dupe(u8, out_cap.written());
+        defer alloc.free(t0_out);
+
+        // `/retry`: restores slot 1 (pre-last boundary) with 1-token recompute and identical output!
+        out_cap.reset();
+        info_cap.reset();
+        _ = try session.handleInteractiveLine("/retry", tr, out_cap.sink(), info_cap.sink());
+        const st_retry = gm.serialPrefixStats();
+        try std.testing.expectEqual(@as(u64, 1), st_retry.snapshot_restores);
+        try std.testing.expectEqual(@as(u64, 1), st_retry.hits);
+        try std.testing.expectEqualStrings(t0_out, out_cap.written());
+
+        // `/edit`: restores slot 0 (system prompt boundary) without recomputing the system prompt!
+        out_cap.reset();
+        info_cap.reset();
+        _ = try session.handleInteractiveLine("/edit changed prompt", tr, out_cap.sink(), info_cap.sink());
+        const st_edit = gm.serialPrefixStats();
+        try std.testing.expectEqual(@as(u64, 2), st_edit.snapshot_restores);
+        try std.testing.expectEqual(@as(u64, 2), st_edit.hits);
+
+        // `/clear`: clears KV cache and invalidates all serial prefix snapshots.
+        out_cap.reset();
+        info_cap.reset();
+        _ = try session.handleInteractiveLine("/clear", tr, out_cap.sink(), info_cap.sink());
+        try std.testing.expectEqual(@as(u32, 0), gm.seq_len);
+        try std.testing.expect(!gm.serial_prefix_snapshots[0].valid);
+        try std.testing.expect(!gm.serial_prefix_snapshots[1].valid);
+    }
 }

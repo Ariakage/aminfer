@@ -382,6 +382,469 @@ pub fn resetKvCache(self: *GraphModel) void {
     if (self.ple_rt) |prt| {
         prt.scratch.resetStep();
     }
+    self.serial_prefix_media_digest = 0;
+    self.serial_prefix_lora_slot = self.active_lora_slot;
+    self.serial_prefix_lora_dirty = false;
+    self.serial_prefix_max_written_seq_len = 0;
+    self.invalidateSerialPrefixSnapshots();
+}
+
+// ---------------------------------------------------------------------------
+// M9.23 (`R11`, ADR-0033): Serial Prefix Reuse (Tier 1 LCP + Tier 2 Snapshots)
+// ---------------------------------------------------------------------------
+
+pub fn serialPrefixStats(self: *const GraphModel) GraphModel.SerialPrefixStats {
+    return self.serial_prefix_stats;
+}
+
+pub fn resetSerialPrefixStats(self: *GraphModel) void {
+    self.serial_prefix_stats = .{};
+}
+
+pub fn serialPrefixMediaDigest(self: *const GraphModel) u64 {
+    return self.serial_prefix_media_digest;
+}
+
+pub fn setSerialPrefixMediaDigest(self: *GraphModel, digest: u64) void {
+    self.serial_prefix_media_digest = digest;
+}
+
+pub fn serialPrefixSnapshotCapacity(self: *const GraphModel) u8 {
+    return self.serial_prefix_snapshot_slots;
+}
+
+pub fn hashSerialPrefixTokens(tokens: []const u32) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (std.mem.sliceAsBytes(tokens)) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    return h;
+}
+
+fn serialPrefixSupported(self: *const GraphModel) bool {
+    if (self.config.isCausalEncDec()) return false;
+    if (self.enable_loop_early_exit and self.effective_max_loops > 1) return false;
+    return true;
+}
+
+pub fn invalidateSerialPrefixSnapshots(self: *GraphModel) void {
+    for (&self.serial_prefix_snapshots) |*snap| {
+        snap.* = .{};
+    }
+    if (self.m82) |rt| {
+        rt.invalidateSerialPrefixSnapshots();
+    }
+}
+
+pub fn invalidateSerialPrefixSnapshotsFrom(self: *GraphModel, pos: u32) void {
+    for (&self.serial_prefix_snapshots) |*snap| {
+        if (snap.valid and snap.seq_len > pos) {
+            snap.* = .{};
+        }
+    }
+    if (self.m82) |rt| {
+        rt.invalidateSerialPrefixSnapshotsAbove(pos);
+    }
+}
+
+/// Records an imminent write into committed KV / `token_history` at `[base_pos .. base_pos + count)`.
+/// Enforces snapshot soundness: any write at `base_pos < snap.seq_len` invalidates that snapshot,
+/// LoRA adapter switches mid-sequence taint reuse, and `serial_prefix_max_written_seq_len`
+/// tracks the high-water mark for circular SWA/ring wraparound guards.
+pub fn recordSerialPrefixCommitRange(self: *GraphModel, base_pos: u32, count: u32) void {
+    if (count == 0) return;
+    if (base_pos == 0) {
+        self.serial_prefix_lora_slot = self.active_lora_slot;
+        self.serial_prefix_lora_dirty = false;
+        self.invalidateSerialPrefixSnapshots();
+    } else {
+        if (self.active_lora_slot != self.serial_prefix_lora_slot) {
+            self.serial_prefix_lora_dirty = true;
+            self.invalidateSerialPrefixSnapshots();
+        }
+        self.invalidateSerialPrefixSnapshotsFrom(base_pos);
+    }
+    const end_pos: u32 = base_pos +| count;
+    if (end_pos > self.serial_prefix_max_written_seq_len) {
+        self.serial_prefix_max_written_seq_len = end_pos;
+    }
+}
+
+/// Tier 1 (`0 B` extra wired RAM): returns the exact longest common prefix length
+/// between `tokens` and `self.token_history[0..self.seq_len]`, guarded by `media_digest`,
+/// active LoRA slot, model soundness invariants, and `R5` retired KV chunk boundaries.
+pub fn matchSerialPrefixLcp(
+    self: *const GraphModel,
+    tokens: []const u32,
+    media_digest: u64,
+) u32 {
+    if (!serialPrefixSupported(self)) return 0;
+    if (self.seq_len == 0 or tokens.len == 0) return 0;
+    if (media_digest != self.serial_prefix_media_digest) return 0;
+    if (self.serial_prefix_lora_dirty or self.active_lora_slot != self.serial_prefix_lora_slot) return 0;
+    if (self.m82) |rt| {
+        if (rt.family.isInkling2() and rt.sconv_pos != self.seq_len) return 0;
+    }
+
+    const limit: usize = @min(@as(usize, self.seq_len), @min(tokens.len, self.token_history.len));
+    var lcp: u32 = 0;
+    while (lcp < limit and self.token_history[lcp] == tokens[lcp]) : (lcp += 1) {}
+
+    // Guard against `R5` KV retirement: monotonic append (`lcp == self.seq_len`) is
+    // always safe because retired chunks stay intact; rewinding into retired chunks is forbidden.
+    if (self.num_retired_chunks > 0) {
+        const retired_floor: u64 = @as(u64, self.num_retired_chunks) * @as(u64, self.retire_chunk_tokens);
+        if (lcp < self.seq_len and @as(u64, lcp) < retired_floor) {
+            return 0;
+        }
+    }
+    return lcp;
+}
+
+fn canRestoreSerialPrefixSnapshotAt(self: *const GraphModel, snap: GraphModel.SerialPrefixSnapshot) bool {
+    if (!snap.valid or snap.seq_len == 0 or snap.seq_len > self.token_history.len) return false;
+    if (self.serial_prefix_lora_dirty or snap.lora_slot != self.active_lora_slot) return false;
+    if (self.num_retired_chunks != snap.retired_chunks) return false;
+
+    const max_w: u32 = @max(self.serial_prefix_max_written_seq_len, self.seq_len);
+    if (self.m82) |rt| {
+        if (!snap.m82_slot_valid) return false;
+        return rt.canRestoreSerialPrefixSnapshot(snap.seq_len, max_w);
+    }
+
+    if (self.is_ds_v41_attn or self.mla_kv_arena != null) return false;
+    for (self.layers) |layer| {
+        switch (layer.attn) {
+            .swa => |swa| {
+                const cap = swa.kv_ring.ring_capacity;
+                if (cap > 0) {
+                    const safe_limit: u64 = @as(u64, snap.seq_len -| swa.kv_ring.window_size) + @as(u64, cap);
+                    if (max_w > snap.seq_len and @as(u64, max_w) > safe_limit) return false;
+                }
+            },
+            .qsa => |qsa| {
+                const cap = qsa.kv_ring.ring_capacity;
+                if (cap > 0) {
+                    const safe_limit: u64 = @as(u64, snap.seq_len -| qsa.kv_ring.window_size) + @as(u64, cap);
+                    if (max_w > snap.seq_len and @as(u64, max_w) > safe_limit) return false;
+                }
+            },
+            else => {},
+        }
+    }
+    if (self.hasDFlareCtxHistory() and self.dflare_ctx_hist_cap > 0) {
+        if (!snap.has_dflare_ctx_hist) return false;
+        const safe_limit: u64 = @as(u64, snap.seq_len -| self.dflare_ctx_hist_cap) + @as(u64, self.dflare_ctx_hist_cap);
+        if (max_w > snap.seq_len and @as(u64, max_w) > safe_limit) return false;
+    }
+    return true;
+}
+
+/// Tier 2: captures recurrent/window/metadata boundary state into startup-preallocated
+/// wired snapshot slot `slot_idx` (`0` extra full-attention KV tile RAM, `0` hot-path allocs).
+/// Returns `true` if the snapshot was saved, or `false` if skipped gracefully (unsupported
+/// architecture, `seq_len == 0`, or insufficient preallocated snapshot slots).
+pub fn saveSerialPrefixSnapshot(self: *GraphModel, slot_idx: u8) GraphStepError!bool {
+    if (!serialPrefixSupported(self)) return false;
+    if (self.seq_len == 0 or self.seq_len > self.token_history.len) return false;
+    if (slot_idx >= self.serial_prefix_snapshot_slots or slot_idx >= GraphModel.SERIAL_PREFIX_MAX_SNAPSHOTS) {
+        return false;
+    }
+    if (self.serial_prefix_lora_dirty or self.active_lora_slot != self.serial_prefix_lora_slot) return false;
+
+    // Drain any asynchronous decode frame before reading/cloning GPU state.
+    var drain_frame: ?metal.Compute.Frame = null;
+    try self.flushFrame(&drain_frame);
+
+    if (self.m82) |rt| {
+        if (!rt.saveSerialPrefixSnapshot(slot_idx, self.seq_len)) return false;
+    } else {
+        if (self.is_ds_v41_attn or self.mla_kv_arena != null) return false;
+        if (self.gdn_arena != null and self.serial_gdn_snapshot_pool == null) return false;
+        if (self.kda_arena != null and self.serial_kda_snapshot_pool == null) return false;
+        if (self.has_qwen4_ple and (slot_idx >= self.serial_qwen4_ple_snap_slots or self.serial_qwen4_ple_snap_off == 0)) {
+            return false;
+        }
+
+        var frame_opt: ?metal.Compute.Frame = null;
+        errdefer if (frame_opt) |*f| f.abort();
+        var has_prior_dispatch = false;
+
+        if (self.gdn_arena) |*ga| {
+            const pool = &(self.serial_gdn_snapshot_pool.?);
+            const f = try self.ensureFrame(&frame_opt);
+            const dst_state = pool.stateBinding(self.scratch_buf, slot_idx) catch return error.InvalidArgument;
+            const dst_conv = pool.convBinding(self.scratch_buf, slot_idx) catch return error.InvalidArgument;
+            const has_conv = (self.gdn_conv_f16_per_layer > 0 and self.gdn_conv_base_off > 0 and dst_conv != null);
+            try self.hybrid_pipes.encodeGdnCloneState(f, .{
+                .src_state = .{ .buffer = self.scratch_buf, .offset = ga.base_offset },
+                .dst_state = dst_state,
+                .src_conv = if (has_conv) .{ .buffer = self.scratch_buf, .offset = self.gdn_conv_base_off } else null,
+                .dst_conv = if (has_conv) dst_conv else null,
+                .num_gdn_layers = ga.spec.num_gdn_layers,
+                .state_f32_per_layer = @intCast(ga.layer_state_elems),
+                .src_state_layer_stride_f32 = @intCast(ga.layer_stride_bytes / @sizeOf(f32)),
+                .dst_state_layer_stride_f32 = pool.stateLayerStrideF32(),
+                .conv_f16_per_layer = if (has_conv) self.gdn_conv_f16_per_layer else 0,
+                .src_conv_layer_stride_f16 = if (has_conv) self.gdn_conv_layer_stride_f16 else 0,
+                .dst_conv_layer_stride_f16 = if (has_conv) pool.convLayerStrideF16() else 0,
+            }, has_prior_dispatch);
+            has_prior_dispatch = true;
+        }
+        if (self.kda_arena) |*ka| {
+            const pool = &(self.serial_kda_snapshot_pool.?);
+            const f = try self.ensureFrame(&frame_opt);
+            const dst_state = pool.stateBinding(self.scratch_buf, slot_idx) catch return error.InvalidArgument;
+            const dst_conv = pool.convBinding(self.scratch_buf, slot_idx) catch return error.InvalidArgument;
+            const has_conv = (self.kda_conv_f16_per_layer > 0 and self.kda_conv_base_off > 0 and dst_conv != null);
+            try self.hybrid_pipes.encodeGdnCloneState(f, .{
+                .src_state = .{ .buffer = self.scratch_buf, .offset = ka.base_offset },
+                .dst_state = dst_state,
+                .src_conv = if (has_conv) .{ .buffer = self.scratch_buf, .offset = self.kda_conv_base_off } else null,
+                .dst_conv = if (has_conv) dst_conv else null,
+                .num_gdn_layers = ka.spec.num_gdn_layers,
+                .state_f32_per_layer = @intCast(ka.layer_state_elems),
+                .src_state_layer_stride_f32 = @intCast(ka.layer_stride_bytes / @sizeOf(f32)),
+                .dst_state_layer_stride_f32 = pool.stateLayerStrideF32(),
+                .conv_f16_per_layer = if (has_conv) self.kda_conv_f16_per_layer else 0,
+                .src_conv_layer_stride_f16 = if (has_conv) self.kda_conv_layer_stride_f16 else 0,
+                .dst_conv_layer_stride_f16 = if (has_conv) pool.convLayerStrideF16() else 0,
+            }, has_prior_dispatch);
+            has_prior_dispatch = true;
+        }
+        if (frame_opt != null) {
+            try self.flushFrame(&frame_opt);
+        }
+
+        if (self.has_qwen4_ple) {
+            const base = self.scratch_arena.bytes();
+            const slot_base: usize = @as(usize, @intCast(self.serial_qwen4_ple_snap_off)) +
+                @as(usize, slot_idx) * self.serial_qwen4_ple_snap_slot_bytes;
+            var cursor: usize = 0;
+            for (self.layers) |layer| {
+                const ple_w = layer.qwen4_ple orelse continue;
+                const state_bytes = @as(usize, ple_w.state_len) * 4 * self.config.hidden_size * @sizeOf(f16);
+                const aligned_step = std.mem.alignForward(usize, state_bytes, 64);
+                if (cursor + state_bytes > self.serial_qwen4_ple_snap_slot_bytes) return false;
+                const src_off: usize = @intCast(ple_w.conv_state_off);
+                @memcpy(base[slot_base + cursor ..][0..state_bytes], base[src_off..][0..state_bytes]);
+                cursor += aligned_step;
+            }
+        }
+    }
+
+    self.serial_prefix_snapshots[slot_idx] = .{
+        .valid = true,
+        .seq_len = self.seq_len,
+        .mrope_next_pos = self.mrope_next_pos,
+        .retired_chunks = self.num_retired_chunks,
+        .media_digest = self.serial_prefix_media_digest,
+        .lora_slot = self.active_lora_slot,
+        .token_hash = hashSerialPrefixTokens(self.token_history[0..self.seq_len]),
+        .has_dflare_ctx_hist = self.hasDFlareCtxHistory(),
+        .dflare_ctx_hist_len = self.dflare_ctx_hist_len,
+        .m82_slot_valid = (self.m82 != null),
+    };
+    self.serial_prefix_stats.snapshot_saves += 1;
+    return true;
+}
+
+/// Tier 2: selects the deepest valid boundary snapshot with `snap.seq_len < tokens.len`
+/// matching `media_digest`, active LoRA slot, rolling token hash, and exact `token_history`,
+/// restores recurrent/window/MRoPE state with `0` hot-path heap allocations, sets
+/// `self.seq_len = snap.seq_len`, and returns `snap.seq_len` (or `null` on miss).
+pub fn restoreSerialPrefixSnapshot(
+    self: *GraphModel,
+    tokens: []const u32,
+    media_digest: u64,
+) GraphStepError!?u32 {
+    if (!serialPrefixSupported(self) or tokens.len == 0) return null;
+    const cap: usize = @min(@as(usize, self.serial_prefix_snapshot_slots), GraphModel.SERIAL_PREFIX_MAX_SNAPSHOTS);
+    if (cap == 0) return null;
+
+    var drain_frame: ?metal.Compute.Frame = null;
+    try self.flushFrame(&drain_frame);
+
+    var best_slot: ?u8 = null;
+    var best_len: u32 = 0;
+    for (0..cap) |si| {
+        const snap = self.serial_prefix_snapshots[si];
+        if (!snap.valid) continue;
+        if (snap.seq_len == 0 or snap.seq_len >= tokens.len) continue;
+        if (snap.seq_len <= best_len) continue;
+        if (snap.media_digest != media_digest) continue;
+        if (!canRestoreSerialPrefixSnapshotAt(self, snap)) continue;
+        if (snap.token_hash != hashSerialPrefixTokens(tokens[0..snap.seq_len])) continue;
+        if (!std.mem.eql(u32, self.token_history[0..snap.seq_len], tokens[0..snap.seq_len])) continue;
+        best_slot = @intCast(si);
+        best_len = snap.seq_len;
+    }
+
+    const slot_idx = best_slot orelse return null;
+    const snap = self.serial_prefix_snapshots[slot_idx];
+    const max_w: u32 = @max(self.serial_prefix_max_written_seq_len, self.seq_len);
+
+    if (self.m82) |rt| {
+        if (!rt.restoreSerialPrefixSnapshot(slot_idx, snap.seq_len, max_w)) return null;
+    } else {
+        var frame_opt: ?metal.Compute.Frame = null;
+        errdefer if (frame_opt) |*f| f.abort();
+        var has_prior_dispatch = false;
+
+        if (self.gdn_arena) |*ga| {
+            const pool = &(self.serial_gdn_snapshot_pool orelse return null);
+            const f = try self.ensureFrame(&frame_opt);
+            const src_state = pool.stateBinding(self.scratch_buf, slot_idx) catch return error.InvalidArgument;
+            const src_conv = pool.convBinding(self.scratch_buf, slot_idx) catch return error.InvalidArgument;
+            const has_conv = (self.gdn_conv_f16_per_layer > 0 and self.gdn_conv_base_off > 0 and src_conv != null);
+            try self.hybrid_pipes.encodeGdnCloneState(f, .{
+                .src_state = src_state,
+                .dst_state = .{ .buffer = self.scratch_buf, .offset = ga.base_offset },
+                .src_conv = if (has_conv) src_conv else null,
+                .dst_conv = if (has_conv) .{ .buffer = self.scratch_buf, .offset = self.gdn_conv_base_off } else null,
+                .num_gdn_layers = ga.spec.num_gdn_layers,
+                .state_f32_per_layer = @intCast(ga.layer_state_elems),
+                .src_state_layer_stride_f32 = pool.stateLayerStrideF32(),
+                .dst_state_layer_stride_f32 = @intCast(ga.layer_stride_bytes / @sizeOf(f32)),
+                .conv_f16_per_layer = if (has_conv) self.gdn_conv_f16_per_layer else 0,
+                .src_conv_layer_stride_f16 = if (has_conv) pool.convLayerStrideF16() else 0,
+                .dst_conv_layer_stride_f16 = if (has_conv) self.gdn_conv_layer_stride_f16 else 0,
+            }, has_prior_dispatch);
+            has_prior_dispatch = true;
+        }
+        if (self.kda_arena) |*ka| {
+            const pool = &(self.serial_kda_snapshot_pool orelse return null);
+            const f = try self.ensureFrame(&frame_opt);
+            const src_state = pool.stateBinding(self.scratch_buf, slot_idx) catch return error.InvalidArgument;
+            const src_conv = pool.convBinding(self.scratch_buf, slot_idx) catch return error.InvalidArgument;
+            const has_conv = (self.kda_conv_f16_per_layer > 0 and self.kda_conv_base_off > 0 and src_conv != null);
+            try self.hybrid_pipes.encodeGdnCloneState(f, .{
+                .src_state = src_state,
+                .dst_state = .{ .buffer = self.scratch_buf, .offset = ka.base_offset },
+                .src_conv = if (has_conv) src_conv else null,
+                .dst_conv = if (has_conv) .{ .buffer = self.scratch_buf, .offset = self.kda_conv_base_off } else null,
+                .num_gdn_layers = ka.spec.num_gdn_layers,
+                .state_f32_per_layer = @intCast(ka.layer_state_elems),
+                .src_state_layer_stride_f32 = pool.stateLayerStrideF32(),
+                .dst_state_layer_stride_f32 = @intCast(ka.layer_stride_bytes / @sizeOf(f32)),
+                .conv_f16_per_layer = if (has_conv) self.kda_conv_f16_per_layer else 0,
+                .src_conv_layer_stride_f16 = if (has_conv) pool.convLayerStrideF16() else 0,
+                .dst_conv_layer_stride_f16 = if (has_conv) self.kda_conv_layer_stride_f16 else 0,
+            }, has_prior_dispatch);
+            has_prior_dispatch = true;
+        }
+
+        // Refresh any partial QSA micro-block summary touched by tokens `>= snap.seq_len`
+        // so `ami_qsa_index_blocks` sees bit-exact summaries for `[0 .. snap.seq_len)`.
+        if (max_w > snap.seq_len) {
+            const blk_tok = @max(@as(u32, 1), self.config.qsa_block_size);
+            for (self.layers) |layer| {
+                switch (layer.attn) {
+                    .qsa => |qsa| {
+                        if (qsa.real_idx_qk_proj != null) continue;
+                        if (qsa.kv_ring.window_size == 0 and (snap.seq_len % blk_tok) == 0) continue;
+                        const f = try self.ensureFrame(&frame_opt);
+                        const start_block: u32 = if (qsa.kv_ring.window_size > 0) 0 else (snap.seq_len / blk_tok);
+                        const num_blocks: u32 = if (qsa.kv_ring.window_size > 0)
+                            (@min(snap.seq_len, qsa.kv_ring.window_size) + blk_tok - 1) / blk_tok
+                        else
+                            1;
+                        const summary_kv_tiles: metal.BufferBinding = if (qsa.supports_retire_q8 and self.retired_kv_pool != null)
+                            .{ .buffer = self.scratch_buf, .offset = qsa.full_tile_table_off }
+                        else
+                            qsa.kv_ring.tileTableBinding(self.scratch_buf);
+                        try self.hybrid_pipes.encodeQsaUpdateBlockSummary(f, .{
+                            .kv_tiles = summary_kv_tiles,
+                            .block_keys = .{ .buffer = self.scratch_buf, .offset = qsa.block_keys_off },
+                            .num_kv_heads = self.config.num_key_value_heads,
+                            .head_dim = self.config.head_dim,
+                            .kv_len = snap.seq_len,
+                            .window_size = qsa.kv_ring.window_size,
+                            .ring_capacity = qsa.kv_ring.ring_capacity,
+                            .chunk_tokens = qsa.kv_ring.chunk_tokens,
+                            .block_tokens = blk_tok,
+                            .start_block = start_block,
+                            .num_blocks = num_blocks,
+                        }, has_prior_dispatch);
+                        has_prior_dispatch = true;
+                    },
+                    else => {},
+                }
+            }
+        }
+        if (frame_opt != null) {
+            try self.flushFrame(&frame_opt);
+        }
+
+        if (self.has_qwen4_ple) {
+            if (slot_idx >= self.serial_qwen4_ple_snap_slots or self.serial_qwen4_ple_snap_off == 0) return null;
+            const base = self.scratch_arena.bytes();
+            const slot_base: usize = @as(usize, @intCast(self.serial_qwen4_ple_snap_off)) +
+                @as(usize, slot_idx) * self.serial_qwen4_ple_snap_slot_bytes;
+            var cursor: usize = 0;
+            for (self.layers) |layer| {
+                const ple_w = layer.qwen4_ple orelse continue;
+                const state_bytes = @as(usize, ple_w.state_len) * 4 * self.config.hidden_size * @sizeOf(f16);
+                const aligned_step = std.mem.alignForward(usize, state_bytes, 64);
+                if (cursor + state_bytes > self.serial_qwen4_ple_snap_slot_bytes) return null;
+                const dst_off: usize = @intCast(ple_w.conv_state_off);
+                @memcpy(base[dst_off..][0..state_bytes], base[slot_base + cursor ..][0..state_bytes]);
+                cursor += aligned_step;
+            }
+        }
+    }
+
+    self.seq_len = snap.seq_len;
+    self.mrope_next_pos = snap.mrope_next_pos;
+    self.serial_prefix_media_digest = snap.media_digest;
+    self.serial_prefix_lora_slot = snap.lora_slot;
+    self.serial_prefix_lora_dirty = false;
+    self.dflare_ctx_hist_len = snap.dflare_ctx_hist_len;
+    self.dflare_ctx_hist_epoch +%= 1;
+    self.last_logits_row = 0;
+    self.last_verified_nodes = 0;
+    self.last_dsa_valid = false;
+    self.last_dsa_num_rows = 0;
+    self.last_dsa_selected_row = 0;
+    self.last_dsa_is_wide = false;
+    self.loop_cd_think.reset();
+    if (self.ple_rt) |prt| {
+        prt.scratch.resetStep();
+    }
+    // Invalidate any deeper snapshots whose KV slots (`>= snap.seq_len`) will be overwritten.
+    self.invalidateSerialPrefixSnapshotsFrom(snap.seq_len);
+    self.serial_prefix_stats.snapshot_restores += 1;
+    return snap.seq_len;
+}
+
+/// Unified serial prefix preparation helper for `GraphChatEngineRunner`, `ServeRunner`,
+/// and `SpecEngine`:
+/// 1. Tier 1: monotonic LCP continuation (`lcp == self.seq_len` and `lcp < tokens.len`),
+/// 2. Tier 2: deepest valid boundary snapshot restore (`snap.seq_len < tokens.len`),
+/// 3. Miss: full `resetKvCache()`, stamping `media_digest` and active LoRA slot.
+pub fn prepareSerialPrefix(
+    self: *GraphModel,
+    tokens: []const u32,
+    media_digest: u64,
+) GraphStepError!GraphModel.SerialPrefixPrepareResult {
+    const lcp = self.matchSerialPrefixLcp(tokens, media_digest);
+    if (lcp > 0 and lcp == self.seq_len and lcp < tokens.len) {
+        self.serial_prefix_stats.hits += 1;
+        self.serial_prefix_stats.reused_tokens += lcp;
+        return .{ .start_pos = lcp, .mode = .lcp_continuation };
+    }
+    if (try self.restoreSerialPrefixSnapshot(tokens, media_digest)) |snap_len| {
+        self.serial_prefix_stats.hits += 1;
+        self.serial_prefix_stats.reused_tokens += snap_len;
+        return .{ .start_pos = snap_len, .mode = .snapshot_restore };
+    }
+    self.resetKvCache();
+    self.serial_prefix_media_digest = media_digest;
+    self.serial_prefix_lora_slot = self.active_lora_slot;
+    self.serial_prefix_lora_dirty = false;
+    self.serial_prefix_stats.misses += 1;
+    return .{ .start_pos = 0, .mode = .full_reset };
 }
 
 pub fn kvRetireEnabled(self: *const GraphModel) bool {
@@ -501,6 +964,7 @@ pub fn retireOldestActiveChunk(self: *GraphModel) GraphStepError!void {
 }
 
 pub fn retireBeforeCommitRange(self: *GraphModel, base_pos: u32, count: u32) GraphStepError!void {
+    self.recordSerialPrefixCommitRange(base_pos, count);
     if (self.retired_kv_pool == null or count == 0) return;
     const last_chunk: u32 = (base_pos + count - 1) / self.retire_chunk_tokens;
     while (last_chunk >= self.num_retired_chunks + self.active_kv_chunks and
@@ -1618,6 +2082,7 @@ pub fn commitTreeKv(self: *GraphModel, base_pos: u32, accepted_nodes: []const u1
         }
     }
     if (self.m82) |rt| {
+        self.recordSerialPrefixCommitRange(base_pos, @intCast(accepted_nodes.len));
         try rt.commitTreeKv(self, base_pos, accepted_nodes);
         for (accepted_nodes, 0..) |nid, i| {
             self.token_history[base_pos + @as(u32, @intCast(i))] = self.last_verified_tokens[nid];
@@ -5984,4 +6449,180 @@ pub fn flushFrame(self: *GraphModel, frame_opt: *?metal.Compute.Frame) GraphStep
     } else {
         try drainPendingAne(self, false, false, self.active_ane_drain_layer, self.active_ane_drain_allow_admit);
     }
+}
+
+test "M9.23 R11 GraphModel serial prefix reuse: Tier 1 LCP, Tier 2 snapshots (/retry & /edit), isolation, and 0 hot-path allocs" {
+    const synth_fixtures = @import("synth_fixtures.zig");
+    const gpa = std.testing.allocator;
+
+    const CountingAlloc = struct {
+        child: std.mem.Allocator,
+        ops: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ops += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ops += 1;
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ops += 1;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    var bundle = try synth_fixtures.buildSynthQwen4TestBundle(gpa, 8, 2, 0, 1, 0, null);
+    defer {
+        bundle.cfg.deinit(gpa);
+        gpa.free(bundle.amf_bytes);
+        if (bundle.amf_file_path) |p| {
+            synth_fixtures.removeTestFile(p);
+            gpa.free(p);
+        }
+        for (bundle.ple_paths) |p| {
+            synth_fixtures.removeTestFile(p);
+            gpa.free(p);
+        }
+        gpa.free(bundle.ple_paths);
+    }
+
+    var hot_counter: CountingAlloc = .{ .child = gpa };
+    const tracked = hot_counter.allocator();
+
+    var model = try GraphModel.loadFromBytes(tracked, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer model.deinit(tracked);
+
+    var oracle = try GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer oracle.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u8, 2), model.serialPrefixSnapshotCapacity());
+
+    // 1. Tier 1 monotonic continuation: turn1 prefill + 2 decode steps -> turn2 incremental prefill.
+    const allocs_before = hot_counter.ops;
+    const turn1_prompt = [_]u32{ 3, 11, 25, 41, 7 };
+    const prep1 = try model.prepareSerialPrefix(&turn1_prompt, 0);
+    try std.testing.expectEqual(GraphModel.SerialPrefixPrepareMode.full_reset, prep1.mode);
+    try std.testing.expectEqual(@as(u32, 0), prep1.start_pos);
+    const t1_tok0 = try model.prefillChunk(&turn1_prompt, 0, true);
+    const t1_tok1 = try model.stepDecode(t1_tok0, 5);
+    _ = try model.stepDecode(t1_tok1, 6);
+    const turn1_total_len: u32 = model.seq_len;
+    try std.testing.expectEqual(@as(u32, 7), turn1_total_len);
+
+    const turn2_prompt = [_]u32{ 3, 11, 25, 41, 7, t1_tok0, t1_tok1, 19, 53, 61, 2 };
+    const lcp2 = model.matchSerialPrefixLcp(&turn2_prompt, 0);
+    try std.testing.expectEqual(turn1_total_len, lcp2);
+    const prep2 = try model.prepareSerialPrefix(&turn2_prompt, 0);
+    try std.testing.expectEqual(GraphModel.SerialPrefixPrepareMode.lcp_continuation, prep2.mode);
+    try std.testing.expectEqual(turn1_total_len, prep2.start_pos);
+    const reuse_tok2 = try model.prefillChunk(turn2_prompt[prep2.start_pos..], prep2.start_pos, true);
+    const reuse_lg2 = model.readLastLogitsF16();
+
+    oracle.resetKvCache();
+    const oracle_tok2 = try oracle.prefillChunk(&turn2_prompt, 0, true);
+    const oracle_lg2 = oracle.readLastLogitsF16();
+    try std.testing.expectEqual(oracle_tok2, reuse_tok2);
+    try std.testing.expectEqual(oracle_lg2.len, reuse_lg2.len);
+    for (oracle_lg2, reuse_lg2) |o_v, r_v| {
+        try std.testing.expectEqual(@as(u16, @bitCast(o_v)), @as(u16, @bitCast(r_v)));
+    }
+    const st1 = model.serialPrefixStats();
+    try std.testing.expectEqual(@as(u64, 1), st1.hits);
+    try std.testing.expectEqual(@as(u64, turn1_total_len), st1.reused_tokens);
+
+    // 2. Tier 2 `/retry` & `/edit` branch rollback via startup-preallocated snapshots (GDN + conv1d + QSA).
+    model.resetKvCache();
+    const sys_part = [_]u32{ 4, 9, 14, 22, 31 };
+    const branch_a_mid = [_]u32{ 40, 51, 62 };
+    _ = try model.prefillChunk(&sys_part, 0, false);
+    try std.testing.expect(try model.saveSerialPrefixSnapshot(0));
+    _ = try model.prefillChunk(&branch_a_mid, 5, true);
+    try std.testing.expect(try model.saveSerialPrefixSnapshot(1));
+    // Mutate GDN/conv/QSA/token_history on Branch A past both snapshots.
+    const a_d0 = try model.stepDecode(12, 8);
+    _ = try model.stepDecode(a_d0, 9);
+    try std.testing.expectEqual(@as(u32, 10), model.seq_len);
+
+    // 2a. `/retry`: matches deepest snapshot slot 1 (len 8), diverges at token 8.
+    const branch_retry = [_]u32{ 4, 9, 14, 22, 31, 40, 51, 62, 77, 88, 99 };
+    const prep_retry = try model.prepareSerialPrefix(&branch_retry, 0);
+    try std.testing.expectEqual(GraphModel.SerialPrefixPrepareMode.snapshot_restore, prep_retry.mode);
+    try std.testing.expectEqual(@as(u32, 8), prep_retry.start_pos);
+    const retry_tok = try model.prefillChunk(branch_retry[8..], 8, true);
+    const retry_lg = model.readLastLogitsF16();
+
+    oracle.resetKvCache();
+    const oracle_retry_tok = try oracle.prefillChunk(&branch_retry, 0, true);
+    const oracle_retry_lg = oracle.readLastLogitsF16();
+    try std.testing.expectEqual(oracle_retry_tok, retry_tok);
+    for (oracle_retry_lg, retry_lg) |o_v, r_v| {
+        try std.testing.expectEqual(@as(u16, @bitCast(o_v)), @as(u16, @bitCast(r_v)));
+    }
+
+    // 2b. `/edit`: matches shallower snapshot slot 0 (len 5), diverges at token 5; invalidates slot 1.
+    const branch_edit = [_]u32{ 4, 9, 14, 22, 31, 101, 102, 103, 104 };
+    const prep_edit = try model.prepareSerialPrefix(&branch_edit, 0);
+    try std.testing.expectEqual(GraphModel.SerialPrefixPrepareMode.snapshot_restore, prep_edit.mode);
+    try std.testing.expectEqual(@as(u32, 5), prep_edit.start_pos);
+    try std.testing.expect(!model.serial_prefix_snapshots[1].valid);
+    const edit_tok = try model.prefillChunk(branch_edit[5..], 5, true);
+    const edit_lg = model.readLastLogitsF16();
+
+    oracle.resetKvCache();
+    const oracle_edit_tok = try oracle.prefillChunk(&branch_edit, 0, true);
+    const oracle_edit_lg = oracle.readLastLogitsF16();
+    try std.testing.expectEqual(oracle_edit_tok, edit_tok);
+    for (oracle_edit_lg, edit_lg) |o_v, r_v| {
+        try std.testing.expectEqual(@as(u16, @bitCast(o_v)), @as(u16, @bitCast(r_v)));
+    }
+    const st2 = model.serialPrefixStats();
+    try std.testing.expectEqual(@as(u64, 2), st2.snapshot_saves);
+    try std.testing.expectEqual(@as(u64, 2), st2.snapshot_restores);
+
+    // 3. Negative isolation tests: media_digest mismatch, LoRA slot switch, resetKvCache invalidation.
+    try std.testing.expectEqual(@as(u32, 0), model.matchSerialPrefixLcp(&branch_edit, 0xCAFE_BABE));
+    try std.testing.expectEqual(@as(?u32, null), try model.restoreSerialPrefixSnapshot(&branch_edit, 0xCAFE_BABE));
+
+    model.active_lora_slot = 1;
+    try std.testing.expectEqual(@as(u32, 0), model.matchSerialPrefixLcp(&branch_edit, 0));
+    try std.testing.expectEqual(@as(?u32, null), try model.restoreSerialPrefixSnapshot(&branch_edit, 0));
+    model.active_lora_slot = lora.NO_ADAPTER;
+
+    model.resetKvCache();
+    try std.testing.expectEqual(@as(u32, 0), model.matchSerialPrefixLcp(&branch_edit, 0));
+    try std.testing.expectEqual(@as(?u32, null), try model.restoreSerialPrefixSnapshot(&branch_edit, 0));
+    try std.testing.expectEqual(@as(u64, 0), model.serialPrefixMediaDigest());
+
+    // Zero hot-path heap allocations across all Tier 1 & Tier 2 prefix operations!
+    try std.testing.expectEqual(allocs_before, hot_counter.ops);
 }

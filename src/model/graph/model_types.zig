@@ -1459,6 +1459,68 @@ pub const GraphModel = struct {
     wp_ds_engram_wkv_out_bind: metal.BufferBinding = undefined,
     ds_active_multimodal: bool = false,
 
+    // M9.23 (`R11`, ADR-0033) Serial `GraphModel` Multi-Turn Prefix Reuse & Boundary Snapshots
+    serial_prefix_stats: SerialPrefixStats = .{},
+    serial_prefix_media_digest: u64 = 0,
+    serial_prefix_lora_slot: u32 = lora.NO_ADAPTER,
+    serial_prefix_lora_dirty: bool = false,
+    serial_prefix_max_written_seq_len: u32 = 0,
+    serial_prefix_snapshots: [SERIAL_PREFIX_MAX_SNAPSHOTS]SerialPrefixSnapshot = @splat(.{}),
+    serial_prefix_snapshot_slots: u8 = 0,
+    gdn_conv_base_off: u64 = 0,
+    gdn_conv_f16_per_layer: u32 = 0,
+    gdn_conv_layer_stride_f16: u32 = 0,
+    kda_conv_base_off: u64 = 0,
+    kda_conv_f16_per_layer: u32 = 0,
+    kda_conv_layer_stride_f16: u32 = 0,
+    serial_gdn_snapshot_pool: ?hybrid.GdnSnapshotPool = null,
+    serial_kda_snapshot_pool: ?hybrid.GdnSnapshotPool = null,
+    serial_qwen4_ple_snap_off: u64 = 0,
+    serial_qwen4_ple_snap_slot_bytes: usize = 0,
+    serial_qwen4_ple_snap_slots: u8 = 0,
+
+    pub const SERIAL_PREFIX_MAX_SNAPSHOTS: usize = 2;
+
+    /// Zero-alloc telemetry counters for `M9.23` (`R11`, ADR-0033) serial multi-turn
+    /// prefix reuse and boundary snapshot checkpointing.
+    pub const SerialPrefixStats = struct {
+        hits: u64 = 0,
+        misses: u64 = 0,
+        reused_tokens: u64 = 0,
+        snapshot_saves: u64 = 0,
+        snapshot_restores: u64 = 0,
+    };
+
+    /// Startup-preallocated metadata for a single Tier 2 boundary state snapshot
+    /// (`R11`, ADR-0033). Full-attention KV tiles at `[0 .. seq_len)` stay intact
+    /// in-place while recurrent / conv / cursor states are snapshotted in wired slabs.
+    pub const SerialPrefixSnapshot = struct {
+        valid: bool = false,
+        seq_len: u32 = 0,
+        mrope_next_pos: u32 = 0,
+        retired_chunks: u32 = 0,
+        media_digest: u64 = 0,
+        lora_slot: u32 = lora.NO_ADAPTER,
+        token_hash: u64 = 0,
+        has_dflare_ctx_hist: bool = false,
+        dflare_ctx_hist_len: u32 = 0,
+        m82_slot_valid: bool = false,
+    };
+
+    pub const SerialPrefixPrepareMode = enum {
+        /// Tier 1: exact monotonic continuation (`lcp == seq_len`, `0` reset, `0` restore).
+        lcp_continuation,
+        /// Tier 2: restored a deeper valid boundary state snapshot (`0` KV tile recompute).
+        snapshot_restore,
+        /// Full reset (`resetKvCache()`); caller prefills from `start_pos = 0`.
+        full_reset,
+    };
+
+    pub const SerialPrefixPrepareResult = struct {
+        start_pos: u32,
+        mode: SerialPrefixPrepareMode,
+    };
+
     /// Zero-reindex sparse Top-K index handle exposed to `1L` `MTP` (`D15`) when
     /// `index_share_for_mtp_iteration = true` (`GLM-5.2`/`GLM-5.3`/`GLM-5.3-Flash`).
     pub const SharedMtpSparseIndices = struct {
@@ -1912,6 +1974,19 @@ pub const GraphModel = struct {
     pub const loopCdGpuContrastDispatches = exec_core_mod.loopCdGpuContrastDispatches;
     pub const contrastLoopCdLogits = exec_core_mod.contrastLoopCdLogits;
     pub const resetKvCache = exec_core_mod.resetKvCache;
+    pub const serialPrefixStats = exec_core_mod.serialPrefixStats;
+    pub const resetSerialPrefixStats = exec_core_mod.resetSerialPrefixStats;
+    pub const serialPrefixMediaDigest = exec_core_mod.serialPrefixMediaDigest;
+    pub const setSerialPrefixMediaDigest = exec_core_mod.setSerialPrefixMediaDigest;
+    pub const serialPrefixSnapshotCapacity = exec_core_mod.serialPrefixSnapshotCapacity;
+    pub const matchSerialPrefixLcp = exec_core_mod.matchSerialPrefixLcp;
+    pub const saveSerialPrefixSnapshot = exec_core_mod.saveSerialPrefixSnapshot;
+    pub const restoreSerialPrefixSnapshot = exec_core_mod.restoreSerialPrefixSnapshot;
+    pub const invalidateSerialPrefixSnapshots = exec_core_mod.invalidateSerialPrefixSnapshots;
+    pub const invalidateSerialPrefixSnapshotsFrom = exec_core_mod.invalidateSerialPrefixSnapshotsFrom;
+    pub const recordSerialPrefixCommitRange = exec_core_mod.recordSerialPrefixCommitRange;
+    pub const prepareSerialPrefix = exec_core_mod.prepareSerialPrefix;
+    pub const hashSerialPrefixTokens = exec_core_mod.hashSerialPrefixTokens;
     pub const kvRetireEnabled = exec_core_mod.kvRetireEnabled;
     pub const retiredKvChunks = exec_core_mod.retiredKvChunks;
     pub const kvRetireEvents = exec_core_mod.kvRetireEvents;

@@ -154,6 +154,8 @@ pub const SpecConstraints = struct {
 
 pub const SpecStats = struct {
     prefill_tokens: u64 = 0,
+    /// `M9.23` (`R11`): prompt tokens skipped via serial `GraphModel` prefix reuse.
+    prefix_reused_tokens: u64 = 0,
     rounds: u64 = 0,
     /// Total tokens emitted across decode rounds (sum of `1 + draft_accepted`).
     emitted_tokens: u64 = 0,
@@ -1980,6 +1982,10 @@ pub const SpecEngine = struct {
     spec_gate_dh_count: u16 = 0,
     spec_gate_dh_cap_rows: u16 = 0,
     spec_gate_dh_row_elems: usize = 0,
+    // M9.23 (`R11`) DraftHead contiguous prefix tracking for incremental multi-turn prefill
+    dh_valid_prefix_len: u32 = 0,
+    dh_max_written_seq_len: u32 = 0,
+    dh_last_shifted_token: u32 = 0,
     spec_gate_test_timing_ctx: ?*anyopaque = null,
     spec_gate_test_timing_fn: ?*const fn (ctx: ?*anyopaque, is_plain_step: bool, round_index: u64) TestTimingSample = null,
 
@@ -2483,17 +2489,43 @@ pub const SpecEngine = struct {
         self.active_ngram_domain = if (domain) |d| (if (d.len > 0) d else null) else null;
     }
 
+    pub const IncrementalPrefillOptions = struct {
+        media_digest: u64 = 0,
+        /// Optional boundary token index (`0 < pos < prompt_tokens.len`) at which
+        /// to split prefill and save target boundary snapshot slot 0.
+        boundary_snapshot_pos: ?u32 = null,
+        /// Optional snapshot slot index (`0..1`) saved right before the final prompt
+        /// token (`prompt_tokens.len - 1`) for 1-token `/retry` recovery.
+        save_pre_last_snapshot_slot: ?u8 = null,
+        /// Optional snapshot slot index (`0..1`) saved after full prompt prefill
+        /// completes (`seq_len == prompt_tokens.len`, zero extra forward passes).
+        save_end_snapshot_slot: ?u8 = null,
+    };
+
     pub fn reset(self: *SpecEngine) void {
+        self.resetPerTurnState(false);
+    }
+
+    fn resetPerTurnState(self: *SpecEngine, preserve_prefix_state: bool) void {
         if (self.pearl_rt) |prt| prt.waitIdle();
-        self.target.resetState();
-        if (self.draft_head) |dh| dh.reset();
-        if (self.small_draft) |sd| sd.reset();
-        if (self.dspark_proposer) |dp| dp.reset3LWindow();
-        if (self.dflare_proposer) |dfp| {
-            dfp.ctx_cache_len = 0;
-            dfp.ctx_cache_epoch = 0;
-            dfp.base_logits_ready = false;
+        if (!preserve_prefix_state) {
+            self.target.resetState();
+            if (self.draft_head) |dh| dh.reset();
+            if (self.small_draft) |sd| sd.reset();
+            if (self.dflare_proposer) |dfp| {
+                dfp.ctx_cache_len = 0;
+                dfp.ctx_cache_epoch = 0;
+                dfp.base_logits_ready = false;
+            }
+            self.dh_valid_prefix_len = 0;
+            self.dh_max_written_seq_len = 0;
+            self.dh_last_shifted_token = 0;
+        } else {
+            if (self.dflare_proposer) |dfp| {
+                dfp.base_logits_ready = false;
+            }
         }
+        if (self.dspark_proposer) |dp| dp.reset3LWindow();
         self.sam.reset();
         self.has_pearl_ready_tree = false;
         self.pearl_pending_sync_len = 0;
@@ -2535,6 +2567,18 @@ pub const SpecEngine = struct {
                 gs.clearOverrides(@intCast(s));
             }
         }
+    }
+
+    fn canDraftHeadReuseAt(self: *const SpecEngine, dh: *const draft_mod.DraftHead, start_pos: u32) bool {
+        if (start_pos == 0 or start_pos > self.dh_valid_prefix_len) return false;
+        if (dh.config.sliding_window > 0) {
+            const win = dh.config.sliding_window;
+            const safe_limit: u64 = @as(u64, start_pos -| win) + @as(u64, win);
+            if (self.dh_max_written_seq_len > start_pos and @as(u64, self.dh_max_written_seq_len) > safe_limit) {
+                return false;
+            }
+        }
+        return true;
     }
 
     fn dflareWiredBytes(dfp: *const dflare_dfly.DFlareProposer) u64 {
@@ -3208,8 +3252,311 @@ pub const SpecEngine = struct {
 
         self.next_pos = @intCast(prompt_tokens.len);
         self.last_token = first_tok;
+        if (self.draft_head != null) {
+            self.dh_valid_prefix_len = @intCast(prompt_tokens.len);
+            self.dh_max_written_seq_len = @max(self.dh_max_written_seq_len, self.dh_valid_prefix_len);
+            self.dh_last_shifted_token = first_tok;
+        }
         self.has_prefilled = true;
         self.stats.prefill_tokens = prompt_tokens.len;
+        self.stats.prefix_reused_tokens = 0;
+        self.loop_cd_think.observeTokenBytes(self.tokenBytesForLoopCd(first_tok));
+        self.syncLoopCdThinkToTarget();
+        return first_tok;
+    }
+
+    /// `M9.23` (`R11`, ADR-0033): Serial prefix-reuse-aware incremental prefill.
+    /// When backed by a `GraphModel`, preserves target KV/GDN/KDA/sconv/MRoPE state via
+    /// Tier 1 monotonic LCP continuation or Tier 2 boundary snapshot restore without
+    /// stale `DraftHead` cooldown/KV or `DFlare` context-history desync (`0-ULP` target
+    /// parity vs full reset). Falls back cleanly to full `prefill` on miss or `Qwen3Model`.
+    pub fn prefillIncremental(self: *SpecEngine, prompt_tokens: []const u32, rng: ?std.Random) RunError!u32 {
+        return self.prefillIncrementalWithOptions(prompt_tokens, rng, .{});
+    }
+
+    pub fn prefillIncrementalWithOptions(
+        self: *SpecEngine,
+        prompt_tokens: []const u32,
+        rng: ?std.Random,
+        opts: IncrementalPrefillOptions,
+    ) RunError!u32 {
+        if (prompt_tokens.len == 0) return error.EmptyPrompt;
+        const max_seq = self.effectiveMaxSeqLen();
+        if (prompt_tokens.len > max_seq) return error.PositionOutOfRange;
+
+        const vocab = self.target.vocabSize();
+        for (prompt_tokens) |tid| {
+            if (tid >= vocab) return error.TokenOutOfRange;
+        }
+        if (self.target != .graph) {
+            return self.prefill(prompt_tokens, rng);
+        }
+
+        const g = self.target.graph;
+        if (self.pearl_rt) |prt| prt.waitIdle();
+
+        // Flush any pending `B3` DraftHead cooldown staging before checking prefix continuity
+        // so `dh_valid_prefix_len` reflects all tokens already committed to the target.
+        if (self.draft_head) |dh| {
+            if (self.spec_gate_dh_count > 0 and self.spec_gate_dh_start_pos == self.dh_valid_prefix_len) {
+                try self.flushDraftHeadCooldown(dh, max_seq, false);
+            }
+        }
+
+        const prep = try g.prepareSerialPrefix(prompt_tokens, opts.media_digest);
+        var start_pos: u32 = prep.start_pos;
+
+        // Guard DraftHead KV continuity: never allow an unpopulated DraftKV gap `[dh_len .. start_pos)`.
+        if (self.draft_head) |dh| {
+            if (start_pos > 0 and !self.canDraftHeadReuseAt(dh, start_pos)) {
+                g.serial_prefix_stats.hits -|= 1;
+                g.serial_prefix_stats.reused_tokens -|= start_pos;
+                g.serial_prefix_stats.misses += 1;
+                g.resetKvCache();
+                g.setSerialPrefixMediaDigest(opts.media_digest);
+                start_pos = 0;
+            }
+        }
+
+        if (start_pos > 0) {
+            self.resetPerTurnState(true);
+            if (self.draft_head) |dh| {
+                dh.seq_len = start_pos;
+                self.dh_valid_prefix_len = start_pos;
+            }
+            if (self.dflare_proposer) |dfp| {
+                if (prep.mode == .snapshot_restore or dfp.ctx_cache_len > start_pos) {
+                    dfp.ctx_cache_len = 0;
+                    dfp.ctx_cache_epoch = 0;
+                }
+                dfp.base_logits_ready = false;
+            }
+        } else {
+            self.resetPerTurnState(true);
+            if (self.draft_head) |dh| dh.reset();
+            if (self.small_draft) |sd| sd.reset();
+            if (self.dflare_proposer) |dfp| {
+                dfp.ctx_cache_len = 0;
+                dfp.ctx_cache_epoch = 0;
+                dfp.base_logits_ready = false;
+            }
+            self.dh_valid_prefix_len = 0;
+            self.dh_max_written_seq_len = 0;
+            self.dh_last_shifted_token = 0;
+        }
+
+        if (self.sampling_params.hasPenalties()) {
+            self.penalty_tracker.recordSlice(prompt_tokens);
+        }
+        if (self.loop_cd_pending_seed) |pending_st| {
+            self.loop_cd_think.state = pending_st;
+            self.loop_cd_pending_seed = null;
+            self.syncLoopCdThinkToTarget();
+        } else if (self.token_slices != null or self.token_bytes_fn != null) {
+            for (prompt_tokens) |tid| {
+                if (self.tokenBytesForLoopCd(tid)) |tb| {
+                    self.loop_cd_think.state.observeBytes(tb);
+                }
+            }
+            self.syncLoopCdThinkToTarget();
+        }
+
+        // Seed L1 Suffix Automaton with the reused prefix tokens (`0` GPU work).
+        for (prompt_tokens[0..start_pos]) |tid| {
+            if (self.sam.remainingCapacity() > 0) {
+                self.sam.append(tid) catch |err| switch (err) {
+                    error.CapacityExceeded => unreachable,
+                };
+            }
+        }
+
+        const need_top_hidden: bool = if (self.draft_head) |dh|
+            (dh.config.format != .eagle3)
+        else
+            (self.dspark_proposer != null and self.dspark_proposer.?.is3L());
+        const max_chunk: usize = if (self.draft_head) |dh|
+            if (dh.effective_placement == .cpu_sme2)
+                @min(@as(usize, self.target.maxTreeNodes()), @as(usize, dh.max_tree_slots))
+            else
+                @as(usize, self.target.prefillChunkCap())
+        else
+            @as(usize, self.target.prefillChunkCap());
+
+        const bndry_pos_opt: ?usize = if (opts.boundary_snapshot_pos) |bp|
+            (if (bp > start_pos and bp < prompt_tokens.len) @as(usize, bp) else null)
+        else
+            null;
+        const pre_last_pos_opt: ?usize = if (opts.save_pre_last_snapshot_slot != null and prompt_tokens.len >= 2) blk_pl: {
+            const pl: usize = prompt_tokens.len - 1;
+            if (pl > start_pos and (bndry_pos_opt == null or pl != bndry_pos_opt.?)) {
+                break :blk_pl pl;
+            }
+            break :blk_pl null;
+        } else null;
+
+        var start: usize = start_pos;
+        var first_tok: u32 = 0;
+        var last_chunk_len: u32 = 1;
+        var dspark_seeded_from_chunks = false;
+        while (start < prompt_tokens.len) {
+            var take: usize = @min(max_chunk, prompt_tokens.len - start);
+            var hit_bndry = false;
+            var hit_pre_last = false;
+            if (bndry_pos_opt) |bp| {
+                if (bp > start and start + take >= bp) {
+                    take = bp - start;
+                    hit_bndry = true;
+                }
+            }
+            if (!hit_bndry) {
+                if (pre_last_pos_opt) |pl| {
+                    if (pl > start and start + take >= pl) {
+                        take = pl - start;
+                        hit_pre_last = true;
+                    }
+                }
+            }
+            const is_last = (start + take == prompt_tokens.len);
+            last_chunk_len = @intCast(take);
+
+            const greedy_tok = blk_pre: {
+                const use_prefill_lcd_mask = is_last and (self.grammar_program != null or self.sampling_params.hasLogitBiasBans()) and self.config.loop_cd.enabled;
+                if (use_prefill_lcd_mask) {
+                    const prefill_mask_cb: loop_cd_mod.AllowedMaskCallback = .{
+                        .ctx = self,
+                        .fill_fn = loopCdPrefillAllowedMaskCb,
+                    };
+                    g.setLoopCdRowMaskOverride(null, prefill_mask_cb);
+                }
+                defer if (use_prefill_lcd_mask) {
+                    g.setLoopCdRowMaskOverride(null, null);
+                };
+                break :blk_pre try g.prefillChunkWithOptions(
+                    prompt_tokens[start .. start + take],
+                    @intCast(start),
+                    .{
+                        .compute_logits = is_last,
+                        .preserve_all_top_hidden = need_top_hidden,
+                    },
+                );
+            };
+            if (is_last) {
+                first_tok = try self.sampleFirstToken(self.target.lastLogitsRow(), greedy_tok, rng);
+            }
+
+            if (hit_bndry) {
+                _ = try g.saveSerialPrefixSnapshot(0);
+            } else if (hit_pre_last) {
+                _ = try g.saveSerialPrefixSnapshot(opts.save_pre_last_snapshot_slot.?);
+            }
+
+            for (prompt_tokens[start .. start + take]) |tid| {
+                if (self.sam.remainingCapacity() > 0) {
+                    self.sam.append(tid) catch |err| switch (err) {
+                        error.CapacityExceeded => unreachable,
+                    };
+                }
+            }
+
+            if (self.draft_head) |dh| {
+                const feat_base = self.targetFeatureBinding(dh);
+                const feat_mult: u64 = if (dh.config.format == .eagle3)
+                    3
+                else if (dh.config.isQwen4ExpMtp() and self.target.acceptedTopHcBind() != null)
+                    @as(u64, dh.config.hc_count)
+                else
+                    1;
+                const feat_row_bytes: u64 = @as(u64, self.target.hiddenSize()) * feat_mult * @sizeOf(f16);
+                const dh_cap: usize = @min(@as(usize, dh.max_tree_slots), MAX_TREE_NODES);
+                var sub: usize = 0;
+                while (sub < take) {
+                    const sub_take: usize = @min(dh_cap, take - sub);
+                    for (0..sub_take) |j| {
+                        const idx = start + sub + j;
+                        self.shifted_tokens[j] = if (idx + 1 < prompt_tokens.len)
+                            prompt_tokens[idx + 1]
+                        else
+                            first_tok;
+                    }
+                    const is_final_sub = is_last and (sub + sub_take == take);
+                    const top_k: u32 = if (is_final_sub) self.queryDraftTopK(dh.config.draft_vocab_size) else 0;
+                    const sub_feat: metal.BufferBinding = .{
+                        .buffer = feat_base.buffer,
+                        .offset = feat_base.offset + @as(u64, sub) * feat_row_bytes,
+                    };
+                    try self.target.syncDraftHead(
+                        dh,
+                        self.shifted_tokens[0..sub_take],
+                        sub_feat,
+                        @intCast(start + sub),
+                        top_k,
+                    );
+                    sub += sub_take;
+                }
+            }
+
+            if (self.dspark_proposer) |dp| {
+                if (dp.is3L() and g.enable_feature_taps) {
+                    const h_u: usize = g.config.hidden_size;
+                    const aux_rows: usize = if (h_u > 0) g.accepted_aux_host.len / (3 * h_u) else 0;
+                    if (take <= aux_rows) {
+                        var taps_buf: [dspark_mod.MAX_DSPARK_TARGET_TAPS][]const f32 = undefined;
+                        for (0..take) |ti| {
+                            const n_taps = self.fillDSpark3LTapsForRow(g, @intCast(ti), &taps_buf);
+                            if (n_taps > 0) {
+                                try dp.seed3LWindow(taps_buf[0..n_taps], @intCast(start + ti));
+                                dspark_seeded_from_chunks = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            start += take;
+        }
+
+        if (opts.save_end_snapshot_slot) |end_slot| {
+            _ = try g.saveSerialPrefixSnapshot(end_slot);
+        }
+
+        if (self.sam.remainingCapacity() > 0) {
+            self.sam.append(first_tok) catch |err| switch (err) {
+                error.CapacityExceeded => unreachable,
+            };
+        }
+
+        if (self.ngram_registry) |nr| {
+            _ = try nr.prefetchDomain(self.active_ngram_domain, self.sam.historySlice());
+        } else if (self.ngram_table) |nt| {
+            _ = try nt.prefetch(self.sam.historySlice());
+        }
+
+        self.dspark_last_tap_row = if (last_chunk_len > 0) last_chunk_len - 1 else 0;
+        if (self.dspark_proposer) |dp| {
+            if (dp.is3L() and !dspark_seeded_from_chunks) {
+                var taps_buf: [dspark_mod.MAX_DSPARK_TARGET_TAPS][]const f32 = undefined;
+                const n_taps = self.fillDSpark3LTapsForRow(g, self.dspark_last_tap_row, &taps_buf);
+                if (n_taps > 0) {
+                    try dp.seed3LWindow(taps_buf[0..n_taps], @intCast(prompt_tokens.len - 1));
+                }
+            }
+        }
+
+        if (self.small_draft) |sd| {
+            sd.reset();
+            try sd.prefillAndSeedRoot(prompt_tokens, first_tok, self.queryDraftTopK(sd.model.config.vocab_size));
+        }
+
+        self.next_pos = @intCast(prompt_tokens.len);
+        self.last_token = first_tok;
+        if (self.draft_head != null) {
+            self.dh_valid_prefix_len = @intCast(prompt_tokens.len);
+            self.dh_max_written_seq_len = @max(self.dh_max_written_seq_len, self.dh_valid_prefix_len);
+            self.dh_last_shifted_token = first_tok;
+        }
+        self.has_prefilled = true;
+        self.stats.prefill_tokens = prompt_tokens.len - start_pos;
+        self.stats.prefix_reused_tokens = start_pos;
         self.loop_cd_think.observeTokenBytes(self.tokenBytesForLoopCd(first_tok));
         self.syncLoopCdThinkToTarget();
         return first_tok;
@@ -4480,6 +4827,14 @@ pub const SpecEngine = struct {
                 cur_pos,
                 top_k,
             );
+            if (cur_pos <= self.dh_valid_prefix_len) {
+                const new_end = cur_pos + @as(u32, @intCast(take));
+                if (new_end > self.dh_valid_prefix_len) {
+                    self.dh_valid_prefix_len = new_end;
+                    self.dh_max_written_seq_len = @max(self.dh_max_written_seq_len, new_end);
+                    self.dh_last_shifted_token = self.spec_gate_dh_tokens[off + take - 1];
+                }
+            }
             off += take;
         }
     }
@@ -4503,6 +4858,14 @@ pub const SpecEngine = struct {
                 base_pos,
                 top_k,
             );
+            if (base_pos <= self.dh_valid_prefix_len) {
+                const new_end = base_pos + @as(u32, @intCast(emitted.len));
+                if (new_end > self.dh_valid_prefix_len) {
+                    self.dh_valid_prefix_len = new_end;
+                    self.dh_max_written_seq_len = @max(self.dh_max_written_seq_len, new_end);
+                    self.dh_last_shifted_token = emitted[emitted.len - 1];
+                }
+            }
             return;
         }
         const feat_base = self.targetFeatureBinding(dh);
@@ -4530,6 +4893,14 @@ pub const SpecEngine = struct {
                 sub_top_k,
             );
             sub += sub_take;
+        }
+        if (base_pos <= self.dh_valid_prefix_len and emitted.len > 0) {
+            const new_end = base_pos + @as(u32, @intCast(emitted.len));
+            if (new_end > self.dh_valid_prefix_len) {
+                self.dh_valid_prefix_len = new_end;
+                self.dh_max_written_seq_len = @max(self.dh_max_written_seq_len, new_end);
+                self.dh_last_shifted_token = emitted[emitted.len - 1];
+            }
         }
     }
 
@@ -11496,4 +11867,152 @@ test "ADR-0034: B3 cooldown exit batched DraftHead catch-up eliminates KV holes 
     const ref_cands = oracle_dh.rootCandidates();
     try std.testing.expect(got_cands.len > 0 and ref_cands.len > 0);
     try std.testing.expectEqual(ref_cands[0].token_id, got_cands[0].token_id);
+}
+
+test "M9.23 R11 SpecEngine incremental prefill (DMTP DraftHead + DFlare): multi-turn LCP & snapshot rollback bit-exact parity" {
+    const synth_fixtures = @import("../model/graph/synth_fixtures.zig");
+    const gpa = std.testing.allocator;
+    const tmp_dir = try graph.makeTestTempDir(gpa, "m923_spec_incremental_prefill");
+    defer {
+        graph.removeTestDir(gpa, tmp_dir);
+        gpa.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthDmtpBundle(gpa, .{
+        .use_q4_dmtp = false,
+        .use_q4_codebooks = false,
+        .use_q4_target_experts = false,
+        .seed = 0x9230_0001,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(gpa);
+
+    var target = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+        .enable_feature_taps = true,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &bundle.target_layer_ids,
+        .startup_canary = false,
+    });
+    defer target.deinit(gpa);
+
+    var oracle = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+        .enable_feature_taps = true,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &bundle.target_layer_ids,
+        .startup_canary = false,
+    });
+    defer oracle.deinit(gpa);
+
+    const mtp_cfg = try draft_mod.DraftConfig.fromJson(gpa, bundle.mtp_config_json);
+    var dh = try draft_mod.DraftHead.loadFromFileForGraph(gpa, &target, bundle.mtp_amf_path.?, mtp_cfg, .{
+        .placement = .gpu,
+        .max_seq_len = 64,
+        .max_tree_slots = 16,
+    });
+    defer dh.deinitForGraph(gpa, &target);
+
+    const dmtp_loaded = try LoadedDFlareProposer.loadFromFile(
+        gpa,
+        &target,
+        bundle.dmtp_amf_path.?,
+        bundle.dmtp_config_json,
+        null,
+        null,
+    );
+    defer dmtp_loaded.deinit(gpa);
+
+    var eng = try SpecEngine.initWithDmtp(gpa, &target, &dh, dmtp_loaded.proposer(), .{
+        .mode = .dmtp,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 5,
+        .top_k_per_node = 1,
+        .temperature = 0.0,
+        .enable_pruning = false,
+        .enable_spec_gate = false,
+    });
+    defer eng.deinit(gpa);
+
+    // 1. Turn 1: prefill with system boundary snapshot slot 0 at pos 4 and pre-last slot 1 at pos 6.
+    const turn1_prompt = [_]u32{ 2, 5, 9, 13, 17, 21, 25 };
+    var t1_gen: [4]u32 = undefined;
+    t1_gen[0] = try eng.prefillIncrementalWithOptions(&turn1_prompt, null, .{
+        .boundary_snapshot_pos = 4,
+        .save_pre_last_snapshot_slot = 1,
+    });
+    try std.testing.expectEqual(@as(u64, 0), eng.stats.prefix_reused_tokens);
+    try std.testing.expectEqual(@as(u32, turn1_prompt.len), dh.seq_len);
+    var t1_n: usize = 1;
+    while (t1_n < t1_gen.len) {
+        const rs = try eng.stepRound(null, t1_gen[t1_n..]);
+        t1_n += rs.emitted_count;
+    }
+    const turn1_committed_len: u32 = target.seq_len;
+    try std.testing.expect(turn1_committed_len > turn1_prompt.len);
+
+    // Simulate stale B3 cooldown state from Turn 1 to ensure incremental prefill clears it cleanly.
+    eng.spec_gate_cooldown_remaining = 5;
+
+    // 2. Turn 2: monotonic LCP continuation extending exact committed token_history[0..turn1_committed_len].
+    var turn2_prompt_buf: [32]u32 = undefined;
+    @memcpy(turn2_prompt_buf[0..turn1_committed_len], target.token_history[0..turn1_committed_len]);
+    const turn2_suffix = [_]u32{ 3, 8, 12, 19 };
+    @memcpy(turn2_prompt_buf[turn1_committed_len..][0..turn2_suffix.len], &turn2_suffix);
+    const turn2_prompt = turn2_prompt_buf[0 .. turn1_committed_len + turn2_suffix.len];
+
+    var t2_out: [4]u32 = undefined;
+    t2_out[0] = try eng.prefillIncremental(turn2_prompt, null);
+    try std.testing.expectEqual(@as(u64, turn1_committed_len), eng.stats.prefix_reused_tokens);
+    try std.testing.expectEqual(@as(u16, 0), eng.spec_gate_cooldown_remaining);
+    try std.testing.expectEqual(@as(u32, @intCast(turn2_prompt.len)), dh.seq_len);
+    var t2_lg_reuse: [256]f16 = undefined;
+    const raw_lg2 = target.readLastLogitsF16();
+    const lg_n = @min(raw_lg2.len, t2_lg_reuse.len);
+    @memcpy(t2_lg_reuse[0..lg_n], raw_lg2[0..lg_n]);
+    var t2_n: usize = 1;
+    while (t2_n < t2_out.len) {
+        const rs = try eng.stepRound(null, t2_out[t2_n..]);
+        t2_n += rs.emitted_count;
+    }
+
+    // Verify 0-ULP target logits and bit-exact generated tokens vs fresh full reset oracle.
+    oracle.resetKvCache();
+    var oracle_t2: [4]u32 = undefined;
+    oracle_t2[0] = try oracle.prefillChunk(turn2_prompt, 0, true);
+    const oracle_lg2 = oracle.readLastLogitsF16();
+    for (oracle_lg2[0..lg_n], t2_lg_reuse[0..lg_n]) |o_v, r_v| {
+        try std.testing.expectEqual(@as(u16, @bitCast(o_v)), @as(u16, @bitCast(r_v)));
+    }
+    for (1..oracle_t2.len) |i| {
+        oracle_t2[i] = try oracle.stepDecode(oracle_t2[i - 1], @intCast(turn2_prompt.len + i - 1));
+    }
+    try std.testing.expectEqualSlices(u32, &oracle_t2, &t2_out);
+
+    // 3. Turn 3: branch rollback via Tier 2 boundary snapshot slot 0 (`pos = 4`), plus DFlare resync.
+    const turn3_branch = [_]u32{ 2, 5, 9, 13, 30, 31, 32, 33 };
+    var t3_out: [4]u32 = undefined;
+    t3_out[0] = try eng.prefillIncremental(&turn3_branch, null);
+    try std.testing.expectEqual(@as(u64, 4), eng.stats.prefix_reused_tokens);
+    try std.testing.expectEqual(@as(u32, turn3_branch.len), dh.seq_len);
+    try std.testing.expectEqual(@as(u32, turn3_branch.len), target.dflare_ctx_hist_len);
+    var t3_n: usize = 1;
+    while (t3_n < t3_out.len) {
+        const rs = try eng.stepRound(null, t3_out[t3_n..]);
+        t3_n += rs.emitted_count;
+    }
+
+    oracle.resetKvCache();
+    var oracle_t3: [4]u32 = undefined;
+    oracle_t3[0] = try oracle.prefillChunk(&turn3_branch, 0, true);
+    for (1..oracle_t3.len) |i| {
+        oracle_t3[i] = try oracle.stepDecode(oracle_t3[i - 1], @intCast(turn3_branch.len + i - 1));
+    }
+    try std.testing.expectEqualSlices(u32, &oracle_t3, &t3_out);
 }

@@ -1840,8 +1840,86 @@ pub fn loadInternal(
             (if (vis_scratch_bytes > 0) try page.alignUp(vis_scratch_bytes) else 0) +
             try page.alignUp(tree_scratch_bytes);
 
+    const gdn_conv_hist: u32 = if (config.linear_conv_kernel_dim > 1) config.linear_conv_kernel_dim - 1 else 1;
+    const gdn_conv_dim: u32 = if (num_gdn_layers > 0) (2 * config.gdnQkDim() + config.gdnVDim()) else 0;
+    const gdn_conv_f16_per_layer: u32 = if (num_gdn_layers > 0) (gdn_conv_hist * gdn_conv_dim) else 0;
+    const gdn_conv_layer_stride_bytes: usize = if (num_gdn_layers > 0)
+        amf.align64(@as(usize, gdn_conv_f16_per_layer) * @sizeOf(f16))
+    else
+        0;
+    const kda_conv_hist: u32 = if (config.linear_conv_kernel_dim > 1) config.linear_conv_kernel_dim - 1 else 1;
+    const kda_conv_dim: u32 = if (num_kda_layers > 0) (3 * kda_qkv_d) else 0;
+    const kda_conv_f16_per_layer: u32 = if (num_kda_layers > 0) (kda_conv_hist * kda_conv_dim) else 0;
+    const kda_conv_layer_stride_bytes: usize = if (num_kda_layers > 0)
+        amf.align64(@as(usize, kda_conv_f16_per_layer) * @sizeOf(f16))
+    else
+        0;
+    const qwen4_ple_snap_slot_bytes: usize = if (has_qwen4_ple)
+        @as(usize, num_qwen4_ple_layers) * amf.align64(@as(usize, @max(max_qwen4_ple_state_len, 1)) * 4 * h * @sizeOf(f16))
+    else
+        0;
+
+    // M9.23 (`R11`, ADR-0033): size up to `SERIAL_PREFIX_MAX_SNAPSHOTS` (2) lightweight
+    // boundary state snapshot slots clamped to wired headroom (`0` extra full-attention
+    // KV tile RAM; skips gracefully when wired budget or live RAM is tight).
+    const serial_snap_supported: bool = (options.max_seq_len > 0) and
+        (config.m82_family == .none) and
+        !config.isCausalEncDec() and
+        !is_ds_v41_attn and
+        (num_legacy_mla_layers == 0);
+    var serial_snap_slots: u8 = 0;
+    var serial_snap_extra_bytes: usize = 0;
+    if (serial_snap_supported) {
+        var cand: u8 = @intCast(GraphModel.SERIAL_PREFIX_MAX_SNAPSHOTS);
+        while (cand > 0) : (cand -= 1) {
+            var extra: usize = 0;
+            if (num_gdn_layers > 0) {
+                extra += try hybrid.GdnSnapshotPool.requiredArenaBytes(.{
+                    .state = .{
+                        .num_gdn_layers = num_gdn_layers,
+                        .num_v_heads = config.linear_num_value_heads,
+                        .head_k_dim = config.linear_key_head_dim,
+                        .head_v_dim = config.linear_value_head_dim,
+                    },
+                    .conv_f16_per_layer = gdn_conv_f16_per_layer,
+                    .max_snapshots = cand,
+                });
+            }
+            if (num_kda_layers > 0) {
+                extra += try hybrid.GdnSnapshotPool.requiredArenaBytes(.{
+                    .state = .{
+                        .num_gdn_layers = num_kda_layers,
+                        .num_v_heads = config.kda_num_heads,
+                        .head_k_dim = config.kda_head_dim,
+                        .head_v_dim = config.kda_head_dim,
+                    },
+                    .conv_f16_per_layer = kda_conv_f16_per_layer,
+                    .max_snapshots = cand,
+                });
+            }
+            if (has_qwen4_ple and qwen4_ple_snap_slot_bytes > 0) {
+                extra += try page.alignUp(qwen4_ple_snap_slot_bytes * @as(usize, cand));
+            }
+            const cand_scratch = try page.alignUp(aliased_block_bytes + persist_bytes + extra + 32 * page.APPLE_PAGE_SIZE);
+            const cand_new: u64 = cand_scratch + vis_sidecar_bytes;
+            const plan_bytes: u64 = if (wired_budget.enforce_process_ledger)
+                cand_new
+            else
+                total_wired_bytes + cand_new;
+            const budget_ok = if (wired_budget.checkPlan(plan_bytes)) |_| true else |_| false;
+            const live_budget: u64 = live_reclaimable_bytes -| options.live_safety_margin_bytes;
+            const live_ok = (extra == 0) or
+                (total_wired_bytes + cand_new + optional_cold_bytes + optional_ple_bytes <= live_budget);
+            if (budget_ok and live_ok) {
+                serial_snap_slots = cand;
+                serial_snap_extra_bytes = extra;
+                break;
+            }
+        }
+    }
+
     // Generous page margin for sub-arena page rounding.
-    const scratch_bytes = try page.alignUp(aliased_block_bytes + persist_bytes + 32 * page.APPLE_PAGE_SIZE);
+    const scratch_bytes = try page.alignUp(aliased_block_bytes + persist_bytes + serial_snap_extra_bytes + 32 * page.APPLE_PAGE_SIZE);
     // Update live admission with exact required wired footprint (enforcing `--strict-live-ram` before mlock).
     const scratch_new_bytes: u64 = scratch_bytes + vis_sidecar_bytes;
     if (wired_budget.enforce_process_ledger) {
@@ -2684,6 +2762,13 @@ pub fn loadInternal(
         })
     else
         null;
+    var gdn_conv_base_off: u64 = 0;
+    var gdn_conv_contig_ok: bool = (num_gdn_layers > 0);
+    if (num_gdn_layers > 0 and gdn_conv_layer_stride_bytes > 0) {
+        const gdn_conv_slab = try scratch_arena.allocAligned(gdn_conv_layer_stride_bytes * @as(usize, num_gdn_layers), 64);
+        @memset(gdn_conv_slab, 0);
+        gdn_conv_base_off = scratch_arena.offsetOf(gdn_conv_slab.ptr);
+    }
     const kda_arena: ?hybrid.GdnStateArena = if (num_kda_layers > 0)
         try hybrid.GdnStateArena.init(&scratch_arena, .{
             .num_gdn_layers = num_kda_layers,
@@ -2693,6 +2778,48 @@ pub fn loadInternal(
         })
     else
         null;
+    var kda_conv_base_off: u64 = 0;
+    var kda_conv_contig_ok: bool = (num_kda_layers > 0);
+    if (num_kda_layers > 0 and kda_conv_layer_stride_bytes > 0) {
+        const kda_conv_slab = try scratch_arena.allocAligned(kda_conv_layer_stride_bytes * @as(usize, num_kda_layers), 64);
+        @memset(kda_conv_slab, 0);
+        kda_conv_base_off = scratch_arena.offsetOf(kda_conv_slab.ptr);
+    }
+    const serial_gdn_snapshot_pool: ?hybrid.GdnSnapshotPool = if (serial_snap_slots > 0 and num_gdn_layers > 0)
+        try hybrid.GdnSnapshotPool.init(&scratch_arena, .{
+            .state = .{
+                .num_gdn_layers = num_gdn_layers,
+                .num_v_heads = config.linear_num_value_heads,
+                .head_k_dim = config.linear_key_head_dim,
+                .head_v_dim = config.linear_value_head_dim,
+            },
+            .conv_f16_per_layer = gdn_conv_f16_per_layer,
+            .max_snapshots = serial_snap_slots,
+        })
+    else
+        null;
+    const serial_kda_snapshot_pool: ?hybrid.GdnSnapshotPool = if (serial_snap_slots > 0 and num_kda_layers > 0)
+        try hybrid.GdnSnapshotPool.init(&scratch_arena, .{
+            .state = .{
+                .num_gdn_layers = num_kda_layers,
+                .num_v_heads = config.kda_num_heads,
+                .head_k_dim = config.kda_head_dim,
+                .head_v_dim = config.kda_head_dim,
+            },
+            .conv_f16_per_layer = kda_conv_f16_per_layer,
+            .max_snapshots = serial_snap_slots,
+        })
+    else
+        null;
+    var serial_qwen4_ple_snap_off: u64 = 0;
+    var serial_qwen4_ple_snap_slots: u8 = 0;
+    if (serial_snap_slots > 0 and has_qwen4_ple and qwen4_ple_snap_slot_bytes > 0) {
+        const ple_snap_bytes = try page.alignUp(qwen4_ple_snap_slot_bytes * @as(usize, serial_snap_slots));
+        const ple_snap_raw = try scratch_arena.allocPages(ple_snap_bytes);
+        @memset(ple_snap_raw, 0);
+        serial_qwen4_ple_snap_off = scratch_arena.offsetOf(ple_snap_raw.ptr);
+        serial_qwen4_ple_snap_slots = serial_snap_slots;
+    }
 
     const out_tok_raw = try scratch_arena.allocAligned(logits_cap * 4, 64);
     const logits_raw = try scratch_arena.allocAligned(logits_cap * config.vocab_size * 2, 64);
@@ -3372,9 +3499,15 @@ pub fn loadInternal(
                 }
                 const conv_hist = if (conv_k > 1) conv_k - 1 else 1;
                 const conv_d = 2 * qk_d + v_d;
-                const cs_r = try scratch_arena.allocAligned(@as(usize, conv_hist) * conv_d * 2, 64);
+                const cs_off: u64 = if (gdn_conv_contig_ok and conv_hist <= gdn_conv_hist and gdn_conv_layer_stride_bytes > 0)
+                    gdn_conv_base_off + @as(u64, gdn_cursor) * @as(u64, @intCast(gdn_conv_layer_stride_bytes))
+                else blk_cs: {
+                    gdn_conv_contig_ok = false;
+                    const cs_r = try scratch_arena.allocAligned(@as(usize, conv_hist) * conv_d * 2, 64);
+                    @memset(cs_r, 0);
+                    break :blk_cs scratch_arena.offsetOf(cs_r.ptr);
+                };
                 const cst_r = try scratch_arena.allocAligned(@as(usize, conv_hist) * conv_d * 2, 64);
-                @memset(cs_r, 0);
                 @memset(cst_r, 0);
 
                 attn_union = .{ .gdn = .{
@@ -3400,7 +3533,7 @@ pub fn loadInternal(
                     .tree_q_raw_host = std.mem.bytesAsSlice(f16, @as([]align(2) u8, @alignCast(tqr_r))),
                     .tree_k_raw_off = scratch_arena.offsetOf(tkr_r.ptr),
                     .tree_v_raw_off = scratch_arena.offsetOf(tvr_r.ptr),
-                    .conv_state_off = scratch_arena.offsetOf(cs_r.ptr),
+                    .conv_state_off = cs_off,
                     .conv_state_tmp_off = scratch_arena.offsetOf(cst_r.ptr),
                     .wp_k_off = wp_k_off,
                     .wp_v_off = wp_v_off,
@@ -4325,9 +4458,15 @@ pub fn loadInternal(
 
                 const conv_hist = if (conv_k > 1) conv_k - 1 else 1;
                 const conv_d = 3 * qkv_d;
-                const cs_r = try scratch_arena.allocAligned(@as(usize, conv_hist) * conv_d * 2, 64);
+                const cs_off: u64 = if (kda_conv_contig_ok and conv_hist <= kda_conv_hist and kda_conv_layer_stride_bytes > 0)
+                    kda_conv_base_off + @as(u64, kda_cursor) * @as(u64, @intCast(kda_conv_layer_stride_bytes))
+                else blk_kcs: {
+                    kda_conv_contig_ok = false;
+                    const cs_r = try scratch_arena.allocAligned(@as(usize, conv_hist) * conv_d * 2, 64);
+                    @memset(cs_r, 0);
+                    break :blk_kcs scratch_arena.offsetOf(cs_r.ptr);
+                };
                 const cst_r = try scratch_arena.allocAligned(@as(usize, conv_hist) * conv_d * 2, 64);
-                @memset(cs_r, 0);
                 @memset(cst_r, 0);
 
                 attn_union = .{ .kda = .{
@@ -4363,7 +4502,7 @@ pub fn loadInternal(
                     .tree_q_raw_off = scratch_arena.offsetOf(tqr_r.ptr),
                     .tree_k_raw_off = scratch_arena.offsetOf(tkr_r.ptr),
                     .tree_v_raw_off = scratch_arena.offsetOf(tvr_r.ptr),
-                    .conv_state_off = scratch_arena.offsetOf(cs_r.ptr),
+                    .conv_state_off = cs_off,
                     .conv_state_tmp_off = scratch_arena.offsetOf(cst_r.ptr),
                 } };
                 kda_cursor += 1;
@@ -5493,6 +5632,23 @@ pub fn loadInternal(
         .wp_ds_engram_emb_host = wp_ds_engram_emb_host,
         .wp_ds_engram_wkv_out_bind = wp_ds_engram_wkv_out_bind,
         .ds_active_multimodal = false,
+        .serial_prefix_snapshot_slots = if (m82_runtime) |rt|
+            rt.serialPrefixSnapshotCapacity()
+        else if ((num_gdn_layers > 0 and !gdn_conv_contig_ok) or (num_kda_layers > 0 and !kda_conv_contig_ok))
+            0
+        else
+            serial_snap_slots,
+        .gdn_conv_base_off = if (gdn_conv_contig_ok) gdn_conv_base_off else 0,
+        .gdn_conv_f16_per_layer = if (gdn_conv_contig_ok) gdn_conv_f16_per_layer else 0,
+        .gdn_conv_layer_stride_f16 = if (gdn_conv_contig_ok) @intCast(gdn_conv_layer_stride_bytes / @sizeOf(f16)) else 0,
+        .kda_conv_base_off = if (kda_conv_contig_ok) kda_conv_base_off else 0,
+        .kda_conv_f16_per_layer = if (kda_conv_contig_ok) kda_conv_f16_per_layer else 0,
+        .kda_conv_layer_stride_f16 = if (kda_conv_contig_ok) @intCast(kda_conv_layer_stride_bytes / @sizeOf(f16)) else 0,
+        .serial_gdn_snapshot_pool = if (gdn_conv_contig_ok) serial_gdn_snapshot_pool else null,
+        .serial_kda_snapshot_pool = if (kda_conv_contig_ok) serial_kda_snapshot_pool else null,
+        .serial_qwen4_ple_snap_off = serial_qwen4_ple_snap_off,
+        .serial_qwen4_ple_snap_slot_bytes = qwen4_ple_snap_slot_bytes,
+        .serial_qwen4_ple_snap_slots = serial_qwen4_ple_snap_slots,
         .load_timings = load_timings,
     };
 }

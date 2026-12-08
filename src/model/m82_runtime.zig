@@ -1359,6 +1359,18 @@ pub const M82LoadContext = struct {
 pub const M82Runtime = struct {
     pub const MAX_BATCH_SLOTS: usize = 16;
     pub const MAX_SCONV_ROLLBACK_STEPS: u32 = 64;
+    pub const SERIAL_PREFIX_MAX_SNAPSHOTS: usize = 2;
+
+    /// Startup-preallocated `M9.23` (`R11`, ADR-0033) serial prefix boundary snapshot
+    /// slot storing `sconv_h_ring` / `sconv_kv_ring` wired offsets and cursors
+    /// (`0` extra full-attention KV tile RAM, `0` hot-path heap allocations).
+    pub const SerialPrefixSnapshotSlot = struct {
+        valid: bool = false,
+        sconv_pos: u32 = 0,
+        dflare_ctx_hist_len: u32 = 0,
+        sconv_h_off: u64 = 0,
+        sconv_kv_off: u64 = 0,
+    };
 
     /// Per-slot speculative rollback metadata (`C30`) tracking full-attention KV
     /// length, `HybridKvRing` SWA logical cursor, `k = 4` `sconv` ring cursor,
@@ -1443,6 +1455,10 @@ pub const M82Runtime = struct {
     sconv_rollback_recorded_steps: u32 = 0,
     sconv_rollback_base_pos: u32 = 0,
     sconv_rollback_snap_valid: bool = false,
+
+    // `M9.23` (`R11`, ADR-0033) startup-preallocated serial prefix boundary snapshots
+    serial_prefix_snap_slots: u8 = 0,
+    serial_prefix_snaps: [SERIAL_PREFIX_MAX_SNAPSHOTS]SerialPrefixSnapshotSlot = @splat(.{}),
 
     // Optional cold-expert NVMe streaming cache (`C3`-`C5`, `C27`)
     cold_cache: ?M82ColdExpertCache = null,
@@ -2320,6 +2336,135 @@ pub const M82Runtime = struct {
         if (self.ctrl_state_mlp.len > 0) @memset(self.ctrl_state_mlp, 0);
         self.dflare_ctx_hist_len = 0;
         self.dflare_ctx_hist_epoch +%= 1;
+        self.invalidateSerialPrefixSnapshots();
+    }
+
+    pub fn serialPrefixSnapshotCapacity(self: *const M82Runtime) u8 {
+        return self.serial_prefix_snap_slots;
+    }
+
+    pub fn invalidateSerialPrefixSnapshots(self: *M82Runtime) void {
+        for (&self.serial_prefix_snaps) |*slot| {
+            slot.valid = false;
+            slot.sconv_pos = 0;
+            slot.dflare_ctx_hist_len = 0;
+        }
+    }
+
+    pub fn invalidateSerialPrefixSnapshotsAbove(self: *M82Runtime, pos: u32) void {
+        for (&self.serial_prefix_snaps) |*slot| {
+            if (slot.valid and slot.sconv_pos > pos) {
+                slot.valid = false;
+                slot.sconv_pos = 0;
+                slot.dflare_ctx_hist_len = 0;
+            }
+        }
+    }
+
+    /// Returns true iff every circular SWA `HybridKvRing` (and active `DFlare`
+    /// history ring) still retains all slots in `[snap_seq_len -| window, snap_seq_len)`
+    /// without wraparound overwrite by subsequent writes up to `max_written_seq_len`.
+    pub fn canRestoreSerialPrefixSnapshot(
+        self: *const M82Runtime,
+        snap_seq_len: u32,
+        max_written_seq_len: u32,
+    ) bool {
+        if (self.family.isInkling2()) {
+            for (self.ink_steps) |st| {
+                const cap = st.kv_ring.ring_capacity;
+                if (cap > 0) {
+                    const win = st.kv_ring.window_size;
+                    const safe_limit: u64 = @as(u64, snap_seq_len -| win) + @as(u64, cap);
+                    if (max_written_seq_len > snap_seq_len and @as(u64, max_written_seq_len) > safe_limit) {
+                        return false;
+                    }
+                }
+            }
+        }
+        if (self.hasDFlareCtxHistory() and self.dflare_ctx_hist_cap > 0) {
+            const safe_limit: u64 = @as(u64, snap_seq_len -| self.dflare_ctx_hist_cap) + @as(u64, self.dflare_ctx_hist_cap);
+            if (max_written_seq_len > snap_seq_len and @as(u64, max_written_seq_len) > safe_limit) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Captures live `sconv_h_ring` / `sconv_kv_ring` and cursors into startup-preallocated
+    /// wired snapshot slot `slot_idx` (`0` hot-path heap allocations).
+    pub fn saveSerialPrefixSnapshot(self: *M82Runtime, slot_idx: u8, expected_seq_len: u32) bool {
+        if (slot_idx >= self.serial_prefix_snap_slots or slot_idx >= SERIAL_PREFIX_MAX_SNAPSHOTS) {
+            return false;
+        }
+        if (self.family.isInkling2() and self.sconv_pos != expected_seq_len) {
+            return false;
+        }
+        var slot = &self.serial_prefix_snaps[slot_idx];
+        const base = self.arena.bytes();
+        if (self.family.isInkling2()) {
+            if (self.sconv_h_ring) |*hr| {
+                if (slot.sconv_h_off == 0) return false;
+                const src = hr.bytes();
+                const off: usize = @intCast(slot.sconv_h_off);
+                if (off + src.len > base.len) return false;
+                @memcpy(base[off .. off + src.len], src);
+            }
+            if (self.sconv_kv_ring) |*kvr| {
+                if (slot.sconv_kv_off == 0) return false;
+                const src = kvr.bytes();
+                const off: usize = @intCast(slot.sconv_kv_off);
+                if (off + src.len > base.len) return false;
+                @memcpy(base[off .. off + src.len], src);
+            }
+        }
+        slot.sconv_pos = expected_seq_len;
+        slot.dflare_ctx_hist_len = self.dflare_ctx_hist_len;
+        slot.valid = true;
+        return true;
+    }
+
+    /// Restores live `sconv_h_ring` / `sconv_kv_ring` and cursors from slot `slot_idx`
+    /// if valid and no SWA/ring wraparound occurred (`0` hot-path heap allocations).
+    pub fn restoreSerialPrefixSnapshot(
+        self: *M82Runtime,
+        slot_idx: u8,
+        expected_seq_len: u32,
+        max_written_seq_len: u32,
+    ) bool {
+        if (slot_idx >= self.serial_prefix_snap_slots or slot_idx >= SERIAL_PREFIX_MAX_SNAPSHOTS) {
+            return false;
+        }
+        const slot = self.serial_prefix_snaps[slot_idx];
+        if (!slot.valid or slot.sconv_pos != expected_seq_len) return false;
+        if (!self.canRestoreSerialPrefixSnapshot(expected_seq_len, max_written_seq_len)) return false;
+
+        const base = self.arena.bytes();
+        if (self.family.isInkling2()) {
+            if (self.sconv_h_ring) |*hr| {
+                if (slot.sconv_h_off == 0) return false;
+                const dst = hr.bytes();
+                const off: usize = @intCast(slot.sconv_h_off);
+                if (off + dst.len > base.len) return false;
+                @memcpy(dst, base[off .. off + dst.len]);
+            }
+            if (self.sconv_kv_ring) |*kvr| {
+                if (slot.sconv_kv_off == 0) return false;
+                const dst = kvr.bytes();
+                const off: usize = @intCast(slot.sconv_kv_off);
+                if (off + dst.len > base.len) return false;
+                @memcpy(dst, base[off .. off + dst.len]);
+            }
+            self.sconv_pos = expected_seq_len;
+        }
+        self.dflare_ctx_hist_len = slot.dflare_ctx_hist_len;
+        self.dflare_ctx_hist_epoch +%= 1;
+        self.last_verified_nodes = 0;
+        self.active_batch_slot_count = 0;
+        self.sconv_rollback_snap_valid = false;
+        self.sconv_rollback_recorded_steps = 0;
+        self.loop_cd_think.reset();
+        self.invalidateSerialPrefixSnapshotsAbove(expected_seq_len);
+        return true;
     }
 
     pub fn deinit(self: *M82Runtime, allocator: std.mem.Allocator, compute: metal.Compute) void {
@@ -2519,9 +2664,10 @@ pub const M82Runtime = struct {
         }
 
         if (family.isInkling2()) {
-            try loadInkling2(allocator, rt, ctx, &f32_pool, q_dim, kv_dim, eff_steps, arena_plan.split_kv);
+            try loadInkling2(allocator, rt, ctx, &f32_pool, q_dim, kv_dim, eff_steps, arena_plan.split_kv, arena_plan.serial_snap_slots);
         } else if (family.isHy4()) {
             try loadHy4(allocator, rt, ctx, &f32_pool);
+            rt.serial_prefix_snap_slots = arena_plan.serial_snap_slots;
         } else {
             return error.InvalidConfig;
         }
@@ -6196,6 +6342,7 @@ const GlobalSplitKvScratchSpec = struct {
 const ArenaPlan = struct {
     arena_bytes: usize,
     split_kv: GlobalSplitKvScratchSpec = .{},
+    serial_snap_slots: u8 = 0,
 };
 
 fn globalSplitKvScratchSpec(
@@ -6468,10 +6615,44 @@ fn computeArenaPlan(
         bytes += amf.align64(split_kv.bytes) + 64;
     }
 
+    // Optional `M9.23` (`R11`) startup-preallocated serial prefix boundary snapshots (`0..2` slots)
+    // clamped cleanly to wired headroom (`0 B` extra for Hy4; `sconv_h + sconv_kv` for Inkling 2).
+    var serial_snap_slots: u8 = 0;
+    if (ctx.max_seq_len > 0) {
+        if (cfg.m82_family.isHy4()) {
+            serial_snap_slots = @intCast(M82Runtime.SERIAL_PREFIX_MAX_SNAPSHOTS);
+        } else if (cfg.m82_family.isInkling2()) {
+            const sconv_h_req = try ink_gpu.SconvRingArena.requiredBytes(.{
+                .num_layers = eff_steps * 2,
+                .hidden_dim = cfg.hidden_size,
+            });
+            const sconv_kv_req = try ink_gpu.SconvRingArena.requiredBytes(.{
+                .num_layers = eff_steps * 2,
+                .hidden_dim = @max(cfg.kvDim(), @as(u32, 4)),
+            });
+            const per_slot_bytes: usize = sconv_h_req + sconv_kv_req;
+            const used_now: u64 = if (ctx.wired_budget.enforce_process_ledger)
+                budget_mod.currentProcessWiredBytes()
+            else
+                0;
+            var cand: u8 = @intCast(M82Runtime.SERIAL_PREFIX_MAX_SNAPSHOTS);
+            while (cand > 0) : (cand -= 1) {
+                const need_extra: usize = per_slot_bytes * @as(usize, cand);
+                const cand_total: u64 = try page.alignUp(bytes + need_extra + 128 * 1024);
+                if (used_now + cand_total <= ctx.wired_budget.limit_bytes) {
+                    serial_snap_slots = cand;
+                    bytes += need_extra;
+                    break;
+                }
+            }
+        }
+    }
+
     // Add 128 KiB alignment slack and round up to 16 KiB page boundary.
     return .{
         .arena_bytes = try page.alignUp(bytes + 128 * 1024),
         .split_kv = split_kv,
+        .serial_snap_slots = serial_snap_slots,
     };
 }
 
@@ -6484,6 +6665,7 @@ fn loadInkling2(
     kv_dim: u32,
     eff_steps: u32,
     split_kv: GlobalSplitKvScratchSpec,
+    serial_snap_slots: u8,
 ) !void {
     const cfg = ctx.config;
     const m82c = &cfg.m82_cfg;
@@ -6523,6 +6705,21 @@ fn loadInkling2(
     @memset(rt.sconv_h_ring.?.bytes(), 0);
     rt.sconv_kv_ring = try ink_gpu.SconvRingArena.init(&rt.arena, .{ .num_layers = eff_steps * 2, .hidden_dim = @max(kv_dim, @as(u32, 4)) });
     @memset(rt.sconv_kv_ring.?.bytes(), 0);
+    const snap_cap: usize = @min(@as(usize, serial_snap_slots), M82Runtime.SERIAL_PREFIX_MAX_SNAPSHOTS);
+    for (0..snap_cap) |si| {
+        const h_snap = try rt.arena.allocPages(rt.sconv_h_ring.?.bytes().len);
+        @memset(h_snap, 0);
+        const kv_snap = try rt.arena.allocPages(rt.sconv_kv_ring.?.bytes().len);
+        @memset(kv_snap, 0);
+        rt.serial_prefix_snaps[si] = .{
+            .valid = false,
+            .sconv_pos = 0,
+            .dflare_ctx_hist_len = 0,
+            .sconv_h_off = rt.arena.offsetOf(h_snap.ptr),
+            .sconv_kv_off = rt.arena.offsetOf(kv_snap.ptr),
+        };
+    }
+    rt.serial_prefix_snap_slots = @intCast(snap_cap);
     try rt.initSconvRollbackSnapshots(allocator, @max(max_m, @as(u32, 16)));
     const max_blks: u32 = @min(@as(u32, ink_gpu.MAX_ATTN_RES_BLOCKS), (eff_steps / @max(@as(u32, 1), m82c.n_layers_per_attn_res_block)) + 3);
     rt.attn_res_ring = try ink_gpu.AttnResRingArena.init(&rt.arena, .{
@@ -8748,4 +8945,98 @@ test "H3 M82Runtime per-row LoopCdConfig override resolves uniform GPU vs hetero
     rows_40[35] = cfg_a;
     try std.testing.expect(rt.resolveUniformGpuLoopCdConfig(40, mask_hi) == null);
     rt.setLoopCdRowConfigsOverride(null);
+}
+
+test "M9.23 R11 M82Runtime multi-turn incremental continuation, snapshot save/restore (sconv + HybridKvRing), and SWA wrap guard" {
+    const synth_fixtures = @import("graph/synth_fixtures.zig");
+    const gpa = std.testing.allocator;
+
+    var bundle = try synth_fixtures.buildSynthInkling2LoopAmf(gpa, null);
+    defer {
+        bundle.cfg.deinit(gpa);
+        gpa.free(bundle.amf_bytes);
+    }
+
+    var model = try graph.GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .startup_canary = false,
+    });
+    defer model.deinit(gpa);
+
+    var oracle = try graph.GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 128,
+        .max_tree_nodes = 16,
+        .startup_canary = false,
+    });
+    defer oracle.deinit(gpa);
+
+    const rt = model.m82 orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 2), rt.serialPrefixSnapshotCapacity());
+    try std.testing.expectEqual(@as(u8, 2), model.serialPrefixSnapshotCapacity());
+
+    // 1. Tier 1 monotonic continuation on Inkling2 (`sconv_h`, `sconv_kv`, `HybridKvRing` SWA+Global).
+    const turn1 = [_]u32{ 2, 7, 13, 19, 29 };
+    const prep1 = try model.prepareSerialPrefix(&turn1, 0);
+    try std.testing.expectEqual(graph.GraphModel.SerialPrefixPrepareMode.full_reset, prep1.mode);
+    const d0 = try model.prefillChunk(&turn1, 0, true);
+    const d1 = try model.stepDecode(d0, 5);
+    _ = try model.stepDecode(d1, 6);
+    try std.testing.expectEqual(@as(u32, 7), model.seq_len);
+    try std.testing.expectEqual(@as(u32, 7), rt.sconv_pos);
+
+    const turn2 = [_]u32{ 2, 7, 13, 19, 29, d0, d1, 37, 43, 53 };
+    const prep2 = try model.prepareSerialPrefix(&turn2, 0);
+    try std.testing.expectEqual(graph.GraphModel.SerialPrefixPrepareMode.lcp_continuation, prep2.mode);
+    try std.testing.expectEqual(@as(u32, 7), prep2.start_pos);
+    const reuse_tok2 = try model.prefillChunk(turn2[7..], 7, true);
+    const reuse_lg2 = model.readLastLogitsF16();
+
+    oracle.resetKvCache();
+    const oracle_tok2 = try oracle.prefillChunk(&turn2, 0, true);
+    const oracle_lg2 = oracle.readLastLogitsF16();
+    try std.testing.expectEqual(oracle_tok2, reuse_tok2);
+    for (oracle_lg2, reuse_lg2) |o_v, r_v| {
+        try std.testing.expectEqual(@as(u16, @bitCast(o_v)), @as(u16, @bitCast(r_v)));
+    }
+
+    // 2. Tier 2 boundary snapshot save/restore across divergent branches (0-ULP parity).
+    model.resetKvCache();
+    const prefix = [_]u32{ 5, 11, 17, 23, 31 };
+    const branch_a_tail = [_]u32{ 41, 47, 59 };
+    _ = try model.prefillChunk(&prefix, 0, false);
+    try std.testing.expect(try model.saveSerialPrefixSnapshot(0));
+    const a_tok = try model.prefillChunk(&branch_a_tail, 5, true);
+    _ = try model.stepDecode(a_tok, 8);
+    try std.testing.expectEqual(@as(u32, 9), model.seq_len);
+    try std.testing.expectEqual(@as(u32, 9), rt.sconv_pos);
+
+    const branch_b = [_]u32{ 5, 11, 17, 23, 31, 42, 48, 52, 57 };
+    const prep_b = try model.prepareSerialPrefix(&branch_b, 0);
+    try std.testing.expectEqual(graph.GraphModel.SerialPrefixPrepareMode.snapshot_restore, prep_b.mode);
+    try std.testing.expectEqual(@as(u32, 5), prep_b.start_pos);
+    try std.testing.expectEqual(@as(u32, 5), rt.sconv_pos);
+    const b_tok = try model.prefillChunk(branch_b[5..], 5, true);
+    const b_lg = model.readLastLogitsF16();
+
+    oracle.resetKvCache();
+    const oracle_b_tok = try oracle.prefillChunk(&branch_b, 0, true);
+    const oracle_b_lg = oracle.readLastLogitsF16();
+    try std.testing.expectEqual(oracle_b_tok, b_tok);
+    for (oracle_b_lg, b_lg) |o_v, r_v| {
+        try std.testing.expectEqual(@as(u16, @bitCast(o_v)), @as(u16, @bitCast(r_v)));
+    }
+
+    // 3. SWA circular ring wraparound guard fails closed when max_written exceeds safe ring limit.
+    var min_swa_safe_cap: ?u32 = null;
+    for (rt.ink_steps) |st| {
+        if (st.kv_ring.ring_capacity > 0) {
+            const safe_at_5: u32 = (5 -| st.kv_ring.window_size) + st.kv_ring.ring_capacity;
+            min_swa_safe_cap = if (min_swa_safe_cap) |prev| @min(prev, safe_at_5) else safe_at_5;
+        }
+    }
+    if (min_swa_safe_cap) |safe_lim| {
+        try std.testing.expect(rt.canRestoreSerialPrefixSnapshot(5, safe_lim));
+        try std.testing.expect(!rt.canRestoreSerialPrefixSnapshot(5, safe_lim + 1));
+    }
 }
