@@ -18,6 +18,7 @@ const vision_mod = @import("../../gpu/vision.zig");
 const vmstat = @import("../../platform/vmstat.zig");
 
 const model_types_mod = @import("model_types.zig");
+const exec_wide_mod = @import("exec_wide.zig");
 
 const GraphLoadError = model_types_mod.GraphLoadError;
 const WeightShard = model_types_mod.WeightShard;
@@ -448,7 +449,7 @@ pub fn preallocateMultimodalScratch(
     var desired_stage_bytes: usize = 0;
     if (self.vision_state.hasLoadedWeights()) {
         if (self.vision_state.runtime.scratch) |sc| {
-            const need_stage = (sc.lm_embeds_off < self.vision_state.tr_scratch_bytes);
+            const need_stage = (sc.lm_embeds_off < self.vision_state.tr_scratch_bytes) or (self.vision_state.aliased_saved_bytes > 0);
             if (need_stage or opts.max_vision_tokens > 0) {
                 const vcfg = self.vision_state.runtime.config;
                 const default_vis_toks: u32 = vcfg.maxMergedTokens() catch return error.Overflow;
@@ -710,13 +711,67 @@ pub fn runMultimodalPrefillChunks(
     vision_tower_active: bool,
     vision_placement: vision_mod.VisionPlacement,
 ) MultimodalPrefillError!MultimodalPrefillResult {
+    return runMultimodalPrefillChunksFromOffset(
+        self,
+        allocator,
+        prefix_tokens,
+        suffix_tokens,
+        total_vis_tokens,
+        grid,
+        next_mrope_pos,
+        all_pos3d,
+        vis_embeds_bind,
+        width,
+        height,
+        frame_count,
+        all_zc,
+        all_aligned,
+        vision_encode_us,
+        compute_logits,
+        vision_tower_active,
+        vision_placement,
+        0,
+        true,
+    );
+}
+
+pub fn runMultimodalPrefillChunksFromOffset(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    total_vis_tokens: u32,
+    grid: vision_mod.VisionGridSpec,
+    next_mrope_pos: u32,
+    all_pos3d: []const hybrid.Pos3D,
+    vis_embeds_bind: metal.BufferBinding,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    all_zc: bool,
+    all_aligned: bool,
+    vision_encode_us: f64,
+    compute_logits: bool,
+    vision_tower_active: bool,
+    vision_placement: vision_mod.VisionPlacement,
+    start_offset: u32,
+    reset_kv: bool,
+) MultimodalPrefillError!MultimodalPrefillResult {
     const prefix_u32: u32 = std.math.cast(u32, prefix_tokens.len) orelse return error.SequenceFull;
     const suffix_u32: u32 = std.math.cast(u32, suffix_tokens.len) orelse return error.SequenceFull;
     const pre_vis = std.math.add(u32, prefix_u32, total_vis_tokens) catch return error.SequenceFull;
     const total_tokens = std.math.add(u32, pre_vis, suffix_u32) catch return error.SequenceFull;
     if (total_tokens > self.max_seq_len) return error.SequenceFull;
+    if (all_pos3d.len != total_tokens) return error.InvalidBatchSize;
+    if (reset_kv) {
+        if (start_offset != 0) return error.InvalidBatchSize;
+    } else {
+        if (start_offset > total_tokens or start_offset != self.seq_len) return error.InvalidBatchSize;
+    }
 
-    try self.mm_scratch.ensureHostBuffers(allocator, @max(total_tokens, self.max_seq_len));
+    if (self.mm_scratch.full_toks.len < total_tokens) {
+        try self.mm_scratch.ensureHostBuffers(allocator, @max(total_tokens, self.max_seq_len));
+    }
     const full_toks = self.mm_scratch.full_toks[0..total_tokens];
     const vis_tok_id: u32 = if (self.config.image_token_id > 0 and self.config.image_token_id < self.config.vocab_size)
         self.config.image_token_id
@@ -725,28 +780,33 @@ pub fn runMultimodalPrefillChunks(
     @memcpy(full_toks[0..prefix_u32], prefix_tokens);
     @memset(full_toks[prefix_u32 .. prefix_u32 + total_vis_tokens], vis_tok_id);
     @memcpy(full_toks[prefix_u32 + total_vis_tokens .. total_tokens], suffix_tokens);
+    for (full_toks[start_offset..total_tokens]) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
 
     // Prefill `[prefix | vision | suffix]` in causal chunks with true 3D MRoPE + GPU visual embed injection.
-    self.resetKvCache();
-    const chunk_cap: usize = @max(@as(usize, 1), @as(usize, self.max_tree_nodes));
+    // Uses G35 wide chunks (`prefillWideChunkEx`, up to 512 tokens) when safe and enabled, or falls back
+    // to narrow `max_tree_nodes` chunks for CED / DS-V4.1 / m82 / `.tree64` / multi-loop cold / early-exit.
+    if (reset_kv) {
+        self.resetKvCache();
+    }
+    const use_wide = self.usesWideGpuPrefill() and !self.config.isCausalEncDec() and !self.is_ds_v41_attn;
+    const chunk_cap: usize = if (use_wide)
+        @max(@as(usize, 1), @as(usize, self.prefillChunkCap()))
+    else
+        @max(@as(usize, 1), @as(usize, self.max_tree_nodes));
     const vis_start: usize = prefix_u32;
     const vis_end: usize = prefix_u32 + total_vis_tokens;
-    var offset: usize = 0;
-    var first_tok: u32 = 0;
+    var offset: usize = start_offset;
+    var first_tok: u32 = if (start_offset == total_tokens and compute_logits and self.last_logits_row < self.out_token_ids_host.len)
+        self.out_token_ids_host[self.last_logits_row]
+    else
+        0;
 
     while (offset < total_tokens) {
         const take: usize = @min(chunk_cap, total_tokens - offset);
         const cur_base: u32 = @intCast(offset);
         const is_last_chunk = (offset + take == total_tokens);
-
-        var pos_buf: [hybrid.MAX_TREE_NODES]u32 = undefined;
-        var mask_buf: [hybrid.MAX_TREE_NODES]u64 = undefined;
-        var accept_nodes: [hybrid.MAX_TREE_NODES]u16 = undefined;
-        for (0..take) |i| {
-            pos_buf[i] = cur_base + @as(u32, @intCast(i));
-            mask_buf[i] = if (i == 63) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(i + 1)) - 1);
-            accept_nodes[i] = @intCast(i);
-        }
 
         // Determine overlap of `[offset, offset + take)` with visual token range `[vis_start, vis_end)`.
         const ov_lo = @max(offset, vis_start);
@@ -758,30 +818,55 @@ pub fn runMultimodalPrefillChunks(
             .src_row_offset = @intCast(ov_lo - vis_start),
         } else null;
 
-        try self.retireBeforeCommitRange(cur_base, @intCast(take));
-        const vr = try self.runForwardInternal(
-            full_toks[offset .. offset + take],
-            pos_buf[0..take],
-            mask_buf[0..take],
-            cur_base,
-            self.effective_max_loops,
-            is_last_chunk and compute_logits,
-            0,
-            null,
-            true,
-            all_pos3d[offset .. offset + take],
-            vis_ov,
-        );
-        for (0..take) |i| {
-            self.token_history[cur_base + @as(u32, @intCast(i))] = full_toks[offset + i];
-        }
-        if (self.enable_feature_taps) {
-            try self.commitFeatureTaps(accept_nodes[0..take]);
-        }
-        self.seq_len = cur_base + @as(u32, @intCast(take));
-        try self.retireExcessCompletedChunks();
-        if (is_last_chunk and compute_logits) {
-            first_tok = vr.argmax_tokens[take - 1];
+        if (use_wide) {
+            const chunk_tok = try exec_wide_mod.prefillWideChunkEx(
+                self,
+                full_toks[offset .. offset + take],
+                cur_base,
+                is_last_chunk,
+                is_last_chunk and compute_logits,
+                self.enable_feature_taps or self.compute_all_logits,
+                all_pos3d[offset .. offset + take],
+                vis_ov,
+            );
+            if (is_last_chunk and compute_logits) {
+                first_tok = chunk_tok;
+            }
+        } else {
+            var pos_buf: [hybrid.MAX_TREE_NODES]u32 = undefined;
+            var mask_buf: [hybrid.MAX_TREE_NODES]u64 = undefined;
+            var accept_nodes: [hybrid.MAX_TREE_NODES]u16 = undefined;
+            for (0..take) |i| {
+                pos_buf[i] = cur_base + @as(u32, @intCast(i));
+                mask_buf[i] = if (i == 63) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(i + 1)) - 1);
+                accept_nodes[i] = @intCast(i);
+            }
+
+            try self.retireBeforeCommitRange(cur_base, @intCast(take));
+            const vr = try self.runForwardInternal(
+                full_toks[offset .. offset + take],
+                pos_buf[0..take],
+                mask_buf[0..take],
+                cur_base,
+                self.effective_max_loops,
+                is_last_chunk and compute_logits,
+                0,
+                null,
+                true,
+                all_pos3d[offset .. offset + take],
+                vis_ov,
+            );
+            for (0..take) |i| {
+                self.token_history[cur_base + @as(u32, @intCast(i))] = full_toks[offset + i];
+            }
+            if (self.enable_feature_taps) {
+                try self.commitFeatureTaps(accept_nodes[0..take]);
+            }
+            self.seq_len = cur_base + @as(u32, @intCast(take));
+            try self.retireExcessCompletedChunks();
+            if (is_last_chunk and compute_logits) {
+                first_tok = vr.argmax_tokens[take - 1];
+            }
         }
         offset += take;
     }
@@ -923,10 +1008,11 @@ pub fn prefillMultimodalVisionTower(
         }
     }
 
-    // If `sc.lm_embeds_off` aliases `tr_arena` `[0 .. tr_scratch_bytes)`, stage emitted embeddings
-    // into the startup-preallocated `vision_state.stage_buf` (or reusable `mm_scratch.stage_buf`)
-    // so steady-state calls perform 0 `mmap`/`mlock` (`F21.2`, `F15.4`, `M4`).
-    const need_stage = (sc.lm_embeds_off < self.vision_state.tr_scratch_bytes);
+    // If `sc.lm_embeds_off` aliases `tr_arena` or `wp_arena` (whenever `aliased_saved_bytes > 0`),
+    // stage emitted embeddings into the startup-preallocated `vision_state.stage_buf` (or reusable
+    // `mm_scratch.stage_buf`) so wide/tree prefill chunks never overwrite visual embeddings and
+    // steady-state calls perform 0 `mmap`/`mlock` (`F21.2`, `F15.4`, `M4`, `G35`).
+    const need_stage = (sc.lm_embeds_off < self.vision_state.tr_scratch_bytes) or (self.vision_state.aliased_saved_bytes > 0);
     var vis_embeds_bind = sc.lmEmbedsBinding();
     var use_vision_prealloc_stage = false;
     if (need_stage) {
@@ -1971,7 +2057,7 @@ pub fn initGraphVisionState(
         if (stage_arena_opt) |*sa| sa.deinit();
     }
     if (rt.scratch) |sc| {
-        if (sc.lm_embeds_off < tr_scratch_bytes) {
+        if (sc.lm_embeds_off < tr_scratch_bytes or vis_aliased_saved_bytes > 0) {
             const max_vis_toks = try vcfg.maxMergedTokens();
             const stage_raw = std.math.mul(usize, max_vis_toks, @as(usize, vcfg.lm_hidden) * @sizeOf(f16)) catch return error.Overflow;
             const alloc_stage_bytes = try page.alignUp(@max(stage_raw, page.APPLE_PAGE_SIZE));
@@ -2141,4 +2227,619 @@ pub fn initGraphVisionState(
         .tr_scratch_bytes = tr_scratch_bytes,
         .is_sidecar = is_sidecar,
     };
+}
+
+fn computeLogitsParity(a: []const f16, b: []const f16) struct { max_abs_diff: f64, cos_sim: f64 } {
+    var max_abs: f64 = 0.0;
+    var dot: f64 = 0.0;
+    var na: f64 = 0.0;
+    var nb: f64 = 0.0;
+    for (a, b) |av, bv| {
+        const af: f64 = @floatCast(av);
+        const bf: f64 = @floatCast(bv);
+        const diff = @abs(af - bf);
+        if (diff > max_abs) max_abs = diff;
+        dot += af * bf;
+        na += af * af;
+        nb += bf * bf;
+    }
+    const denom = @sqrt(na) * @sqrt(nb);
+    return .{
+        .max_abs_diff = max_abs,
+        .cos_sim = if (denom > 0.0) dot / denom else 1.0,
+    };
+}
+
+test "M9.23 G35 wide-chunk multimodal prefill parity vs narrow tree64 (GDN+QSA + ViT sidecar)" {
+    const synth_fixtures = @import("synth_fixtures.zig");
+    const allocator = std.testing.allocator;
+
+    const tmp_dir = try synth_fixtures.makeTestTempDir(allocator, "m923_g35_qwen4_mm");
+    defer {
+        synth_fixtures.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthQwen4TestBundle(allocator, 8, 2, 0, 1, 0, null);
+    defer bundle.deinit(allocator);
+    bundle.cfg.qsa_window_size = 0;
+
+    const vis_bytes = try synth_fixtures.buildSynthVisionTowerAmfBytes(allocator, .{
+        .num_layers = 2,
+        .vis_hidden = 64,
+        .vis_intermediate = 128,
+        .lm_hidden = bundle.cfg.hidden_size,
+        .merger_hidden = 128,
+        .patch_size = 16,
+        .t_patch = 2,
+        .spatial_merge = 2,
+        .q4_qkv = true,
+    });
+    defer allocator.free(vis_bytes);
+    const vis_path = try std.fs.path.joinZ(allocator, &.{ tmp_dir, "vision_g35.amf" });
+    defer {
+        synth_fixtures.removeTestFile(vis_path);
+        allocator.free(vis_path);
+    }
+    try synth_fixtures.writeBytesFile(vis_path, vis_bytes);
+
+    var wide_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+    });
+    defer wide_m.deinit(allocator);
+
+    var narrow_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+    });
+    defer narrow_m.deinit(allocator);
+
+    try std.testing.expect(wide_m.usesWideGpuPrefill());
+    try std.testing.expectEqual(@as(u32, 64), wide_m.wide_prefill_max_tokens);
+    try std.testing.expect(wide_m.visionAliasedSavedBytes() > 0);
+    try std.testing.expect(wide_m.vision_state.stage_buf != null);
+    try std.testing.expect(!narrow_m.usesWideGpuPrefill());
+
+    // 256x256 HEVC 2-frame clip -> 16x16 raw patches -> 2x2 merge -> 8x8 = 64 visual tokens.
+    // Total tokens = 13 prefix + 64 vision + 19 suffix = 96 (> wide_cap=64 and > tree_cap=16),
+    // exercising partial visual overlap across wide chunk boundary [0..64) and [64..96).
+    const clip = try metal.VtClip.encodeTestClip(.hevc, 256, 256, 2, 30);
+    defer clip.close();
+    const dec_w = try metal.VtDecodeSession.init(wide_m.device, clip, .nv12);
+    defer dec_w.close();
+    const fw0 = try dec_w.decodeFrame(clip, 0);
+    defer fw0.close();
+    const fw1 = try dec_w.decodeFrame(clip, 1);
+    defer fw1.close();
+
+    const dec_n = try metal.VtDecodeSession.init(narrow_m.device, clip, .nv12);
+    defer dec_n.close();
+    const fn0 = try dec_n.decodeFrame(clip, 0);
+    defer fn0.close();
+    const fn1 = try dec_n.decodeFrame(clip, 1);
+    defer fn1.close();
+
+    const prefix = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49 };
+    const suffix = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67, 71, 75 };
+
+    try wide_m.preallocateMultimodalScratch(allocator, .{});
+    const host_allocs_before = wide_m.mm_scratch.host_alloc_count;
+    const stage_allocs_before = wide_m.mm_scratch.stage_alloc_count;
+
+    const res_wide = try wide_m.prefillMultimodal(allocator, &prefix, &suffix, &.{ fw0, fw1 }, .{
+        .anyres_mode = .smart_resize,
+        .compute_logits = true,
+    });
+    const res_wide_repeat = try wide_m.prefillMultimodal(allocator, &prefix, &suffix, &.{ fw0, fw1 }, .{
+        .anyres_mode = .smart_resize,
+        .compute_logits = true,
+    });
+    try std.testing.expectEqual(host_allocs_before, wide_m.mm_scratch.host_alloc_count);
+    try std.testing.expectEqual(stage_allocs_before, wide_m.mm_scratch.stage_alloc_count);
+    try std.testing.expectEqual(res_wide.first_token, res_wide_repeat.first_token);
+
+    const res_narrow = try narrow_m.prefillMultimodal(allocator, &prefix, &suffix, &.{ fn0, fn1 }, .{
+        .anyres_mode = .smart_resize,
+        .compute_logits = true,
+    });
+
+    try std.testing.expectEqual(@as(u32, 64), res_wide.vision_tokens);
+    try std.testing.expectEqual(@as(u32, 96), res_wide.total_prompt_tokens);
+    try std.testing.expectEqual(res_narrow.vision_tokens, res_wide.vision_tokens);
+    try std.testing.expectEqual(res_narrow.total_prompt_tokens, res_wide.total_prompt_tokens);
+    try std.testing.expectEqual(res_narrow.next_mrope_pos, res_wide.next_mrope_pos);
+    // 13 prefix + max(1, 8, 8) + 19 suffix = 40.
+    try std.testing.expectEqual(@as(u32, 40), res_wide.next_mrope_pos);
+    try std.testing.expectEqual(narrow_m.seq_len, wide_m.seq_len);
+    try std.testing.expectEqual(narrow_m.mrope_next_pos, wide_m.mrope_next_pos);
+    try std.testing.expectEqual(@as(u32, 40), wide_m.mrope_next_pos);
+    try std.testing.expectEqualSlices(u32, narrow_m.token_history[0..96], wide_m.token_history[0..96]);
+    try std.testing.expectEqual(res_narrow.first_token, res_wide.first_token);
+
+    const parity = computeLogitsParity(wide_m.readLastLogitsF16(), narrow_m.readLastLogitsF16());
+    try std.testing.expect(parity.cos_sim >= 0.99999);
+    try std.testing.expect(parity.max_abs_diff <= 0.05);
+
+    var tok_w = res_wide.first_token;
+    var tok_n = res_narrow.first_token;
+    for (0..4) |step| {
+        const pos: u32 = res_wide.total_prompt_tokens + @as(u32, @intCast(step));
+        tok_w = try wide_m.stepDecode(tok_w, pos);
+        tok_n = try narrow_m.stepDecode(tok_n, pos);
+        try std.testing.expectEqual(tok_n, tok_w);
+        try std.testing.expectEqual(narrow_m.mrope_next_pos, wide_m.mrope_next_pos);
+        try std.testing.expectEqual(res_wide.next_mrope_pos + @as(u32, @intCast(step + 1)), wide_m.mrope_next_pos);
+    }
+}
+
+test "M9.23 G35 wide-chunk multimodal prefill parity on G26-GQA 3D MRoPE" {
+    const synth_fixtures = @import("synth_fixtures.zig");
+    const allocator = std.testing.allocator;
+
+    var bundle = try synth_fixtures.buildSynthLoopDenseBundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 128,
+        .num_layers = 4,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .intermediate_size = 128,
+        .mode = .single_pass,
+        .max_loops = 1,
+    });
+    defer bundle.deinit(allocator);
+    bundle.cfg.is_qwen3_5 = true;
+    bundle.cfg.mrope_section = .{ .section = .{ 8, 12, 12 } };
+
+    var wide_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+    });
+    defer wide_m.deinit(allocator);
+    wide_m.allow_synthetic_vision_for_test = true;
+
+    var narrow_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+    });
+    defer narrow_m.deinit(allocator);
+    narrow_m.allow_synthetic_vision_for_test = true;
+
+    try std.testing.expect(wide_m.usesWideGpuPrefill());
+    try std.testing.expect(bundle.cfg.usesG26GlobalGqa());
+    try std.testing.expect(!narrow_m.usesWideGpuPrefill());
+
+    const clip = try metal.VtClip.encodeTestClip(.hevc, 256, 256, 2, 30);
+    defer clip.close();
+    const dec_w = try metal.VtDecodeSession.init(wide_m.device, clip, .nv12);
+    defer dec_w.close();
+    const fw0 = try dec_w.decodeFrame(clip, 0);
+    defer fw0.close();
+    const fw1 = try dec_w.decodeFrame(clip, 1);
+    defer fw1.close();
+
+    const dec_n = try metal.VtDecodeSession.init(narrow_m.device, clip, .nv12);
+    defer dec_n.close();
+    const fn0 = try dec_n.decodeFrame(clip, 0);
+    defer fn0.close();
+    const fn1 = try dec_n.decodeFrame(clip, 1);
+    defer fn1.close();
+
+    const prefix = [_]u32{ 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42 };
+    const suffix = [_]u32{ 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68 };
+
+    const res_wide = try wide_m.prefillMultimodal(allocator, &prefix, &suffix, &.{ fw0, fw1 }, .{
+        .patch_size = 16,
+        .t_patch = 2,
+        .spatial_merge = 2,
+        .compute_logits = true,
+    });
+    const res_narrow = try narrow_m.prefillMultimodal(allocator, &prefix, &suffix, &.{ fn0, fn1 }, .{
+        .patch_size = 16,
+        .t_patch = 2,
+        .spatial_merge = 2,
+        .compute_logits = true,
+    });
+
+    try std.testing.expectEqual(@as(u32, 64), res_wide.vision_tokens);
+    try std.testing.expectEqual(@as(u32, 92), res_wide.total_prompt_tokens);
+    try std.testing.expectEqual(res_narrow.next_mrope_pos, res_wide.next_mrope_pos);
+    try std.testing.expectEqual(@as(u32, 36), res_wide.next_mrope_pos);
+    try std.testing.expectEqual(narrow_m.seq_len, wide_m.seq_len);
+    try std.testing.expectEqual(narrow_m.mrope_next_pos, wide_m.mrope_next_pos);
+    try std.testing.expectEqualSlices(u32, narrow_m.token_history[0..92], wide_m.token_history[0..92]);
+    try std.testing.expectEqual(res_narrow.first_token, res_wide.first_token);
+
+    const parity = computeLogitsParity(wide_m.readLastLogitsF16(), narrow_m.readLastLogitsF16());
+    try std.testing.expect(parity.cos_sim >= 0.99999);
+    try std.testing.expect(parity.max_abs_diff <= 0.05);
+
+    var tok_w = res_wide.first_token;
+    var tok_n = res_narrow.first_token;
+    for (0..4) |step| {
+        const pos: u32 = res_wide.total_prompt_tokens + @as(u32, @intCast(step));
+        tok_w = try wide_m.stepDecode(tok_w, pos);
+        tok_n = try narrow_m.stepDecode(tok_n, pos);
+        try std.testing.expectEqual(tok_n, tok_w);
+        try std.testing.expectEqual(narrow_m.mrope_next_pos, wide_m.mrope_next_pos);
+    }
+}
+
+test "M9.23 G35 incremental multimodal offset prefill (0-ULP aligned + arbitrary offset parity)" {
+    const synth_fixtures = @import("synth_fixtures.zig");
+    const allocator = std.testing.allocator;
+
+    var bundle = try synth_fixtures.buildSynthQwen4TestBundle(allocator, 8, 2, 0, 1, 0, null);
+    defer bundle.deinit(allocator);
+    bundle.cfg.qsa_window_size = 0;
+
+    var full_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+    });
+    defer full_m.deinit(allocator);
+
+    var inc_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+    });
+    defer inc_m.deinit(allocator);
+
+    try std.testing.expect(full_m.usesWideGpuPrefill());
+    try std.testing.expect(inc_m.usesWideGpuPrefill());
+
+    // Build deterministic 16 KiB-aligned visual embeddings for a 6x6 = 36 visual token grid.
+    const vis_tokens: u32 = 36;
+    const grid: vision_mod.VisionGridSpec = .{ .grid_t = 1, .grid_h = 6, .grid_w = 6 };
+    const h: usize = bundle.cfg.hidden_size;
+    const raw_vis_bytes = @as(usize, vis_tokens) * h * @sizeOf(f16);
+    const vis_bytes_aligned = try page.alignUp(@max(raw_vis_bytes, page.APPLE_PAGE_SIZE));
+    const facts = try sysinfo.Facts.read();
+    const dev_info = try full_m.device.info();
+    const budget = budget_mod.Budget.fromHost(facts, dev_info, .{});
+
+    var vis_arena = try arena_mod.WiredArena.init(vis_bytes_aligned, budget);
+    defer vis_arena.deinit();
+    const vis_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, vis_arena.bytes()[0..raw_vis_bytes]));
+    for (vis_f16, 0..) |*slot, idx| {
+        const v: f32 = @sin(@as(f32, @floatFromInt(idx + 1)) * 0.173) * 0.25;
+        slot.* = @floatCast(v);
+    }
+    const vis_buf_full = try metal.Buffer.wrap(full_m.device, vis_arena.bytes());
+    defer vis_buf_full.close();
+    try full_m.compute.makeResident(&.{vis_buf_full});
+    defer {
+        full_m.compute.waitIdleBestEffort();
+        full_m.compute.removeResident(&.{vis_buf_full}) catch |err| {
+            std.debug.panic("removeResident(vis_buf_full) failed: {}", .{err});
+        };
+    }
+    const vis_buf_inc = try metal.Buffer.wrap(inc_m.device, vis_arena.bytes());
+    defer vis_buf_inc.close();
+    try inc_m.compute.makeResident(&.{vis_buf_inc});
+    defer {
+        inc_m.compute.waitIdleBestEffort();
+        inc_m.compute.removeResident(&.{vis_buf_inc}) catch |err| {
+            std.debug.panic("removeResident(vis_buf_inc) failed: {}", .{err});
+        };
+    }
+    const vis_bind_full: metal.BufferBinding = .{ .buffer = vis_buf_full, .offset = 0 };
+    const vis_bind_inc: metal.BufferBinding = .{ .buffer = vis_buf_inc, .offset = 0 };
+
+    // --- Subtest A: Chunk-aligned incremental offset (`turn1_len == 64 == wide_cap`) -> 0-ULP bit-exact ---
+    const prefix = [_]u32{ 1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34 };
+    const suffix_turn1 = [_]u32{ 2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47 };
+    const suffix_turn2 = [_]u32{ 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57 };
+    const suffix_full = suffix_turn1 ++ suffix_turn2;
+    const turn1_len: u32 = @intCast(prefix.len + vis_tokens + suffix_turn1.len); // 12 + 36 + 16 = 64
+    const total_a: u32 = @intCast(prefix.len + vis_tokens + suffix_full.len); // 83
+
+    var planar_t1: [64 * 3]u32 = undefined;
+    var pos3d_t1: [64]hybrid.Pos3D = undefined;
+    const mr_t1 = try vision_mod.buildMultimodalMropePositions(@intCast(prefix.len), grid, @intCast(suffix_turn1.len), &planar_t1);
+    try vision_mod.packMropePlanarToPos3D(&planar_t1, mr_t1.total_tokens, &pos3d_t1);
+
+    var planar_a: [83 * 3]u32 = undefined;
+    var pos3d_a: [83]hybrid.Pos3D = undefined;
+    const mr_a = try vision_mod.buildMultimodalMropePositions(@intCast(prefix.len), grid, @intCast(suffix_full.len), &planar_a);
+    try vision_mod.packMropePlanarToPos3D(&planar_a, mr_a.total_tokens, &pos3d_a);
+
+    const res_full_a = try full_m.runMultimodalPrefillChunks(
+        allocator,
+        &prefix,
+        &suffix_full,
+        vis_tokens,
+        grid,
+        mr_a.next_text_pos,
+        &pos3d_a,
+        vis_bind_full,
+        192,
+        192,
+        2,
+        true,
+        true,
+        0.0,
+        true,
+        false,
+        .gpu,
+    );
+
+    const res_inc_t1 = try runMultimodalPrefillChunksFromOffset(
+        &inc_m,
+        allocator,
+        &prefix,
+        &suffix_turn1,
+        vis_tokens,
+        grid,
+        mr_t1.next_text_pos,
+        &pos3d_t1,
+        vis_bind_inc,
+        192,
+        192,
+        2,
+        true,
+        true,
+        0.0,
+        false,
+        false,
+        .gpu,
+        0,
+        true,
+    );
+    try std.testing.expectEqual(turn1_len, res_inc_t1.total_prompt_tokens);
+    try std.testing.expectEqual(turn1_len, inc_m.seq_len);
+    try std.testing.expectEqual(mr_t1.next_text_pos, inc_m.mrope_next_pos);
+
+    const res_inc_a = try runMultimodalPrefillChunksFromOffset(
+        &inc_m,
+        allocator,
+        &prefix,
+        &suffix_full,
+        vis_tokens,
+        grid,
+        mr_a.next_text_pos,
+        &pos3d_a,
+        vis_bind_inc,
+        192,
+        192,
+        2,
+        true,
+        true,
+        0.0,
+        true,
+        false,
+        .gpu,
+        turn1_len,
+        false,
+    );
+
+    try std.testing.expectEqual(total_a, inc_m.seq_len);
+    try std.testing.expectEqual(full_m.seq_len, inc_m.seq_len);
+    try std.testing.expectEqual(full_m.mrope_next_pos, inc_m.mrope_next_pos);
+    try std.testing.expectEqual(mr_a.next_text_pos, inc_m.mrope_next_pos);
+    try std.testing.expectEqualSlices(u32, full_m.token_history[0..total_a], inc_m.token_history[0..total_a]);
+    try std.testing.expectEqual(res_full_a.first_token, res_inc_a.first_token);
+
+    // Literal 0-ULP bit-exact logits match on chunk-aligned incremental continuation.
+    const logits_full_a = full_m.readLastLogitsF16();
+    const logits_inc_a = inc_m.readLastLogitsF16();
+    try std.testing.expectEqual(logits_full_a.len, logits_inc_a.len);
+    for (logits_full_a, logits_inc_a) |lv_full, lv_inc| {
+        try std.testing.expectEqual(@as(u16, @bitCast(lv_full)), @as(u16, @bitCast(lv_inc)));
+    }
+
+    var dt_full = res_full_a.first_token;
+    var dt_inc = res_inc_a.first_token;
+    for (0..4) |step| {
+        const pos: u32 = total_a + @as(u32, @intCast(step));
+        dt_full = try full_m.stepDecode(dt_full, pos);
+        dt_inc = try inc_m.stepDecode(dt_inc, pos);
+        try std.testing.expectEqual(dt_full, dt_inc);
+        try std.testing.expectEqual(full_m.mrope_next_pos, inc_m.mrope_next_pos);
+    }
+
+    // --- Subtest B: Non-chunk-aligned incremental offset (`turn1_len == 51`) ---
+    const s1_b = suffix_turn1[0..3].*; // 12 + 36 + 3 = 51
+    const s2_b = suffix_turn2; // +19 => total 70
+    const s_full_b = s1_b ++ s2_b;
+    const t1_b_len: u32 = @intCast(prefix.len + vis_tokens + s1_b.len);
+    const total_b: u32 = @intCast(prefix.len + vis_tokens + s_full_b.len);
+
+    var planar_b1: [51 * 3]u32 = undefined;
+    var pos3d_b1: [51]hybrid.Pos3D = undefined;
+    const mr_b1 = try vision_mod.buildMultimodalMropePositions(@intCast(prefix.len), grid, @intCast(s1_b.len), &planar_b1);
+    try vision_mod.packMropePlanarToPos3D(&planar_b1, mr_b1.total_tokens, &pos3d_b1);
+
+    var planar_b: [70 * 3]u32 = undefined;
+    var pos3d_b: [70]hybrid.Pos3D = undefined;
+    const mr_b = try vision_mod.buildMultimodalMropePositions(@intCast(prefix.len), grid, @intCast(s_full_b.len), &planar_b);
+    try vision_mod.packMropePlanarToPos3D(&planar_b, mr_b.total_tokens, &pos3d_b);
+
+    const res_full_b = try full_m.runMultimodalPrefillChunks(
+        allocator,
+        &prefix,
+        &s_full_b,
+        vis_tokens,
+        grid,
+        mr_b.next_text_pos,
+        &pos3d_b,
+        vis_bind_full,
+        192,
+        192,
+        2,
+        true,
+        true,
+        0.0,
+        true,
+        false,
+        .gpu,
+    );
+    _ = try runMultimodalPrefillChunksFromOffset(
+        &inc_m,
+        allocator,
+        &prefix,
+        &s1_b,
+        vis_tokens,
+        grid,
+        mr_b1.next_text_pos,
+        &pos3d_b1,
+        vis_bind_inc,
+        192,
+        192,
+        2,
+        true,
+        true,
+        0.0,
+        false,
+        false,
+        .gpu,
+        0,
+        true,
+    );
+    const res_inc_b = try runMultimodalPrefillChunksFromOffset(
+        &inc_m,
+        allocator,
+        &prefix,
+        &s_full_b,
+        vis_tokens,
+        grid,
+        mr_b.next_text_pos,
+        &pos3d_b,
+        vis_bind_inc,
+        192,
+        192,
+        2,
+        true,
+        true,
+        0.0,
+        true,
+        false,
+        .gpu,
+        t1_b_len,
+        false,
+    );
+    try std.testing.expectEqual(total_b, inc_m.seq_len);
+    try std.testing.expectEqual(full_m.mrope_next_pos, inc_m.mrope_next_pos);
+    try std.testing.expectEqualSlices(u32, full_m.token_history[0..total_b], inc_m.token_history[0..total_b]);
+    try std.testing.expectEqual(res_full_b.first_token, res_inc_b.first_token);
+    const parity_b = computeLogitsParity(full_m.readLastLogitsF16(), inc_m.readLastLogitsF16());
+    try std.testing.expect(parity_b.cos_sim >= 0.99999);
+    try std.testing.expect(parity_b.max_abs_diff <= 0.05);
+
+    // --- Subtest C: Exact 100% prefix hit (`start_offset == total_b`) + invalid offset validation ---
+    const res_hit = try runMultimodalPrefillChunksFromOffset(
+        &inc_m,
+        allocator,
+        &prefix,
+        &s_full_b,
+        vis_tokens,
+        grid,
+        mr_b.next_text_pos,
+        &pos3d_b,
+        vis_bind_inc,
+        192,
+        192,
+        2,
+        true,
+        true,
+        0.0,
+        true,
+        false,
+        .gpu,
+        total_b,
+        false,
+    );
+    try std.testing.expectEqual(res_inc_b.first_token, res_hit.first_token);
+    try std.testing.expectEqual(total_b, inc_m.seq_len);
+
+    try std.testing.expectError(
+        error.InvalidBatchSize,
+        runMultimodalPrefillChunksFromOffset(
+            &inc_m,
+            allocator,
+            &prefix,
+            &s_full_b,
+            vis_tokens,
+            grid,
+            mr_b.next_text_pos,
+            &pos3d_b,
+            vis_bind_inc,
+            192,
+            192,
+            2,
+            true,
+            true,
+            0.0,
+            true,
+            false,
+            .gpu,
+            1,
+            true,
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidBatchSize,
+        runMultimodalPrefillChunksFromOffset(
+            &inc_m,
+            allocator,
+            &prefix,
+            &s_full_b,
+            vis_tokens,
+            grid,
+            mr_b.next_text_pos,
+            &pos3d_b,
+            vis_bind_inc,
+            192,
+            192,
+            2,
+            true,
+            true,
+            0.0,
+            true,
+            false,
+            .gpu,
+            10,
+            false,
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidBatchSize,
+        runMultimodalPrefillChunksFromOffset(
+            &inc_m,
+            allocator,
+            &prefix,
+            &s_full_b,
+            vis_tokens,
+            grid,
+            mr_b.next_text_pos,
+            pos3d_b[0 .. total_b - 1],
+            vis_bind_inc,
+            192,
+            192,
+            2,
+            true,
+            true,
+            0.0,
+            true,
+            false,
+            .gpu,
+            0,
+            true,
+        ),
+    );
 }

@@ -316,14 +316,43 @@ pub fn prefillWideChunk(
     compute_logits: bool,
     preserve_all_top_hidden: bool,
 ) GraphStepError!u32 {
+    return prefillWideChunkEx(
+        self,
+        tokens,
+        base_pos,
+        is_final_chunk,
+        compute_logits,
+        preserve_all_top_hidden,
+        null,
+        null,
+    );
+}
+
+pub fn prefillWideChunkEx(
+    self: *GraphModel,
+    tokens: []const u32,
+    base_pos: u32,
+    is_final_chunk: bool,
+    compute_logits: bool,
+    preserve_all_top_hidden: bool,
+    pos3d_override: ?[]const hybrid.Pos3D,
+    vis_ov: ?GraphModel.VisualEmbedOverride,
+) GraphStepError!u32 {
     const m: u32 = @intCast(tokens.len);
     if (m == 0 or m > self.wide_prefill_max_tokens) return error.InvalidBatchSize;
     if (@as(u64, base_pos) + m > self.max_seq_len) return error.SequenceFull;
+    if (pos3d_override) |p3d| {
+        if (p3d.len != tokens.len) return error.InvalidBatchSize;
+    }
+    if (vis_ov) |vov| {
+        if (@as(u64, vov.local_start) + vov.count > m) return error.InvalidBatchSize;
+    }
     for (tokens) |tid| {
         if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
     }
     try self.retireBeforeCommitRange(base_pos, m);
 
+    const has_custom_pos3d = (pos3d_override != null);
     const is_ced = self.config.isCausalEncDec();
     const active_end_layer: u32 = if (is_ced) self.config.num_encoder_layers else self.config.num_hidden_layers;
     const h: u32 = self.config.hidden_size;
@@ -348,13 +377,16 @@ pub fn prefillWideChunk(
 
     for (0..m) |i| {
         self.wp_token_ids_host[i] = tokens[i];
-        self.wp_pos3d_host[i] = hybrid.Pos3D.text(base_pos + @as(u32, @intCast(i)));
+        self.wp_pos3d_host[i] = if (pos3d_override) |p3d|
+            p3d[i]
+        else
+            hybrid.Pos3D.text(base_pos + @as(u32, @intCast(i)));
     }
     if (self.ple_rt) |prt| {
         prt.scratch.resetStep();
         try self.prefetchInitialPleLayers(tokens, null, base_pos, m, 0, active_end_layer);
     }
-    self.ds_active_multimodal = false;
+    self.ds_active_multimodal = (vis_ov != null);
 
     var frame = try self.compute.beginFrame(self.timeout_ms);
     var frame_active = true;
@@ -375,6 +407,28 @@ pub fn prefillWideChunk(
         .hidden_size = h,
     }, self.wp_token_ids_host, self.wp_x_host, false);
 
+    if (vis_ov) |vov| {
+        if (vov.count > 0) {
+            const row_bytes: u64 = @as(u64, h) * @sizeOf(f16);
+            const src_bind: metal.BufferBinding = .{
+                .buffer = vov.src_bind.buffer,
+                .offset = vov.src_bind.offset + @as(u64, vov.src_row_offset) * row_bytes,
+            };
+            const dst_bind: metal.BufferBinding = .{
+                .buffer = self.wp_x_bind.buffer,
+                .offset = self.wp_x_bind.offset + @as(u64, vov.local_start) * row_bytes,
+            };
+            try self.moe_pipes.encodeCopyStrided(&frame, .{
+                .src = src_bind,
+                .dst = dst_bind,
+                .num_rows = vov.count,
+                .copy_cols = h,
+                .src_stride = h,
+                .dst_stride = h,
+            }, true);
+        }
+    }
+
     if (self.has_qwen4_hc) {
         try self.encodeQwen4HcInitStreams(&frame, self.wp_x_bind, true, m, true);
     } else if (self.wp_gr_arena) |*gr| {
@@ -394,7 +448,7 @@ pub fn prefillWideChunk(
     for (0..core_start) |l| {
         const layer_est = self.estimateWideLayerDispatches(l, m);
         try self.maybeFlushWideFrame(&frame, &frame_active, &frame_est_dispatches, layer_est);
-        try self.execLayerWide(&frame, l, tokens, base_pos, m, 0, R, true, false, false);
+        try execLayerWideImpl(self, &frame, l, tokens, base_pos, m, 0, R, true, false, false, has_custom_pos3d);
         frame_est_dispatches += layer_est;
     }
 
@@ -469,7 +523,8 @@ pub fn prefillWideChunk(
             const layer_est = self.estimateWideLayerDispatches(l, m);
             try self.maybeFlushWideFrame(&frame, &frame_active, &frame_est_dispatches, layer_est);
             const is_terminal_exec = (!has_coda) and is_final_pass and (l == last_l);
-            try self.execLayerWide(
+            try execLayerWideImpl(
+                self,
                 &frame,
                 l,
                 tokens,
@@ -480,6 +535,7 @@ pub fn prefillWideChunk(
                 is_final_pass,
                 is_terminal_exec and prune_non_final_last,
                 is_terminal_exec and prune_final_last_to_m1,
+                has_custom_pos3d,
             );
             frame_est_dispatches += layer_est;
         }
@@ -490,7 +546,8 @@ pub fn prefillWideChunk(
         const layer_est = self.estimateWideLayerDispatches(l, m);
         try self.maybeFlushWideFrame(&frame, &frame_active, &frame_est_dispatches, layer_est);
         const is_terminal_exec = (l == last_l);
-        try self.execLayerWide(
+        try execLayerWideImpl(
+            self,
             &frame,
             l,
             tokens,
@@ -501,6 +558,7 @@ pub fn prefillWideChunk(
             true,
             is_terminal_exec and prune_non_final_last,
             is_terminal_exec and prune_final_last_to_m1,
+            has_custom_pos3d,
         );
         frame_est_dispatches += layer_est;
     }
@@ -614,7 +672,9 @@ pub fn prefillWideChunk(
             }
             self.ced_encoder_prefix_len = base_pos + m;
             self.seq_len = self.ced_encoder_prefix_len;
-            self.mrope_next_pos = self.seq_len;
+            if (!has_custom_pos3d) {
+                self.mrope_next_pos = self.seq_len;
+            }
             if (compute_logits and is_final_chunk) {
                 return try self.runCedDecoderInitialStep(tokens[tokens.len - 1], self.ced_encoder_prefix_len - 1);
             }
@@ -640,6 +700,27 @@ pub fn prefillWideChunk(
             .vocab_size = self.config.vocab_size,
             .hidden_size = h,
         }, self.wp_token_ids_host, self.wp_x_host, false);
+        if (vis_ov) |vov| {
+            if (vov.count > 0) {
+                const row_bytes: u64 = @as(u64, h) * @sizeOf(f16);
+                const src_bind: metal.BufferBinding = .{
+                    .buffer = vov.src_bind.buffer,
+                    .offset = vov.src_bind.offset + @as(u64, vov.src_row_offset) * row_bytes,
+                };
+                const dst_bind: metal.BufferBinding = .{
+                    .buffer = self.wp_x_bind.buffer,
+                    .offset = self.wp_x_bind.offset + @as(u64, vov.local_start) * row_bytes,
+                };
+                try self.moe_pipes.encodeCopyStrided(&dec_frame, .{
+                    .src = src_bind,
+                    .dst = dst_bind,
+                    .num_rows = vov.count,
+                    .copy_cols = h,
+                    .src_stride = h,
+                    .dst_stride = h,
+                }, true);
+            }
+        }
         if (self.wp_mhc_arena) |*mhc| {
             try self.encodeMhcInitStreams(&dec_frame, mhc.binding(self.scratch_buf), self.wp_x_bind, m, true);
             try self.encodeDsMhcInitIfNeeded(&dec_frame, true, m, false);
@@ -647,7 +728,7 @@ pub fn prefillWideChunk(
         for (self.config.num_encoder_layers..self.config.num_hidden_layers) |dl| {
             const layer_est = self.estimateWideLayerDispatches(dl, m);
             try self.maybeFlushWideFrame(&dec_frame, &dec_frame_active, &dec_est_dispatches, layer_est);
-            try self.execLayerWide(&dec_frame, dl, tokens, base_pos, m, 0, 1, true, false, false);
+            try execLayerWideImpl(self, &dec_frame, dl, tokens, base_pos, m, 0, 1, true, false, false, has_custom_pos3d);
             dec_est_dispatches += layer_est;
         }
         try self.maybeFlushWideFrame(&dec_frame, &dec_frame_active, &dec_est_dispatches, 16);
@@ -689,7 +770,9 @@ pub fn prefillWideChunk(
         }
         self.ced_encoder_prefix_len = base_pos + m;
         self.seq_len = self.ced_encoder_prefix_len;
-        self.mrope_next_pos = self.seq_len;
+        if (!has_custom_pos3d) {
+            self.mrope_next_pos = self.seq_len;
+        }
         if (self.ced_last_decoder_hidden_host.len == h) {
             const last_row = self.wp_x_host[@as(usize, m - 1) * h ..][0..h];
             for (0..h) |d| self.ced_last_decoder_hidden_host[d] = @floatCast(last_row[d]);
@@ -782,7 +865,9 @@ pub fn prefillWideChunk(
         self.token_history[base_pos + @as(u32, @intCast(i))] = tokens[i];
     }
     self.seq_len = base_pos + m;
-    self.mrope_next_pos = self.seq_len;
+    if (!has_custom_pos3d) {
+        self.mrope_next_pos = self.seq_len;
+    }
     if (self.hasDFlareCtxHistory()) {
         self.dflare_ctx_hist_len = @max(self.dflare_ctx_hist_len, base_pos + m);
         self.syncDFlareTapsFromRingPos(base_pos + m - 1);
@@ -810,6 +895,36 @@ pub fn execLayerWide(
     is_final_pass: bool,
     skip_last_rest: bool,
     tail_m1_last: bool,
+) GraphStepError!void {
+    return execLayerWideImpl(
+        self,
+        frame,
+        l,
+        tokens,
+        base_pos,
+        m,
+        loop_step,
+        total_loops,
+        is_final_pass,
+        skip_last_rest,
+        tail_m1_last,
+        false,
+    );
+}
+
+fn execLayerWideImpl(
+    self: *GraphModel,
+    frame: *metal.Compute.Frame,
+    l: usize,
+    tokens: []const u32,
+    base_pos: u32,
+    m: u32,
+    loop_step: u32,
+    total_loops: u32,
+    is_final_pass: bool,
+    skip_last_rest: bool,
+    tail_m1_last: bool,
+    custom_pos3d: bool,
 ) GraphStepError!void {
     const layer = &self.layers[l];
     const h: u32 = self.config.hidden_size;
@@ -1714,7 +1829,7 @@ pub fn execLayerWide(
                 }
                 const has_real_idx = (qsa.real_idx_qk_proj != null);
                 var tail_idx_view: hybrid.QsaIndexBuffer = undefined;
-                const idx_buf_ptr: *const hybrid.QsaIndexBuffer = if (reuse_idx and tail_m1_last) blk: {
+                const idx_buf_ptr: *const hybrid.QsaIndexBuffer = if ((reuse_idx or has_real_idx) and tail_m1_last) blk: {
                     tail_idx_view = try qsa.wp_index_buf.?.nodeSlice(m - 1, 1);
                     break :blk &tail_idx_view;
                 } else &(qsa.wp_index_buf.?);
@@ -1814,6 +1929,8 @@ pub fn execLayerWide(
                             .k_norm = gqa.k_norm,
                             .norm_dtype = gqa.qk_norm_dtype,
                             .positions_3d = self.wp_pos3d_bind,
+                            .k_out = self.wp_k_bind,
+                            .v_out = self.wp_v_bind,
                             .kv_tiles = gqa.kv_tiles_binding,
                             .num_tokens = m,
                             .num_q_heads = self.config.num_attention_heads,
@@ -1827,12 +1944,29 @@ pub fn execLayerWide(
                             .chunk_tokens = self.chunk_tokens,
                             .num_retired_chunks = self.num_retired_chunks,
                             .kv_only = true,
-                            .write_to_tiles = true,
+                            .write_to_tiles = !custom_pos3d,
                             .qk_norm_unit_offset = self.config.rmsnorm_unit_offset,
                             .rms_eps = self.config.rms_norm_eps,
                             .rope_theta = self.config.rope_theta,
                             .v_scale = self.config.attention_value_scale,
                         }, true);
+                        if (custom_pos3d) {
+                            // `ami_g26_qknorm_rope_kv` indexes direct tile writes by `pos_t`, which collides on 3D MRoPE
+                            // visual tokens; commit rotated K and scaled V to linear KV slots `[base_pos .. base_pos + m)`.
+                            try self.hybrid_pipes.encodeG26KvCommit(frame, .{
+                                .k_src = self.wp_k_bind,
+                                .v_src = self.wp_v_bind,
+                                .kv_tiles = gqa.kv_tiles_binding,
+                                .num_kv_heads = self.config.num_key_value_heads,
+                                .k_head_dim = gqa.k_head_dim,
+                                .v_head_dim = gqa.v_head_dim,
+                                .num_tokens = m,
+                                .start_pos = base_pos,
+                                .chunk_tokens = self.chunk_tokens,
+                                .num_retired_chunks = self.num_retired_chunks,
+                                .ring_capacity = 0,
+                            }, true);
+                        }
                     } else {
                         try self.attn_pipes.encodePrefillQkNormRopeKvWrite(frame, .{
                             .q = self.wp_q_bind,
@@ -1881,6 +2015,8 @@ pub fn execLayerWide(
                             .k_norm = gqa.k_norm,
                             .norm_dtype = gqa.qk_norm_dtype,
                             .positions_3d = self.wp_pos3d_bind,
+                            .k_out = self.wp_k_bind,
+                            .v_out = self.wp_v_bind,
                             .kv_tiles = gqa.kv_tiles_binding,
                             .num_tokens = m - 1,
                             .num_q_heads = self.config.num_attention_heads,
@@ -1894,7 +2030,7 @@ pub fn execLayerWide(
                             .chunk_tokens = self.chunk_tokens,
                             .num_retired_chunks = self.num_retired_chunks,
                             .kv_only = true,
-                            .write_to_tiles = true,
+                            .write_to_tiles = !custom_pos3d,
                             .qk_norm_unit_offset = self.config.rmsnorm_unit_offset,
                             .rms_eps = self.config.rms_norm_eps,
                             .rope_theta = self.config.rope_theta,
@@ -1908,6 +2044,8 @@ pub fn execLayerWide(
                             .k_norm = gqa.k_norm,
                             .norm_dtype = gqa.qk_norm_dtype,
                             .positions_3d = last_p3d_bind,
+                            .k_out = last_k_bind,
+                            .v_out = last_v_bind,
                             .kv_tiles = gqa.kv_tiles_binding,
                             .num_tokens = 1,
                             .num_q_heads = self.config.num_attention_heads,
@@ -1921,12 +2059,27 @@ pub fn execLayerWide(
                             .chunk_tokens = self.chunk_tokens,
                             .num_retired_chunks = self.num_retired_chunks,
                             .kv_only = false,
-                            .write_to_tiles = true,
+                            .write_to_tiles = !custom_pos3d,
                             .qk_norm_unit_offset = self.config.rmsnorm_unit_offset,
                             .rms_eps = self.config.rms_norm_eps,
                             .rope_theta = self.config.rope_theta,
                             .v_scale = self.config.attention_value_scale,
                         }, false);
+                        if (custom_pos3d) {
+                            try self.hybrid_pipes.encodeG26KvCommit(frame, .{
+                                .k_src = self.wp_k_bind,
+                                .v_src = self.wp_v_bind,
+                                .kv_tiles = gqa.kv_tiles_binding,
+                                .num_kv_heads = self.config.num_key_value_heads,
+                                .k_head_dim = gqa.k_head_dim,
+                                .v_head_dim = gqa.v_head_dim,
+                                .num_tokens = m,
+                                .start_pos = base_pos,
+                                .chunk_tokens = self.chunk_tokens,
+                                .num_retired_chunks = self.num_retired_chunks,
+                                .ring_capacity = 0,
+                            }, true);
+                        }
                     } else {
                         try self.attn_pipes.encodePrefillQkNormRopeKvWrite(frame, .{
                             .q = self.wp_q_bind,
@@ -1983,6 +2136,8 @@ pub fn execLayerWide(
                             .k_norm = gqa.k_norm,
                             .norm_dtype = gqa.qk_norm_dtype,
                             .positions_3d = self.wp_pos3d_bind,
+                            .k_out = self.wp_k_bind,
+                            .v_out = self.wp_v_bind,
                             .kv_tiles = gqa.kv_tiles_binding,
                             .num_tokens = m,
                             .num_q_heads = self.config.num_attention_heads,
@@ -1996,12 +2151,27 @@ pub fn execLayerWide(
                             .chunk_tokens = self.chunk_tokens,
                             .num_retired_chunks = self.num_retired_chunks,
                             .kv_only = false,
-                            .write_to_tiles = true,
+                            .write_to_tiles = !custom_pos3d,
                             .qk_norm_unit_offset = self.config.rmsnorm_unit_offset,
                             .rms_eps = self.config.rms_norm_eps,
                             .rope_theta = self.config.rope_theta,
                             .v_scale = self.config.attention_value_scale,
                         }, true);
+                        if (custom_pos3d) {
+                            try self.hybrid_pipes.encodeG26KvCommit(frame, .{
+                                .k_src = self.wp_k_bind,
+                                .v_src = self.wp_v_bind,
+                                .kv_tiles = gqa.kv_tiles_binding,
+                                .num_kv_heads = self.config.num_key_value_heads,
+                                .k_head_dim = gqa.k_head_dim,
+                                .v_head_dim = gqa.v_head_dim,
+                                .num_tokens = m,
+                                .start_pos = base_pos,
+                                .chunk_tokens = self.chunk_tokens,
+                                .num_retired_chunks = self.num_retired_chunks,
+                                .ring_capacity = 0,
+                            }, true);
+                        }
                     } else {
                         try self.attn_pipes.encodePrefillQkNormRopeKvWrite(frame, .{
                             .q = self.wp_q_bind,
