@@ -20,6 +20,7 @@ from aminfer_tools.agx_check import (
     resolve_kernel_manifest,
     run_agx_register_check,
 )
+from aminfer_tools import bench_abab as bench_abab_mod
 from aminfer_tools.amf import (
     AFFINE_GROUP_SIZES,
     DTYPE_MODES,
@@ -2223,6 +2224,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default="baseline",
         help="Kernel suite to verify: baseline (19 baseline kernels, default), dmtp (10 dflare_gpu.metal DMTP kernels), or all",
     )
+
+    abab_p = sub.add_parser(
+        "bench-abab",
+        help="Run portable A2 paired interleaved ABAB statistical benchmark (ADR-0032)",
+    )
+    bench_abab_mod.add_abab_arguments(abab_p)
     return parser
 
 
@@ -2256,6 +2263,9 @@ def _is_gguf_input(path: pathlib.Path) -> bool:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "bench-abab":
+        return bench_abab_mod.run_args(args, parser)
+
     if args.command == "build-ngram":
         return ngram_mod.run_args(args)
 

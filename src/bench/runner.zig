@@ -78,6 +78,18 @@ pub const runM825WithConfig = m825.runM825WithConfig;
 /// (docs/architecture/hardware.md).
 pub const M4_BUS_BANDWIDTH_GBS: f64 = 120.0;
 
+/// Empirical Apple M4 GPU STREAM memory bandwidth ceiling in decimal GB/s
+/// (`~100 GB/s` vs `120 GB/s` nominal, `docs/architecture/hardware.md`, `ADR-0033`).
+pub const M4_EMPIRICAL_STREAM_GBS: f64 = 100.0;
+
+fn busPctForDenominator(effective_gbs: f64, denom_gbs: f64, fallback_gbs: f64) f64 {
+    const bus = if (std.math.isFinite(denom_gbs) and denom_gbs > 0.0)
+        denom_gbs
+    else
+        fallback_gbs;
+    return (effective_gbs / bus) * 100.0;
+}
+
 /// Maximum uniform-bearing dispatches per Metal 4 frame (`AMI_UNIFORM_SLOTS_PER_FRAME`).
 const MAX_DISPATCHES_PER_FRAME: u32 = 256;
 
@@ -204,6 +216,7 @@ pub const CaseResult = struct {
     weight_slots: usize,
     elapsed_ns: u64,
     spec_bus_gbs: f64 = M4_BUS_BANDWIDTH_GBS,
+    empirical_stream_gbs: f64 = M4_EMPIRICAL_STREAM_GBS,
 
     pub fn latencyUs(self: CaseResult) f64 {
         if (self.dispatches == 0) return 0.0;
@@ -218,11 +231,11 @@ pub const CaseResult = struct {
     }
 
     pub fn busUtilizationPct(self: CaseResult) f64 {
-        const bus = if (std.math.isFinite(self.spec_bus_gbs) and self.spec_bus_gbs > 0.0)
-            self.spec_bus_gbs
-        else
-            M4_BUS_BANDWIDTH_GBS;
-        return (self.effectiveBandwidthGbs() / bus) * 100.0;
+        return busPctForDenominator(self.effectiveBandwidthGbs(), self.spec_bus_gbs, M4_BUS_BANDWIDTH_GBS);
+    }
+
+    pub fn empiricalBusUtilPct(self: CaseResult) f64 {
+        return busPctForDenominator(self.effectiveBandwidthGbs(), self.empirical_stream_gbs, M4_EMPIRICAL_STREAM_GBS);
     }
 };
 
@@ -258,6 +271,7 @@ pub const Report = struct {
     wired_budget_bytes: u64,
     arena_bytes: u64,
     spec_bus_gbs: f64 = M4_BUS_BANDWIDTH_GBS,
+    empirical_stream_gbs: f64 = M4_EMPIRICAL_STREAM_GBS,
     results: []CaseResult,
     s2: S2Result,
     vm_before: vmstat.Snapshot,
@@ -278,15 +292,20 @@ pub const Report = struct {
             \\bench.wired_budget_mib           {d}
             \\bench.arena_mib                  {d}
             \\bench.bus_peak_gbs               {d:.1}
+            \\bench.bus_empirical_stream_gbs   {d:.1}
+            \\bench.bus_denominators           spec={d:.1} GB/s, empirical_stream={d:.1} GB/s
             \\
             \\C9 Kernel Bandwidth Calibration
-            \\kernel         shape              bytes/disp   slots   latency(us)   beta(GB/s)   bus(%)
+            \\kernel         shape              bytes/disp   slots   latency(us)   beta(GB/s)   bus(%)   stream(%)
             \\
         , .{
             self.gpuName(),
             self.wired_budget_bytes >> 20,
             self.arena_bytes >> 20,
             self.spec_bus_gbs,
+            self.empirical_stream_gbs,
+            self.spec_bus_gbs,
+            self.empirical_stream_gbs,
         });
 
         for (self.results) |res| {
@@ -297,7 +316,7 @@ pub const Report = struct {
                 res.case.k,
             }) catch unreachable;
             try out.print(
-                \\{s: <14} {s: <18} {d: >10}   {d: >5}   {d: >11.2}   {d: >10.2}   {d: >6.1}
+                \\{s: <14} {s: <18} {d: >10}   {d: >5}   {d: >11.2}   {d: >10.2}   {d: >6.1}   {d: >9.1}
                 \\
             , .{
                 res.case.kind.label(),
@@ -307,6 +326,7 @@ pub const Report = struct {
                 res.latencyUs(),
                 res.effectiveBandwidthGbs(),
                 res.busUtilizationPct(),
+                res.empiricalBusUtilPct(),
             });
         }
 
@@ -639,6 +659,7 @@ pub fn run(allocator: std.mem.Allocator, config: Config) Error!Report {
             .weight_slots = num_slots,
             .elapsed_ns = t1 - t0,
             .spec_bus_gbs = host_profile.spec_bus_gbs,
+            .empirical_stream_gbs = host_profile.empirical_stream_gbs,
         };
     }
 
@@ -711,6 +732,7 @@ pub fn run(allocator: std.mem.Allocator, config: Config) Error!Report {
         .wired_budget_bytes = wired_budget.limit_bytes,
         .arena_bytes = arena.capacity(),
         .spec_bus_gbs = host_profile.spec_bus_gbs,
+        .empirical_stream_gbs = host_profile.empirical_stream_gbs,
         .results = results,
         .s2 = .{
             .rounds = config.s2_rounds,
@@ -769,6 +791,7 @@ pub const MoeBenchCaseResult = struct {
     dispatches: u64,
     elapsed_ns: u64,
     spec_bus_gbs: f64 = M4_BUS_BANDWIDTH_GBS,
+    empirical_stream_gbs: f64 = M4_EMPIRICAL_STREAM_GBS,
 
     pub fn latencyUs(self: MoeBenchCaseResult) f64 {
         if (self.dispatches == 0) return 0.0;
@@ -788,11 +811,11 @@ pub const MoeBenchCaseResult = struct {
     }
 
     pub fn busUtilizationPct(self: MoeBenchCaseResult) f64 {
-        const bus = if (std.math.isFinite(self.spec_bus_gbs) and self.spec_bus_gbs > 0.0)
-            self.spec_bus_gbs
-        else
-            M4_BUS_BANDWIDTH_GBS;
-        return (self.effectiveBandwidthGbs() / bus) * 100.0;
+        return busPctForDenominator(self.effectiveBandwidthGbs(), self.spec_bus_gbs, M4_BUS_BANDWIDTH_GBS);
+    }
+
+    pub fn empiricalBusUtilPct(self: MoeBenchCaseResult) f64 {
+        return busPctForDenominator(self.effectiveBandwidthGbs(), self.empirical_stream_gbs, M4_EMPIRICAL_STREAM_GBS);
     }
 
     pub fn byteSavingsPct(self: MoeBenchCaseResult) f64 {
@@ -814,14 +837,14 @@ pub const MoeBenchReport = struct {
     pub fn write(self: *const MoeBenchReport, out: *std.Io.Writer) std.Io.Writer.Error!void {
         try out.print(
             \\G3 MoE Deduplicated Gather / SwiGLU FFN (3-bit Qwen3-30B-A3B Geometry)
-            \\m    E    k   U/slots   dedup_bytes   naive_bytes   saved(%)   latency(us)   beta(GB/s)   bus(%)   naive_eq(GB/s)
+            \\m    E    k   U/slots   dedup_bytes   naive_bytes   saved(%)   latency(us)   beta(GB/s)   bus(%)   naive_eq(GB/s)   stream(%)
             \\
         , .{});
         for (self.results) |res| {
             var u_buf: [24]u8 = undefined;
             const u_str = std.fmt.bufPrint(&u_buf, "{d}/{d}", .{ res.unique_experts, res.naive_slots }) catch unreachable;
             try out.print(
-                \\{d: <4} {d: <4} {d: <3} {s: <9} {d: >11}   {d: >11}   {d: >8.1}   {d: >11.2}   {d: >10.2}   {d: >6.1}   {d: >14.2}
+                \\{d: <4} {d: <4} {d: <3} {s: <9} {d: >11}   {d: >11}   {d: >8.1}   {d: >11.2}   {d: >10.2}   {d: >6.1}   {d: >14.2}   {d: >9.1}
                 \\
             , .{
                 res.case.m,
@@ -835,6 +858,16 @@ pub const MoeBenchReport = struct {
                 res.effectiveBandwidthGbs(),
                 res.busUtilizationPct(),
                 res.naiveEquivalentGbs(),
+                res.empiricalBusUtilPct(),
+            });
+        }
+        if (self.results.len > 0) {
+            try out.print(
+                \\g3.bus_denominators              spec={d:.1} GB/s, empirical_stream={d:.1} GB/s
+                \\
+            , .{
+                self.results[0].spec_bus_gbs,
+                self.results[0].empirical_stream_gbs,
             });
         }
         try out.print(
@@ -1114,6 +1147,7 @@ pub fn runMoeBench(allocator: std.mem.Allocator, config: MoeBenchConfig) MoeBenc
             .dispatches = @as(u64, config.timed_batches) * config.dispatches_per_batch,
             .elapsed_ns = t1 - t0,
             .spec_bus_gbs = host_profile.spec_bus_gbs,
+            .empirical_stream_gbs = host_profile.empirical_stream_gbs,
         };
     }
 
@@ -1547,6 +1581,7 @@ pub const DecodeBenchResult = struct {
     default_float_dtype: quant.FloatDType = .bf16,
     gpu_prefill_mode: qwen3.GpuPrefillMode = .wide,
     spec_bus_gbs: f64 = M4_BUS_BANDWIDTH_GBS,
+    empirical_stream_gbs: f64 = M4_EMPIRICAL_STREAM_GBS,
     measured_layers: u32,
     scale_layers: u32,
     prefill_tokens: u32 = 0,
@@ -1652,16 +1687,6 @@ pub const DecodeBenchResult = struct {
             \\decode_bench.measured_layer_ms   {d:.3}
             \\decode_bench.measured_head_ms    {d:.3}
             \\decode_bench.measured_bytes_tok  {d}
-            \\decode_bench.measured_beta_gbs   {d:.2} ({d:.1}% bus)
-            \\decode_bench.scaled_layers       {d} (linear: {d} * layer_ms + head_ms)
-            \\decode_bench.scaled_ms_per_tok   {d:.3}
-            \\decode_bench.scaled_tok_per_s    {d:.2}
-            \\decode_bench.scaled_bytes_tok    {d}
-            \\decode_bench.scaled_beta_gbs     {d:.2} ({d:.1}% bus)
-            \\decode_bench.malloc_blocks_delta {d}
-            \\decode_bench.malloc_bytes_delta  {d}
-            \\decode_bench.swapouts_delta      {d}
-            \\decode_bench.pageouts_delta      {d}
             \\
         , .{
             self.label(),
@@ -1683,15 +1708,38 @@ pub const DecodeBenchResult = struct {
             self.measuredPerLayerMs(),
             self.measuredHeadMs(),
             self.measured_bytes_per_tok,
+        });
+        try out.print(
+            \\decode_bench.bus_denominators    spec={d:.1} GB/s, empirical_stream={d:.1} GB/s
+            \\decode_bench.measured_beta_gbs   {d:.2} ({d:.1}% bus)
+            \\decode_bench.measured_bus_pct    spec={d:.1}%, empirical_stream={d:.1}%
+            \\decode_bench.scaled_layers       {d} (linear: {d} * layer_ms + head_ms)
+            \\decode_bench.scaled_ms_per_tok   {d:.3}
+            \\decode_bench.scaled_tok_per_s    {d:.2}
+            \\decode_bench.scaled_bytes_tok    {d}
+            \\decode_bench.scaled_beta_gbs     {d:.2} ({d:.1}% bus)
+            \\decode_bench.scaled_bus_pct      spec={d:.1}%, empirical_stream={d:.1}%
+            \\decode_bench.malloc_blocks_delta {d}
+            \\decode_bench.malloc_bytes_delta  {d}
+            \\decode_bench.swapouts_delta      {d}
+            \\decode_bench.pageouts_delta      {d}
+            \\
+        , .{
+            self.spec_bus_gbs,
+            self.empirical_stream_gbs,
             self.measuredEffectiveGbs(),
-            (self.measuredEffectiveGbs() / (if (std.math.isFinite(self.spec_bus_gbs) and self.spec_bus_gbs > 0.0) self.spec_bus_gbs else M4_BUS_BANDWIDTH_GBS)) * 100.0,
+            busPctForDenominator(self.measuredEffectiveGbs(), self.spec_bus_gbs, M4_BUS_BANDWIDTH_GBS),
+            busPctForDenominator(self.measuredEffectiveGbs(), self.spec_bus_gbs, M4_BUS_BANDWIDTH_GBS),
+            busPctForDenominator(self.measuredEffectiveGbs(), self.empirical_stream_gbs, M4_EMPIRICAL_STREAM_GBS),
             self.scale_layers,
             self.scale_layers,
             self.extrapolatedMsPerTok(),
             self.extrapolatedTokPerS(),
             self.extrapolated_bytes_per_tok,
             self.extrapolatedEffectiveGbs(),
-            (self.extrapolatedEffectiveGbs() / (if (std.math.isFinite(self.spec_bus_gbs) and self.spec_bus_gbs > 0.0) self.spec_bus_gbs else M4_BUS_BANDWIDTH_GBS)) * 100.0,
+            busPctForDenominator(self.extrapolatedEffectiveGbs(), self.spec_bus_gbs, M4_BUS_BANDWIDTH_GBS),
+            busPctForDenominator(self.extrapolatedEffectiveGbs(), self.spec_bus_gbs, M4_BUS_BANDWIDTH_GBS),
+            busPctForDenominator(self.extrapolatedEffectiveGbs(), self.empirical_stream_gbs, M4_EMPIRICAL_STREAM_GBS),
             self.heap_delta.blocks_in_use,
             self.heap_delta.size_in_use,
             self.swapouts_delta,
@@ -1839,6 +1887,7 @@ pub fn runDecodeBenchFromFile(
         .default_float_dtype = cfg.default_float_dtype,
         .gpu_prefill_mode = opts.gpu_prefill_mode,
         .spec_bus_gbs = model.chip_profile.spec_bus_gbs,
+        .empirical_stream_gbs = model.chip_profile.empirical_stream_gbs,
         .measured_layers = cfg.num_hidden_layers,
         .scale_layers = opts.scale_layers,
         .prefill_tokens = opts.prefill_tokens,
@@ -1894,12 +1943,15 @@ pub const M2Report = struct {
         try out.print(
             \\
             \\M2 Overall Swap Check
+            \\m2.bus_denominators              spec={d:.1} GB/s, empirical_stream={d:.1} GB/s
             \\m2.swap.status                   ok
             \\m2.swap.swapouts_delta           {d}
             \\m2.swap.pageouts_delta           {d}
             \\m2.swap.used_mib                 {d}
             \\
         , .{
+            self.decode_moe.spec_bus_gbs,
+            self.decode_moe.empirical_stream_gbs,
             vmstat.Snapshot.swapoutDelta(self.vm_before, self.vm_after),
             vmstat.Snapshot.pageoutDelta(self.vm_before, self.vm_after),
             self.vm_after.swap_used_bytes >> 20,
@@ -5909,6 +5961,7 @@ fn runM5Q2Calibration(allocator: std.mem.Allocator, config: M5Config) M5Error![]
             .weight_slots = num_slots,
             .elapsed_ns = t1 - t0,
             .spec_bus_gbs = host_profile.spec_bus_gbs,
+            .empirical_stream_gbs = host_profile.empirical_stream_gbs,
         };
     }
 
@@ -6825,6 +6878,7 @@ pub const GraphDecodeBenchResult = struct {
     loop_label: []const u8,
     gpu_prefill_mode: qwen3.GpuPrefillMode = .wide,
     spec_bus_gbs: f64 = M4_BUS_BANDWIDTH_GBS,
+    empirical_stream_gbs: f64 = M4_EMPIRICAL_STREAM_GBS,
     measured_layers: u32,
     effective_loops: u32,
     prefill_tokens: u32 = 0,
@@ -6885,17 +6939,6 @@ pub const GraphDecodeBenchResult = struct {
             \\graph_bench.ms_per_tok           {d:.3}
             \\graph_bench.tok_per_s            {d:.2}
             \\graph_bench.bytes_per_tok        {d}
-            \\graph_bench.effective_gbs        {d:.2} ({d:.1}% bus)
-            \\graph_bench.gdn_scratch_evals    {d}
-            \\graph_bench.gdn_final_commits    {d}
-            \\graph_bench.ple_r0_fills         {d}
-            \\graph_bench.ple_r_ge1_nvme_reads {d}
-            \\graph_bench.qsa_index_reuses     {d}
-            \\graph_bench.moe_r_ge1_cold_stall {d}
-            \\graph_bench.malloc_blocks_delta  {d}
-            \\graph_bench.malloc_bytes_delta   {d}
-            \\graph_bench.swapouts_delta       {d}
-            \\graph_bench.pageouts_delta       {d}
             \\
         , .{
             self.attention_summary,
@@ -6917,8 +6960,29 @@ pub const GraphDecodeBenchResult = struct {
             self.msPerToken(),
             self.tokensPerSec(),
             self.bytes_per_tok,
+        });
+        try out.print(
+            \\graph_bench.bus_denominators     spec={d:.1} GB/s, empirical_stream={d:.1} GB/s
+            \\graph_bench.effective_gbs        {d:.2} ({d:.1}% bus)
+            \\graph_bench.effective_bus_pct    spec={d:.1}%, empirical_stream={d:.1}%
+            \\graph_bench.gdn_scratch_evals    {d}
+            \\graph_bench.gdn_final_commits    {d}
+            \\graph_bench.ple_r0_fills         {d}
+            \\graph_bench.ple_r_ge1_nvme_reads {d}
+            \\graph_bench.qsa_index_reuses     {d}
+            \\graph_bench.moe_r_ge1_cold_stall {d}
+            \\graph_bench.malloc_blocks_delta  {d}
+            \\graph_bench.malloc_bytes_delta   {d}
+            \\graph_bench.swapouts_delta       {d}
+            \\graph_bench.pageouts_delta       {d}
+            \\
+        , .{
+            self.spec_bus_gbs,
+            self.empirical_stream_gbs,
             self.effectiveGbs(),
-            (self.effectiveGbs() / (if (std.math.isFinite(self.spec_bus_gbs) and self.spec_bus_gbs > 0.0) self.spec_bus_gbs else M4_BUS_BANDWIDTH_GBS)) * 100.0,
+            busPctForDenominator(self.effectiveGbs(), self.spec_bus_gbs, M4_BUS_BANDWIDTH_GBS),
+            busPctForDenominator(self.effectiveGbs(), self.spec_bus_gbs, M4_BUS_BANDWIDTH_GBS),
+            busPctForDenominator(self.effectiveGbs(), self.empirical_stream_gbs, M4_EMPIRICAL_STREAM_GBS),
             self.loop_isolation.gdn_scratch_evals,
             self.loop_isolation.gdn_final_commits,
             self.loop_isolation.ple_r0_fills,
@@ -7103,6 +7167,7 @@ pub fn runGraphDecodeBenchFromFile(
         .loop_label = cfg.axes.loop_schedule.mode.label(),
         .gpu_prefill_mode = opts.gpu_prefill_mode,
         .spec_bus_gbs = model.chip_profile.spec_bus_gbs,
+        .empirical_stream_gbs = model.chip_profile.empirical_stream_gbs,
         .measured_layers = cfg.num_hidden_layers,
         .effective_loops = model.effective_max_loops,
         .prefill_tokens = opts.prefill_tokens,
@@ -10779,6 +10844,7 @@ test "CaseResult and S2Result compute decimal GB/s, bus %, and encode latencies 
     try std.testing.expectApproxEqAbs(@as(f64, 25.0), r.latencyUs(), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 96.0), r.effectiveBandwidthGbs(), 1e-6);
     try std.testing.expectApproxEqAbs(@as(f64, 80.0), r.busUtilizationPct(), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 96.0), r.empiricalBusUtilPct(), 1e-6);
 
     const zero_snap = std.mem.zeroes(vmstat.Snapshot);
     const s2 = S2Result{
@@ -13085,6 +13151,7 @@ pub const M69NaxSweepRow = struct {
     nax_tflops: f64 = 0.0,
     nax_gbs: f64 = 0.0,
     nax_bus_pct: f64 = 0.0,
+    nax_stream_bus_pct: f64 = 0.0,
     simdgroup_us: f64 = 0.0,
     simdgroup_tflops: f64 = 0.0,
     speedup_vs_simdgroup: f64 = 0.0,
@@ -13157,6 +13224,8 @@ pub const M69Report = struct {
             \\m69.chip.cpu_brand               {s}
             \\m69.chip.hw_model                {s}
             \\m69.chip.spec_bus_gbs            {d:.2}
+            \\m69.chip.empirical_stream_gbs    {d:.2}
+            \\m69.chip.bus_denominators        spec={d:.1} GB/s, empirical_stream={d:.1} GB/s
             \\m69.chip.bandwidth_source        {s}
             \\m69.gpu.name                     {s}
             \\m69.gpu.apple_family             {d}
@@ -13174,6 +13243,9 @@ pub const M69Report = struct {
             self.cpuBrand(),
             self.hwModel(),
             self.chip_profile.spec_bus_gbs,
+            self.chip_profile.empirical_stream_gbs,
+            self.chip_profile.spec_bus_gbs,
+            self.chip_profile.empirical_stream_gbs,
             self.chip_profile.bandwidth_source.label(),
             self.gpuName(),
             self.chip_profile.gpu_apple_family,
@@ -13230,14 +13302,14 @@ pub const M69Report = struct {
         } else {
             try out.writeAll(
                 \\spike_s8.nax_hw_status=executed
-                \\kernel       shape              nax(us)   nax(TF/s)   nax(GB/s)   bus(%)    sg(us)    sg(TF/s)   speedup   max_err_cpu   max_err_sg
+                \\kernel       shape              nax(us)   nax(TF/s)   nax(GB/s)   bus(%)    stream(%)   sg(us)    sg(TF/s)   speedup   max_err_cpu   max_err_sg
                 \\
             );
             for (self.s8_rows[0..self.s8_row_count]) |row| {
                 var sbuf: [40]u8 = undefined;
                 const shape = std.fmt.bufPrint(&sbuf, "{d}x{d}x{d}", .{ row.m, row.n, row.k }) catch unreachable;
                 try out.print(
-                    \\{s: <12} {s: <18} {d: >7.1}   {d: >9.3}   {d: >9.2}   {d: >6.1}   {d: >7.1}   {d: >9.3}   {d: >7.2}x   {d: >11.6}   {d: >10.6}
+                    \\{s: <12} {s: <18} {d: >7.1}   {d: >9.3}   {d: >9.2}   {d: >6.1}   {d: >9.1}   {d: >7.1}   {d: >9.3}   {d: >7.2}x   {d: >11.6}   {d: >10.6}
                     \\
                 , .{
                     row.kind.label(),
@@ -13246,6 +13318,7 @@ pub const M69Report = struct {
                     row.nax_tflops,
                     row.nax_gbs,
                     row.nax_bus_pct,
+                    row.nax_stream_bus_pct,
                     row.simdgroup_us,
                     row.simdgroup_tflops,
                     row.speedup_vs_simdgroup,
@@ -13566,6 +13639,7 @@ fn runM69SpikeS8Case(
     const nax_tflops: f64 = (flops_per_disp * @as(f64, @floatFromInt(total_disps)) / @as(f64, @floatFromInt(nax_ns))) / 1000.0;
     const nax_gbs: f64 = (@as(f64, @floatFromInt(bytes_per_dispatch)) * @as(f64, @floatFromInt(total_disps))) / @as(f64, @floatFromInt(nax_ns));
     const nax_bus_pct: f64 = chip_profile.percentOfBus(nax_gbs);
+    const nax_stream_bus_pct: f64 = chip_profile.empiricalBusUtilPct(nax_gbs);
 
     // Warmup & time `simdgroup_matrix` (`*_wide`) baseline when available.
     var sg_us: f64 = 0.0;
@@ -13688,6 +13762,7 @@ fn runM69SpikeS8Case(
         .nax_tflops = nax_tflops,
         .nax_gbs = nax_gbs,
         .nax_bus_pct = nax_bus_pct,
+        .nax_stream_bus_pct = nax_stream_bus_pct,
         .simdgroup_us = sg_us,
         .simdgroup_tflops = sg_tflops,
         .speedup_vs_simdgroup = speedup,
@@ -13983,6 +14058,8 @@ test "runM69WithConfig verifies metallib NAX symbols, ChipProfile, fallback/demo
     try std.testing.expect(std.mem.indexOf(u8, rendered, "m69.metallib.has_dense_gemm_nax  yes") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "m69.metallib.has_dequant_gemm_nax yes") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "m69.metallib.has_fp4_e2m1_gemm_nax yes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "m69.chip.empirical_stream_gbs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "m69.chip.bus_denominators        spec=546.0 GB/s, empirical_stream=455.0 GB/s") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "m69.gate.sim_canary_demotion     pass") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "m69.gate.sim_canary_strict_rej   pass") != null);
     if (!report.supports_nax) {
@@ -17903,6 +17980,9 @@ test "M9.13 GraphDecodeBenchResult.write and DecodeBenchResult.write emit cold a
     const d_txt = d_aw.written();
     try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.cold_unused_prefetched_resident 2\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.cold_acquire_wall_us 3.1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.bus_denominators    spec=120.0 GB/s, empirical_stream=100.0 GB/s\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.measured_bus_pct    ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d_txt, "decode_bench.scaled_bus_pct      ") != null);
 }
 
 test "M9.15 GraphDecodeBenchOptions defaults, A/B toggles, and two-stage MoE phase telemetry" {

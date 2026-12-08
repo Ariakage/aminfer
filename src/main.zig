@@ -13984,6 +13984,8 @@ fn probe(raw_args: []const [:0]const u8, out: *Io.Writer) !void {
         \\chip.cpu_brand                   {s}
         \\chip.hw_model                    {s}
         \\chip.spec_bus_gbs                {d:.2}
+        \\chip.empirical_stream_gbs        {d:.2}
+        \\chip.bus_denominators            spec={d:.1} GB/s, empirical_stream={d:.1} GB/s
         \\chip.bandwidth_source            {s}
         \\gpu.name                         {s}
         \\gpu.apple_family                 {d}
@@ -14006,6 +14008,9 @@ fn probe(raw_args: []const [:0]const u8, out: *Io.Writer) !void {
         facts.cpuBrand(),
         facts.hwModel(),
         chip.spec_bus_gbs,
+        chip.empirical_stream_gbs,
+        chip.spec_bus_gbs,
+        chip.empirical_stream_gbs,
         chip.bandwidth_source.label(),
         info.name(),
         info.appleGpuFamily(),

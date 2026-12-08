@@ -17,26 +17,82 @@ heat, using the calibration traces themselves as the evaluation signal:
 
 Outputs JSON + human summary; does NOT modify any artifact.
 """
-import json, pathlib, sys
+import argparse
+import json
+import os
+import pathlib
+import sys
 from collections import Counter, defaultdict
 
-CALIB = pathlib.Path('/Volumes/AriDisk/models/amf/qwen4-35b-a3b/calib')
-TRACE = CALIB / 'router_trace.jsonl'
-HEAT_CUR = pathlib.Path('/Volumes/AriDisk/models/amf/qwen4-35b-a3b/heat.json')
-HEAT_NEW = CALIB / 'heat_calibrated.json'
-OUT = CALIB / 'heat_eval.json'
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+
+
+def _default_calib_dir() -> pathlib.Path:
+    if env_calib := os.environ.get("AMINFER_CALIB_DIR"):
+        return pathlib.Path(env_calib)
+    if env_model := os.environ.get("AMINFER_MODEL_DIR"):
+        return pathlib.Path(env_model) / "calib"
+    return SCRIPT_DIR / "calib"
+
+
+def _default_heat_cur() -> pathlib.Path:
+    if env_heat := os.environ.get("AMINFER_HEAT_CUR"):
+        return pathlib.Path(env_heat)
+    if env_model := os.environ.get("AMINFER_MODEL_DIR"):
+        return pathlib.Path(env_model) / "heat.json"
+    return SCRIPT_DIR / "heat.json"
+
+
+def _default_coldmap() -> pathlib.Path:
+    if env_coldmap := os.environ.get("AMINFER_COLDMAP"):
+        return pathlib.Path(env_coldmap)
+    if env_cold := os.environ.get("AMINFER_COLD_DIR"):
+        return pathlib.Path(env_cold) / "model.coldmap.json"
+    return REPO_ROOT / "amf-cold" / "qwen4-35b-a3b" / "model.coldmap.json"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Evaluate calibrated vs positional-uniform expert heat profiles."
+    )
+    parser.add_argument(
+        "--calib-dir",
+        type=pathlib.Path,
+        default=_default_calib_dir(),
+        help="Calibration directory containing per_prompt/*.jsonl (env: AMINFER_CALIB_DIR or AMINFER_MODEL_DIR/calib)",
+    )
+    parser.add_argument(
+        "--heat-cur",
+        type=pathlib.Path,
+        default=_default_heat_cur(),
+        help="Current positional-uniform heat.json path (env: AMINFER_HEAT_CUR or AMINFER_MODEL_DIR/heat.json)",
+    )
+    parser.add_argument(
+        "--coldmap",
+        type=pathlib.Path,
+        default=_default_coldmap(),
+        help="Artifact model.coldmap.json path (env: AMINFER_COLDMAP or AMINFER_COLD_DIR/model.coldmap.json)",
+    )
+    parser.add_argument(
+        "--out",
+        type=pathlib.Path,
+        default=None,
+        help="Output evaluation JSON path (default: <calib-dir>/heat_eval.json)",
+    )
+    return parser
 
 NUM_LAYERS = 40
 NUM_EXPERTS = 256
 HOT_PER_LAYER = 96
 TOPK = 8
 
-def load_trace():
+def load_trace(calib_dir: pathlib.Path):
     """Per-prompt traces live in calib/per_prompt/<pid>.jsonl (the merged file
     has no step field either — steps are positional: every 40 consecutive
     records = one forward step, strictly cyclic layer order 0..39)."""
     per_prompt = {}
-    for f in sorted((CALIB / 'per_prompt').glob('*.jsonl')):
+    for f in sorted((calib_dir / 'per_prompt').glob('*.jsonl')):
         pid = f.stem
         rows = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
         seq = [r['layer'] for r in rows]
@@ -77,10 +133,17 @@ def hit_rate(steps, hot):
                     hit += 1
     return hit / max(tot, 1)
 
-def main():
-    if not (CALIB / 'per_prompt').exists() or not list((CALIB / 'per_prompt').glob('*.jsonl')):
-        print("no per-prompt traces yet"); sys.exit(1)
-    recs, steps = load_trace()
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    calib_dir = args.calib_dir
+    heat_cur_path = args.heat_cur
+    coldmap_path = args.coldmap
+    out_path = args.out or (calib_dir / 'heat_eval.json')
+
+    if not (calib_dir / 'per_prompt').exists() or not list((calib_dir / 'per_prompt').glob('*.jsonl')):
+        print("no per-prompt traces yet")
+        return 1
+    recs, steps = load_trace(calib_dir)
     pids = sorted({r.get('prompt_id', '?') for r in recs})
     print(f"trace: {len(recs)} records, {len(steps)} steps, {len(pids)} prompts")
 
@@ -88,14 +151,14 @@ def main():
     # (== coldmap entries), NOT heat.json — heat.json is a positional-uniform
     # placeholder that was never retag-applied (cold 160..255 != artifact's
     # cold 96..255). Verified 2026-12-05: artifact split is strictly positional.
-    coldmap = json.loads(pathlib.Path('/Users/ariakage/amf-cold/qwen4-35b-a3b/model.coldmap.json').read_text())
+    coldmap = json.loads(coldmap_path.read_text(encoding='utf-8'))
     artifact_cold = defaultdict(set)
     for name in coldmap['entries']:
         p = name.split('.')
         artifact_cold[int(p[1])].add(int(p[4]))
     positional = all(artifact_cold[l] == set(range(HOT_PER_LAYER, NUM_EXPERTS)) for l in range(NUM_LAYERS))
     cur_hot = {l: set(range(NUM_EXPERTS)) - artifact_cold[l] for l in range(NUM_LAYERS)}
-    cur = json.loads(HEAT_CUR.read_text())
+    cur = json.loads(heat_cur_path.read_text(encoding='utf-8'))
     heatjson_matches_artifact = all(
         set(cur['layers'][l]['cold_experts']) == artifact_cold[l] for l in range(NUM_LAYERS))
 
@@ -179,7 +242,11 @@ def main():
         'note': 'out-of-sample for adaptive not computed here (in-sample gap size decides whether it is worth engine-policy discussion)',
     }
 
-    OUT.write_text(json.dumps(report, indent=1))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=1), encoding='utf-8')
     print(json.dumps(report, indent=1))
+    return 0
 
-main()
+
+if __name__ == "__main__":
+    raise SystemExit(main())

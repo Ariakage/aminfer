@@ -2192,6 +2192,7 @@ pub const G23GemvRow = struct {
     group_size: u16 = 64,
     gbs: f64 = 0.0,
     bus_pct: f64 = 0.0,
+    stream_bus_pct: f64 = 0.0,
     avg_us: f64 = 0.0,
 };
 
@@ -2231,6 +2232,7 @@ pub const M81Report = struct {
     // Section 1: G23 M=1 GEMV GB/s + M=64 tiled fp16 prefill
     baseline_q4_gbs: f64 = 0.0,
     baseline_q4_bus_pct: f64 = 0.0,
+    baseline_q4_stream_bus_pct: f64 = 0.0,
     g23_gemv_count: usize = 0,
     g23_gemv: [MAX_G23_GEMV_ROWS]G23GemvRow = @splat(.{}),
     g23_prefill_count: usize = 0,
@@ -2275,28 +2277,38 @@ pub const M81Report = struct {
 
     pub fn write(self: *const M81Report, w: *Io.Writer) !void {
         try w.print(
-            \\bench.m81.chip                   {s} ({s}, spec_bus={d:.1} GB/s)
+            \\bench.m81.chip                   {s} ({s}, spec_bus={d:.1} GB/s, empirical_stream={d:.1} GB/s)
+            \\bench.m81.bus_denominators       spec={d:.1} GB/s, empirical_stream={d:.1} GB/s
             \\bench.m81.swapouts_delta         {d}
-            \\bench.m81.g23.baseline.q4_g64    {d:.2} GB/s ({d:.1}% bus)
+            \\bench.m81.g23.baseline.q4_g64    {d:.2} GB/s ({d:.1}% bus, {d:.1}% empirical_stream)
             \\
         , .{
             self.gpuName(),
             @tagName(self.chip_profile.generation),
             self.chip_profile.spec_bus_gbs,
+            self.chip_profile.empirical_stream_gbs,
+            self.chip_profile.spec_bus_gbs,
+            self.chip_profile.empirical_stream_gbs,
             vmstat.Snapshot.swapoutDelta(self.vm_before, self.vm_after),
             self.baseline_q4_gbs,
             self.baseline_q4_bus_pct,
+            self.baseline_q4_stream_bus_pct,
         });
         for (self.g23_gemv[0..self.g23_gemv_count]) |row| {
             try w.print(
-                "bench.m81.g23.gemv.{s:<16} {d:.2} GB/s ({d:.1}% bus, {d:.2} us)\n",
-                .{ row.label, row.gbs, row.bus_pct, row.avg_us },
+                "bench.m81.g23.gemv.{s:<16} {d:.2} GB/s ({d:.1}% bus, {d:.1}% empirical_stream, {d:.2} us)\n",
+                .{ row.label, row.gbs, row.bus_pct, row.stream_bus_pct, row.avg_us },
             );
         }
         for (self.g23_prefill[0..self.g23_prefill_count]) |row| {
             try w.print(
                 "bench.m81.g23.prefill64.{s:<11} {d:.3} ms ({d:.2} TFLOPS)\n",
                 .{ row.label, row.avg_ms, row.tflops },
+            );
+        }
+        if (self.g23_prefill_count > 0) {
+            try w.writeAll(
+                "bench.m81.g23.prefill64.note     warm_slc_single_tile (benchmarks a single 2-4 MiB SLC-resident weight tile reused across iters; M=1 bench.m81.g23.* uses a 64 MiB SLC-busting ring)\n",
             );
         }
         try w.print("bench.m81.g24.none_dispatches    {d}\n", .{self.g24_none_dispatches});
@@ -2376,7 +2388,7 @@ fn benchM81G23(
     library: metal.Library,
     compute: *metal.Compute,
     dequant_pipes: dequant.DequantPipelines,
-    spec_bus_gbs: f64,
+    profile: chip_profile_mod.ChipProfile,
     cfg: M81Config,
     report: *M81Report,
 ) !void {
@@ -2468,7 +2480,8 @@ fn benchM81G23(
         const bpd: u64 = w_bytes + sb_bytes + @as(u64, cfg.gemv_k) * 2 + @as(u64, cfg.gemv_n) * 2;
         const disps: u64 = @as(u64, cfg.gemv_timed_batches) * cfg.gemv_dispatches_per_batch;
         report.baseline_q4_gbs = if (elapsed > 0) (@as(f64, @floatFromInt(bpd * disps)) / @as(f64, @floatFromInt(elapsed))) else 0.0;
-        report.baseline_q4_bus_pct = (report.baseline_q4_gbs / spec_bus_gbs) * 100.0;
+        report.baseline_q4_bus_pct = profile.busUtilPct(report.baseline_q4_gbs);
+        report.baseline_q4_stream_bus_pct = profile.empiricalBusUtilPct(report.baseline_q4_gbs);
     }
 
     for (entries) |e| {
@@ -2481,14 +2494,16 @@ fn benchM81G23(
             .warmup_batches = cfg.gemv_warmup_batches,
             .timed_batches = cfg.gemv_timed_batches,
             .dispatches_per_batch = cfg.gemv_dispatches_per_batch,
-            .spec_bus_gbs = spec_bus_gbs,
+            .spec_bus_gbs = profile.spec_bus_gbs,
         });
+        const row_gbs = res.bandwidthGbs();
         report.g23_gemv[report.g23_gemv_count] = .{
             .label = e.label,
             .dtype = e.dtype,
             .group_size = e.gs,
-            .gbs = res.bandwidthGbs(),
-            .bus_pct = res.busUtilizationPct(),
+            .gbs = row_gbs,
+            .bus_pct = profile.busUtilPct(row_gbs),
+            .stream_bus_pct = profile.empiricalBusUtilPct(row_gbs),
             .avg_us = res.avgLatencyUs(),
         };
         report.g23_gemv_count += 1;
@@ -3415,7 +3430,7 @@ pub fn runM81WithConfig(allocator: std.mem.Allocator, cfg: M81Config) !M81Report
     report.gpu_name_len = @min(gname.len, report.gpu_name_buf.len);
     @memcpy(report.gpu_name_buf[0..report.gpu_name_len], gname[0..report.gpu_name_len]);
 
-    try benchM81G23(dev, lib, &compute, dequant_pipes, profile.spec_bus_gbs, cfg, &report);
+    try benchM81G23(dev, lib, &compute, dequant_pipes, profile, cfg, &report);
     try benchM81G24(allocator, dev, lib, &compute, cfg, &report);
     try benchM81C25(allocator, profile, cfg, &report);
     try benchM81W21W22(allocator, &report);
@@ -3484,6 +3499,8 @@ test "m81: runM81WithConfig and W24 KL quality gate verify all 5 M8.1 tracks wit
     try report.write(&aw.writer);
     const out = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, out, "bench.m81.g23.gemv.nvfp4_g16") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "empirical_stream=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "bench.m81.g23.prefill64.note") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "quality_gate.synth.fp8_e4m3_block") != null);
 }
 

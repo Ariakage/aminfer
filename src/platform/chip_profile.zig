@@ -21,6 +21,23 @@ pub const DEFAULT_ANE_WAVEFRONT_MIN_TOKENS_NON_NAX: u32 = 513;
 /// to ANE (`ADR-0021`).
 pub const DEFAULT_ANE_WAVEFRONT_MIN_TOKENS_NAX: u32 = 2049;
 
+/// Empirical Apple Silicon GPU STREAM-to-nominal memory bandwidth ratio
+/// (`~100 GB/s` empirical M4 GPU STREAM vs `120 GB/s` Apple nominal LPDDR spec,
+/// `arXiv:2502.05317`, `docs/architecture/hardware.md`, `ADR-0033`).
+pub const EMPIRICAL_STREAM_BUS_RATIO: f64 = 100.0 / 120.0;
+
+/// Computes empirical STREAM bandwidth (`GB/s`) from a nominal `spec_bus_gbs`.
+pub fn empiricalStreamFromSpec(spec_gbs: f64) f64 {
+    if (!std.math.isFinite(spec_gbs) or !(spec_gbs > 0.0)) return 0.0;
+    if (spec_gbs == 120.0) return 100.0;
+    return spec_gbs * EMPIRICAL_STREAM_BUS_RATIO;
+}
+
+fn pctOfDenominator(effective_gbs: f64, denom_gbs: f64) f64 {
+    if (!(denom_gbs > 0.0) or !std.math.isFinite(denom_gbs)) return 0.0;
+    return (effective_gbs / denom_gbs) * 100.0;
+}
+
 /// Required latency margin (`5%` faster) for measured ANE wavefront chunk
 /// latency to override GPU wide prefill (`ADR-0021`, `C16`).
 pub const ANE_WAVEFRONT_WIN_RATIO: f64 = 0.95;
@@ -98,6 +115,7 @@ pub const ChipProfile = struct {
     has_sme2: bool,
     has_nax: bool,
     spec_bus_gbs: f64,
+    empirical_stream_gbs: f64 = 100.0,
     bandwidth_source: BandwidthSource,
     c13_min_coexec_speedup: f64,
     ane_wavefront_min_tokens_default: u32,
@@ -152,6 +170,7 @@ pub const ChipProfile = struct {
             .has_sme2 = facts.has_sme2,
             .has_nax = has_nax,
             .spec_bus_gbs = spec_bus_gbs,
+            .empirical_stream_gbs = empiricalStreamFromSpec(spec_bus_gbs),
             .bandwidth_source = bandwidth_source,
             .c13_min_coexec_speedup = DEFAULT_C13_MIN_COEXEC_SPEEDUP,
             .ane_wavefront_min_tokens_default = if (has_nax)
@@ -194,10 +213,20 @@ pub const ChipProfile = struct {
             .gpu_wide;
     }
 
+    /// Computes percentage of this chip's nominal `spec_bus_gbs` achieved by `effective_gbs`.
+    pub fn busUtilPct(self: ChipProfile, effective_gbs: f64) f64 {
+        return pctOfDenominator(effective_gbs, self.spec_bus_gbs);
+    }
+
     /// Computes percentage of this chip's `spec_bus_gbs` achieved by `effective_gbs`.
     pub fn percentOfBus(self: ChipProfile, effective_gbs: f64) f64 {
-        if (!(self.spec_bus_gbs > 0.0) or !std.math.isFinite(self.spec_bus_gbs)) return 0.0;
-        return (effective_gbs / self.spec_bus_gbs) * 100.0;
+        return self.busUtilPct(effective_gbs);
+    }
+
+    /// Computes percentage of this chip's empirical STREAM bandwidth (`empirical_stream_gbs`)
+    /// achieved by `effective_gbs` (`ADR-0033`).
+    pub fn empiricalBusUtilPct(self: ChipProfile, effective_gbs: f64) f64 {
+        return pctOfDenominator(effective_gbs, self.empirical_stream_gbs);
     }
 
     /// Evaluates the `C13` SME2 + GPU co-execution speedup gate (`ADR-0018`).
@@ -410,11 +439,32 @@ test "ChipProfile.resolve matches live host Facts.collect() and Metal DeviceInfo
         try std.testing.expectEqual(ChipTier.base, profile.tier);
         try std.testing.expectEqual(@as(u8, 9), profile.gpu_apple_family);
         try std.testing.expectApproxEqAbs(@as(f64, 120.0), profile.spec_bus_gbs, 1e-9);
+        try std.testing.expectApproxEqAbs(@as(f64, 100.0), profile.empirical_stream_gbs, 1e-9);
         try std.testing.expectEqual(BandwidthSource.apple_spec_table, profile.bandwidth_source);
         try std.testing.expect(profile.has_sme2);
         try std.testing.expect(!profile.has_nax);
         try std.testing.expectEqual(@as(u32, 513), profile.ane_wavefront_min_tokens_default);
     }
+}
+
+test "ChipProfile dual bus-utilization reports M4 base 100 empirical STREAM vs 120 nominal spec (ADR-0033)" {
+    const m4 = ChipProfile.resolve(syntheticFacts(4, 6, true, "Apple M4"), "Apple M4", 9, null);
+    try std.testing.expectApproxEqAbs(@as(f64, 120.0), m4.spec_bus_gbs, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), m4.empirical_stream_gbs, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 80.0), m4.empiricalBusUtilPct(80.0), 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 80.0 / 120.0 * 100.0), m4.busUtilPct(80.0), 1e-9);
+    try std.testing.expectApproxEqAbs(m4.busUtilPct(80.0), m4.percentOfBus(80.0), 1e-9);
+
+    const m4_pro = ChipProfile.resolve(syntheticFacts(10, 4, true, "Apple M4 Pro"), "Apple M4 Pro", 9, null);
+    try std.testing.expectApproxEqAbs(@as(f64, 273.0 * (100.0 / 120.0)), m4_pro.empirical_stream_gbs, 1e-9);
+
+    const ov = ChipProfile.resolve(syntheticFacts(4, 6, true, "Apple M4"), "Apple M4", 9, 240.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 200.0), ov.empirical_stream_gbs, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), ov.empiricalBusUtilPct(100.0), 1e-9);
+
+    var zero_prof = m4;
+    zero_prof.empirical_stream_gbs = 0.0;
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), zero_prof.empiricalBusUtilPct(80.0), 1e-9);
 }
 
 test "ChipProfile.resolve maps M1 through M5+ generations, tiers, fallbacks, and user override" {

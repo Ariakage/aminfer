@@ -15,6 +15,7 @@ trace. This driver:
   - retries hard failures (real errors, empty/short traces) up to 3 times
   - finally computes ExpertHeatProfile via heat.py's compute_expert_heat
 """
+import argparse
 import json
 import os
 import pathlib
@@ -22,24 +23,78 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, '/Volumes/Akari/workflow/aminfer/tools/src')
+SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
+TOOLS_SRC = REPO_ROOT / 'tools' / 'src'
+if str(TOOLS_SRC) not in sys.path:
+    sys.path.insert(0, str(TOOLS_SRC))
+
 from aminfer_tools.coding_calib import get_calibration_corpus, CalibrationPrompt
 from aminfer_tools.heat import compute_expert_heat, write_heat_profile
 
-BIN = pathlib.Path('/Volumes/Akari/workflow/aminfer/zig-out/bin/aminfer')
-MDL = pathlib.Path('/Volumes/AriDisk/models/amf/qwen4-35b-a3b/model.amf')
-CFG = pathlib.Path('/Volumes/AriDisk/models/Qwen4-35B-A3B/config.json')
-TOK = pathlib.Path('/Volumes/AriDisk/models/Qwen4-35B-A3B/tokenizer-compat/tokenizer.json')
-OUT = pathlib.Path('/Volumes/AriDisk/models/amf/qwen4-35b-a3b/calib')
-OUT.mkdir(exist_ok=True)
-WORK = OUT / 'per_prompt'
-WORK.mkdir(exist_ok=True)
-MERGED = OUT / 'router_trace.jsonl'
-HEAT_OUT = OUT / 'heat_calibrated.json'
 MAX_TOKENS = 48
 LAYERS = 40
 TIMEOUT_S = 900.0  # token-by-token prefill is slow on cold media
 LOG = lambda *a: print(f"[{time.strftime('%H:%M:%S')}]", *a, flush=True)
+
+
+def _default_bin() -> pathlib.Path:
+    if env_bin := os.environ.get('AMINFER_BIN'):
+        return pathlib.Path(env_bin)
+    return REPO_ROOT / 'zig-out' / 'bin' / 'aminfer'
+
+
+def _default_model() -> pathlib.Path:
+    if env_model := os.environ.get('AMINFER_MODEL'):
+        return pathlib.Path(env_model)
+    if env_dir := os.environ.get('AMINFER_MODEL_DIR'):
+        return pathlib.Path(env_dir) / 'model.amf'
+    return REPO_ROOT / 'models' / 'amf' / 'qwen4-35b-a3b' / 'model.amf'
+
+
+def _default_hf_file(env_var: str, rel_subpath: pathlib.Path) -> pathlib.Path:
+    if explicit := os.environ.get(env_var):
+        return pathlib.Path(explicit)
+    if hf_dir := os.environ.get('AMINFER_HF_DIR'):
+        return pathlib.Path(hf_dir) / rel_subpath
+    return REPO_ROOT / 'models' / 'Qwen4-35B-A3B' / rel_subpath
+
+
+def _default_out_dir() -> pathlib.Path:
+    if env_calib := os.environ.get('AMINFER_CALIB_DIR'):
+        return pathlib.Path(env_calib)
+    if env_dir := os.environ.get('AMINFER_MODEL_DIR'):
+        return pathlib.Path(env_dir) / 'calib'
+    return SCRIPT_DIR / 'calib'
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description='Resilient router-trace calibration driver for Qwen4-35B-A3B.'
+    )
+    parser.add_argument('--bin', type=pathlib.Path, default=_default_bin(), help='Path to aminfer binary (env: AMINFER_BIN)')
+    parser.add_argument('--model', type=pathlib.Path, default=_default_model(), help='Path to model.amf (env: AMINFER_MODEL or AMINFER_MODEL_DIR/model.amf)')
+    parser.add_argument(
+        '--config',
+        type=pathlib.Path,
+        default=_default_hf_file('AMINFER_CONFIG', pathlib.Path('config.json')),
+        help='Path to HuggingFace config.json (env: AMINFER_CONFIG or AMINFER_HF_DIR/config.json)',
+    )
+    parser.add_argument(
+        '--tokenizer',
+        type=pathlib.Path,
+        default=_default_hf_file('AMINFER_TOKENIZER', pathlib.Path('tokenizer-compat') / 'tokenizer.json'),
+        help='Path to tokenizer.json (env: AMINFER_TOKENIZER or AMINFER_HF_DIR/tokenizer-compat/tokenizer.json)',
+    )
+    parser.add_argument(
+        '--out-dir',
+        type=pathlib.Path,
+        default=_default_out_dir(),
+        help='Output directory for per-prompt traces, merged trace, and heat_calibrated.json (env: AMINFER_CALIB_DIR or AMINFER_MODEL_DIR/calib)',
+    )
+    parser.add_argument('--max-tokens', type=int, default=MAX_TOKENS, help=f'Max tokens per prompt (default: {MAX_TOKENS})')
+    parser.add_argument('--timeout-s', type=float, default=TIMEOUT_S, help=f'Per-prompt timeout seconds (default: {TIMEOUT_S})')
+    return parser
 
 def select_prompts():
     corpus = get_calibration_corpus()
@@ -66,7 +121,7 @@ def select_prompts():
     sel.extend(extra)
     return sel
 
-def trace_complete(path: pathlib.Path) -> tuple[bool, int]:
+def trace_complete(path: pathlib.Path, max_tokens: int = MAX_TOKENS) -> tuple[bool, int]:
     """structural completeness: every line valid json with layer+experts, count % 40 == 0, >= MAX_TOKENS layers-worth"""
     if not path.exists():
         return False, 0
@@ -80,32 +135,42 @@ def trace_complete(path: pathlib.Path) -> tuple[bool, int]:
                 return False, len(lines)
     except Exception:
         return False, len(lines)
-    return len(lines) >= LAYERS * MAX_TOKENS, len(lines)  # decode-only steps fully present => prefill complete too
+    return len(lines) >= LAYERS * max_tokens, len(lines)  # decode-only steps fully present => prefill complete too
 
-def run_prompt(item) -> bool:
-    marker = WORK / f'{item.prompt_id}.jsonl'
+def run_prompt(
+    item,
+    *,
+    bin_path: pathlib.Path,
+    model_path: pathlib.Path,
+    config_path: pathlib.Path,
+    tokenizer_path: pathlib.Path,
+    work_dir: pathlib.Path,
+    max_tokens: int,
+    timeout_s: float,
+) -> bool:
+    marker = work_dir / f'{item.prompt_id}.jsonl'
     if marker.exists():
-        ok, n = trace_complete(marker)
+        ok, n = trace_complete(marker, max_tokens=max_tokens)
         if ok:
             LOG(f'{item.prompt_id}: already complete ({n} lines), skip')
             return True
-    tmp = WORK / f'{item.prompt_id}.tmp.jsonl'
+    tmp = work_dir / f'{item.prompt_id}.tmp.jsonl'
     for attempt in range(1, 4):
         tmp.unlink(missing_ok=True)
-        cmd = [str(BIN), 'decode', '-V', '-m', str(MDL),
-               '--prompt', item.prompt, '-n', str(MAX_TOKENS), '-t', '0',
-               '--config', str(CFG), '--tokenizer', str(TOK),
+        cmd = [str(bin_path), 'decode', '-V', '-m', str(model_path),
+               '--prompt', item.prompt, '-n', str(max_tokens), '-t', '0',
+               '--config', str(config_path), '--tokenizer', str(tokenizer_path),
                '--dump-router-trace', str(tmp)]
         t0 = time.monotonic()
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT_S)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, shell=False)
         except subprocess.TimeoutExpired:
-            LOG(f'{item.prompt_id}: attempt {attempt} TIMEOUT after {TIMEOUT_S}s')
+            LOG(f'{item.prompt_id}: attempt {attempt} TIMEOUT after {timeout_s}s')
             continue
         dt = time.monotonic() - t0
         err_tail = (r.stderr or '').strip().splitlines()
         err_msg = err_tail[-1][:120] if err_tail else ''
-        ok, n = trace_complete(tmp)
+        ok, n = trace_complete(tmp, max_tokens=max_tokens)
         if ok:
             os.replace(tmp, marker)
             LOG(f'{item.prompt_id}: OK in {dt:.0f}s (attempt {attempt}, exit={r.returncode}, {n} lines, stderr_tail={err_msg!r})')
@@ -114,20 +179,37 @@ def run_prompt(item) -> bool:
     tmp.unlink(missing_ok=True)
     return False
 
-def main():
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    out_dir = args.out_dir
+    work_dir = out_dir / 'per_prompt'
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    merged = out_dir / 'router_trace.jsonl'
+    heat_out = out_dir / 'heat_calibrated.json'
+
     sel = select_prompts()
     LOG(f'calibration prompts: {len(sel)}')
     failed = []
     for item in sel:
-        if not run_prompt(item):
+        if not run_prompt(
+            item,
+            bin_path=args.bin,
+            model_path=args.model,
+            config_path=args.config,
+            tokenizer_path=args.tokenizer,
+            work_dir=work_dir,
+            max_tokens=args.max_tokens,
+            timeout_s=args.timeout_s,
+        ):
             failed.append(item.prompt_id)
     if failed:
         LOG(f'FAILED prompts ({len(failed)}): {failed} — aborting heat computation')
-        sys.exit(2)
+        return 2
     # merge with tags
     tagged = []
     for item in sel:
-        marker = WORK / f'{item.prompt_id}.jsonl'
+        marker = work_dir / f'{item.prompt_id}.jsonl'
         for raw in marker.read_text(encoding='utf-8').splitlines():
             rec = json.loads(raw)
             rec['language'] = item.language
@@ -135,12 +217,15 @@ def main():
             rec['mode'] = item.mode
             rec['corpus_version'] = item.corpus_version
             tagged.append(json.dumps(rec, ensure_ascii=False))
-    partial = MERGED.with_suffix('.partial')
+    partial = merged.with_suffix('.partial')
     partial.write_text('\n'.join(tagged) + '\n', encoding='utf-8')
-    os.replace(partial, MERGED)
-    LOG(f'merged {len(tagged)} tagged records -> {MERGED}')
-    profile = compute_expert_heat(MDL, calibration_jsonl=MERGED)
-    write_heat_profile(profile, HEAT_OUT)
+    os.replace(partial, merged)
+    LOG(f'merged {len(tagged)} tagged records -> {merged}')
+    profile = compute_expert_heat(args.model, calibration_jsonl=merged)
+    write_heat_profile(profile, heat_out)
     print(f'CALIB_DONE layers={len(profile.layers)}')
+    return 0
 
-main()
+
+if __name__ == '__main__':
+    raise SystemExit(main())
