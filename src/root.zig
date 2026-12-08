@@ -9,6 +9,7 @@ pub const page = @import("mem/page.zig");
 pub const budget = @import("mem/budget.zig");
 pub const arena = @import("mem/arena.zig");
 pub const prefix_cache = @import("mem/prefix_cache.zig");
+pub const vision_cache = @import("mem/vision_cache.zig");
 pub const quant = @import("quant/spec.zig");
 pub const quant_ref = @import("quant/formats.zig");
 pub const quant_rco = @import("quant/rco.zig");
@@ -88,6 +89,7 @@ test {
     _ = budget;
     _ = arena;
     _ = prefix_cache;
+    _ = vision_cache;
     _ = quant;
     _ = quant_ref;
     _ = quant_rco;
