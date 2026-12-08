@@ -9950,5 +9950,41 @@ Milestone `M9.21` (`7c68be5` `A2` ABAB driver, dual `100 / 120 GB/s` bus reporti
   - `cd tools && AMINFER_REQUIRE_BIN=1 uv run --frozen python -m unittest discover -s tests`: **`263` tests OK** (incl. `5/5` `test_bench_abab.py` + `3/3` `test_repo_hygiene.py`; `AMINFER_REQUIRE_BIN=0` pre-build Linux skip mode and `=1` fail-loud mode verified);
   - `cd python && AMINFER_REQUIRE_BIN=1 uv run python -m unittest discover -s tests`: **`16/16` OK** (`=0` skip / `=1` fail-loud verified).
 
+## M9.22 (R10, R8): Persistent Disk Prefix Cache Runtime Wiring, E1 SARIA Admission, and L1–L3 / M5 Storage Hardening (2026-12-09)
+
+Milestone `M9.22` (`e7f06ae` `R10` `L1`–`L3` hardening, `E1` SARIA selective admission, lossless `fp16_tile` + `R5 q8` `68 B / 64 dims` alignment, and `M5` NVMe sweep; `302e1f2` full `Qwen3BatchRuntime`, `GraphBatchRuntime`, and continuous `serve --disk-prefix-cache` runtime wiring + restart E2E) shipped on Apple M4 (`24 GB`, macOS `26.x`, Zig `0.17.1`, `HEAD = 302e1f2`, per [ADR-0032](../decisions/0032-m920-followup-perf-optimization-and-scheduling.md), [ADR-0033](../decisions/0033-cross-report-audit-serial-prefix-reuse-and-eval-additions.md), and [2026-12-07-deep-code-review.md](../reviews/2026-12-07-deep-code-review.md#5-confirmed-disposition--milestone-schedule-2026-12-08)).
+
+### 1. `M5` Multi-MiB & `2K / 8K / 32K` NVMe Sweep (`bench-m75`, `ReleaseFast`, `swapouts_delta = 0`, `9/9` Verified)
+
+| Prefix / Payload | `write_chunk_bytes` | Spill (`MB/s`) | Cold Reload (`MB/s`) | Cold-Read Preemption (`us`) | Cold Yields | Verified |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `2K` (`256 KiB`) | `64 KiB` (default) | `596.46` | `1,181.49` | **`52.13`** | `3` | `yes` |
+| `2K` (`256 KiB`) | `256 KiB` / `1 MiB` | `873.45` / `1,079.89` | `1,275.90` / `1,799.11` | `73.79` / `72.13` | `1` / `1` | `yes` |
+| `8K` (`4 MiB`) | `64 KiB` (default) | `867.08` | `1,754.85` | **`35.17`** | `3` | `yes` |
+| `8K` (`4 MiB`) | `256 KiB` / `1 MiB` | `2,270.52` / `2,451.38` | `1,763.73` / `1,309.25` | `67.50` / `228.71` (`6.5x`) | `3` / `3` | `yes` |
+| `32K` (`64 MiB`) | `64 KiB` (default) | `692.05` | `2,323.06` | **`52.13`** | `3` | `yes` |
+| `32K` (`64 MiB`) | `256 KiB` / `1 MiB` | `780.72` / `1,222.84` | `2,006.90` / **`2,736.75`** | `90.67` / `972.92` (**`18.7x`**) | `3` / `3` | `yes` |
+
+- `M5` empirically confirms [ADR-0032](../decisions/0032-m920-followup-perf-optimization-and-scheduling.md): keeping `write_chunk_bytes = 64 KiB` default holds cold-expert preemption at `35–52 us` even during `64 MiB` spills, whereas `1 MiB` write chunks degrade preemption `18.7x` (`972.92 us`).
+
+### 2. Live `24 GB` M4 `aminfer serve --batch-mode continuous --disk-prefix-cache` Restart TTFT E2E (`HEAD = 302e1f2`, `1,560`-Token Prompt = `3 × 512` Blocks)
+
+| Model (`--prefix-cache-chunks 16`) | Srv1 Cold TTFT (`ms`) | Srv1 RAM-Hit TTFT (`ms`) | **Srv2 Fresh Restart Disk-Reload TTFT (`ms`)** | Disk Spill / Reload Telemetry | Swap (`srv1` / `srv2`) |
+| --- | ---: | ---: | ---: | --- | --- |
+| `Qwen3-0.6B` `BF16` (`5,261 MiB` wired) | `1,052.97` | `223.15` (`4.72x`) | **`312.14` (`3.37x` across restart)** | `spills=3` (`176.26 MB`) -> `reloads_hit=3`, `reloads_miss=0`, `prefix_hit_tokens=1536` | **`0` / `0`** |
+| `Qwen3-14B-4bit` (`11,938 MiB` wired) | `19,807.08` | `761.97` (`25.99x`) | **`1,354.47` (`14.62x` across restart)** | `spills=3` (`251.76 MB`) -> `reloads_hit=3`, `reloads_miss=0`, `prefix_hit_tokens=1536` | `10852`* / **`0`** |
+
+- *Active-desktop note*: `Qwen3-0.6B BF16` ran with `swapouts_delta = 0` on both instances; `Qwen3-14B-4bit` (`11,938 MiB` wired) experienced transient desktop OS swap on Srv1 cold start and exact `swapouts_delta = 0` on Srv2 restart reload (`14.62x` TTFT speedup). Bit-exact restart logits & greedy token parity (both `Qwen3BatchRuntime` and hybrid `GDN+QSA` `GraphBatchRuntime`) and `E1` SARIA single-shot `hit_count == 0` rejection (`spills_completed == 0`) are enforced deterministically in the Zig test suite.
+
+### 3. Unified `M9.22` Verification Gate (`HEAD = 302e1f2`)
+
+- **Hardening invariants verified**: `L1` preallocated `16 KiB`-aligned `reload_kv_staging`/`reload_gdn_staging` with HW `amf.crc32` before `@memcpy` (active `kv_dst`/`gdn_dst` untouched byte-for-byte on `ChecksumMismatch`); `L2` PID-qualified `.tmp.{pid}.{seq}` + `O_EXCL` + startup `*.tmp.*` orphan cleanup + `max_dir_bytes` oldest-`mtime` `.amkvc` eviction; `L3` explicit `.best_effort` vs `.full_fsync` (`F_FULLFSYNC` + parent dir sync); `E1` SARIA selective admission (`min_hit_count >= 1`, `min_prefix_tokens`, `evict_first` boundary preference, rolling 24h `daily_write_budget_bytes`); fail-closed `error.DiskPrefixCacheNotWired` preserved on `chat` & serial `serve`.
+- **Full suite results (`HEAD = 302e1f2`)**:
+  - `just fmt-check` PASS; `DEVELOPER_DIR=/nonexistent zig build --build-file ci/typecheck/build.zig` PASS (`10/10`); `0` `catch {}`, `0` `MAP_SHARED`, `0` local host paths in diff;
+  - `zig build` (Debug & `ReleaseFast`) PASS;
+  - Debug & `ReleaseSafe` `zig build test -j1 --summary all`: **`853/861` passed, `8` skipped, `0` failed** (`784 + 43 + 26` across `10/10` steps);
+  - `tools/tests/test_repo_hygiene.py` (`3/3` OK) & `python/tests` (`16/16` OK, `AMINFER_REQUIRE_BIN=1`).
+
+
 
 
