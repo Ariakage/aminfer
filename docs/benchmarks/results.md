@@ -9861,3 +9861,38 @@ Both `ami_gdn_tree_verify` and `ami_kda_tree_verify` pass `0-ULP` bit-exact pari
 | `ami_kda_tree_verify` (`32H`) | `8` | `496.00` | **`190.24`** | **`2.61x`** | `-305.76` | **`-19.26 ms`** (`63L`: `31.25 -> 11.98 ms`) |
 | `ami_kda_tree_verify` (`32H`) | `16` | `1579.94` | **`359.35`** | **`4.40x`** | `-1220.59` | **`-76.90 ms`** (`63L`: `99.54 -> 22.64 ms`) |
 
+## M9.23 (R11, G35): Serial Multi-Turn Prefix Reuse, Visual Content-Hash ViT LRU, and Wide-Chunk Multimodal Prefill (2026-12-09)
+
+Milestone `M9.23` (`fb8d035` `VisionEmbedCache`, `3808d4a` `G35` wide multimodal prefill + incremental offset, `8c27c52` `R11` serial `GraphModel`/`M82Runtime`/`SpecEngine` prefix reuse & boundary snapshots, `5d05522` end-to-end multimodal cache + prefix wiring across `chat`/`serve`, and `e5bd37f` Slot 0 anchor + pre-`<think>` Slot 1 + admission/telemetry hardening) shipped on Apple M4 (`24 GB`, macOS `26.x`, Zig `0.17.1`, `HEAD = e5bd37f`, per [ADR-0033](../decisions/0033-cross-report-audit-serial-prefix-reuse-and-eval-additions.md)).
+
+### 1. First-Step Unmodified Baseline (`a3753e1`) vs `G35` Wide-Chunk Multimodal Prefill (`8c27c52`, `512x512` PNG, `ReleaseFast`, `swapouts_delta = 0`)
+
+| Model + Vision Sidecar (`512x512` PNG) | Vis / Total Tok | `a3753e1` Total Prefill (`ms`) | `a3753e1` ViT (`ms`) | `a3753e1` LLM+Decode (`ms`) | `G35` Total Prefill (`ms`) | `G35` ViT (`ms`) | `G35` LLM+Decode (`ms`) | Speedup (Total / LLM) | Parity (`token_ids`) & Swap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `Qwen4-35B-A3B` (`max-4bit`) + `27L` `vision.amf` | `256 / 269` | `48,695.27` | `1,151.26` (`2.4%`) | `47,544.01` (`97.6%`) | **`12,848.90`** | `1,280.11` | **`11,568.79`** | **`3.79x` / `4.11x`** | Exact `[248044]`, `wired=9074 MiB`, `swapouts_delta=0` |
+| `MiMo-V2.6-Distill-Qwen-9B` (`4bit`) + ViT | `256 / 269` | `6,407.75` | `1,212.70` (`18.9%`) | `5,195.05` (`81.1%`) | **`3,369.29`** | `1,142.08` | **`2,227.20`** | **`1.90x` / `2.33x`** | Exact `[271, 1919, 369, 264]`, `wired=5479 MiB`, `swapouts_delta=0` |
+| `Inkling-2-Mini` (`gsq-rco-v2`, `M82Runtime`) + `23L` ViT | `169 / 183` | `3,672.42` | `505.30` (`13.8%`) | `3,167.12` (`86.2%`) | *(M82 non-wide)* | - | - | *(R11 accelerated below)* | `[371, 150641, 149884, 149878]`, `wired=11800 MiB`, `swapouts_delta=0` |
+
+- `G35` lifts `GraphModel.runMultimodalPrefillChunks` off `chunk_cap = max_tree_nodes` (`16`, `17` narrow passes for `269` tokens) onto `prefillChunkCap()` (`512`, `1` wide pass via `exec_wide.prefillWideChunkEx` with `pos3d_override` + `VisualEmbedOverride`), while fixing the `G26-GQA` `3D MRoPE` `pos_t` KV-slot collision (`write_to_tiles = false` + linear `encodeG26KvCommit`) and aliased ViT vs wide-scratch staging hazard (`0` steady-state heap allocs).
+
+### 2. Live `24 GB` M4 Serial `aminfer serve` Multi-Turn Multimodal & Text E2E (`HEAD = e5bd37f`, `ReleaseFast`, `512x512` PNG + `~550`-Token System Prompt)
+
+| Model (`--batch-mode serial`, `slots=2`, `vision_cache=32 MiB`) | MM Turn 1 Cold (`ms`) | MM Turn 2 `R11` + ViT LRU (`ms`) | MM Turn 3 ViT LRU Retry (`ms`) | Text Turn 1 Cold (`ms`) | Text Turn 2 `R11` Slot 1 (`ms`) | Text Turn 3 Anchored Slot 0 `/edit` (`ms`) | Telemetry (`serve.*`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `MiMo-9B` + ViT (`5,591 MiB` wired) | `3,274.29` | **`323.98`** (**`10.11x`**; **`19.78x`** vs `a3753e1`) | **`2,023.28`** (**`1.62x`**, `-1,251 ms`) | `4,674.93` | **`359.88`** (**`12.99x`**) | **`339.28`** (**`13.78x`**) | `swapouts_delta=0`, `serial_prefix_hits=4` (`1505` tok), `snapshots saves=8/restores=4`, `vision_cache 1/8` (`hits=2/misses=1/inserts=1`) |
+| `Qwen4-35B-A3B` + `27L` `vision.amf` (`11,327 MiB` wired) | `15,889.43` | **`1,934.48`** (**`8.21x`**; **`25.17x`** vs `a3753e1`) | **`10,426.77`** (**`1.52x`**, `-5,463 ms`) | `20,616.96` | **`2,872.37`** (**`7.18x`**) | **`2,006.14`** (**`10.28x`**) | `swapouts_delta=0`, `serial_prefix_hits=4` (`1505` tok), `snapshots saves=8/restores=4`, `vision_cache 1/8` (`hits=2/misses=1/inserts=1`) |
+| `Inkling-2-Mini` (`M82`) + `23L` ViT (`11,917 MiB` wired) | `4,225.91` | **`490.79`** (**`8.61x`**) | **`3,140.32`** (**`1.35x`**, `-1,086 ms`) | `16,302.31` | **`825.92`** (**`19.74x`**) | **`726.40`** (**`22.44x`**) | `serial_prefix_hits=4` (`1643` tok), `snapshots saves=8/restores=4`, `vision_cache 1/8` (`hits=2/misses=1/inserts=1`)* |
+
+- *Honest active-desktop memory note*: `MiMo-9B` (`5,591 MiB`) and `Qwen4-35B-A3B` (`11,327 MiB`) completed the full 6-turn serial `serve` E2E with exact `serve.swapouts_delta = 0`. Standalone `Inkling-2-Mini` + `23L` ViT `decode` ran at `swapouts_delta = 0` (`11,800 MiB` wired), while the back-to-back active-desktop `serve` run (`11,917 MiB` wired) logged transient OS swap (`serve.swapouts_delta = 36388`) under live desktop memory pressure.
+
+### 3. State-Vector Audit & Unified Verification Gate (`HEAD = e5bd37f`)
+
+- **Complete rollback/snapshot state vector audited & implemented** (`0` extra full-attention KV tile RAM, `0` hot-path heap allocs): `seq_len`, `mrope_next_pos`, `retired_chunks`, `media_digest`, `lora_slot`, `token_hash` + exact `token_history[0..seq_len]` match, `GDN` (`S_t` + `conv1d`, single-dispatch GPU `ami_gdn_clone_state`), `KDA` (`S_t` + `conv1d`), `Qwen4` PLE `conv_state`, `QSA` partial micro-block `block_keys` refresh (`encodeQsaUpdateBlockSummary`), `dflare_ctx_hist_len`/epoch, and `M82Runtime` `sconv_h_ring` + `sconv_kv_ring` + `sconv_pos`, with fail-closed guards on `resetKvCache()`, `R5` retired-chunk floor, circular SWA/ring wraparound, mid-sequence LoRA switches, `CED`, and `enable_loop_early_exit`.
+- **Unified final verification (`HEAD = e5bd37f`)**:
+  - Static & format: `zig fmt --check` PASS across all modified files; `0` `catch {}`, `0` `MAP_SHARED`, `0` local host paths in `a3753e1..e5bd37f`.
+  - Build: `zig build` (Debug & `ReleaseFast`) PASS.
+  - Unit & integration tests: Debug `zig build test -j1 --summary all` (**`843/851` passed, `8` skipped, `0` failed** = `774 + 43 + 26` across `10/10` steps, including `14` new `M9.23` tests covering `VisionEmbedCache`, `G35` wide/narrow & G26-GQA 3D MRoPE parity, `GraphModel`/`M82Runtime`/`SpecEngine` `0-ULP` Tier 1 + Tier 2 rollback, and multimodal cache + prefix E2E) and `ReleaseSafe` `zig build test -j1 -Doptimize=ReleaseSafe --summary all` (**`843/851` passed, `8` skipped, `0` failed** = `774 + 43 + 26`).
+  - AGX & Python suites: `uv run --project tools aminfer-tools check-agx-registers --suite all --arch applegpu_g16g,applegpu_g13g` (**`94/94` ALL PASS**, `0 B` spill); `tools/tests` OK; `python/tests` (**`16/16` OK**).
+  - Stage B Metal Debug/Validation (`5d05522`): `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./zig-out/bin/aminfer decode` on live `MiMo-9B` + ViT (`512x512` PNG) passed with **`0` Metal API/GPU validation errors**, `vision_cache 1/8` (`32 MiB`), `swapouts_delta = 0`, exact `[271, 1919]`.
+
+
