@@ -1208,21 +1208,50 @@ pub fn encodeQkvProj(
         dequant.usesQuantFormats(k_amf, k_proj.group_size) or
         dequant.usesQuantFormats(v_amf, v_proj.group_size);
     const use_nax_wide = mode == .gemm_wide and m >= 64 and self.dequant_pipes.activeBackend().isNax();
-    const allow_fused_m = (m == 1) or (mode != .batched_gemv and m >= self.g18_qkv_gemm_min_m);
-    if (self.enable_g18_fusion and !self.act_quant_policy.isEnabled() and !any_qf and allow_fused_m and !use_nax_wide and dequant.canFuseQkv(q_amf, k_amf, v_amf)) {
-        const path = self.dequant_pipes.encodeFusedQkvGemm(frame, .{
-            .x = x,
-            .q = qkvProjBinding(q_proj, q_out),
-            .k_proj = qkvProjBinding(k_proj, k_out),
-            .v = qkvProjBinding(v_proj, v_out),
-            .m = m,
-            .k = q_proj.k,
-            .allow_unfused_fallback = false,
-        }, barrier_before) catch |err| switch (err) {
-            error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
-            else => |e| return e,
-        };
-        if (path == .fused) return;
+    if (self.enable_g18_fusion and !self.act_quant_policy.isEnabled() and !any_qf) {
+        if (m >= 2 and (mode == .batched_gemv or m < 16)) {
+            const b0 = quadProjBinding(q_proj, q_out);
+            const b1 = quadProjBinding(k_proj, k_out);
+            const b2 = quadProjBinding(v_proj, v_out);
+            const k = q_proj.k;
+            const x_align_mask: u64 = if ((k & 3) == 0) 7 else 1;
+            const x_aligned = (x.offset & x_align_mask) == 0;
+            if (x_aligned and dequant.canFuseQuad(
+                dequant.QuadProjSpec.fromBinding(b0, k),
+                dequant.QuadProjSpec.fromBinding(b1, k),
+                dequant.QuadProjSpec.fromBinding(b2, k),
+                null,
+            )) {
+                const path = self.dequant_pipes.encodeFusedQuadGemvBatch(frame, .{
+                    .x = x,
+                    .p0 = b0,
+                    .p1 = b1,
+                    .p2 = b2,
+                    .p3 = null,
+                    .m = m,
+                    .k = k,
+                    .allow_unfused_fallback = false,
+                }, barrier_before) catch |err| switch (err) {
+                    error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
+                    else => |e| return e,
+                };
+                if (path == .fused) return;
+            }
+        } else if (((m == 1) or (mode != .batched_gemv and m >= self.g18_qkv_gemm_min_m)) and !use_nax_wide and dequant.canFuseQkv(q_amf, k_amf, v_amf)) {
+            const path = self.dequant_pipes.encodeFusedQkvGemm(frame, .{
+                .x = x,
+                .q = qkvProjBinding(q_proj, q_out),
+                .k_proj = qkvProjBinding(k_proj, k_out),
+                .v = qkvProjBinding(v_proj, v_out),
+                .m = m,
+                .k = q_proj.k,
+                .allow_unfused_fallback = false,
+            }, barrier_before) catch |err| switch (err) {
+                error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
+                else => |e| return e,
+            };
+            if (path == .fused) return;
+        }
     }
     const seq_barrier = self.act_quant_policy.isEnabled() or (any_qf and m >= 16);
     try self.encodeLinearByModeResidual(frame, q_proj, x, q_out, null, m, mode, barrier_before);
@@ -1298,7 +1327,7 @@ pub fn encodeQuadProj(
                 else => |e| return e,
             };
             if (path == .fused) return;
-        } else if (m < self.g18_qkv_gemm_min_m) {
+        } else if (mode == .batched_gemv or m < self.g18_qkv_gemm_min_m) {
             const path = self.dequant_pipes.encodeFusedQuadGemvBatch(frame, .{
                 .x = x,
                 .p0 = b0,

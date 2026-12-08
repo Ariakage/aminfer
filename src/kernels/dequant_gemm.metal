@@ -79,9 +79,105 @@ static inline float qdot8_q4(uint32_t w, float4 px0, float4 px1) {
                float(hi & 0xF000u) * px1.w)))))));
 }
 
-static inline float qdot8_q3(uchar b0, uchar b1, uchar b2,
+// C3: Load 24 packed Q3 bytes (one 64-element group, 4B-aligned) across an
+// 8-lane sub-group (`lane & 7u`) using aligned `uint32_t` loads over the
+// group's 6 `uint32_t` words plus a branchless 64-bit funnel shift. Avoids all
+// unaligned `uchar` loads and cross-lane `simd_shuffle` stalls while keeping
+// `ami_dequant_gemv` Q3 below M4's 50-GPR occupancy tier.
+static inline uint32_t q3_load_24b_lane8(const device uchar *grp_ptr, uint lane) {
+    const uint l = lane & 7u;
+    const uint byte_off = l * 3u;
+    const uint lo_idx = byte_off >> 2;
+    const uint hi_idx = (byte_off + 2u) >> 2;
+    const uint bit_shift = (byte_off & 3u) * 8u;
+    const device uint32_t *w32 = (const device uint32_t *)grp_ptr;
+    const uint32_t w_lo = w32[lo_idx];
+    const uint32_t w_hi = w32[hi_idx];
+    return uint32_t(((ulong(w_hi) << 32) | ulong(w_lo)) >> bit_shift);
+}
+
+// C3: Load 12 packed Q3 bytes (one 32-element half-group, 4B-aligned) across
+// 4 consecutive lanes (`lane & 3u`, sharing one output row) via 3 coalesced
+// aligned `uint32_t` loads plus intra-quad `simd_shuffle` and branchless
+// 64-bit funnel shift.
+static inline uint32_t q3_load_12b_lane4(const device uchar *half_grp_ptr, uint lane) {
+    const uint c = lane & 3u;
+    const uint quad_base = lane & ~3u;
+    const device uint32_t *w32 = (const device uint32_t *)half_grp_ptr;
+    const uint32_t my_w = w32[min(c, 2u)];
+
+    const uint byte_off = c * 3u;
+    const uint lo_idx = byte_off >> 2;
+    const uint hi_idx = (byte_off + 2u) >> 2;
+    const uint bit_shift = (byte_off & 3u) * 8u;
+
+    const uint32_t w_lo = simd_shuffle(my_w, ushort(quad_base + lo_idx));
+    const uint32_t w_hi = simd_shuffle(my_w, ushort(quad_base + hi_idx));
+    return uint32_t(((ulong(w_hi) << 32) | ulong(w_lo)) >> bit_shift);
+}
+
+// D1-lite: Vectorized `half4` threadgroup stores for 8 dequantized affine
+// weights (`b_dst` is 8-byte aligned in `Bs` / `Bg` / `Bu`).
+static inline void dequant_store8_half4_q4(threadgroup half *b_dst,
+                                           uint32_t w,
+                                           float scale,
+                                           float bias) {
+    const float4 lo = fma(float4(float(w & 0xFu),
+                                 float((w >> 4u) & 0xFu),
+                                 float((w >> 8u) & 0xFu),
+                                 float((w >> 12u) & 0xFu)),
+                          scale, bias);
+    const float4 hi = fma(float4(float((w >> 16u) & 0xFu),
+                                 float((w >> 20u) & 0xFu),
+                                 float((w >> 24u) & 0xFu),
+                                 float((w >> 28u) & 0xFu)),
+                          scale, bias);
+    *(threadgroup half4 *)(b_dst + 0u) = half4(lo);
+    *(threadgroup half4 *)(b_dst + 4u) = half4(hi);
+}
+
+static inline void dequant_store8_half4_q3(threadgroup half *b_dst,
+                                           uint32_t word,
+                                           float scale,
+                                           float bias) {
+    const float4 lo = fma(float4(float(word & 0x7u),
+                                 float((word >> 3u) & 0x7u),
+                                 float((word >> 6u) & 0x7u),
+                                 float((word >> 9u) & 0x7u)),
+                          scale, bias);
+    const float4 hi = fma(float4(float((word >> 12u) & 0x7u),
+                                 float((word >> 15u) & 0x7u),
+                                 float((word >> 18u) & 0x7u),
+                                 float((word >> 21u) & 0x7u)),
+                          scale, bias);
+    *(threadgroup half4 *)(b_dst + 0u) = half4(lo);
+    *(threadgroup half4 *)(b_dst + 4u) = half4(hi);
+}
+
+static inline void dequant_store8_half4_q2(threadgroup half *b_dst,
+                                           uint32_t w,
+                                           float scale,
+                                           float bias) {
+    const float4 lo = fma(float4(float(w & 0x3u),
+                                 float((w >> 2u) & 0x3u),
+                                 float((w >> 4u) & 0x3u),
+                                 float((w >> 6u) & 0x3u)),
+                          scale, bias);
+    const float4 hi = fma(float4(float((w >> 8u) & 0x3u),
+                                 float((w >> 10u) & 0x3u),
+                                 float((w >> 12u) & 0x3u),
+                                 float((w >> 14u) & 0x3u)),
+                          scale, bias);
+    *(threadgroup half4 *)(b_dst + 0u) = half4(lo);
+    *(threadgroup half4 *)(b_dst + 4u) = half4(hi);
+}
+
+static inline float qdot8_q3(uint32_t word,
                              float4 px0, float4 px1,
                              float x2_hi, float x5_hi) {
+    const uint b0 = word & 0xFFu;
+    const uint b1 = (word >> 8) & 0xFFu;
+    const uint b2 = (word >> 16) & 0xFFu;
     float acc = 0.0f;
     acc = fma(float(b0 & 0x07u), px0.x, acc);
     acc = fma(float(b0 & 0x38u), px0.y, acc);
@@ -191,23 +287,23 @@ kernel void ami_dequant_gemv(const device half *x [[buffer(0)]],
                                       fx1.w * (1.0f / 32.0f));
             const float x2_hi = fx0.z * 4.0f;
             const float x5_hi = fx1.y * 2.0f;
-            const uint w_off = g * 24u + lane_in_grp * 3u;
+            const uint g_byte_off = g * 24u;
 
             if (full_rows) {
                 for (uint r = 0u; r < ROWS_PER_SG; r++) {
                     const uint row = row0 + r;
-                    const device uchar *wp = qweight + ulong(row) * p.row_bytes + w_off;
+                    const uint32_t w = q3_load_24b_lane8(qweight + ulong(row) * p.row_bytes + g_byte_off, lane);
                     const half2 sb = scale_bias[ulong(row) * p.num_groups + g];
-                    const float qd = qdot8_q3(wp[0], wp[1], wp[2], px0, px1, x2_hi, x5_hi);
+                    const float qd = qdot8_q3(w, px0, px1, x2_hi, x5_hi);
                     acc[r] = fma(qd, float(sb.x), fma(x_sum, float(sb.y), acc[r]));
                 }
             } else {
                 for (uint r = 0u; r < ROWS_PER_SG; r++) {
                     const uint row = row0 + r;
                     if (row < p.n) {
-                        const device uchar *wp = qweight + ulong(row) * p.row_bytes + w_off;
+                        const uint32_t w = q3_load_24b_lane8(qweight + ulong(row) * p.row_bytes + g_byte_off, lane);
                         const half2 sb = scale_bias[ulong(row) * p.num_groups + g];
-                        const float qd = qdot8_q3(wp[0], wp[1], wp[2], px0, px1, x2_hi, x5_hi);
+                        const float qd = qdot8_q3(w, px0, px1, x2_hi, x5_hi);
                         acc[r] = fma(qd, float(sb.x), fma(x_sum, float(sb.y), acc[r]));
                     }
                 }
@@ -333,27 +429,21 @@ kernel void ami_dequant_gemm(const device half *x [[buffer(0)]],
 
                 if (Q_BITS == 4u) {
                     const uint2 w = *(const device uint2 *)(qweight + ulong(gn) * p.row_bytes + g * 32u + load_chunk * 8u);
-                    uint v0 = w.x;
-                    uint v1 = w.y;
-                    for (uint j = 0u; j < 8u; j++) {
-                        b_dst[j] = half(fma(float((v0 >> (j * 4u)) & 0xFu), scale, bias));
-                        b_dst[8u + j] = half(fma(float((v1 >> (j * 4u)) & 0xFu), scale, bias));
-                    }
+                    dequant_store8_half4_q4(b_dst + 0u, w.x, scale, bias);
+                    dequant_store8_half4_q4(b_dst + 8u, w.y, scale, bias);
                 } else if (Q_BITS == 3u) {
-                    const device uchar *wp = qweight + ulong(gn) * p.row_bytes + g * 24u + load_chunk * 6u;
-                    for (uint blk = 0u; blk < 2u; blk++) {
-                        const uint word = uint(wp[blk * 3u + 0u]) |
-                                          (uint(wp[blk * 3u + 1u]) << 8) |
-                                          (uint(wp[blk * 3u + 2u]) << 16);
-                        for (uint j = 0u; j < 8u; j++) {
-                            b_dst[blk * 8u + j] = half(fma(float((word >> (j * 3u)) & 0x7u), scale, bias));
-                        }
-                    }
+                    const device uint32_t *w32 = (const device uint32_t *)(qweight + ulong(gn) * p.row_bytes + g * 24u);
+                    const uint i0 = (load_chunk >> 1) * 3u + (load_chunk & 1u);
+                    const uint32_t wa = w32[i0];
+                    const uint32_t wb = w32[i0 + 1u];
+                    const uint32_t word0 = ((load_chunk & 1u) == 0u) ? wa : ((wa >> 16) | (wb << 16));
+                    const uint32_t word1 = ((load_chunk & 1u) == 0u) ? ((wa >> 24) | (wb << 8)) : (wb >> 8);
+                    dequant_store8_half4_q3(b_dst + 0u, word0, scale, bias);
+                    dequant_store8_half4_q3(b_dst + 8u, word1, scale, bias);
                 } else if (Q_BITS == 2u) {
                     const uint32_t w = *(const device uint32_t *)(qweight + ulong(gn) * p.row_bytes + g * 16u + load_chunk * 4u);
-                    for (uint j = 0u; j < 16u; j++) {
-                        b_dst[j] = half(fma(float((w >> (j * 2u)) & 0x3u), scale, bias));
-                    }
+                    dequant_store8_half4_q2(b_dst + 0u, w & 0xFFFFu, scale, bias);
+                    dequant_store8_half4_q2(b_dst + 8u, w >> 16, scale, bias);
                 }
             } else {
                 const half4 z = half4(0.0h);
@@ -439,8 +529,8 @@ static inline void qdot8_pair_q4(const device half *x_row,
 
 static inline void qdot8_pair_q3(const device half *x_row,
                                  uint k_off,
-                                 uchar r0_b0, uchar r0_b1, uchar r0_b2, float s0, float b0,
-                                 uchar r1_b0, uchar r1_b1, uchar r1_b2, float s1, float b1,
+                                 uint32_t w0, float s0, float b0,
+                                 uint32_t w1, float s1, float b1,
                                  thread float &a0,
                                  thread float &a1) {
     const float4 fx0 = float4(*(const device half4 *)(x_row + k_off));
@@ -457,8 +547,54 @@ static inline void qdot8_pair_q3(const device half *x_row,
                               fx1.w * (1.0f / 32.0f));
     const float x2_hi = fx0.z * 4.0f;
     const float x5_hi = fx1.y * 2.0f;
-    a0 = fma(qdot8_q3(r0_b0, r0_b1, r0_b2, px0, px1, x2_hi, x5_hi), s0, fma(x_sum, b0, a0));
-    a1 = fma(qdot8_q3(r1_b0, r1_b1, r1_b2, px0, px1, x2_hi, x5_hi), s1, fma(x_sum, b1, a1));
+    a0 = fma(qdot8_q3(w0, px0, px1, x2_hi, x5_hi), s0, fma(x_sum, b0, a0));
+    a1 = fma(qdot8_q3(w1, px0, px1, x2_hi, x5_hi), s1, fma(x_sum, b1, a1));
+}
+
+// Pre-unpacked single-row helpers for C1 `ROWS_PER_SG = 1, tile_m = 16` batched
+// GEMV: unpack the 8 quantized integers ONCE per K-group outside the 16-token
+// loop while preserving exact power-of-2 IEEE-754 products and FMA tree order
+// (0-ULP bit-exact vs `ami_dequant_gemv` `M = 1` across every finite fp16 input).
+static inline void qdot8_pre_q42(const device half *xp,
+                                 float4 qw0, float4 qw1,
+                                 float s, float b,
+                                 thread float &a) {
+    const float4 fx0 = float4(*(const device half4 *)(xp));
+    const float4 fx1 = float4(*(const device half4 *)(xp + 4u));
+    const float x_sum = (fx0.x + fx0.y) + (fx0.z + fx0.w) +
+                        (fx1.x + fx1.y) + (fx1.z + fx1.w);
+    const float qd = fma(qw0.x, fx0.x,
+                     fma(qw0.y, fx0.y,
+                     fma(qw0.z, fx0.z,
+                     fma(qw0.w, fx0.w,
+                     fma(qw1.x, fx1.x,
+                     fma(qw1.y, fx1.y,
+                     fma(qw1.z, fx1.z,
+                         qw1.w * fx1.w)))))));
+    a = fma(qd, s, fma(x_sum, b, a));
+}
+
+static inline void qdot8_pre_q3(const device half *xp,
+                                float4 qw0, float4 qw1,
+                                float q2_hi, float q5_hi,
+                                float s, float b,
+                                thread float &a) {
+    const float4 fx0 = float4(*(const device half4 *)(xp));
+    const float4 fx1 = float4(*(const device half4 *)(xp + 4u));
+    const float x_sum = (fx0.x + fx0.y) + (fx0.z + fx0.w) +
+                        (fx1.x + fx1.y) + (fx1.z + fx1.w);
+    float acc = 0.0f;
+    acc = fma(qw0.x, fx0.x, acc);
+    acc = fma(qw0.y, fx0.y, acc);
+    acc = fma(qw0.z, fx0.z, acc);
+    acc = fma(q2_hi, fx0.z, acc);
+    acc = fma(qw0.w, fx0.w, acc);
+    acc = fma(qw1.x, fx1.x, acc);
+    acc = fma(qw1.y, fx1.y, acc);
+    acc = fma(q5_hi, fx1.y, acc);
+    acc = fma(qw1.z, fx1.z, acc);
+    acc = fma(qw1.w, fx1.w, acc);
+    a = fma(acc, s, fma(x_sum, b, a));
 }
 
 static inline void qdot8_pair_q2(const device half *x_row,
@@ -481,6 +617,16 @@ static inline void qdot8_pair_q2(const device half *x_row,
                               fx1.w * (1.0f / 64.0f));
     a0 = fma(qdot8_q2(w0, px0, px1), s0, fma(x_sum, b0, a0));
     a1 = fma(qdot8_q2(w1, px0, px1), s1, fma(x_sum, b1, a1));
+}
+
+static inline void gemv_batch_store_single(device half *y,
+                                           const device half *residual,
+                                           uint m_idx,
+                                           uint n,
+                                           uint row,
+                                           float t) {
+    const ulong idx = ulong(m_idx) * n + row;
+    y[idx] = half(HAS_RESIDUAL_EPILOGUE ? (t + float(residual[idx])) : t);
 }
 
 static inline void gemv_batch_store_pair(device half *y,
@@ -560,20 +706,17 @@ kernel void ami_dequant_gemv_batch(const device half *x [[buffer(0)]],
                 if (tile_m > 7u) qdot8_pair_q4(x_base + 7ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_7, a1_7);
             }
         } else if (Q_BITS == 3u) {
-            const uint w_off = g * 24u + lane_in_grp * 3u;
-            const device uchar *wp0 = w_row0 + w_off;
-            const device uchar *wp1 = w_row1 + w_off;
-            const uchar r0_0 = wp0[0], r0_1 = wp0[1], r0_2 = wp0[2];
-            const uchar r1_0 = wp1[0], r1_1 = wp1[1], r1_2 = wp1[2];
-            qdot8_pair_q3(x_base + 0ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_0, a1_0);
-            if (tile_m > 1u) qdot8_pair_q3(x_base + 1ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_1, a1_1);
-            if (tile_m > 2u) qdot8_pair_q3(x_base + 2ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_2, a1_2);
-            if (tile_m > 3u) qdot8_pair_q3(x_base + 3ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_3, a1_3);
+            const uint32_t w0 = q3_load_24b_lane8(w_row0 + g * 24u, lane);
+            const uint32_t w1 = q3_load_24b_lane8(w_row1 + g * 24u, lane);
+            qdot8_pair_q3(x_base + 0ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_0, a1_0);
+            if (tile_m > 1u) qdot8_pair_q3(x_base + 1ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_1, a1_1);
+            if (tile_m > 2u) qdot8_pair_q3(x_base + 2ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_2, a1_2);
+            if (tile_m > 3u) qdot8_pair_q3(x_base + 3ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_3, a1_3);
             if (tile_m > 4u) {
-                qdot8_pair_q3(x_base + 4ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_4, a1_4);
-                if (tile_m > 5u) qdot8_pair_q3(x_base + 5ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_5, a1_5);
-                if (tile_m > 6u) qdot8_pair_q3(x_base + 6ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_6, a1_6);
-                if (tile_m > 7u) qdot8_pair_q3(x_base + 7ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b0, r1_0, r1_1, r1_2, s1, b1, a0_7, a1_7);
+                qdot8_pair_q3(x_base + 4ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_4, a1_4);
+                if (tile_m > 5u) qdot8_pair_q3(x_base + 5ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_5, a1_5);
+                if (tile_m > 6u) qdot8_pair_q3(x_base + 6ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_6, a1_6);
+                if (tile_m > 7u) qdot8_pair_q3(x_base + 7ul * x_stride, k_off, w0, s0, b0, w1, s1, b1, a0_7, a1_7);
             }
         } else if (Q_BITS == 2u) {
             const uint w_off = g * 16u + lane_in_grp * 2u;
@@ -635,6 +778,181 @@ kernel void ami_dequant_gemv_batch(const device half *x [[buffer(0)]],
             const float t0_7 = simd_sum(a0_7), t1_7 = simd_sum(a1_7);
             if (lane == 0u) {
                 gemv_batch_store_pair(y, residual, m_base + 7u, p.n, row0, row1, has_row1, t0_7, t1_7);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kernel 2c (M9.20.2 C1): Zero-Spill Batched Dequant GEMV (`ROWS_PER_SG = 1`,
+// `tile_m = 16`) for `M >= 9` (eliminating double weight reads at `M = 9..16`).
+//
+// Geometry: 4 simdgroups / threadgroup (128 threads), 1 output row / simdgroup
+// (4 rows / threadgroup), 16 tokens / TG-y. Freeing `row1` pointer/scale/weight
+// GPRs and advancing a single `xp` cursor keeps register usage <= 96 (0 B spill)
+// on both `applegpu_g16g` and `applegpu_g13g` with 0-ULP bit-exact parity vs
+// `ami_dequant_gemv` (`M = 1`).
+// ---------------------------------------------------------------------------
+kernel void ami_dequant_gemv_batch16(const device half *x [[buffer(0)]],
+                                     const device uchar *qweight [[buffer(1)]],
+                                     const device half2 *scale_bias [[buffer(2)]],
+                                     device half *y [[buffer(3)]],
+                                     const device half *residual [[buffer(4)]],
+                                     constant DequantParams &p [[buffer(5)]],
+                                     uint2 tg_pos [[threadgroup_position_in_grid]],
+                                     uint sg_id [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg_pos.x * 4u + sg_id;
+    const uint m_base = tg_pos.y * 16u;
+    if (row >= p.n || m_base >= p.m) {
+        return;
+    }
+    const uint tile_m = min(16u, p.m - m_base);
+    const uint sub_group = lane >> 3;
+    const uint lane_in_grp = lane & 7u;
+
+    const device uchar *w_row = qweight + ulong(row) * p.row_bytes;
+    const device half2 *sb_row = scale_bias + ulong(row) * p.num_groups;
+
+    const device half *x_base = x + ulong(m_base) * p.k;
+    const ulong x_stride = ulong(p.k);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    float a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
+
+    for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
+        const uint g = g_base + sub_group;
+        if (g >= p.num_groups) {
+            continue;
+        }
+        const uint k_off = g * Q_GROUP_SIZE + lane_in_grp * 8u;
+        const half2 sb = sb_row[g];
+        const float s = float(sb.x);
+        const float b = float(sb.y);
+        const device half *xp = x_base + k_off;
+
+        if (Q_BITS == 4u) {
+            const uint32_t w = *(const device uint32_t *)(w_row + g * 32u + lane_in_grp * 4u);
+            const float4 qw0 = float4(float(w & 0xFu),
+                                      float((w >> 4u) & 0xFu),
+                                      float((w >> 8u) & 0xFu),
+                                      float((w >> 12u) & 0xFu));
+            const float4 qw1 = float4(float((w >> 16u) & 0xFu),
+                                      float((w >> 20u) & 0xFu),
+                                      float((w >> 24u) & 0xFu),
+                                      float((w >> 28u) & 0xFu));
+            qdot8_pre_q42(xp, qw0, qw1, s, b, a0);
+            if (tile_m > 1u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a1); }
+            if (tile_m > 2u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a2); }
+            if (tile_m > 3u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a3); }
+            if (tile_m > 4u) {
+                xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a4);
+                if (tile_m > 5u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a5); }
+                if (tile_m > 6u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a6); }
+                if (tile_m > 7u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a7); }
+                if (tile_m > 8u) {
+                    xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a8);
+                    if (tile_m > 9u)  { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a9); }
+                    if (tile_m > 10u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a10); }
+                    if (tile_m > 11u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a11); }
+                    if (tile_m > 12u) {
+                        xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a12);
+                        if (tile_m > 13u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a13); }
+                        if (tile_m > 14u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a14); }
+                        if (tile_m > 15u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a15); }
+                    }
+                }
+            }
+        } else if (Q_BITS == 3u) {
+            const uint32_t w = q3_load_24b_lane8(w_row + g * 24u, lane);
+            const float4 qw0 = float4(float(w & 0x7u),
+                                      float((w >> 3u) & 0x7u),
+                                      float((w >> 6u) & 0x3u),
+                                      float((w >> 9u) & 0x7u));
+            const float4 qw1 = float4(float((w >> 12u) & 0x7u),
+                                      float((w >> 15u) & 0x1u),
+                                      float((w >> 18u) & 0x7u),
+                                      float((w >> 21u) & 0x7u));
+            const float q2_hi = float((w >> 8u) & 0x1u) * 4.0f;
+            const float q5_hi = float((w >> 16u) & 0x3u) * 2.0f;
+            qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a0);
+            if (tile_m > 1u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a1); }
+            if (tile_m > 2u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a2); }
+            if (tile_m > 3u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a3); }
+            if (tile_m > 4u) {
+                xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a4);
+                if (tile_m > 5u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a5); }
+                if (tile_m > 6u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a6); }
+                if (tile_m > 7u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a7); }
+                if (tile_m > 8u) {
+                    xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a8);
+                    if (tile_m > 9u)  { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a9); }
+                    if (tile_m > 10u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a10); }
+                    if (tile_m > 11u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a11); }
+                    if (tile_m > 12u) {
+                        xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a12);
+                        if (tile_m > 13u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a13); }
+                        if (tile_m > 14u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a14); }
+                        if (tile_m > 15u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a15); }
+                    }
+                }
+            }
+        } else if (Q_BITS == 2u) {
+            const uint32_t w = uint32_t(*(const device uint16_t *)(w_row + g * 16u + lane_in_grp * 2u));
+            const float4 qw0 = float4(float(w & 0x3u),
+                                      float((w >> 2u) & 0x3u),
+                                      float((w >> 4u) & 0x3u),
+                                      float((w >> 6u) & 0x3u));
+            const float4 qw1 = float4(float((w >> 8u) & 0x3u),
+                                      float((w >> 10u) & 0x3u),
+                                      float((w >> 12u) & 0x3u),
+                                      float((w >> 14u) & 0x3u));
+            qdot8_pre_q42(xp, qw0, qw1, s, b, a0);
+            if (tile_m > 1u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a1); }
+            if (tile_m > 2u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a2); }
+            if (tile_m > 3u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a3); }
+            if (tile_m > 4u) {
+                xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a4);
+                if (tile_m > 5u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a5); }
+                if (tile_m > 6u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a6); }
+                if (tile_m > 7u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a7); }
+                if (tile_m > 8u) {
+                    xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a8);
+                    if (tile_m > 9u)  { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a9); }
+                    if (tile_m > 10u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a10); }
+                    if (tile_m > 11u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a11); }
+                    if (tile_m > 12u) {
+                        xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a12);
+                        if (tile_m > 13u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a13); }
+                        if (tile_m > 14u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a14); }
+                        if (tile_m > 15u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a15); }
+                    }
+                }
+            }
+        }
+    }
+
+    { const float t = simd_sum(a0); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 0u, p.n, row, t); }
+    if (tile_m > 1u) { const float t = simd_sum(a1); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 1u, p.n, row, t); }
+    if (tile_m > 2u) { const float t = simd_sum(a2); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 2u, p.n, row, t); }
+    if (tile_m > 3u) { const float t = simd_sum(a3); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 3u, p.n, row, t); }
+    if (tile_m > 4u) {
+        { const float t = simd_sum(a4); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 4u, p.n, row, t); }
+        if (tile_m > 5u) { const float t = simd_sum(a5); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 5u, p.n, row, t); }
+        if (tile_m > 6u) { const float t = simd_sum(a6); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 6u, p.n, row, t); }
+        if (tile_m > 7u) { const float t = simd_sum(a7); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 7u, p.n, row, t); }
+        if (tile_m > 8u) {
+            { const float t = simd_sum(a8); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 8u, p.n, row, t); }
+            if (tile_m > 9u)  { const float t = simd_sum(a9);  if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 9u,  p.n, row, t); }
+            if (tile_m > 10u) { const float t = simd_sum(a10); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 10u, p.n, row, t); }
+            if (tile_m > 11u) { const float t = simd_sum(a11); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 11u, p.n, row, t); }
+            if (tile_m > 12u) {
+                { const float t = simd_sum(a12); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 12u, p.n, row, t); }
+                if (tile_m > 13u) { const float t = simd_sum(a13); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 13u, p.n, row, t); }
+                if (tile_m > 14u) { const float t = simd_sum(a14); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 14u, p.n, row, t); }
+                if (tile_m > 15u) { const float t = simd_sum(a15); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 15u, p.n, row, t); }
             }
         }
     }
@@ -920,6 +1238,21 @@ static inline float dense_fma4(float4 x, float4 w, float acc) {
     return acc;
 }
 
+static inline void dense_single_step2(const device half4 *xp,
+                                      float4 wa, float4 wb,
+                                      thread float &a) {
+    const float4 xa = float4(xp[0]);
+    const float4 xb = float4(xp[32]);
+    a = dense_fma4(xb, wb, dense_fma4(xa, wa, a));
+}
+
+static inline void dense_single_step1(const device half4 *xp,
+                                      float4 wa,
+                                      thread float &a) {
+    const float4 xa = float4(xp[0]);
+    a = dense_fma4(xa, wa, a);
+}
+
 static inline void dense_pair_step2(const device half4 *x_row,
                                     uint i,
                                     float4 w0a, float4 w0b,
@@ -1071,6 +1404,146 @@ kernel void ami_dense_gemv_batch(const device half *x [[buffer(0)]],
     }
 }
 
+// ---------------------------------------------------------------------------
+// Kernel 4c (M9.20.2 C1): Zero-Spill Dense Batched GEMV (`ROWS_PER_SG = 1`,
+// `tile_m = 16`) for `M >= 9` (0-ULP bit-exact with `ami_dense_gemv`).
+// ---------------------------------------------------------------------------
+kernel void ami_dense_gemv_batch16(const device half *x [[buffer(0)]],
+                                   const device uchar *w [[buffer(1)]],
+                                   device half *y [[buffer(2)]],
+                                   const device half *residual [[buffer(3)]],
+                                   constant DenseParams &p [[buffer(4)]],
+                                   uint2 tg_pos [[threadgroup_position_in_grid]],
+                                   uint sg_id [[simdgroup_index_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg_pos.x * 4u + sg_id;
+    const uint m_base = tg_pos.y * 16u;
+    if (row >= p.n || m_base >= p.m) {
+        return;
+    }
+    const uint tile_m = min(16u, p.m - m_base);
+    const ulong row_base = ulong(row) * p.k;
+
+    const device half *x_base = x + ulong(m_base) * p.k;
+    const ulong x_stride = ulong(p.k);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    float a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
+
+    if ((p.k & 3u) == 0u) {
+        const uint vec_k = p.k >> 2;
+        const device half4 *x_base4 = (const device half4 *)x_base;
+        const ulong vec_stride = ulong(vec_k);
+
+        uint i = lane;
+        for (; i + 32u < vec_k; i += 64u) {
+            const float4 wa = dense_load_w4(w, row_base + ulong(i) * 4ul);
+            const float4 wb = dense_load_w4(w, row_base + ulong(i + 32u) * 4ul);
+            const device half4 *xp = x_base4 + i;
+            dense_single_step2(xp, wa, wb, a0);
+            if (tile_m > 1u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a1); }
+            if (tile_m > 2u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a2); }
+            if (tile_m > 3u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a3); }
+            if (tile_m > 4u) {
+                xp += vec_stride; dense_single_step2(xp, wa, wb, a4);
+                if (tile_m > 5u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a5); }
+                if (tile_m > 6u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a6); }
+                if (tile_m > 7u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a7); }
+                if (tile_m > 8u) {
+                    xp += vec_stride; dense_single_step2(xp, wa, wb, a8);
+                    if (tile_m > 9u)  { xp += vec_stride; dense_single_step2(xp, wa, wb, a9); }
+                    if (tile_m > 10u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a10); }
+                    if (tile_m > 11u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a11); }
+                    if (tile_m > 12u) {
+                        xp += vec_stride; dense_single_step2(xp, wa, wb, a12);
+                        if (tile_m > 13u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a13); }
+                        if (tile_m > 14u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a14); }
+                        if (tile_m > 15u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a15); }
+                    }
+                }
+            }
+        }
+        for (; i < vec_k; i += 32u) {
+            const float4 wa = dense_load_w4(w, row_base + ulong(i) * 4ul);
+            const device half4 *xp = x_base4 + i;
+            dense_single_step1(xp, wa, a0);
+            if (tile_m > 1u) { xp += vec_stride; dense_single_step1(xp, wa, a1); }
+            if (tile_m > 2u) { xp += vec_stride; dense_single_step1(xp, wa, a2); }
+            if (tile_m > 3u) { xp += vec_stride; dense_single_step1(xp, wa, a3); }
+            if (tile_m > 4u) {
+                xp += vec_stride; dense_single_step1(xp, wa, a4);
+                if (tile_m > 5u) { xp += vec_stride; dense_single_step1(xp, wa, a5); }
+                if (tile_m > 6u) { xp += vec_stride; dense_single_step1(xp, wa, a6); }
+                if (tile_m > 7u) { xp += vec_stride; dense_single_step1(xp, wa, a7); }
+                if (tile_m > 8u) {
+                    xp += vec_stride; dense_single_step1(xp, wa, a8);
+                    if (tile_m > 9u)  { xp += vec_stride; dense_single_step1(xp, wa, a9); }
+                    if (tile_m > 10u) { xp += vec_stride; dense_single_step1(xp, wa, a10); }
+                    if (tile_m > 11u) { xp += vec_stride; dense_single_step1(xp, wa, a11); }
+                    if (tile_m > 12u) {
+                        xp += vec_stride; dense_single_step1(xp, wa, a12);
+                        if (tile_m > 13u) { xp += vec_stride; dense_single_step1(xp, wa, a13); }
+                        if (tile_m > 14u) { xp += vec_stride; dense_single_step1(xp, wa, a14); }
+                        if (tile_m > 15u) { xp += vec_stride; dense_single_step1(xp, wa, a15); }
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint kk = lane; kk < p.k; kk += 32u) {
+            const float wv = dense_load_w1(w, row_base + kk);
+            const device half *xp = x_base + kk;
+            a0 = fma(float(*xp), wv, a0);
+            if (tile_m > 1u) { xp += x_stride; a1 = fma(float(*xp), wv, a1); }
+            if (tile_m > 2u) { xp += x_stride; a2 = fma(float(*xp), wv, a2); }
+            if (tile_m > 3u) { xp += x_stride; a3 = fma(float(*xp), wv, a3); }
+            if (tile_m > 4u) {
+                xp += x_stride; a4 = fma(float(*xp), wv, a4);
+                if (tile_m > 5u) { xp += x_stride; a5 = fma(float(*xp), wv, a5); }
+                if (tile_m > 6u) { xp += x_stride; a6 = fma(float(*xp), wv, a6); }
+                if (tile_m > 7u) { xp += x_stride; a7 = fma(float(*xp), wv, a7); }
+                if (tile_m > 8u) {
+                    xp += x_stride; a8 = fma(float(*xp), wv, a8);
+                    if (tile_m > 9u)  { xp += x_stride; a9  = fma(float(*xp), wv, a9); }
+                    if (tile_m > 10u) { xp += x_stride; a10 = fma(float(*xp), wv, a10); }
+                    if (tile_m > 11u) { xp += x_stride; a11 = fma(float(*xp), wv, a11); }
+                    if (tile_m > 12u) {
+                        xp += x_stride; a12 = fma(float(*xp), wv, a12);
+                        if (tile_m > 13u) { xp += x_stride; a13 = fma(float(*xp), wv, a13); }
+                        if (tile_m > 14u) { xp += x_stride; a14 = fma(float(*xp), wv, a14); }
+                        if (tile_m > 15u) { xp += x_stride; a15 = fma(float(*xp), wv, a15); }
+                    }
+                }
+            }
+        }
+    }
+
+    { const float t = simd_sum(a0); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 0u, p.n, row, t); }
+    if (tile_m > 1u) { const float t = simd_sum(a1); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 1u, p.n, row, t); }
+    if (tile_m > 2u) { const float t = simd_sum(a2); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 2u, p.n, row, t); }
+    if (tile_m > 3u) { const float t = simd_sum(a3); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 3u, p.n, row, t); }
+    if (tile_m > 4u) {
+        { const float t = simd_sum(a4); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 4u, p.n, row, t); }
+        if (tile_m > 5u) { const float t = simd_sum(a5); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 5u, p.n, row, t); }
+        if (tile_m > 6u) { const float t = simd_sum(a6); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 6u, p.n, row, t); }
+        if (tile_m > 7u) { const float t = simd_sum(a7); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 7u, p.n, row, t); }
+        if (tile_m > 8u) {
+            { const float t = simd_sum(a8); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 8u, p.n, row, t); }
+            if (tile_m > 9u)  { const float t = simd_sum(a9);  if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 9u,  p.n, row, t); }
+            if (tile_m > 10u) { const float t = simd_sum(a10); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 10u, p.n, row, t); }
+            if (tile_m > 11u) { const float t = simd_sum(a11); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 11u, p.n, row, t); }
+            if (tile_m > 12u) {
+                { const float t = simd_sum(a12); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 12u, p.n, row, t); }
+                if (tile_m > 13u) { const float t = simd_sum(a13); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 13u, p.n, row, t); }
+                if (tile_m > 14u) { const float t = simd_sum(a14); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 14u, p.n, row, t); }
+                if (tile_m > 15u) { const float t = simd_sum(a15); if (lane == 0u) gemv_batch_store_single(y, residual, m_base + 15u, p.n, row, t); }
+            }
+        }
+    }
+}
+
 // ===========================================================================
 // Milestone M6.8 (G15, ADR-0020): Wide-Tile (BM = 64, BN = 64) Prefill GEMM
 //
@@ -1197,23 +1670,14 @@ kernel void ami_dequant_gemm_wide(const device half *x [[buffer(0)]],
                 threadgroup half *b_dst = &smem.ab.Bs[load_row * DGW_BK_PAD + load_col];
                 if (gn_load < p.n) {
                     if (Q_BITS == 4u) {
-                        const uint w = *(const device uint *)(qweight + ulong(gn_load) * p.row_bytes + g * 32u + sub * 16u + load_chunk * 4u);
-                        for (uint j = 0u; j < 8u; j++) {
-                            b_dst[j] = half(fma(float((w >> (j * 4u)) & 0xFu), scale, bias));
-                        }
+                        const uint32_t w = *(const device uint32_t *)(qweight + ulong(gn_load) * p.row_bytes + g * 32u + sub * 16u + load_chunk * 4u);
+                        dequant_store8_half4_q4(b_dst, w, scale, bias);
                     } else if (Q_BITS == 3u) {
-                        const device uchar *wp = qweight + ulong(gn_load) * p.row_bytes + g * 24u + sub * 12u + load_chunk * 3u;
-                        const uint word = uint(wp[0]) |
-                                          (uint(wp[1]) << 8) |
-                                          (uint(wp[2]) << 16);
-                        for (uint j = 0u; j < 8u; j++) {
-                            b_dst[j] = half(fma(float((word >> (j * 3u)) & 0x7u), scale, bias));
-                        }
+                        const uint32_t word = q3_load_12b_lane4(qweight + ulong(gn_load) * p.row_bytes + g * 24u + sub * 12u, lane);
+                        dequant_store8_half4_q3(b_dst, word, scale, bias);
                     } else if (Q_BITS == 2u) {
-                        const ushort w = *(const device ushort *)(qweight + ulong(gn_load) * p.row_bytes + g * 16u + sub * 8u + load_chunk * 2u);
-                        for (uint j = 0u; j < 8u; j++) {
-                            b_dst[j] = half(fma(float((uint(w) >> (j * 2u)) & 0x3u), scale, bias));
-                        }
+                        const uint16_t w = *(const device uint16_t *)(qweight + ulong(gn_load) * p.row_bytes + g * 16u + sub * 8u + load_chunk * 2u);
+                        dequant_store8_half4_q2(b_dst, uint32_t(w), scale, bias);
                     }
                 } else {
                     const half4 z = half4(0.0h);
@@ -1541,14 +2005,14 @@ kernel void ami_fused_qkv_gemv(const device half *x [[buffer(0)]],
                                           fx1.w * (1.0f / 32.0f));
                 const float x2_hi = fx0.z * 4.0f;
                 const float x5_hi = fx1.y * 2.0f;
-                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const uint g_byte_off = g * 24u;
                 #pragma clang loop unroll(full)
                 for (uint r = 0u; r < ROWS_PER_SG; r++) {
                     const uint row = row0 + r;
                     if (full_rows || row < n_lim) {
-                        const device uchar *wp = w_ptr + ulong(row) * p.row_bytes + w_off;
+                        const uint32_t w = q3_load_24b_lane8(w_ptr + ulong(row) * p.row_bytes + g_byte_off, lane);
                         const half2 sb = sb_ptr[ulong(row) * p.num_groups + g];
-                        acc[r] = fma(qdot8_q3(wp[0], wp[1], wp[2], px0, px1, x2_hi, x5_hi),
+                        acc[r] = fma(qdot8_q3(w, px0, px1, x2_hi, x5_hi),
                                      float(sb.x), fma(x_sum, float(sb.y), acc[r]));
                     }
                 }
@@ -1697,21 +2161,14 @@ kernel void ami_fused_qkv_gemm(const device half *x [[buffer(0)]],
                     threadgroup half *b_dst = &smem.ab.Bs[load_row * DGW_BK_PAD + load_col];
                     if (gn_load < n_lim) {
                         if (Q_BITS == 4u) {
-                            const uint w = *(const device uint *)(w_ptr + ulong(gn_load) * p.row_bytes + g * 32u + sub * 16u + load_chunk * 4u);
-                            for (uint j = 0u; j < 8u; j++) {
-                                b_dst[j] = half(fma(float((w >> (j * 4u)) & 0xFu), scale, bias));
-                            }
+                            const uint32_t w = *(const device uint32_t *)(w_ptr + ulong(gn_load) * p.row_bytes + g * 32u + sub * 16u + load_chunk * 4u);
+                            dequant_store8_half4_q4(b_dst, w, scale, bias);
                         } else if (Q_BITS == 3u) {
-                            const device uchar *wp = w_ptr + ulong(gn_load) * p.row_bytes + g * 24u + sub * 12u + load_chunk * 3u;
-                            const uint word = uint(wp[0]) | (uint(wp[1]) << 8) | (uint(wp[2]) << 16);
-                            for (uint j = 0u; j < 8u; j++) {
-                                b_dst[j] = half(fma(float((word >> (j * 3u)) & 0x7u), scale, bias));
-                            }
+                            const uint32_t word = q3_load_12b_lane4(w_ptr + ulong(gn_load) * p.row_bytes + g * 24u + sub * 12u, lane);
+                            dequant_store8_half4_q3(b_dst, word, scale, bias);
                         } else if (Q_BITS == 2u) {
-                            const ushort w = *(const device ushort *)(w_ptr + ulong(gn_load) * p.row_bytes + g * 16u + sub * 8u + load_chunk * 2u);
-                            for (uint j = 0u; j < 8u; j++) {
-                                b_dst[j] = half(fma(float((uint(w) >> (j * 2u)) & 0x3u), scale, bias));
-                            }
+                            const uint16_t w = *(const device uint16_t *)(w_ptr + ulong(gn_load) * p.row_bytes + g * 16u + sub * 8u + load_chunk * 2u);
+                            dequant_store8_half4_q2(b_dst, uint32_t(w), scale, bias);
                         }
                     } else {
                         const half4 z = half4(0.0h);
@@ -1886,14 +2343,14 @@ kernel void ami_fused_quad_gemv(const device half *x [[buffer(0)]],
                                           fx1.w * (1.0f / 32.0f));
                 const float x2_hi = fx0.z * 4.0f;
                 const float x5_hi = fx1.y * 2.0f;
-                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const uint g_byte_off = g * 24u;
                 #pragma clang loop unroll(full)
                 for (uint r = 0u; r < ROWS_PER_SG; r++) {
                     const uint row = row0 + r;
                     if (full_rows || row < n_lim) {
-                        const device uchar *wp = w_ptr + ulong(row) * p.row_bytes + w_off;
+                        const uint32_t w = q3_load_24b_lane8(w_ptr + ulong(row) * p.row_bytes + g_byte_off, lane);
                         const half2 sb = sb_ptr[ulong(row) * p.num_groups + g];
-                        acc[r] = fma(qdot8_q3(wp[0], wp[1], wp[2], px0, px1, x2_hi, x5_hi),
+                        acc[r] = fma(qdot8_q3(w, px0, px1, x2_hi, x5_hi),
                                      float(sb.x), fma(x_sum, float(sb.y), acc[r]));
                     }
                 }
@@ -2107,20 +2564,17 @@ kernel void ami_fused_quad_gemv_batch(const device half *x [[buffer(0)]],
                     if (tile_m > 7u) qdot8_pair_q4(x_base + 7ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_7, a1_7);
                 }
             } else if (Q_BITS == 3u) {
-                const uint w_off = g * 24u + lane_in_grp * 3u;
-                const device uchar *wp0 = w_row0 + w_off;
-                const device uchar *wp1 = w_row1 + w_off;
-                const uchar r0_0 = wp0[0], r0_1 = wp0[1], r0_2 = wp0[2];
-                const uchar r1_0 = wp1[0], r1_1 = wp1[1], r1_2 = wp1[2];
-                qdot8_pair_q3(x_base + 0ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b_0, r1_0, r1_1, r1_2, s1, b_1, a0_0, a1_0);
-                if (tile_m > 1u) qdot8_pair_q3(x_base + 1ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b_0, r1_0, r1_1, r1_2, s1, b_1, a0_1, a1_1);
-                if (tile_m > 2u) qdot8_pair_q3(x_base + 2ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b_0, r1_0, r1_1, r1_2, s1, b_1, a0_2, a1_2);
-                if (tile_m > 3u) qdot8_pair_q3(x_base + 3ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b_0, r1_0, r1_1, r1_2, s1, b_1, a0_3, a1_3);
+                const uint32_t qw0 = q3_load_24b_lane8(w_row0 + g * 24u, lane);
+                const uint32_t qw1 = q3_load_24b_lane8(w_row1 + g * 24u, lane);
+                qdot8_pair_q3(x_base + 0ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_0, a1_0);
+                if (tile_m > 1u) qdot8_pair_q3(x_base + 1ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_1, a1_1);
+                if (tile_m > 2u) qdot8_pair_q3(x_base + 2ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_2, a1_2);
+                if (tile_m > 3u) qdot8_pair_q3(x_base + 3ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_3, a1_3);
                 if (tile_m > 4u) {
-                    qdot8_pair_q3(x_base + 4ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b_0, r1_0, r1_1, r1_2, s1, b_1, a0_4, a1_4);
-                    if (tile_m > 5u) qdot8_pair_q3(x_base + 5ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b_0, r1_0, r1_1, r1_2, s1, b_1, a0_5, a1_5);
-                    if (tile_m > 6u) qdot8_pair_q3(x_base + 6ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b_0, r1_0, r1_1, r1_2, s1, b_1, a0_6, a1_6);
-                    if (tile_m > 7u) qdot8_pair_q3(x_base + 7ul * x_stride, k_off, r0_0, r0_1, r0_2, s0, b_0, r1_0, r1_1, r1_2, s1, b_1, a0_7, a1_7);
+                    qdot8_pair_q3(x_base + 4ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_4, a1_4);
+                    if (tile_m > 5u) qdot8_pair_q3(x_base + 5ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_5, a1_5);
+                    if (tile_m > 6u) qdot8_pair_q3(x_base + 6ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_6, a1_6);
+                    if (tile_m > 7u) qdot8_pair_q3(x_base + 7ul * x_stride, k_off, qw0, s0, b_0, qw1, s1, b_1, a0_7, a1_7);
                 }
             } else if (Q_BITS == 2u) {
                 const uint w_off = g * 16u + lane_in_grp * 2u;
@@ -2183,6 +2637,318 @@ kernel void ami_fused_quad_gemv_batch(const device half *x [[buffer(0)]],
             const float t0_7 = simd_sum(a0_7), t1_7 = simd_sum(a1_7);
             if (lane == 0u) {
                 quad_batch_store_pair(y_ptr, m_base + 7u, n_lim, row0, row1, has_row1, t0_7, t1_7);
+            }
+        }
+    }
+}
+
+static inline void quad_batch_store_single(device half *y,
+                                           uint m_idx,
+                                           uint n,
+                                           uint row,
+                                           float t) {
+    y[ulong(m_idx) * n + row] = half(t);
+}
+
+// Kernel 6c-16 (M9.20.2 C1): Zero-Spill Fused Homogeneous Quad Batched GEMV
+// (`ROWS_PER_SG = 1, tile_m = 16`) for `M >= 9` (single weight read at
+// `M = 9..16`, 0-ULP bit-exact with `ami_dequant_gemv_batch16` and `M = 1` GEMV).
+// Grid: (tgs0 + tgs1 + tgs2 + tgs3, ceil(m / 16), 1), 128 threads (4 rows/TG),
+// 0 B TG mem.
+kernel void ami_fused_quad_gemv_batch16(const device half *x [[buffer(0)]],
+                                        const device uchar *w0 [[buffer(1)]],
+                                        const device half2 *sb0 [[buffer(2)]],
+                                        const device uchar *w1 [[buffer(3)]],
+                                        const device half2 *sb1 [[buffer(4)]],
+                                        const device uchar *w2 [[buffer(5)]],
+                                        const device half2 *sb2 [[buffer(6)]],
+                                        const device uchar *w3 [[buffer(7)]],
+                                        const device half2 *sb3 [[buffer(8)]],
+                                        device half *y0 [[buffer(9)]],
+                                        device half *y1 [[buffer(10)]],
+                                        device half *y2 [[buffer(11)]],
+                                        device half *y3 [[buffer(12)]],
+                                        constant FusedQuadParams &p [[buffer(13)]],
+                                        uint2 tg_pos [[threadgroup_position_in_grid]],
+                                        uint sg_id [[simdgroup_index_in_threadgroup]],
+                                        uint lane [[thread_index_in_simdgroup]]) {
+    const device uchar *w_ptr;
+    const device half2 *sb_ptr;
+    device half *y_ptr;
+    uint n_lim;
+    uint local_tg_x;
+
+    const uint b0 = p.tgs0;
+    const uint b1 = b0 + p.tgs1;
+    const uint b2 = b1 + p.tgs2;
+    if (tg_pos.x < b0) {
+        w_ptr = w0;
+        sb_ptr = sb0;
+        y_ptr = y0;
+        n_lim = p.n0;
+        local_tg_x = tg_pos.x;
+    } else if (tg_pos.x < b1) {
+        w_ptr = w1;
+        sb_ptr = sb1;
+        y_ptr = y1;
+        n_lim = p.n1;
+        local_tg_x = tg_pos.x - b0;
+    } else if (tg_pos.x < b2) {
+        w_ptr = w2;
+        sb_ptr = sb2;
+        y_ptr = y2;
+        n_lim = p.n2;
+        local_tg_x = tg_pos.x - b1;
+    } else {
+        w_ptr = w3;
+        sb_ptr = sb3;
+        y_ptr = y3;
+        n_lim = p.n3;
+        local_tg_x = tg_pos.x - b2;
+    }
+
+    const uint row = local_tg_x * 4u + sg_id;
+    const uint m_base = tg_pos.y * 16u;
+    if (row >= n_lim || m_base >= p.m) {
+        return;
+    }
+    const uint tile_m = min(16u, p.m - m_base);
+
+    const device half *x_base = x + ulong(m_base) * p.k;
+    const ulong x_stride = ulong(p.k);
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+    float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    float a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
+
+    if (Q_BITS == 0u) {
+        const ulong row_base = ulong(row) * p.k;
+        if ((p.k & 3u) == 0u) {
+            const uint vec_k = p.k >> 2;
+            const device half4 *x_base4 = (const device half4 *)x_base;
+            const ulong vec_stride = ulong(vec_k);
+
+            uint i = lane;
+            for (; i + 32u < vec_k; i += 64u) {
+                const float4 wa = dense_load_w4(w_ptr, row_base + ulong(i) * 4ul);
+                const float4 wb = dense_load_w4(w_ptr, row_base + ulong(i + 32u) * 4ul);
+                const device half4 *xp = x_base4 + i;
+                dense_single_step2(xp, wa, wb, a0);
+                if (tile_m > 1u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a1); }
+                if (tile_m > 2u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a2); }
+                if (tile_m > 3u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a3); }
+                if (tile_m > 4u) {
+                    xp += vec_stride; dense_single_step2(xp, wa, wb, a4);
+                    if (tile_m > 5u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a5); }
+                    if (tile_m > 6u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a6); }
+                    if (tile_m > 7u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a7); }
+                    if (tile_m > 8u) {
+                        xp += vec_stride; dense_single_step2(xp, wa, wb, a8);
+                        if (tile_m > 9u)  { xp += vec_stride; dense_single_step2(xp, wa, wb, a9); }
+                        if (tile_m > 10u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a10); }
+                        if (tile_m > 11u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a11); }
+                        if (tile_m > 12u) {
+                            xp += vec_stride; dense_single_step2(xp, wa, wb, a12);
+                            if (tile_m > 13u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a13); }
+                            if (tile_m > 14u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a14); }
+                            if (tile_m > 15u) { xp += vec_stride; dense_single_step2(xp, wa, wb, a15); }
+                        }
+                    }
+                }
+            }
+            for (; i < vec_k; i += 32u) {
+                const float4 wa = dense_load_w4(w_ptr, row_base + ulong(i) * 4ul);
+                const device half4 *xp = x_base4 + i;
+                dense_single_step1(xp, wa, a0);
+                if (tile_m > 1u) { xp += vec_stride; dense_single_step1(xp, wa, a1); }
+                if (tile_m > 2u) { xp += vec_stride; dense_single_step1(xp, wa, a2); }
+                if (tile_m > 3u) { xp += vec_stride; dense_single_step1(xp, wa, a3); }
+                if (tile_m > 4u) {
+                    xp += vec_stride; dense_single_step1(xp, wa, a4);
+                    if (tile_m > 5u) { xp += vec_stride; dense_single_step1(xp, wa, a5); }
+                    if (tile_m > 6u) { xp += vec_stride; dense_single_step1(xp, wa, a6); }
+                    if (tile_m > 7u) { xp += vec_stride; dense_single_step1(xp, wa, a7); }
+                    if (tile_m > 8u) {
+                        xp += vec_stride; dense_single_step1(xp, wa, a8);
+                        if (tile_m > 9u)  { xp += vec_stride; dense_single_step1(xp, wa, a9); }
+                        if (tile_m > 10u) { xp += vec_stride; dense_single_step1(xp, wa, a10); }
+                        if (tile_m > 11u) { xp += vec_stride; dense_single_step1(xp, wa, a11); }
+                        if (tile_m > 12u) {
+                            xp += vec_stride; dense_single_step1(xp, wa, a12);
+                            if (tile_m > 13u) { xp += vec_stride; dense_single_step1(xp, wa, a13); }
+                            if (tile_m > 14u) { xp += vec_stride; dense_single_step1(xp, wa, a14); }
+                            if (tile_m > 15u) { xp += vec_stride; dense_single_step1(xp, wa, a15); }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (uint kk = lane; kk < p.k; kk += 32u) {
+                const float wv = dense_load_w1(w_ptr, row_base + kk);
+                const device half *xp = x_base + kk;
+                a0 = fma(float(*xp), wv, a0);
+                if (tile_m > 1u) { xp += x_stride; a1 = fma(float(*xp), wv, a1); }
+                if (tile_m > 2u) { xp += x_stride; a2 = fma(float(*xp), wv, a2); }
+                if (tile_m > 3u) { xp += x_stride; a3 = fma(float(*xp), wv, a3); }
+                if (tile_m > 4u) {
+                    xp += x_stride; a4 = fma(float(*xp), wv, a4);
+                    if (tile_m > 5u) { xp += x_stride; a5 = fma(float(*xp), wv, a5); }
+                    if (tile_m > 6u) { xp += x_stride; a6 = fma(float(*xp), wv, a6); }
+                    if (tile_m > 7u) { xp += x_stride; a7 = fma(float(*xp), wv, a7); }
+                    if (tile_m > 8u) {
+                        xp += x_stride; a8 = fma(float(*xp), wv, a8);
+                        if (tile_m > 9u)  { xp += x_stride; a9  = fma(float(*xp), wv, a9); }
+                        if (tile_m > 10u) { xp += x_stride; a10 = fma(float(*xp), wv, a10); }
+                        if (tile_m > 11u) { xp += x_stride; a11 = fma(float(*xp), wv, a11); }
+                        if (tile_m > 12u) {
+                            xp += x_stride; a12 = fma(float(*xp), wv, a12);
+                            if (tile_m > 13u) { xp += x_stride; a13 = fma(float(*xp), wv, a13); }
+                            if (tile_m > 14u) { xp += x_stride; a14 = fma(float(*xp), wv, a14); }
+                            if (tile_m > 15u) { xp += x_stride; a15 = fma(float(*xp), wv, a15); }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        const uint sub_group = lane >> 3;
+        const uint lane_in_grp = lane & 7u;
+        const device uchar *w_row = w_ptr + ulong(row) * p.row_bytes;
+        const device half2 *sb_row = sb_ptr + ulong(row) * p.num_groups;
+
+        for (uint g_base = 0u; g_base < p.num_groups; g_base += 4u) {
+            const uint g = g_base + sub_group;
+            if (g >= p.num_groups) {
+                continue;
+            }
+            const uint k_off = g * Q_GROUP_SIZE + lane_in_grp * 8u;
+            const half2 sb = sb_row[g];
+            const float s = float(sb.x);
+            const float b = float(sb.y);
+            const device half *xp = x_base + k_off;
+
+            if (Q_BITS == 4u) {
+                const uint32_t qw = *(const device uint32_t *)(w_row + g * 32u + lane_in_grp * 4u);
+                const float4 qw0 = float4(float(qw & 0xFu),
+                                          float((qw >> 4u) & 0xFu),
+                                          float((qw >> 8u) & 0xFu),
+                                          float((qw >> 12u) & 0xFu));
+                const float4 qw1 = float4(float((qw >> 16u) & 0xFu),
+                                          float((qw >> 20u) & 0xFu),
+                                          float((qw >> 24u) & 0xFu),
+                                          float((qw >> 28u) & 0xFu));
+                qdot8_pre_q42(xp, qw0, qw1, s, b, a0);
+                if (tile_m > 1u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a1); }
+                if (tile_m > 2u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a2); }
+                if (tile_m > 3u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a3); }
+                if (tile_m > 4u) {
+                    xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a4);
+                    if (tile_m > 5u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a5); }
+                    if (tile_m > 6u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a6); }
+                    if (tile_m > 7u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a7); }
+                    if (tile_m > 8u) {
+                        xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a8);
+                        if (tile_m > 9u)  { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a9); }
+                        if (tile_m > 10u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a10); }
+                        if (tile_m > 11u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a11); }
+                        if (tile_m > 12u) {
+                            xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a12);
+                            if (tile_m > 13u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a13); }
+                            if (tile_m > 14u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a14); }
+                            if (tile_m > 15u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a15); }
+                        }
+                    }
+                }
+            } else if (Q_BITS == 3u) {
+                const uint32_t qw = q3_load_24b_lane8(w_row + g * 24u, lane);
+                const float4 qw0 = float4(float(qw & 0x7u),
+                                          float((qw >> 3u) & 0x7u),
+                                          float((qw >> 6u) & 0x3u),
+                                          float((qw >> 9u) & 0x7u));
+                const float4 qw1 = float4(float((qw >> 12u) & 0x7u),
+                                          float((qw >> 15u) & 0x1u),
+                                          float((qw >> 18u) & 0x7u),
+                                          float((qw >> 21u) & 0x7u));
+                const float q2_hi = float((qw >> 8u) & 0x1u) * 4.0f;
+                const float q5_hi = float((qw >> 16u) & 0x3u) * 2.0f;
+                qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a0);
+                if (tile_m > 1u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a1); }
+                if (tile_m > 2u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a2); }
+                if (tile_m > 3u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a3); }
+                if (tile_m > 4u) {
+                    xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a4);
+                    if (tile_m > 5u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a5); }
+                    if (tile_m > 6u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a6); }
+                    if (tile_m > 7u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a7); }
+                    if (tile_m > 8u) {
+                        xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a8);
+                        if (tile_m > 9u)  { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a9); }
+                        if (tile_m > 10u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a10); }
+                        if (tile_m > 11u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a11); }
+                        if (tile_m > 12u) {
+                            xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a12);
+                            if (tile_m > 13u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a13); }
+                            if (tile_m > 14u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a14); }
+                            if (tile_m > 15u) { xp += x_stride; qdot8_pre_q3(xp, qw0, qw1, q2_hi, q5_hi, s, b, a15); }
+                        }
+                    }
+                }
+            } else if (Q_BITS == 2u) {
+                const uint32_t qw = uint32_t(*(const device uint16_t *)(w_row + g * 16u + lane_in_grp * 2u));
+                const float4 qw0 = float4(float(qw & 0x3u),
+                                          float((qw >> 2u) & 0x3u),
+                                          float((qw >> 4u) & 0x3u),
+                                          float((qw >> 6u) & 0x3u));
+                const float4 qw1 = float4(float((qw >> 8u) & 0x3u),
+                                          float((qw >> 10u) & 0x3u),
+                                          float((qw >> 12u) & 0x3u),
+                                          float((qw >> 14u) & 0x3u));
+                qdot8_pre_q42(xp, qw0, qw1, s, b, a0);
+                if (tile_m > 1u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a1); }
+                if (tile_m > 2u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a2); }
+                if (tile_m > 3u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a3); }
+                if (tile_m > 4u) {
+                    xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a4);
+                    if (tile_m > 5u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a5); }
+                    if (tile_m > 6u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a6); }
+                    if (tile_m > 7u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a7); }
+                    if (tile_m > 8u) {
+                        xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a8);
+                        if (tile_m > 9u)  { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a9); }
+                        if (tile_m > 10u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a10); }
+                        if (tile_m > 11u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a11); }
+                        if (tile_m > 12u) {
+                            xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a12);
+                            if (tile_m > 13u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a13); }
+                            if (tile_m > 14u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a14); }
+                            if (tile_m > 15u) { xp += x_stride; qdot8_pre_q42(xp, qw0, qw1, s, b, a15); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    { const float t = simd_sum(a0); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 0u, n_lim, row, t); }
+    if (tile_m > 1u) { const float t = simd_sum(a1); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 1u, n_lim, row, t); }
+    if (tile_m > 2u) { const float t = simd_sum(a2); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 2u, n_lim, row, t); }
+    if (tile_m > 3u) { const float t = simd_sum(a3); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 3u, n_lim, row, t); }
+    if (tile_m > 4u) {
+        { const float t = simd_sum(a4); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 4u, n_lim, row, t); }
+        if (tile_m > 5u) { const float t = simd_sum(a5); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 5u, n_lim, row, t); }
+        if (tile_m > 6u) { const float t = simd_sum(a6); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 6u, n_lim, row, t); }
+        if (tile_m > 7u) { const float t = simd_sum(a7); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 7u, n_lim, row, t); }
+        if (tile_m > 8u) {
+            { const float t = simd_sum(a8); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 8u, n_lim, row, t); }
+            if (tile_m > 9u)  { const float t = simd_sum(a9);  if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 9u,  n_lim, row, t); }
+            if (tile_m > 10u) { const float t = simd_sum(a10); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 10u, n_lim, row, t); }
+            if (tile_m > 11u) { const float t = simd_sum(a11); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 11u, n_lim, row, t); }
+            if (tile_m > 12u) {
+                { const float t = simd_sum(a12); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 12u, n_lim, row, t); }
+                if (tile_m > 13u) { const float t = simd_sum(a13); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 13u, n_lim, row, t); }
+                if (tile_m > 14u) { const float t = simd_sum(a14); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 14u, n_lim, row, t); }
+                if (tile_m > 15u) { const float t = simd_sum(a15); if (lane == 0u) quad_batch_store_single(y_ptr, m_base + 15u, n_lim, row, t); }
             }
         }
     }
@@ -2311,21 +3077,14 @@ kernel void ami_fused_quad_gemm(const device half *x [[buffer(0)]],
                     threadgroup half *b_dst = &smem.ab.Bs[load_row * DGW_BK_PAD + load_col];
                     if (gn_load < n_lim) {
                         if (Q_BITS == 4u) {
-                            const uint w = *(const device uint *)(w_ptr + ulong(gn_load) * p.row_bytes + g * 32u + sub * 16u + load_chunk * 4u);
-                            for (uint j = 0u; j < 8u; j++) {
-                                b_dst[j] = half(fma(float((w >> (j * 4u)) & 0xFu), scale, bias));
-                            }
+                            const uint32_t w = *(const device uint32_t *)(w_ptr + ulong(gn_load) * p.row_bytes + g * 32u + sub * 16u + load_chunk * 4u);
+                            dequant_store8_half4_q4(b_dst, w, scale, bias);
                         } else if (Q_BITS == 3u) {
-                            const device uchar *wp = w_ptr + ulong(gn_load) * p.row_bytes + g * 24u + sub * 12u + load_chunk * 3u;
-                            const uint word = uint(wp[0]) | (uint(wp[1]) << 8) | (uint(wp[2]) << 16);
-                            for (uint j = 0u; j < 8u; j++) {
-                                b_dst[j] = half(fma(float((word >> (j * 3u)) & 0x7u), scale, bias));
-                            }
+                            const uint32_t word = q3_load_12b_lane4(w_ptr + ulong(gn_load) * p.row_bytes + g * 24u + sub * 12u, lane);
+                            dequant_store8_half4_q3(b_dst, word, scale, bias);
                         } else if (Q_BITS == 2u) {
-                            const ushort w = *(const device ushort *)(w_ptr + ulong(gn_load) * p.row_bytes + g * 16u + sub * 8u + load_chunk * 2u);
-                            for (uint j = 0u; j < 8u; j++) {
-                                b_dst[j] = half(fma(float((uint(w) >> (j * 2u)) & 0x3u), scale, bias));
-                            }
+                            const uint16_t w = *(const device uint16_t *)(w_ptr + ulong(gn_load) * p.row_bytes + g * 16u + sub * 8u + load_chunk * 2u);
+                            dequant_store8_half4_q2(b_dst, uint32_t(w), scale, bias);
                         }
                     } else {
                         const half4 z = half4(0.0h);
@@ -2458,19 +3217,19 @@ kernel void ami_dense_gate_up_swiglu(const device half *x [[buffer(0)]],
                                           fx1.w * (1.0f / 32.0f));
                 const float x2_hi = fx0.z * 4.0f;
                 const float x5_hi = fx1.y * 2.0f;
-                const uint w_off = g * 24u + lane_in_grp * 3u;
+                const uint g_byte_off = g * 24u;
                 #pragma clang loop unroll(full)
                 for (uint r = 0u; r < ROWS_PER_SG; r++) {
                     const uint row = (r == 0u) ? row0 : row1;
-                    const ulong rb = ulong(row) * p.row_bytes + w_off;
+                    const ulong rb = ulong(row) * p.row_bytes + g_byte_off;
                     const ulong sb_i = ulong(row) * p.num_groups + g;
-                    const device uchar *wgp = w_gate + rb;
-                    const device uchar *wup = w_up + rb;
+                    const uint32_t wg = q3_load_24b_lane8(w_gate + rb, lane);
+                    const uint32_t wu = q3_load_24b_lane8(w_up + rb, lane);
                     const half2 sbg = sb_gate[sb_i];
                     const half2 sbu = sb_up[sb_i];
-                    acc_g[r] = fma(qdot8_q3(wgp[0], wgp[1], wgp[2], px0, px1, x2_hi, x5_hi),
+                    acc_g[r] = fma(qdot8_q3(wg, px0, px1, x2_hi, x5_hi),
                                    float(sbg.x), fma(x_sum, float(sbg.y), acc_g[r]));
-                    acc_u[r] = fma(qdot8_q3(wup[0], wup[1], wup[2], px0, px1, x2_hi, x5_hi),
+                    acc_u[r] = fma(qdot8_q3(wu, px0, px1, x2_hi, x5_hi),
                                    float(sbu.x), fma(x_sum, float(sbu.y), acc_u[r]));
                 }
             } else if (Q_BITS == 2u) {
@@ -2631,7 +3390,8 @@ kernel void ami_dense_gate_up_swiglu_gemm(const device half *x [[buffer(0)]],
                                           constant DequantParams &p [[buffer(6)]],
                                           uint2 tg_pos [[threadgroup_position_in_grid]],
                                           uint tid [[thread_index_in_threadgroup]],
-                                          uint sg_id [[simdgroup_index_in_threadgroup]]) {
+                                          uint sg_id [[simdgroup_index_in_threadgroup]],
+                                          uint lane [[thread_index_in_simdgroup]]) {
     const uint n_base = tg_pos.x * DG_BN;
     const uint m_base = tg_pos.y * DG_BM;
     if (m_base >= p.m || n_base >= p.n) {
@@ -2706,30 +3466,22 @@ kernel void ami_dense_gate_up_swiglu_gemm(const device half *x [[buffer(0)]],
                     if (gn_load < p.n) {
                         if (Q_BITS == 4u) {
                             const ulong w_off = ulong(gn_load) * p.row_bytes + g * 32u + sub * 16u + load_chunk * 4u;
-                            const uint wg = *(const device uint *)(w_gate + w_off);
-                            const uint wu = *(const device uint *)(w_up + w_off);
-                            for (uint j = 0u; j < 8u; j++) {
-                                bg_dst[j] = half(fma(float((wg >> (j * 4u)) & 0xFu), sc_g, bi_g));
-                                bu_dst[j] = half(fma(float((wu >> (j * 4u)) & 0xFu), sc_u, bi_u));
-                            }
+                            const uint32_t wg = *(const device uint32_t *)(w_gate + w_off);
+                            const uint32_t wu = *(const device uint32_t *)(w_up + w_off);
+                            dequant_store8_half4_q4(bg_dst, wg, sc_g, bi_g);
+                            dequant_store8_half4_q4(bu_dst, wu, sc_u, bi_u);
                         } else if (Q_BITS == 3u) {
-                            const ulong w_off = ulong(gn_load) * p.row_bytes + g * 24u + sub * 12u + load_chunk * 3u;
-                            const device uchar *wgp = w_gate + w_off;
-                            const device uchar *wup = w_up + w_off;
-                            const uint wg = uint(wgp[0]) | (uint(wgp[1]) << 8) | (uint(wgp[2]) << 16);
-                            const uint wu = uint(wup[0]) | (uint(wup[1]) << 8) | (uint(wup[2]) << 16);
-                            for (uint j = 0u; j < 8u; j++) {
-                                bg_dst[j] = half(fma(float((wg >> (j * 3u)) & 0x7u), sc_g, bi_g));
-                                bu_dst[j] = half(fma(float((wu >> (j * 3u)) & 0x7u), sc_u, bi_u));
-                            }
+                            const ulong w_off = ulong(gn_load) * p.row_bytes + g * 24u + sub * 12u;
+                            const uint32_t wg = q3_load_12b_lane4(w_gate + w_off, lane);
+                            const uint32_t wu = q3_load_12b_lane4(w_up + w_off, lane);
+                            dequant_store8_half4_q3(bg_dst, wg, sc_g, bi_g);
+                            dequant_store8_half4_q3(bu_dst, wu, sc_u, bi_u);
                         } else if (Q_BITS == 2u) {
                             const ulong w_off = ulong(gn_load) * p.row_bytes + g * 16u + sub * 8u + load_chunk * 2u;
-                            const ushort wg = *(const device ushort *)(w_gate + w_off);
-                            const ushort wu = *(const device ushort *)(w_up + w_off);
-                            for (uint j = 0u; j < 8u; j++) {
-                                bg_dst[j] = half(fma(float((uint(wg) >> (j * 2u)) & 0x3u), sc_g, bi_g));
-                                bu_dst[j] = half(fma(float((uint(wu) >> (j * 2u)) & 0x3u), sc_u, bi_u));
-                            }
+                            const uint16_t wg = *(const device uint16_t *)(w_gate + w_off);
+                            const uint16_t wu = *(const device uint16_t *)(w_up + w_off);
+                            dequant_store8_half4_q2(bg_dst, uint32_t(wg), sc_g, bi_g);
+                            dequant_store8_half4_q2(bu_dst, uint32_t(wu), sc_u, bi_u);
                         }
                     } else {
                         const half4 z = half4(0.0h);

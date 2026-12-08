@@ -226,8 +226,26 @@ _FC_Q4_G64: tuple[FunctionConstant, ...] = (
     FunctionConstant(0, "u32", 4),
     FunctionConstant(1, "u32", 64),
 )
+_FC_Q3_G64: tuple[FunctionConstant, ...] = (
+    FunctionConstant(0, "u32", 3),
+    FunctionConstant(1, "u32", 64),
+)
+_FC_Q2_G64: tuple[FunctionConstant, ...] = (
+    FunctionConstant(0, "u32", 2),
+    FunctionConstant(1, "u32", 64),
+)
 _FC_QUAD_Q4: tuple[FunctionConstant, ...] = (
     FunctionConstant(0, "u32", 4),
+    FunctionConstant(1, "u32", 64),
+    FunctionConstant(2, "bool", False),
+)
+_FC_QUAD_Q3: tuple[FunctionConstant, ...] = (
+    FunctionConstant(0, "u32", 3),
+    FunctionConstant(1, "u32", 64),
+    FunctionConstant(2, "bool", False),
+)
+_FC_QUAD_Q2: tuple[FunctionConstant, ...] = (
+    FunctionConstant(0, "u32", 2),
     FunctionConstant(1, "u32", 64),
     FunctionConstant(2, "bool", False),
 )
@@ -379,7 +397,7 @@ DEFAULT_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
     ),
 )
 
-VALID_AGX_SUITES: tuple[str, ...] = ("baseline", "dmtp", "g30", "all")
+VALID_AGX_SUITES: tuple[str, ...] = ("baseline", "dmtp", "g30", "g34", "all")
 
 # M9.20 DMTP / DFlash2-HC GPU kernels in `src/kernels/dflare_gpu.metal` (kept separate
 # from `DEFAULT_KERNEL_MANIFEST` so the 19-kernel / 38/38 baseline gate remains unchanged).
@@ -520,9 +538,101 @@ G30_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
     ),
 )
 
+# M9.20.2 (G34, ADR-0032) dequant kernels: C3 aligned-u32 Q3 loads (`ami_dequant_gemv`,
+# `ami_fused_quad_gemv`, `ami_dequant_gemv_batch`, `ami_fused_quad_gemv_batch`),
+# C1 zero-spill `ROWS_PER_SG=1, tile_m=16` batched GEMV (`q4`/`q3`/`q2`), and
+# D1-lite vectorized `half4` `Bs` wide GEMM (`q4`/`q3`). Kept outside the
+# 19-kernel `DEFAULT_KERNEL_MANIFEST` baseline while gated by `--suite g34` and `--suite all`.
+G34_KERNEL_MANIFEST: tuple[KernelSpec, ...] = (
+    KernelSpec(
+        label="dequant_gemv_q3",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_dequant_gemv",
+        function_constants=_FC_Q3_G64,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="fused_quad_gemv_q3",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_fused_quad_gemv",
+        function_constants=_FC_QUAD_Q3,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dequant_gemv_batch_q3",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_dequant_gemv_batch",
+        function_constants=_FC_Q3_G64,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="fused_quad_gemv_batch_q3",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_fused_quad_gemv_batch",
+        function_constants=_FC_QUAD_Q3,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dequant_gemv_batch16_q4",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_dequant_gemv_batch16",
+        function_constants=_FC_Q4_G64,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dequant_gemv_batch16_q3",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_dequant_gemv_batch16",
+        function_constants=_FC_Q3_G64,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dequant_gemv_batch16_q2",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_dequant_gemv_batch16",
+        function_constants=_FC_Q2_G64,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="fused_quad_gemv_batch16_q4",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_fused_quad_gemv_batch16",
+        function_constants=_FC_QUAD_Q4,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="fused_quad_gemv_batch16_q3",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_fused_quad_gemv_batch16",
+        function_constants=_FC_QUAD_Q3,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="fused_quad_gemv_batch16_q2",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_fused_quad_gemv_batch16",
+        function_constants=_FC_QUAD_Q2,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dequant_gemm_wide_q4",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_dequant_gemm_wide",
+        function_constants=_FC_Q4_G64,
+        max_spill_bytes=0,
+    ),
+    KernelSpec(
+        label="dequant_gemm_wide_q3",
+        metal_file="src/kernels/dequant_gemm.metal",
+        kernel_name="ami_dequant_gemm_wide",
+        function_constants=_FC_Q3_G64,
+        max_spill_bytes=0,
+    ),
+)
+
 
 def resolve_kernel_manifest(suite: str = "baseline") -> tuple[KernelSpec, ...]:
-    """Return kernel manifest for `baseline` (19), `dmtp` (10), `g30` (8), or `all`."""
+    """Return kernel manifest for `baseline` (19), `dmtp` (10), `g30` (8), `g34` (12), or `all`."""
     key = suite.strip().lower()
     if key == "baseline":
         return DEFAULT_KERNEL_MANIFEST
@@ -530,10 +640,12 @@ def resolve_kernel_manifest(suite: str = "baseline") -> tuple[KernelSpec, ...]:
         return DMTP_KERNEL_MANIFEST
     if key == "g30":
         return G30_KERNEL_MANIFEST
+    if key == "g34":
+        return G34_KERNEL_MANIFEST
     if key == "all":
         seen = {spec.label for spec in DEFAULT_KERNEL_MANIFEST}
         extra: list[KernelSpec] = []
-        for spec in (*DMTP_KERNEL_MANIFEST, *G30_KERNEL_MANIFEST):
+        for spec in (*DMTP_KERNEL_MANIFEST, *G30_KERNEL_MANIFEST, *G34_KERNEL_MANIFEST):
             if spec.label not in seen:
                 seen.add(spec.label)
                 extra.append(spec)

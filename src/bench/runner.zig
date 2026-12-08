@@ -89,22 +89,32 @@ pub const KernelKind = enum {
     gemv_q4,
     gemv_q3,
     gemv_q2,
+    gemv_batch_q4,
+    gemv_batch_q3,
+    gemv_batch_q2,
     gemm_q4,
     gemm_q3,
     gemm_q2,
 
     pub fn bits(self: KernelKind) quant.QuantBits {
         return switch (self) {
-            .gemv_q4, .gemm_q4 => .q4,
-            .gemv_q3, .gemm_q3 => .q3,
-            .gemv_q2, .gemm_q2 => .q2,
+            .gemv_q4, .gemv_batch_q4, .gemm_q4 => .q4,
+            .gemv_q3, .gemv_batch_q3, .gemm_q3 => .q3,
+            .gemv_q2, .gemv_batch_q2, .gemm_q2 => .q2,
         };
     }
 
     pub fn isGemv(self: KernelKind) bool {
         return switch (self) {
             .gemv_q4, .gemv_q3, .gemv_q2 => true,
-            .gemm_q4, .gemm_q3, .gemm_q2 => false,
+            .gemv_batch_q4, .gemv_batch_q3, .gemv_batch_q2, .gemm_q4, .gemm_q3, .gemm_q2 => false,
+        };
+    }
+
+    pub fn isGemvBatch(self: KernelKind) bool {
+        return switch (self) {
+            .gemv_batch_q4, .gemv_batch_q3, .gemv_batch_q2 => true,
+            else => false,
         };
     }
 
@@ -113,6 +123,9 @@ pub const KernelKind = enum {
             .gemv_q4 => "gemv_q4",
             .gemv_q3 => "gemv_q3",
             .gemv_q2 => "gemv_q2",
+            .gemv_batch_q4 => "gemv_batch_q4",
+            .gemv_batch_q3 => "gemv_batch_q3",
+            .gemv_batch_q2 => "gemv_batch_q2",
             .gemm_q4 => "gemm_q4",
             .gemm_q3 => "gemm_q3",
             .gemm_q2 => "gemm_q2",
@@ -148,6 +161,18 @@ pub const DEFAULT_CASES = [_]Case{
     .{ .kind = .gemm_q3, .m = 16, .n = 4096, .k = 4096 },
     .{ .kind = .gemm_q3, .m = 64, .n = 2048, .k = 2048 },
     .{ .kind = .gemm_q3, .m = 64, .n = 4096, .k = 4096 },
+    // M=2,4,8,12,16 speculative tree-verify batched GEMV calibration (M9.20.2 C1, q4)
+    .{ .kind = .gemv_batch_q4, .m = 2, .n = 4096, .k = 4096 },
+    .{ .kind = .gemv_batch_q4, .m = 4, .n = 4096, .k = 4096 },
+    .{ .kind = .gemv_batch_q4, .m = 8, .n = 4096, .k = 4096 },
+    .{ .kind = .gemv_batch_q4, .m = 12, .n = 4096, .k = 4096 },
+    .{ .kind = .gemv_batch_q4, .m = 16, .n = 4096, .k = 4096 },
+    // M=2,4,8,12,16 speculative tree-verify batched GEMV calibration (M9.20.2 C1+C3, q3)
+    .{ .kind = .gemv_batch_q3, .m = 2, .n = 4096, .k = 4096 },
+    .{ .kind = .gemv_batch_q3, .m = 4, .n = 4096, .k = 4096 },
+    .{ .kind = .gemv_batch_q3, .m = 8, .n = 4096, .k = 4096 },
+    .{ .kind = .gemv_batch_q3, .m = 12, .n = 4096, .k = 4096 },
+    .{ .kind = .gemv_batch_q3, .m = 16, .n = 4096, .k = 4096 },
 };
 
 pub const Config = struct {
@@ -255,7 +280,7 @@ pub const Report = struct {
             \\bench.bus_peak_gbs               {d:.1}
             \\
             \\C9 Kernel Bandwidth Calibration
-            \\kernel    shape              bytes/disp   slots   latency(us)   beta(GB/s)   bus(%)
+            \\kernel         shape              bytes/disp   slots   latency(us)   beta(GB/s)   bus(%)
             \\
         , .{
             self.gpuName(),
@@ -272,7 +297,7 @@ pub const Report = struct {
                 res.case.k,
             }) catch unreachable;
             try out.print(
-                \\{s: <9} {s: <18} {d: >10}   {d: >5}   {d: >11.2}   {d: >10.2}   {d: >6.1}
+                \\{s: <14} {s: <18} {d: >10}   {d: >5}   {d: >11.2}   {d: >10.2}   {d: >6.1}
                 \\
             , .{
                 res.case.kind.label(),
@@ -435,6 +460,16 @@ fn encodeCase(
             .qweight = .{ .buffer = gpu_buf, .offset = w_off },
             .scale_bias = .{ .buffer = gpu_buf, .offset = sb_off },
             .y = .{ .buffer = gpu_buf, .offset = y_off },
+            .n = case.n,
+            .k = case.k,
+        }, insert_barrier_before);
+    } else if (case.kind.isGemvBatch()) {
+        try pipes.encodeGemvBatch(frame, case.kind.bits(), .{
+            .x = .{ .buffer = gpu_buf, .offset = x_off },
+            .qweight = .{ .buffer = gpu_buf, .offset = w_off },
+            .scale_bias = .{ .buffer = gpu_buf, .offset = sb_off },
+            .y = .{ .buffer = gpu_buf, .offset = y_off },
+            .m = case.m,
             .n = case.n,
             .k = case.k,
         }, insert_barrier_before);
@@ -10760,12 +10795,19 @@ test "CaseResult and S2Result compute decimal GB/s, bus %, and encode latencies 
     try std.testing.expectApproxEqAbs(@as(f64, 80.0), s2.fullRoundUs(), 1e-6);
 }
 
-test "DEFAULT_CASES covers all 16 required M1 GEMV and GEMM calibration shapes" {
-    try std.testing.expectEqual(@as(usize, 16), DEFAULT_CASES.len);
+test "DEFAULT_CASES covers all 26 required M1 GEMV, GEMM, and C1 gemv_batch calibration shapes" {
+    try std.testing.expectEqual(@as(usize, 26), DEFAULT_CASES.len);
+    var batch_q4_mask: u32 = 0;
+    var batch_q3_mask: u32 = 0;
     for (DEFAULT_CASES) |case| {
         const bytes = try bytesMovedPerDispatch(case);
         try std.testing.expect(bytes > 0);
+        if (case.kind == .gemv_batch_q4) batch_q4_mask |= (@as(u32, 1) << @intCast(case.m));
+        if (case.kind == .gemv_batch_q3) batch_q3_mask |= (@as(u32, 1) << @intCast(case.m));
     }
+    const want_mask: u32 = (1 << 2) | (1 << 4) | (1 << 8) | (1 << 12) | (1 << 16);
+    try std.testing.expectEqual(want_mask, batch_q4_mask);
+    try std.testing.expectEqual(want_mask, batch_q3_mask);
 }
 
 test "runner smoke test exercises C9 kernels, Spike S2 ring, WiredArena and swap guard" {
@@ -10773,6 +10815,8 @@ test "runner smoke test exercises C9 kernels, Spike S2 ring, WiredArena and swap
     const smoke_cases = [_]Case{
         .{ .kind = .gemv_q4, .m = 1, .n = 64, .k = 128 },
         .{ .kind = .gemv_q3, .m = 1, .n = 64, .k = 128 },
+        .{ .kind = .gemv_batch_q4, .m = 12, .n = 64, .k = 128 },
+        .{ .kind = .gemv_batch_q3, .m = 16, .n = 64, .k = 128 },
         .{ .kind = .gemm_q4, .m = 16, .n = 64, .k = 128 },
         .{ .kind = .gemm_q3, .m = 16, .n = 64, .k = 128 },
     };
@@ -10815,6 +10859,8 @@ test "runner smoke test exercises C9 kernels, Spike S2 ring, WiredArena and swap
     try report.write(&aw.writer);
     const rendered = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, "gemv_q4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "gemv_batch_q4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "gemv_batch_q3") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "gemm_q3") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "s2.rounds") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "swap.status") != null);

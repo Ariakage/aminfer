@@ -455,10 +455,25 @@ fn qkvProjBinding(lin: LinearBinding, y: metal.BufferBinding) dequant.QkvProjBin
     };
 }
 
-/// G18 fused QKV helper (`ADR-0023 §1`): dispatches `ami_fused_qkv_gemv` (`m == 1`)
-/// or `ami_fused_qkv_gemm` (`m >= g18_qkv_gemm_min_m`) when `q/k/v` share one
-/// homogeneous `DType` (and not Apple10+ NAX wide tile). Strictly preserves
-/// the unfused 3-projection path on heterogeneous GSQ layers or A/B disable.
+fn quadProjBinding(lin: LinearBinding, y: metal.BufferBinding) dequant.QuadProjBinding {
+    return .{
+        .dtype = lin.effectiveAmfDType(),
+        .group_size = lin.group_size,
+        .weight = lin.weight,
+        .scale_bias = lin.scale_bias,
+        .y = y,
+        .n = lin.n,
+        .k = lin.k,
+    };
+}
+
+/// G18/C1 fused QKV helper (`ADR-0023 §1`, `ADR-0032`): dispatches
+/// `ami_fused_qkv_gemv` (`m == 1`), `ami_fused_quad_gemv_batch{,16}`
+/// (`2 <= m` in `.batched_gemv`, including `M = 9..16` zero-spill single weight
+/// read at 0-ULP parity), or `ami_fused_qkv_gemm` (`m >= g18_qkv_gemm_min_m`)
+/// when `q/k/v` share one homogeneous `DType` (and not Apple10+ NAX wide tile).
+/// Strictly preserves the unfused 3-projection path on heterogeneous GSQ layers
+/// or A/B disable.
 pub fn encodeQkvProj(
     self: *const Qwen3Model,
     frame: *metal.Compute.Frame,
@@ -480,21 +495,50 @@ pub fn encodeQkvProj(
         dequant.usesQuantFormats(k_amf, k_proj.group_size) or
         dequant.usesQuantFormats(v_amf, v_proj.group_size);
     const use_nax_wide = mode == .gemm_wide and m >= 64 and self.dequant_pipes.activeBackend().isNax();
-    const allow_fused_m = (m == 1) or (mode != .batched_gemv and m >= self.g18_qkv_gemm_min_m);
-    if (self.enable_g18_fusion and !self.act_quant_policy.isEnabled() and !any_qf and allow_fused_m and !use_nax_wide and dequant.canFuseQkv(q_amf, k_amf, v_amf)) {
-        const path = self.dequant_pipes.encodeFusedQkvGemm(frame, .{
-            .x = x,
-            .q = qkvProjBinding(q_proj, q_out),
-            .k_proj = qkvProjBinding(k_proj, k_out),
-            .v = qkvProjBinding(v_proj, v_out),
-            .m = m,
-            .k = q_proj.k,
-            .allow_unfused_fallback = false,
-        }, insert_barrier_before) catch |err| switch (err) {
-            error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
-            else => |e| return e,
-        };
-        if (path == .fused) return;
+    if (self.enable_g18_fusion and !self.act_quant_policy.isEnabled() and !any_qf) {
+        if (m >= 2 and (mode == .batched_gemv or m < 16)) {
+            const b0 = quadProjBinding(q_proj, q_out);
+            const b1 = quadProjBinding(k_proj, k_out);
+            const b2 = quadProjBinding(v_proj, v_out);
+            const k = q_proj.k;
+            const x_align_mask: u64 = if ((k & 3) == 0) 7 else 1;
+            const x_aligned = (x.offset & x_align_mask) == 0;
+            if (x_aligned and dequant.canFuseQuad(
+                dequant.QuadProjSpec.fromBinding(b0, k),
+                dequant.QuadProjSpec.fromBinding(b1, k),
+                dequant.QuadProjSpec.fromBinding(b2, k),
+                null,
+            )) {
+                const path = self.dequant_pipes.encodeFusedQuadGemvBatch(frame, .{
+                    .x = x,
+                    .p0 = b0,
+                    .p1 = b1,
+                    .p2 = b2,
+                    .p3 = null,
+                    .m = m,
+                    .k = k,
+                    .allow_unfused_fallback = false,
+                }, insert_barrier_before) catch |err| switch (err) {
+                    error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
+                    else => |e| return e,
+                };
+                if (path == .fused) return;
+            }
+        } else if (((m == 1) or (mode != .batched_gemv and m >= self.g18_qkv_gemm_min_m)) and !use_nax_wide and dequant.canFuseQkv(q_amf, k_amf, v_amf)) {
+            const path = self.dequant_pipes.encodeFusedQkvGemm(frame, .{
+                .x = x,
+                .q = qkvProjBinding(q_proj, q_out),
+                .k_proj = qkvProjBinding(k_proj, k_out),
+                .v = qkvProjBinding(v_proj, v_out),
+                .m = m,
+                .k = q_proj.k,
+                .allow_unfused_fallback = false,
+            }, insert_barrier_before) catch |err| switch (err) {
+                error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
+                else => |e| return e,
+            };
+            if (path == .fused) return;
+        }
     }
     const seq_barrier = self.act_quant_policy.isEnabled() or (any_qf and m >= 16);
     try encodeLinearByModeResidual(self, frame, q_proj, x, q_out, null, m, mode, insert_barrier_before);
@@ -502,7 +546,10 @@ pub fn encodeQkvProj(
     try encodeLinearByModeResidual(self, frame, v_proj, x, v_out, null, m, mode, seq_barrier);
 }
 
-/// G18 fused dense Gate+Up+SwiGLU (`ADR-0023 §1`) with strict heterogeneous-GSQ guard.
+/// G18/C1 fused dense Gate+Up+SwiGLU (`ADR-0023 §1`, `ADR-0032`) with strict
+/// heterogeneous-GSQ guard. On `.batched_gemv` (`M >= 2`, including `M = 9..16`),
+/// fuses Gate+Up into 2-way `ami_fused_quad_gemv_batch{,16}` + `encodeSiluMul`
+/// preserving 0-ULP bit-exactness with `M = 1` GEMV.
 pub fn encodeDenseGateUpAct(
     self: *const Qwen3Model,
     frame: *metal.Compute.Frame,
@@ -542,9 +589,40 @@ pub fn encodeDenseGateUpAct(
         };
         if (used_fused) return;
     }
-    const seq_barrier = self.act_quant_policy.isEnabled() or (any_qf and m >= 16);
-    try encodeLinearByModeResidual(self, frame, layer.dense_gate, x_norm, gate_out, null, m, mode, insert_barrier_before);
-    try encodeLinearByModeResidual(self, frame, layer.dense_up, x_norm, up_out, null, m, mode, seq_barrier);
+    var fused_batch_pair = false;
+    if (self.enable_g18_fusion and !self.act_quant_policy.isEnabled() and !any_qf and mode == .batched_gemv and m >= 2) {
+        const b0 = quadProjBinding(layer.dense_gate, gate_out);
+        const b1 = quadProjBinding(layer.dense_up, up_out);
+        const k = layer.dense_gate.k;
+        const x_align_mask: u64 = if ((k & 3) == 0) 7 else 1;
+        const x_aligned = (x_norm.offset & x_align_mask) == 0;
+        if (x_aligned and dequant.canFuseQuad(
+            dequant.QuadProjSpec.fromBinding(b0, k),
+            dequant.QuadProjSpec.fromBinding(b1, k),
+            null,
+            null,
+        )) {
+            const path = self.dequant_pipes.encodeFusedQuadGemvBatch(frame, .{
+                .x = x_norm,
+                .p0 = b0,
+                .p1 = b1,
+                .p2 = null,
+                .p3 = null,
+                .m = m,
+                .k = k,
+                .allow_unfused_fallback = false,
+            }, insert_barrier_before) catch |err| switch (err) {
+                error.HeterogeneousDType, error.UnsupportedDType => dequant.FusionPath.unfused_heterogeneous,
+                else => |e| return e,
+            };
+            fused_batch_pair = (path == .fused);
+        }
+    }
+    if (!fused_batch_pair) {
+        const seq_barrier = self.act_quant_policy.isEnabled() or (any_qf and m >= 16);
+        try encodeLinearByModeResidual(self, frame, layer.dense_gate, x_norm, gate_out, null, m, mode, insert_barrier_before);
+        try encodeLinearByModeResidual(self, frame, layer.dense_up, x_norm, up_out, null, m, mode, seq_barrier);
+    }
     try self.moe_pipes.encodeSiluMul(frame, .{
         .gate = gate_out,
         .up = up_out,

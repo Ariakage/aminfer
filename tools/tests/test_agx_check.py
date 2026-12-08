@@ -13,6 +13,7 @@ from unittest import mock
 from aminfer_tools.agx_check import (
     DEFAULT_KERNEL_MANIFEST,
     G30_KERNEL_MANIFEST,
+    G34_KERNEL_MANIFEST,
     SCHEMA_VERSION,
     VALID_AGX_SUITES,
     AgxCheckError,
@@ -381,7 +382,36 @@ class AgxCliAndGateTests(unittest.TestCase):
         all_labels = {spec.label for spec in all_specs}
         self.assertEqual(len(all_specs), len(all_labels))
         self.assertTrue(set(expected.keys()).issubset(all_labels))
-        self.assertEqual(len(all_specs), 35)
+        self.assertEqual(len(all_specs), 47)
+
+    def test_g34_manifest_and_all_suite_cover_c1_c3_d1_dequant_kernels(self) -> None:
+        self.assertIn("g34", VALID_AGX_SUITES)
+        self.assertEqual(len(G34_KERNEL_MANIFEST), 12)
+        self.assertEqual(resolve_kernel_manifest("g34"), G34_KERNEL_MANIFEST)
+        self.assertEqual(len(DEFAULT_KERNEL_MANIFEST), 19)
+
+        expected_labels = {
+            "dequant_gemv_q3",
+            "fused_quad_gemv_q3",
+            "dequant_gemv_batch_q3",
+            "fused_quad_gemv_batch_q3",
+            "dequant_gemv_batch16_q4",
+            "dequant_gemv_batch16_q3",
+            "dequant_gemv_batch16_q2",
+            "fused_quad_gemv_batch16_q4",
+            "fused_quad_gemv_batch16_q3",
+            "fused_quad_gemv_batch16_q2",
+            "dequant_gemm_wide_q4",
+            "dequant_gemm_wide_q3",
+        }
+        g34_by_label = {spec.label: spec for spec in G34_KERNEL_MANIFEST}
+        self.assertEqual(set(g34_by_label.keys()), expected_labels)
+        for label, spec in g34_by_label.items():
+            self.assertEqual(spec.metal_file, "src/kernels/dequant_gemm.metal", msg=label)
+            self.assertEqual(spec.max_spill_bytes, 0, msg=label)
+
+        all_labels = {spec.label for spec in resolve_kernel_manifest("all")}
+        self.assertTrue(expected_labels.issubset(all_labels))
 
     def test_parse_arches_and_kernel_filter(self) -> None:
         self.assertEqual(parse_arches(None), ("applegpu_g16g",))
@@ -701,6 +731,34 @@ class LiveMetalToolchainAgxTests(unittest.TestCase):
         for row in payload["results"]:
             self.assertEqual(row["stack_spill_bytes"], 0, msg=row["label"])
             self.assertLessEqual(row["threadgroup_mem_bytes"], 16384, msg=row["label"])
+            if row["arch"] == "applegpu_g16g":
+                self.assertLessEqual(row["gpr"], 96, msg=row["label"])
+            self.assertTrue(row["passed"], msg=row["label"])
+
+    def test_live_g34_suite_zero_spill_on_g16g_and_g13g(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli_main(
+                [
+                    "check-agx-registers",
+                    "--suite",
+                    "g34",
+                    "--arch",
+                    "applegpu_g16g,applegpu_g13g",
+                    "--repo-root",
+                    str(REPO_ROOT),
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["checked_count"], 24)
+        self.assertEqual(payload["passed_count"], 24)
+        self.assertEqual(payload["failed_count"], 0)
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertTrue(payload["all_passed"])
+        for row in payload["results"]:
+            self.assertEqual(row["stack_spill_bytes"], 0, msg=row["label"])
             if row["arch"] == "applegpu_g16g":
                 self.assertLessEqual(row["gpr"], 96, msg=row["label"])
             self.assertTrue(row["passed"], msg=row["label"])

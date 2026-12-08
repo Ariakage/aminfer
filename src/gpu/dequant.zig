@@ -480,7 +480,7 @@ fn isQuadSlotAlignmentValid(spec: QuadProjSpec) bool {
     return switch (spec.dtype) {
         .f16, .bf16 => if ((spec.k & 3) == 0) (spec.weight_offset & 7) == 0 else (spec.weight_offset & 1) == 0,
         .q4_affine => (spec.k % 64) == 0 and spec.has_scale_bias and (spec.weight_offset & 3) == 0 and (spec.scale_bias_offset & 3) == 0,
-        .q3_affine => (spec.k % 64) == 0 and spec.has_scale_bias and (spec.scale_bias_offset & 3) == 0,
+        .q3_affine => (spec.k % 64) == 0 and spec.has_scale_bias and (spec.weight_offset & 3) == 0 and (spec.scale_bias_offset & 3) == 0,
         .q2_affine => (spec.k % 64) == 0 and spec.has_scale_bias and (spec.weight_offset & 1) == 0 and (spec.scale_bias_offset & 3) == 0,
         else => false,
     };
@@ -740,6 +740,11 @@ pub const DequantPipelines = struct {
     gemv_batch_q4: metal.Pipeline,
     gemv_batch_q3: metal.Pipeline,
     gemv_batch_q2: metal.Pipeline,
+    /// M9.20.2 (`C1`): `ROWS_PER_SG = 1, tile_m = 16` zero-spill batched GEMV
+    /// eliminating double weight reads at `M = 9..16` (0-ULP bit-exact with `M = 1`).
+    gemv_batch16_q4: metal.Pipeline,
+    gemv_batch16_q3: metal.Pipeline,
+    gemv_batch16_q2: metal.Pipeline,
     gemv_f16: metal.Pipeline,
     gemv_bf16: metal.Pipeline,
     gemm_f16: metal.Pipeline,
@@ -748,6 +753,8 @@ pub const DequantPipelines = struct {
     gemm_wide_bf16: metal.Pipeline,
     gemv_batch_f16: metal.Pipeline,
     gemv_batch_bf16: metal.Pipeline,
+    gemv_batch16_f16: metal.Pipeline,
+    gemv_batch16_bf16: metal.Pipeline,
     /// M7.8 (`G18`, ADR-0023): function-constant-specialized (`has_residual_epilogue = true`)
     /// variants computing `y[i] = dot(W_i, x) + residual[i]` in a single pass.
     gemv_q4_res: metal.Pipeline,
@@ -762,6 +769,9 @@ pub const DequantPipelines = struct {
     gemv_batch_q4_res: metal.Pipeline,
     gemv_batch_q3_res: metal.Pipeline,
     gemv_batch_q2_res: metal.Pipeline,
+    gemv_batch16_q4_res: metal.Pipeline,
+    gemv_batch16_q3_res: metal.Pipeline,
+    gemv_batch16_q2_res: metal.Pipeline,
     gemv_f16_res: metal.Pipeline,
     gemv_bf16_res: metal.Pipeline,
     gemm_f16_res: metal.Pipeline,
@@ -770,13 +780,16 @@ pub const DequantPipelines = struct {
     gemm_wide_bf16_res: metal.Pipeline,
     gemv_batch_f16_res: metal.Pipeline,
     gemv_batch_bf16_res: metal.Pipeline,
+    gemv_batch16_f16_res: metal.Pipeline,
+    gemv_batch16_bf16_res: metal.Pipeline,
     /// M7.8 (`G18`, ADR-0023): homogeneous-DType fused QKV and dense Gate+Up+SwiGLU.
     fused_qkv_gemv: HomogeneousLinearSet,
     fused_qkv_gemm: HomogeneousLinearSet,
-    /// M9.15 (`G31`, `G18`): multi-pointer 2/3/4-way homogeneous-DType fused
-    /// projections (`M = 1` GEMV, `M = 2..15` batched GEMV, `M >= 16` wide GEMM).
+    /// M9.15 (`G31`, `G18`) + M9.20.2 (`C1`): multi-pointer 2/3/4-way homogeneous-DType
+    /// fused projections (`M = 1` GEMV, `M = 2..8` batch8, `M >= 9` batch16, wide GEMM).
     fused_quad_gemv: HomogeneousLinearSet,
     fused_quad_gemv_batch: HomogeneousLinearSet,
+    fused_quad_gemv_batch16: HomogeneousLinearSet,
     fused_quad_gemm: HomogeneousLinearSet,
     dense_swiglu_gemv: HomogeneousLinearSet,
     dense_swiglu_gemm: HomogeneousLinearSet,
@@ -1074,6 +1087,24 @@ pub const DequantPipelines = struct {
         });
         errdefer gemv_batch_q2.close();
 
+        const gemv_batch16_q4 = try metal.Pipeline.initSpecialized(device, library, "ami_dequant_gemv_batch16", &.{
+            .{ .index = 0, .value = .{ .u32 = 4 } },
+            .{ .index = 1, .value = .{ .u32 = 64 } },
+        });
+        errdefer gemv_batch16_q4.close();
+
+        const gemv_batch16_q3 = try metal.Pipeline.initSpecialized(device, library, "ami_dequant_gemv_batch16", &.{
+            .{ .index = 0, .value = .{ .u32 = 3 } },
+            .{ .index = 1, .value = .{ .u32 = 64 } },
+        });
+        errdefer gemv_batch16_q3.close();
+
+        const gemv_batch16_q2 = try metal.Pipeline.initSpecialized(device, library, "ami_dequant_gemv_batch16", &.{
+            .{ .index = 0, .value = .{ .u32 = 2 } },
+            .{ .index = 1, .value = .{ .u32 = 64 } },
+        });
+        errdefer gemv_batch16_q2.close();
+
         const gemv_f16 = try metal.Pipeline.initSpecialized(device, library, "ami_dense_gemv", &.{
             .{ .index = 2, .value = .{ .bool = false } },
         });
@@ -1114,6 +1145,17 @@ pub const DequantPipelines = struct {
             .{ .index = 3, .value = .{ .bool = false } },
         });
         errdefer gemv_batch_bf16.close();
+
+        const gemv_batch16_f16 = try metal.Pipeline.initSpecialized(device, library, "ami_dense_gemv_batch16", &.{
+            .{ .index = 2, .value = .{ .bool = false } },
+        });
+        errdefer gemv_batch16_f16.close();
+
+        const gemv_batch16_bf16 = try metal.Pipeline.initSpecialized(device, library, "ami_dense_gemv_batch16", &.{
+            .{ .index = 2, .value = .{ .bool = true } },
+            .{ .index = 3, .value = .{ .bool = false } },
+        });
+        errdefer gemv_batch16_bf16.close();
 
         // M7.8 (G18, ADR-0023): fused residual-epilogue (`has_residual_epilogue = true`) PSOs.
         const gemv_q4_res = try metal.Pipeline.initSpecialized(device, library, "ami_dequant_gemv", &.{
@@ -1200,6 +1242,27 @@ pub const DequantPipelines = struct {
         });
         errdefer gemv_batch_q2_res.close();
 
+        const gemv_batch16_q4_res = try metal.Pipeline.initSpecialized(device, library, "ami_dequant_gemv_batch16", &.{
+            .{ .index = 0, .value = .{ .u32 = 4 } },
+            .{ .index = 1, .value = .{ .u32 = 64 } },
+            .{ .index = 3, .value = .{ .bool = true } },
+        });
+        errdefer gemv_batch16_q4_res.close();
+
+        const gemv_batch16_q3_res = try metal.Pipeline.initSpecialized(device, library, "ami_dequant_gemv_batch16", &.{
+            .{ .index = 0, .value = .{ .u32 = 3 } },
+            .{ .index = 1, .value = .{ .u32 = 64 } },
+            .{ .index = 3, .value = .{ .bool = true } },
+        });
+        errdefer gemv_batch16_q3_res.close();
+
+        const gemv_batch16_q2_res = try metal.Pipeline.initSpecialized(device, library, "ami_dequant_gemv_batch16", &.{
+            .{ .index = 0, .value = .{ .u32 = 2 } },
+            .{ .index = 1, .value = .{ .u32 = 64 } },
+            .{ .index = 3, .value = .{ .bool = true } },
+        });
+        errdefer gemv_batch16_q2_res.close();
+
         const gemv_f16_res = try metal.Pipeline.initSpecialized(device, library, "ami_dense_gemv", &.{
             .{ .index = 2, .value = .{ .bool = false } },
             .{ .index = 3, .value = .{ .bool = true } },
@@ -1248,6 +1311,18 @@ pub const DequantPipelines = struct {
         });
         errdefer gemv_batch_bf16_res.close();
 
+        const gemv_batch16_f16_res = try metal.Pipeline.initSpecialized(device, library, "ami_dense_gemv_batch16", &.{
+            .{ .index = 2, .value = .{ .bool = false } },
+            .{ .index = 3, .value = .{ .bool = true } },
+        });
+        errdefer gemv_batch16_f16_res.close();
+
+        const gemv_batch16_bf16_res = try metal.Pipeline.initSpecialized(device, library, "ami_dense_gemv_batch16", &.{
+            .{ .index = 2, .value = .{ .bool = true } },
+            .{ .index = 3, .value = .{ .bool = true } },
+        });
+        errdefer gemv_batch16_bf16_res.close();
+
         // M7.8 (G18, ADR-0023): homogeneous-DType fused QKV and dense Gate+Up+SwiGLU PSOs.
         const fused_qkv_gemv = try HomogeneousLinearSet.init(device, library, "ami_fused_qkv_gemv");
         errdefer fused_qkv_gemv.close();
@@ -1261,6 +1336,9 @@ pub const DequantPipelines = struct {
 
         const fused_quad_gemv_batch = try HomogeneousLinearSet.init(device, library, "ami_fused_quad_gemv_batch");
         errdefer fused_quad_gemv_batch.close();
+
+        const fused_quad_gemv_batch16 = try HomogeneousLinearSet.init(device, library, "ami_fused_quad_gemv_batch16");
+        errdefer fused_quad_gemv_batch16.close();
 
         const fused_quad_gemm = try HomogeneousLinearSet.init(device, library, "ami_fused_quad_gemm");
         errdefer fused_quad_gemm.close();
@@ -1330,6 +1408,9 @@ pub const DequantPipelines = struct {
             .gemv_batch_q4 = gemv_batch_q4,
             .gemv_batch_q3 = gemv_batch_q3,
             .gemv_batch_q2 = gemv_batch_q2,
+            .gemv_batch16_q4 = gemv_batch16_q4,
+            .gemv_batch16_q3 = gemv_batch16_q3,
+            .gemv_batch16_q2 = gemv_batch16_q2,
             .gemv_f16 = gemv_f16,
             .gemv_bf16 = gemv_bf16,
             .gemm_f16 = gemm_f16,
@@ -1338,6 +1419,8 @@ pub const DequantPipelines = struct {
             .gemm_wide_bf16 = gemm_wide_bf16,
             .gemv_batch_f16 = gemv_batch_f16,
             .gemv_batch_bf16 = gemv_batch_bf16,
+            .gemv_batch16_f16 = gemv_batch16_f16,
+            .gemv_batch16_bf16 = gemv_batch16_bf16,
             .gemv_q4_res = gemv_q4_res,
             .gemv_q3_res = gemv_q3_res,
             .gemv_q2_res = gemv_q2_res,
@@ -1350,6 +1433,9 @@ pub const DequantPipelines = struct {
             .gemv_batch_q4_res = gemv_batch_q4_res,
             .gemv_batch_q3_res = gemv_batch_q3_res,
             .gemv_batch_q2_res = gemv_batch_q2_res,
+            .gemv_batch16_q4_res = gemv_batch16_q4_res,
+            .gemv_batch16_q3_res = gemv_batch16_q3_res,
+            .gemv_batch16_q2_res = gemv_batch16_q2_res,
             .gemv_f16_res = gemv_f16_res,
             .gemv_bf16_res = gemv_bf16_res,
             .gemm_f16_res = gemm_f16_res,
@@ -1358,10 +1444,13 @@ pub const DequantPipelines = struct {
             .gemm_wide_bf16_res = gemm_wide_bf16_res,
             .gemv_batch_f16_res = gemv_batch_f16_res,
             .gemv_batch_bf16_res = gemv_batch_bf16_res,
+            .gemv_batch16_f16_res = gemv_batch16_f16_res,
+            .gemv_batch16_bf16_res = gemv_batch16_bf16_res,
             .fused_qkv_gemv = fused_qkv_gemv,
             .fused_qkv_gemm = fused_qkv_gemm,
             .fused_quad_gemv = fused_quad_gemv,
             .fused_quad_gemv_batch = fused_quad_gemv_batch,
+            .fused_quad_gemv_batch16 = fused_quad_gemv_batch16,
             .fused_quad_gemm = fused_quad_gemm,
             .dense_swiglu_gemv = dense_swiglu_gemv,
             .dense_swiglu_gemm = dense_swiglu_gemm,
@@ -1420,10 +1509,13 @@ pub const DequantPipelines = struct {
         self.dense_swiglu_gemm.close();
         self.dense_swiglu_gemv.close();
         self.fused_quad_gemm.close();
+        self.fused_quad_gemv_batch16.close();
         self.fused_quad_gemv_batch.close();
         self.fused_quad_gemv.close();
         self.fused_qkv_gemm.close();
         self.fused_qkv_gemv.close();
+        self.gemv_batch16_bf16_res.close();
+        self.gemv_batch16_f16_res.close();
         self.gemv_batch_bf16_res.close();
         self.gemv_batch_f16_res.close();
         self.gemm_wide_bf16_res.close();
@@ -1432,6 +1524,9 @@ pub const DequantPipelines = struct {
         self.gemm_f16_res.close();
         self.gemv_bf16_res.close();
         self.gemv_f16_res.close();
+        self.gemv_batch16_q2_res.close();
+        self.gemv_batch16_q3_res.close();
+        self.gemv_batch16_q4_res.close();
         self.gemv_batch_q2_res.close();
         self.gemv_batch_q3_res.close();
         self.gemv_batch_q4_res.close();
@@ -1444,6 +1539,8 @@ pub const DequantPipelines = struct {
         self.gemv_q2_res.close();
         self.gemv_q3_res.close();
         self.gemv_q4_res.close();
+        self.gemv_batch16_bf16.close();
+        self.gemv_batch16_f16.close();
         self.gemv_batch_bf16.close();
         self.gemv_batch_f16.close();
         self.gemm_wide_bf16.close();
@@ -1452,6 +1549,9 @@ pub const DequantPipelines = struct {
         self.gemm_f16.close();
         self.gemv_bf16.close();
         self.gemv_f16.close();
+        self.gemv_batch16_q2.close();
+        self.gemv_batch16_q3.close();
+        self.gemv_batch16_q4.close();
         self.gemv_batch_q2.close();
         self.gemv_batch_q3.close();
         self.gemv_batch_q4.close();
@@ -1697,9 +1797,11 @@ pub const DequantPipelines = struct {
         );
     }
 
-    /// Encodes a weight-stationary batched 3/4-bit dequant GEMV (`1 <= m <= 64`)
-    /// matching `encodeGemv` bit-for-bit in FP32 accumulation order while reading
-    /// each weight row once per 8-token block. Zero heap allocation.
+    /// Encodes a weight-stationary batched 2/3/4-bit dequant GEMV (`1 <= m <= 64`)
+    /// matching `encodeGemv` bit-for-bit in FP32 accumulation order. Uses
+    /// `ROWS_PER_SG = 2, tile_m = 8` for `m <= 8` and `ROWS_PER_SG = 1, tile_m = 16`
+    /// (`ami_dequant_gemv_batch16`, M9.20.2 `C1`) for `m >= 9` so `M = 9..16`
+    /// performs a single weight pass at `0 B` spill. Zero heap allocation.
     pub fn encodeGemvBatch(
         self: DequantPipelines,
         frame: *metal.Compute.Frame,
@@ -1709,18 +1811,31 @@ pub const DequantPipelines = struct {
     ) EncodeError!void {
         if (args.m == 0 or args.n == 0) return error.ZeroDimension;
         const has_res = (args.residual != null);
+        const use_tile16 = (args.m > 8);
         const num_groups, const row_bytes, const pipe = switch (bits) {
             .q4 => blk: {
                 const Ops = quant.QuantOps(.{ .bits = .q4, .group_size = 64 });
-                break :blk .{ try Ops.groupsPerRow(args.k), try Ops.rowWeightBytes(args.k), if (has_res) self.gemv_batch_q4_res else self.gemv_batch_q4 };
+                const p = if (use_tile16)
+                    (if (has_res) self.gemv_batch16_q4_res else self.gemv_batch16_q4)
+                else
+                    (if (has_res) self.gemv_batch_q4_res else self.gemv_batch_q4);
+                break :blk .{ try Ops.groupsPerRow(args.k), try Ops.rowWeightBytes(args.k), p };
             },
             .q3 => blk: {
                 const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
-                break :blk .{ try Ops.groupsPerRow(args.k), try Ops.rowWeightBytes(args.k), if (has_res) self.gemv_batch_q3_res else self.gemv_batch_q3 };
+                const p = if (use_tile16)
+                    (if (has_res) self.gemv_batch16_q3_res else self.gemv_batch16_q3)
+                else
+                    (if (has_res) self.gemv_batch_q3_res else self.gemv_batch_q3);
+                break :blk .{ try Ops.groupsPerRow(args.k), try Ops.rowWeightBytes(args.k), p };
             },
             .q2 => blk: {
                 const Ops = quant.QuantOps(.{ .bits = .q2, .group_size = 64 });
-                break :blk .{ try Ops.groupsPerRow(args.k), try Ops.rowWeightBytes(args.k), if (has_res) self.gemv_batch_q2_res else self.gemv_batch_q2 };
+                const p = if (use_tile16)
+                    (if (has_res) self.gemv_batch16_q2_res else self.gemv_batch16_q2)
+                else
+                    (if (has_res) self.gemv_batch_q2_res else self.gemv_batch_q2);
+                break :blk .{ try Ops.groupsPerRow(args.k), try Ops.rowWeightBytes(args.k), p };
             },
         };
         const params: DequantParams = .{
@@ -1730,8 +1845,8 @@ pub const DequantPipelines = struct {
             .num_groups = @intCast(num_groups),
             .row_bytes = @intCast(row_bytes),
         };
-        const groups_x: u64 = (@as(u64, args.n) + 7) / 8;
-        const groups_y: u64 = (@as(u64, args.m) + 7) / 8;
+        const groups_x: u64 = if (use_tile16) (@as(u64, args.n) + 3) / 4 else (@as(u64, args.n) + 7) / 8;
+        const groups_y: u64 = if (use_tile16) (@as(u64, args.m) + 15) / 16 else (@as(u64, args.m) + 7) / 8;
         try frame.encodeThreadgroups(
             pipe,
             &.{ args.x, args.qweight, args.scale_bias, args.y, args.residual orelse args.y },
@@ -1743,8 +1858,9 @@ pub const DequantPipelines = struct {
     }
 
     /// Encodes a weight-stationary batched FP16 / BF16 dense GEMV (`1 <= m <= 64`)
-    /// matching `encodeDenseGemv` bit-for-bit (no `bfloat` activation truncation)
-    /// while reading each weight row once per 8-token block. Zero heap allocation.
+    /// matching `encodeDenseGemv` bit-for-bit (no `bfloat` activation truncation).
+    /// Uses `tile_m = 8` for `m <= 8` and `tile_m = 16` (`ami_dense_gemv_batch16`)
+    /// for `m >= 9`. Zero heap allocation.
     pub fn encodeDenseGemvBatch(
         self: DequantPipelines,
         frame: *metal.Compute.Frame,
@@ -1754,13 +1870,20 @@ pub const DequantPipelines = struct {
     ) EncodeError!void {
         if (args.m == 0 or args.n == 0 or args.k == 0) return error.ZeroDimension;
         const has_res = (args.residual != null);
+        const use_tile16 = (args.m > 8);
         const pipe = switch (dtype) {
-            .f16 => if (has_res) self.gemv_batch_f16_res else self.gemv_batch_f16,
-            .bf16 => if (has_res) self.gemv_batch_bf16_res else self.gemv_batch_bf16,
+            .f16 => if (use_tile16)
+                (if (has_res) self.gemv_batch16_f16_res else self.gemv_batch16_f16)
+            else
+                (if (has_res) self.gemv_batch_f16_res else self.gemv_batch_f16),
+            .bf16 => if (use_tile16)
+                (if (has_res) self.gemv_batch16_bf16_res else self.gemv_batch16_bf16)
+            else
+                (if (has_res) self.gemv_batch_bf16_res else self.gemv_batch_bf16),
         };
         const params: DenseParams = .{ .m = args.m, .n = args.n, .k = args.k };
-        const groups_x: u64 = (@as(u64, args.n) + 7) / 8;
-        const groups_y: u64 = (@as(u64, args.m) + 7) / 8;
+        const groups_x: u64 = if (use_tile16) (@as(u64, args.n) + 3) / 4 else (@as(u64, args.n) + 7) / 8;
+        const groups_y: u64 = if (use_tile16) (@as(u64, args.m) + 15) / 16 else (@as(u64, args.m) + 7) / 8;
         try frame.encodeThreadgroups(
             pipe,
             &.{ args.x, args.weight, args.y, args.residual orelse args.y },
@@ -2184,16 +2307,17 @@ pub const DequantPipelines = struct {
             return error.InvalidArgument;
         }
 
+        const use_batch16 = (kind == .gemv_batch and m > 8);
         const pipe_set = switch (kind) {
             .gemv => self.fused_quad_gemv,
-            .gemv_batch => self.fused_quad_gemv_batch,
+            .gemv_batch => if (use_batch16) self.fused_quad_gemv_batch16 else self.fused_quad_gemv_batch,
             .gemm_wide => self.fused_quad_gemm,
         };
         const pipe = pipe_set.select(p0.dtype) orelse return error.UnsupportedDType;
 
         const tile_n: u32 = switch (kind) {
             .gemv => 16,
-            .gemv_batch => 8,
+            .gemv_batch => if (use_batch16) 4 else 8,
             .gemm_wide => 64,
         };
         const n2: u32 = if (p2_act) |p2| p2.n else 0;
@@ -2231,7 +2355,7 @@ pub const DequantPipelines = struct {
 
         const groups_y: u64 = switch (kind) {
             .gemv => 1,
-            .gemv_batch => (@as(u64, m) + 7) / 8,
+            .gemv_batch => if (use_batch16) (@as(u64, m) + 15) / 16 else (@as(u64, m) + 7) / 8,
             .gemm_wide => (@as(u64, m) + 63) / 64,
         };
         const tg_threads: u64 = switch (kind) {
@@ -4689,6 +4813,7 @@ test "G31: canFuseQuad validates homogeneous dtypes, quant_formats, k, dims, ali
     // 5. Reject missing scale_bias and misaligned offsets.
     try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 128, .has_scale_bias = false }, q4_ok, null, null));
     try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 128, .weight_offset = 2 }, q4_ok, null, null));
+    try std.testing.expect(!canFuseQuad(.{ .dtype = .q3_affine, .group_size = 64, .n = 64, .k = 128, .weight_offset = 2 }, q3_ok, null, null));
     try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 128, .scale_bias_offset = 2 }, q4_ok, null, null));
     try std.testing.expect(!canFuseQuad(.{ .dtype = .q4_affine, .group_size = 64, .n = 64, .k = 128, .y_offset = 1 }, q4_ok, null, null));
     try std.testing.expect(!canFuseQuad(.{ .dtype = .f16, .n = 64, .k = 128, .weight_offset = 4 }, f16_ok, null, null));
@@ -5250,6 +5375,8 @@ test "G31: fused quad exact Qwen4 GDN (2048,2048,4096,4096) and QSA (4096,512,51
             .{ .m = 1, .mode = .gemv },
             .{ .m = 5, .mode = .batched },
             .{ .m = 8, .mode = .batched },
+            .{ .m = 12, .mode = .batched },
+            .{ .m = 16, .mode = .batched },
             .{ .m = 64, .mode = .gemm_wide },
         }) |tc| {
             var frame = try compute.beginFrame(5000);
@@ -5293,6 +5420,230 @@ test "G31: fused quad exact Qwen4 GDN (2048,2048,4096,4096) and QSA (4096,512,51
                     .gemv, .batched => try expectF16BitExact(yu_f16[s][0..count], yf_f16[s][0..count]),
                     .gemm_wide, .gemm32 => try expectF16Parity(yu_f16[s][0..count], yf_f16[s][0..count], gemm_exact, 1e-3),
                 }
+            }
+        }
+    }
+}
+
+test "M9.20.2 C1+C3: tile_m=16 gemv_batch16 and fused_quad_gemv_batch16 0-ULP bit-exact vs M=1 GEMV across q4/q3/q2/f16/bf16" {
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try DequantPipelines.init(device, library);
+    defer pipes.close();
+
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+
+    const max_m: usize = 20; // Exercises single-pass M=9,12,16 and multi-tile M=20
+    const n: usize = 19; // Non-multiple-of-4 tail rows
+    const k_quant: usize = 192; // 3 quant groups (non-multiple-of-4 groups!)
+    const k_dense_tail: usize = 67; // Non-multiple-of-4 scalar dense fallback
+
+    const buf_bytes = try page.alignUp(2 * 1024 * 1024);
+    const budget = budget_mod.Budget.compute(.{
+        .memory_bytes = buf_bytes + 4 * page.APPLE_PAGE_SIZE,
+        .user_wire_limit = buf_bytes,
+        .global_user_wire_limit = buf_bytes,
+        .gpu_working_set_bytes = buf_bytes,
+        .configured_cap = null,
+        .headroom_bytes = page.APPLE_PAGE_SIZE,
+    });
+    var arena = try arena_mod.WiredArena.init(buf_bytes, budget);
+    defer arena.deinit();
+    const raw = arena.bytes();
+    @memset(raw, 0);
+
+    var off: usize = 0;
+    const allocSlice = struct {
+        fn next(cursor: *usize, bytes: usize) usize {
+            const aligned = std.mem.alignForward(usize, cursor.*, 64);
+            cursor.* = aligned + bytes;
+            return aligned;
+        }
+    }.next;
+
+    const x_off = allocSlice(&off, max_m * k_quant * @sizeOf(f16));
+    const res_off = allocSlice(&off, max_m * n * @sizeOf(f16));
+    const y_ref_off = allocSlice(&off, max_m * n * @sizeOf(f16));
+    const y_bat_off = allocSlice(&off, max_m * n * @sizeOf(f16));
+    const y_quad0_off = allocSlice(&off, max_m * n * @sizeOf(f16));
+    const y_quad1_off = allocSlice(&off, max_m * n * @sizeOf(f16));
+    const w0_off = allocSlice(&off, n * k_quant * @sizeOf(u16));
+    const sb0_off = allocSlice(&off, n * (k_quant / 64) * @sizeOf(quant.ScaleBias));
+    const w1_off = allocSlice(&off, n * k_quant * @sizeOf(u16));
+    const sb1_off = allocSlice(&off, n * (k_quant / 64) * @sizeOf(quant.ScaleBias));
+
+    const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw[x_off .. x_off + max_m * k_quant * 2]));
+    const res_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw[res_off .. res_off + max_m * n * 2]));
+    const y_ref_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw[y_ref_off .. y_ref_off + max_m * n * 2]));
+    const y_bat_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw[y_bat_off .. y_bat_off + max_m * n * 2]));
+    const y_q0_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw[y_quad0_off .. y_quad0_off + max_m * n * 2]));
+    const y_q1_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, raw[y_quad1_off .. y_quad1_off + max_m * n * 2]));
+
+    var prng = std.Random.DefaultPrng.init(0xC1C3_9202);
+    const rng = prng.random();
+    for (x_f16) |*v| v.* = @floatCast((rng.float(f32) - 0.5) * 0.25);
+    for (res_f16) |*v| v.* = @floatCast((rng.float(f32) - 0.5) * 0.5);
+
+    const buf = try metal.Buffer.wrap(device, raw);
+    defer buf.close();
+    try compute.makeResident(&.{buf});
+
+    // 1. Quantized q4 / q3 / q2: M = 9, 12, 16, 20 with & without residual + fused_quad_gemv_batch16
+    inline for ([_]quant.QuantBits{ .q4, .q3, .q2 }) |bits| {
+        const Ops = quant.QuantOps(.{ .bits = bits, .group_size = 64 });
+        const w_bytes = try Ops.packedWeightBytes(n, k_quant);
+        const sb_bytes = try Ops.scaleBiasBytes(n, k_quant);
+        const amf_dt: amf.DType = switch (bits) {
+            .q4 => .q4_affine,
+            .q3 => .q3_affine,
+            .q2 => .q2_affine,
+        };
+
+        rng.bytes(raw[w0_off .. w0_off + w_bytes]);
+        rng.bytes(raw[w1_off .. w1_off + w_bytes]);
+        const sb0_slice: []quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, raw[sb0_off .. sb0_off + sb_bytes]));
+        const sb1_slice: []quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, raw[sb1_off .. sb1_off + sb_bytes]));
+        for (sb0_slice) |*sb| sb.* = .{ .scale = @floatCast(0.01 + rng.float(f32) * 0.03), .bias = @floatCast((rng.float(f32) - 0.5) * 0.2) };
+        for (sb1_slice) |*sb| sb.* = .{ .scale = @floatCast(0.01 + rng.float(f32) * 0.03), .bias = @floatCast((rng.float(f32) - 0.5) * 0.2) };
+
+        for ([_]usize{ 9, 12, 16, 20 }) |m| {
+            for ([_]bool{ false, true }) |with_res| {
+                var frame = try compute.beginFrame(5000);
+                errdefer frame.abort();
+
+                // Reference: M independent M=1 `ami_dequant_gemv` dispatches
+                for (0..m) |t| {
+                    try pipes.encodeGemv(&frame, bits, .{
+                        .x = .{ .buffer = buf, .offset = x_off + t * k_quant * @sizeOf(f16) },
+                        .qweight = .{ .buffer = buf, .offset = w0_off },
+                        .scale_bias = .{ .buffer = buf, .offset = sb0_off },
+                        .y = .{ .buffer = buf, .offset = y_ref_off + t * n * @sizeOf(f16) },
+                        .residual = if (with_res) .{ .buffer = buf, .offset = res_off + t * n * @sizeOf(f16) } else null,
+                        .n = @intCast(n),
+                        .k = @intCast(k_quant),
+                    }, false);
+                }
+
+                // Candidate: single `ami_dequant_gemv_batch16` dispatch
+                try pipes.encodeGemvBatch(&frame, bits, .{
+                    .x = .{ .buffer = buf, .offset = x_off },
+                    .qweight = .{ .buffer = buf, .offset = w0_off },
+                    .scale_bias = .{ .buffer = buf, .offset = sb0_off },
+                    .y = .{ .buffer = buf, .offset = y_bat_off },
+                    .residual = if (with_res) .{ .buffer = buf, .offset = res_off } else null,
+                    .m = @intCast(m),
+                    .n = @intCast(n),
+                    .k = @intCast(k_quant),
+                }, false);
+
+                if (!with_res) {
+                    const path = try pipes.encodeFusedQuadGemvBatch(&frame, .{
+                        .x = .{ .buffer = buf, .offset = x_off },
+                        .p0 = .{
+                            .dtype = amf_dt,
+                            .group_size = 64,
+                            .weight = .{ .buffer = buf, .offset = w0_off },
+                            .scale_bias = .{ .buffer = buf, .offset = sb0_off },
+                            .y = .{ .buffer = buf, .offset = y_quad0_off },
+                            .n = @intCast(n),
+                            .k = @intCast(k_quant),
+                        },
+                        .p1 = .{
+                            .dtype = amf_dt,
+                            .group_size = 64,
+                            .weight = .{ .buffer = buf, .offset = w1_off },
+                            .scale_bias = .{ .buffer = buf, .offset = sb1_off },
+                            .y = .{ .buffer = buf, .offset = y_quad1_off },
+                            .n = @intCast(n),
+                            .k = @intCast(k_quant),
+                        },
+                        .m = @intCast(m),
+                        .k = @intCast(k_quant),
+                        .allow_unfused_fallback = false,
+                    }, false);
+                    try std.testing.expectEqual(FusionPath.fused, path);
+                }
+
+                const sig = try frame.commit();
+                try compute.wait(sig, 5000);
+
+                try expectF16BitExact(y_ref_f16[0 .. m * n], y_bat_f16[0 .. m * n]);
+                if (!with_res) {
+                    try expectF16BitExact(y_ref_f16[0 .. m * n], y_q0_f16[0 .. m * n]);
+                    for (y_q1_f16[0 .. m * n]) |v| try std.testing.expect(std.math.isFinite(v));
+                }
+            }
+        }
+    }
+
+    // 2. Dense f16 / bf16: vectorized K=192 and scalar tail K=67 at M = 12, 16
+    inline for ([_]quant.FloatDType{ .f16, .bf16 }) |dt| {
+        const amf_dt: amf.DType = if (dt == .f16) .f16 else .bf16;
+        for ([_]usize{ k_quant, k_dense_tail }) |k| {
+            const w0_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw[w0_off .. w0_off + n * k * 2]));
+            const w1_u16: []u16 = @alignCast(std.mem.bytesAsSlice(u16, raw[w1_off .. w1_off + n * k * 2]));
+            for (w0_u16) |*dst| {
+                const v = (rng.float(f32) - 0.5) * 0.25;
+                dst.* = if (dt == .f16) @bitCast(@as(f16, @floatCast(v))) else @truncate(@as(u32, @bitCast(v)) >> 16);
+            }
+            for (w1_u16) |*dst| {
+                const v = (rng.float(f32) - 0.5) * 0.25;
+                dst.* = if (dt == .f16) @bitCast(@as(f16, @floatCast(v))) else @truncate(@as(u32, @bitCast(v)) >> 16);
+            }
+
+            for ([_]usize{ 12, 16 }) |m| {
+                var frame = try compute.beginFrame(5000);
+                errdefer frame.abort();
+
+                for (0..m) |t| {
+                    try pipes.encodeDenseGemv(&frame, dt, .{
+                        .x = .{ .buffer = buf, .offset = x_off + t * k * @sizeOf(f16) },
+                        .weight = .{ .buffer = buf, .offset = w0_off },
+                        .y = .{ .buffer = buf, .offset = y_ref_off + t * n * @sizeOf(f16) },
+                        .n = @intCast(n),
+                        .k = @intCast(k),
+                    }, false);
+                }
+
+                try pipes.encodeDenseGemvBatch(&frame, dt, .{
+                    .x = .{ .buffer = buf, .offset = x_off },
+                    .weight = .{ .buffer = buf, .offset = w0_off },
+                    .y = .{ .buffer = buf, .offset = y_bat_off },
+                    .m = @intCast(m),
+                    .n = @intCast(n),
+                    .k = @intCast(k),
+                }, false);
+
+                const path = try pipes.encodeFusedQuadGemvBatch(&frame, .{
+                    .x = .{ .buffer = buf, .offset = x_off },
+                    .p0 = .{
+                        .dtype = amf_dt,
+                        .weight = .{ .buffer = buf, .offset = w0_off },
+                        .y = .{ .buffer = buf, .offset = y_quad0_off },
+                        .n = @intCast(n),
+                        .k = @intCast(k),
+                    },
+                    .p1 = .{
+                        .dtype = amf_dt,
+                        .weight = .{ .buffer = buf, .offset = w1_off },
+                        .y = .{ .buffer = buf, .offset = y_quad1_off },
+                        .n = @intCast(n),
+                        .k = @intCast(k),
+                    },
+                    .m = @intCast(m),
+                    .k = @intCast(k),
+                    .allow_unfused_fallback = false,
+                }, false);
+                try std.testing.expectEqual(FusionPath.fused, path);
+
+                const sig = try frame.commit();
+                try compute.wait(sig, 5000);
+
+                try expectF16BitExact(y_ref_f16[0 .. m * n], y_bat_f16[0 .. m * n]);
+                try expectF16BitExact(y_ref_f16[0 .. m * n], y_q0_f16[0 .. m * n]);
             }
         }
     }
