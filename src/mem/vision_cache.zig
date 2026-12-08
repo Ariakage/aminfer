@@ -105,6 +105,52 @@ pub fn hashMediaChunks(chunks: []const []const u8) [32]u8 {
     return digest;
 }
 
+/// Derives a non-zero 64-bit `R11` serial-prefix media digest from `media_sha256`
+/// (`0` is reserved for text-only turns in `prepareSerialPrefix`).
+pub fn mediaDigestFromSha256(media_sha256: [32]u8) u64 {
+    const raw = std.mem.readInt(u64, media_sha256[0..8], .little);
+    return if (raw == 0) 1 else raw;
+}
+
+/// Pre-decode vision tower & AnyRes plan parameters hashed into `VisionCacheKey.grid_hash`
+/// before decoding image/video frames (since `media_sha256` already pins frame dimensions).
+pub const PreDecodeGridPlanKey = struct {
+    patch_size: u32,
+    t_patch: u32 = 1,
+    spatial_merge: u32,
+    max_patches: u32 = 0,
+    anyres_mode: vision.AnyResMode = .smart_resize,
+    anyres_min_pixels: u32 = 0,
+    anyres_tile_size: u32 = 0,
+    anyres_max_tiles: u32 = 6,
+    anyres_include_thumbnail: bool = true,
+    has_cls_token: bool = false,
+    vision_placement: vision.VisionPlacement = .gpu,
+    hidden_size: u32,
+};
+
+/// Deterministically hashes pre-decode vision plan fields into a 64-bit domain-separated key digest.
+pub fn hashPreDecodeGridPlan(plan: PreDecodeGridPlanKey) u64 {
+    var hasher = Sha256.init(.{});
+    hasher.update("aminfer.vision_cache.grid.predecode.v1");
+    shaUpdateU32(&hasher, plan.patch_size);
+    shaUpdateU32(&hasher, plan.t_patch);
+    shaUpdateU32(&hasher, plan.spatial_merge);
+    shaUpdateU32(&hasher, plan.max_patches);
+    hasher.update(&.{@backingInt(plan.anyres_mode)});
+    shaUpdateU32(&hasher, plan.anyres_min_pixels);
+    shaUpdateU32(&hasher, plan.anyres_tile_size);
+    shaUpdateU32(&hasher, plan.anyres_max_tiles);
+    shaUpdateBool(&hasher, plan.anyres_include_thumbnail);
+    shaUpdateBool(&hasher, plan.has_cls_token);
+    hasher.update(&.{@backingInt(plan.vision_placement)});
+    shaUpdateU32(&hasher, plan.hidden_size);
+
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return std.mem.readInt(u64, digest[0..8], .little);
+}
+
 /// Complete vision grid & layout specification hashed into `VisionCacheKey.grid_hash`.
 pub const GridPlanKey = struct {
     width: u32,
@@ -216,6 +262,10 @@ pub const EntryMeta = struct {
     grid_w: u32,
     mrope_span: u32,
     byte_len: usize,
+    temporal_stride: u32 = 1,
+    frame_width: u32 = 0,
+    frame_height: u32 = 0,
+    frame_count: u32 = 1,
 
     pub fn expectedByteLen(vis_tokens: u32, hidden_size: u32) error{Overflow}!usize {
         const elems = try std.math.mul(usize, vis_tokens, hidden_size);
@@ -225,6 +275,7 @@ pub const EntryMeta = struct {
     pub fn validate(self: EntryMeta) Error!void {
         if (self.vis_tokens == 0 or self.hidden_size == 0) return error.InvalidMetadata;
         if (self.grid_t == 0 or self.grid_h == 0 or self.grid_w == 0) return error.InvalidMetadata;
+        if (self.temporal_stride == 0 or self.frame_count == 0) return error.InvalidMetadata;
         const expected = try expectedByteLen(self.vis_tokens, self.hidden_size);
         if (self.byte_len == 0 or self.byte_len != expected) return error.ByteLengthMismatch;
     }
@@ -250,6 +301,10 @@ pub const Slot = struct {
     grid_w: u32 = 0,
     mrope_span: u32 = 0,
     byte_len: usize = 0,
+    temporal_stride: u32 = 1,
+    frame_width: u32 = 0,
+    frame_height: u32 = 0,
+    frame_count: u32 = 1,
     valid: bool = false,
 
     state: SlotState = .free,
@@ -267,6 +322,10 @@ pub const Slot = struct {
             .grid_w = self.grid_w,
             .mrope_span = self.mrope_span,
             .byte_len = self.byte_len,
+            .temporal_stride = self.temporal_stride,
+            .frame_width = self.frame_width,
+            .frame_height = self.frame_height,
+            .frame_count = self.frame_count,
         };
     }
 };
@@ -393,7 +452,7 @@ pub fn planSizing(budget: budget_mod.Budget, config: Config) Error!SizingPlan {
 pub const VisionEmbedCache = struct {
     arena: ?arena_mod.WiredArena = null,
     gpu_buf: ?metal.Buffer = null,
-    compute: ?*metal.Compute = null,
+    compute: ?metal.Compute = null,
     resident: bool = false,
     slot_bytes: usize = 0,
     slots: []Slot = &.{},
@@ -465,7 +524,7 @@ pub const VisionEmbedCache = struct {
         var cache: VisionEmbedCache = .{
             .arena = arena,
             .gpu_buf = gpu_buf,
-            .compute = config.compute,
+            .compute = if (config.compute) |comp| comp.* else null,
             .resident = resident,
             .slot_bytes = plan.slot_bytes,
             .slots = slots,
@@ -655,6 +714,10 @@ pub const VisionEmbedCache = struct {
             .grid_w = meta.grid_w,
             .mrope_span = meta.mrope_span,
             .byte_len = meta.byte_len,
+            .temporal_stride = meta.temporal_stride,
+            .frame_width = meta.frame_width,
+            .frame_height = meta.frame_height,
+            .frame_count = meta.frame_count,
             .valid = false,
             .state = .reserved,
         };
@@ -1124,6 +1187,24 @@ test "VisionCacheKey hashing isolates SHA-256, all 16 GridPlanKey fields, and No
     const pos_zero: NormPlanKey = .{ .norm = .{ .mean = .{ 0.0, 0.0, 0.0 }, .inv_std = .{ 1.0, 1.0, 1.0 } } };
     const neg_zero: NormPlanKey = .{ .norm = .{ .mean = .{ -0.0, -0.0, -0.0 }, .inv_std = .{ 1.0, 1.0, 1.0 } } };
     try std.testing.expectEqual(hashNormParams(pos_zero), hashNormParams(neg_zero));
+
+    // Pre-decode grid hashing isolates all 12 fields and mediaDigestFromSha256 is non-zero.
+    const pre_base: PreDecodeGridPlanKey = .{
+        .patch_size = 16,
+        .t_patch = 1,
+        .spatial_merge = 2,
+        .max_patches = 1024,
+        .hidden_size = 2560,
+    };
+    const pre_h = hashPreDecodeGridPlan(pre_base);
+    var pre_mut = pre_base;
+    pre_mut.max_patches = 2048;
+    try std.testing.expect(hashPreDecodeGridPlan(pre_mut) != pre_h);
+    pre_mut = pre_base;
+    pre_mut.t_patch = 2;
+    try std.testing.expect(hashPreDecodeGridPlan(pre_mut) != pre_h);
+    try std.testing.expectEqual(@as(u64, 1), mediaDigestFromSha256(@splat(0)));
+    try std.testing.expect(mediaDigestFromSha256(abc_sha) != 0);
 }
 
 test "VisionEmbedCache sizing clamps 16-64 MiB policy, respects budget/live RAM, and disables cleanly at 0" {

@@ -1053,6 +1053,37 @@ fn readFileAllocPosix(allocator: std.mem.Allocator, path: [:0]const u8, max_byte
     return buf;
 }
 
+fn hashFileSha256Posix(path: [:0]const u8, max_bytes: usize) ![32]u8 {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FileOpenFailed;
+    defer _ = std.c.close(fd);
+
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.FileStatFailed;
+    if (st.size <= 0) return error.InvalidFileSize;
+    const size: usize = @intCast(st.size);
+    if (size > max_bytes) return error.FileTooLarge;
+
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    var buf: [16384]u8 = undefined;
+    var done: usize = 0;
+    while (done < size) {
+        const want = @min(buf.len, size - done);
+        const rc = std.c.read(fd, &buf, want);
+        if (rc < 0) {
+            if (std.c.errno(rc) == .INTR) continue;
+            return error.FileReadFailed;
+        }
+        if (rc == 0) return error.UnexpectedEof;
+        const n: usize = @intCast(rc);
+        hasher.update(buf[0..n]);
+        done += n;
+    }
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
+}
+
 /// Estimates wired memory needed by an external draft `.amf` plus SME2/GPU draft
 /// workspace (`file_bytes + 96 MiB`, or `256 MiB + 96 MiB` if `stat` fails) so
 /// `GraphModel`'s auto-sized `ExpertSlotPool` never overshoots zero-swap RAM.
@@ -1131,6 +1162,7 @@ const M6GraphCliFlags = struct {
     max_loops: ?u32 = null,
     loop_adapter_amf_path: ?[:0]const u8 = null,
     vision_sidecar_path: ?[:0]const u8 = null,
+    vision_cache_mib: u32 = 32,
     loop_early_exit: bool = false,
     no_two_stage_moe: bool = false,
     no_g18_fusion: bool = false,
@@ -1188,6 +1220,14 @@ const M6GraphCliFlags = struct {
             i.* += 1;
             if (i.* >= args.len) return error.MissingFlagValue;
             self.vision_sidecar_path = args[i.*];
+            return true;
+        } else if (std.mem.eql(u8, flag, "--vision-cache-mib")) {
+            i.* += 1;
+            if (i.* >= args.len) return error.MissingFlagValue;
+            self.vision_cache_mib = try std.fmt.parseInt(u32, args[i.*], 10);
+            return true;
+        } else if (std.mem.startsWith(u8, flag, "--vision-cache-mib=")) {
+            self.vision_cache_mib = try std.fmt.parseInt(u32, flag["--vision-cache-mib=".len..], 10);
             return true;
         } else if (std.mem.eql(u8, flag, "--loop-early-exit")) {
             self.loop_early_exit = true;
@@ -4094,6 +4134,7 @@ fn runDecodeGraph(
         .ple_paths = ple_paths,
         .loop_adapter_amf_path = cli.m6.loop_adapter_amf_path,
         .vision_amf_path = cli.m6.vision_sidecar_path,
+        .vision_embed_cache_mib = cli.m6.vision_cache_mib,
         .max_loops_override = cli.m6.max_loops,
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
@@ -4198,12 +4239,14 @@ fn runDecodeGraph(
     var next_tok: u32 = 0;
     var pos: u32 = @intCast(prompt_ids.len);
     if (cli.image_path) |img_path| {
+        const img_sha = try hashFileSha256Posix(img_path, 64 * 1024 * 1024);
         const frame = try aminfer.metal.VisionFrame.loadImage(model.device, img_path);
         defer frame.close();
         defer model.compute.waitIdleBestEffort();
         const frames = [_]aminfer.metal.VisionFrame{frame};
         const mm = try model.prefillMultimodal(allocator, prompt_ids, &.{}, &frames, .{
             .budget_override = budget_override,
+            .media_sha256 = img_sha,
         });
         vision_res = mm;
         vision_source_label = "image-iosurface";
@@ -4452,6 +4495,8 @@ fn runDecodeGraph(
             \\decode.vision_tokens             {d} (grid={d}x{d}x{d}, total_prompt={d})
             \\decode.vision_next_mrope_pos     {d}
             \\decode.vision_encode_us          {d:.2}
+            \\decode.vision_cache_hit          {s}
+            \\decode.vision_reused_prefix      {d}
             \\
         , .{
             vision_source_label,
@@ -4467,7 +4512,23 @@ fn runDecodeGraph(
             mm.total_prompt_tokens,
             mm.next_mrope_pos,
             mm.vision_encode_us,
+            if (mm.vision_cache_hit) "yes" else "no",
+            mm.reused_prefix_tokens,
         });
+        if (model.visionEmbedCacheStats()) |vcs| {
+            try out.print(
+                \\decode.vision_cache_wired_mib    {d}
+                \\decode.vision_cache_slots        {d}/{d} (hits={d}, misses={d}, inserts={d})
+                \\
+            , .{
+                vcs.wired_bytes >> 20,
+                vcs.used_slots,
+                vcs.capacity_slots,
+                vcs.hits,
+                vcs.misses,
+                vcs.inserts,
+            });
+        }
     }
     try out.writeAll("decode.token_ids                 [");
     for (generated[0..gen_count], 0..) |tid, idx| {
@@ -6270,6 +6331,7 @@ fn runSpecDecodeGraph(
         .ple_paths = ple_paths,
         .loop_adapter_amf_path = cli.m6.loop_adapter_amf_path,
         .vision_amf_path = cli.m6.vision_sidecar_path,
+        .vision_embed_cache_mib = cli.m6.vision_cache_mib,
         .max_loops_override = cli.m6.max_loops,
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
@@ -7780,44 +7842,101 @@ fn resolveVerifiedBoundaryToken(
     return @intCast(prefix_ids.len);
 }
 
-fn computeServeMediaDigest(items: []const aminfer.server.MediaAttachment) u64 {
-    if (items.len == 0) return 0;
-    var h: u64 = 0xcbf29ce484222325;
-    for (items) |item| {
-        const k_byte: u8 = switch (item.kind) {
-            .image => 1,
-            .video => 2,
-        };
-        h ^= k_byte;
-        h *%= 0x100000001b3;
-        for (item.data) |b| {
-            h ^= b;
-            h *%= 0x100000001b3;
+const MultimodalBoundarySplit = struct {
+    in_prefix: ?u32 = null,
+    in_suffix: ?u32 = null,
+};
+
+fn resolveMultimodalBoundaryOffset(
+    tok: *const aminfer.tokenizer.Tokenizer,
+    encode_scratch: *aminfer.tokenizer.EncodeScratch,
+    prompt: []const u8,
+    prompt_spans: ?[]const aminfer.chat_template.PromptSpan,
+    last_user_msg_byte_offset: ?usize,
+    prefix_end_byte: usize,
+    suffix_start_byte: usize,
+    prefix_ids: []const u32,
+    suffix_ids: []const u32,
+    verify_buf: []u32,
+) MultimodalBoundarySplit {
+    const b_off = last_user_msg_byte_offset orelse return .{};
+    if (b_off == 0 or b_off >= prompt.len) return .{};
+
+    if (b_off < prefix_end_byte and prefix_ids.len > 0 and prefix_ids.len <= verify_buf.len) {
+        const p0 = aminfer.chat_template.encodePromptSpansRangeWithScratch(
+            tok,
+            encode_scratch,
+            prompt,
+            prompt_spans,
+            0,
+            b_off,
+            verify_buf,
+        ) catch return .{};
+        if (p0.len > 0 and p0.len < prefix_ids.len) {
+            const p1 = aminfer.chat_template.encodePromptSpansRangeWithScratch(
+                tok,
+                encode_scratch,
+                prompt,
+                prompt_spans,
+                b_off,
+                prefix_end_byte,
+                verify_buf[p0.len..],
+            ) catch return .{};
+            if (p0.len + p1.len == prefix_ids.len and std.mem.eql(u32, verify_buf[0..prefix_ids.len], prefix_ids)) {
+                return .{ .in_prefix = @intCast(p0.len) };
+            }
         }
-        h ^= 0xff;
-        h *%= 0x100000001b3;
+    } else if (b_off >= suffix_start_byte and suffix_ids.len > 0 and suffix_ids.len <= verify_buf.len) {
+        if (b_off == suffix_start_byte) {
+            return .{ .in_suffix = 0 };
+        }
+        const s0 = aminfer.chat_template.encodePromptSpansRangeWithScratch(
+            tok,
+            encode_scratch,
+            prompt,
+            prompt_spans,
+            suffix_start_byte,
+            b_off,
+            verify_buf,
+        ) catch return .{};
+        if (s0.len > 0 and s0.len < suffix_ids.len) {
+            const s1 = aminfer.chat_template.encodePromptSpansRangeWithScratch(
+                tok,
+                encode_scratch,
+                prompt,
+                prompt_spans,
+                b_off,
+                prompt.len,
+                verify_buf[s0.len..],
+            ) catch return .{};
+            if (s0.len + s1.len == suffix_ids.len and std.mem.eql(u32, verify_buf[0..suffix_ids.len], suffix_ids)) {
+                return .{ .in_suffix = @intCast(s0.len) };
+            }
+        }
     }
-    return if (h == 0) 1 else h;
+    return .{};
 }
 
-fn computeChatAttachmentDigest(atts: []const aminfer.chat_repl.AttachmentView) u64 {
-    if (atts.len == 0) return 0;
-    var h: u64 = 0xcbf29ce484222325;
-    for (atts) |att| {
-        const k_byte: u8 = switch (att.kind) {
+fn hashServeMediaSha256(items: []const aminfer.server.MediaAttachment) [32]u8 {
+    if (items.len == 1) {
+        return aminfer.vision_cache.hashMediaBytes(items[0].data);
+    }
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    hasher.update("aminfer.serve.media.multi.v1");
+    for (items) |item| {
+        const k_byte: [1]u8 = .{switch (item.kind) {
             .image => 1,
             .video => 2,
-        };
-        h ^= k_byte;
-        h *%= 0x100000001b3;
-        for (att.path) |b| {
-            h ^= b;
-            h *%= 0x100000001b3;
-        }
-        h ^= 0xff;
-        h *%= 0x100000001b3;
+        }};
+        hasher.update(&k_byte);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, item.data.len, .little);
+        hasher.update(&len_buf);
+        hasher.update(item.data);
     }
-    return if (h == 0) 1 else h;
+    var digest: [32]u8 = undefined;
+    hasher.final(&digest);
+    return digest;
 }
 
 const ServeRunner = struct {
@@ -7894,6 +8013,9 @@ const ServeRunner = struct {
         eos_token_id: ?u32,
         max_seq_len: u32,
     ) !ServeRunner {
+        if (target == .graph and target.graph.hasVisionTower()) {
+            try target.graph.preallocateMultimodalScratch(allocator, .{});
+        }
         var encode_scratch = try aminfer.tokenizer.EncodeScratch.init(allocator, @max(@as(usize, 8192), @as(usize, max_seq_len) * 2));
         errdefer encode_scratch.deinit(allocator);
         const prompt_ids_buf = try allocator.alloc(u32, max_seq_len);
@@ -8400,48 +8522,12 @@ const ServeRunner = struct {
             stream.fail("model has no active vision tower (pass --vision-sidecar)");
             return;
         }
-
-        var frames_buf: [MAX_SERVE_VISION_FRAMES]aminfer.metal.VisionFrame = undefined;
-        var frame_count: usize = 0;
-        defer for (frames_buf[0..frame_count]) |fr| fr.close();
-        defer g.compute.waitIdleBestEffort();
-
-        for (job.mediaSlice()) |item| {
-            switch (item.kind) {
-                .image => {
-                    if (frame_count >= frames_buf.len) {
-                        stream.fail("too many vision frames");
-                        return;
-                    }
-                    frames_buf[frame_count] = aminfer.vision_bridge.decodeImageBytes(g.device, item.data) catch {
-                        stream.fail("failed to decode image attachment");
-                        return;
-                    };
-                    frame_count += 1;
-                },
-                .video => {
-                    const rem = frames_buf.len - frame_count;
-                    if (rem == 0) {
-                        stream.fail("too many vision frames");
-                        return;
-                    }
-                    const take = @min(rem, @as(usize, 8));
-                    const decoded = aminfer.vision_bridge.decodeVideoBytesInto(
-                        g.device,
-                        item.data,
-                        frames_buf[frame_count .. frame_count + take],
-                    ) catch {
-                        stream.fail("failed to decode video attachment");
-                        return;
-                    };
-                    frame_count += decoded.len;
-                },
-            }
-        }
-        if (frame_count == 0) {
-            stream.fail("no vision frames decoded from attachment");
+        const media_items = job.mediaSlice();
+        if (media_items.len == 0) {
+            stream.fail("no media attachments provided");
             return;
         }
+        const media_sha256 = hashServeMediaSha256(media_items);
 
         const split = splitVisionPrompt(job.prompt, &self.chat_template);
         const suffix_start = job.prompt.len - split.suffix.len;
@@ -8486,6 +8572,18 @@ const ServeRunner = struct {
                 return;
             }
         }
+        const mm_bndry = resolveMultimodalBoundaryOffset(
+            self.tok,
+            &self.encode_scratch,
+            job.prompt,
+            job.prompt_spans,
+            job.last_user_msg_byte_offset,
+            split.prefix.len,
+            suffix_start,
+            prefix_ids,
+            suffix_ids,
+            self.boundary_verify_buf,
+        );
 
         var gstate: aminfer.grammar.GrammarState = if (job.grammar_program) |gp| gp.initialState() else undefined;
         self.penalty_tracker.reset();
@@ -8518,22 +8616,89 @@ const ServeRunner = struct {
         } else {
             g.seedLoopCdStartInThink(job.starts_in_think);
         }
-        const mm = g.prefillMultimodal(
+
+        // Fast path: zero-decode, zero-ViT lookup in VisionEmbedCache BEFORE ImageIO / VideoToolbox.
+        const cached_mm = g.tryPrefillMultimodalCached(
             self.allocator,
             prefix_ids,
             suffix_ids,
-            frames_buf[0..frame_count],
+            media_sha256,
             .{
                 .norm = vis_norm,
                 .compute_logits = true,
+                .boundary_in_prefix_tokens = mm_bndry.in_prefix,
+                .boundary_in_suffix_tokens = mm_bndry.in_suffix,
             },
         ) catch {
-            stream.fail("multimodal vision prefill failed");
+            stream.fail("multimodal cached vision prefill failed");
             return;
         };
-        g.setSerialPrefixMediaDigest(computeServeMediaDigest(job.mediaSlice()));
+
+        const mm: aminfer.graph.GraphModel.MultimodalPrefillResult = if (cached_mm) |hit_mm|
+            hit_mm
+        else blk_mm: {
+            var frames_buf: [MAX_SERVE_VISION_FRAMES]aminfer.metal.VisionFrame = undefined;
+            var frame_count: usize = 0;
+            defer for (frames_buf[0..frame_count]) |fr| fr.close();
+            defer g.compute.waitIdleBestEffort();
+
+            for (media_items) |item| {
+                switch (item.kind) {
+                    .image => {
+                        if (frame_count >= frames_buf.len) {
+                            stream.fail("too many vision frames");
+                            return;
+                        }
+                        frames_buf[frame_count] = aminfer.vision_bridge.decodeImageBytes(g.device, item.data) catch {
+                            stream.fail("failed to decode image attachment");
+                            return;
+                        };
+                        frame_count += 1;
+                    },
+                    .video => {
+                        const rem = frames_buf.len - frame_count;
+                        if (rem == 0) {
+                            stream.fail("too many vision frames");
+                            return;
+                        }
+                        const take = @min(rem, @as(usize, 8));
+                        const decoded = aminfer.vision_bridge.decodeVideoBytesInto(
+                            g.device,
+                            item.data,
+                            frames_buf[frame_count .. frame_count + take],
+                        ) catch {
+                            stream.fail("failed to decode video attachment");
+                            return;
+                        };
+                        frame_count += decoded.len;
+                    },
+                }
+            }
+            if (frame_count == 0) {
+                stream.fail("no vision frames decoded from attachment");
+                return;
+            }
+
+            break :blk_mm g.prefillMultimodal(
+                self.allocator,
+                prefix_ids,
+                suffix_ids,
+                frames_buf[0..frame_count],
+                .{
+                    .norm = vis_norm,
+                    .compute_logits = true,
+                    .media_sha256 = media_sha256,
+                    .skip_vision_cache_lookup = true,
+                    .boundary_in_prefix_tokens = mm_bndry.in_prefix,
+                    .boundary_in_suffix_tokens = mm_bndry.in_suffix,
+                },
+            ) catch {
+                stream.fail("multimodal vision prefill failed");
+                return;
+            };
+        };
         const prompt_len_u32: u32 = mm.total_prompt_tokens;
-        if (!stream.setPromptTokens(prompt_len_u32)) return;
+        if (!stream.setPromptTokensWithCached(prompt_len_u32, mm.reused_prefix_tokens)) return;
         if (prompt_len_u32 + 1 >= self.max_seq_len or job.max_tokens == 0) {
             stream.finish(.length, prompt_len_u32);
             return;
@@ -10589,6 +10754,7 @@ fn runServeGraph(
         .ple_paths = ple_paths,
         .loop_adapter_amf_path = cli.m6.loop_adapter_amf_path,
         .vision_amf_path = cli.m6.vision_sidecar_path,
+        .vision_embed_cache_mib = cli.m6.vision_cache_mib,
         .max_loops_override = cli.m6.max_loops,
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,
@@ -12545,6 +12711,19 @@ const GraphChatEngineRunner = struct {
     p_res: []f32,
     sampler_cand_ids: []u32,
     penalty_tracker: *aminfer.sampling.DefaultPenaltyTracker,
+    media_hash_cache: [16]MediaHashCacheEntry = @splat(.{}),
+    media_hash_cursor: usize = 0,
+
+    const MediaHashCacheEntry = struct {
+        valid: bool = false,
+        kind: aminfer.chat_repl.AttachmentKind = .image,
+        path_buf: [512]u8 = undefined,
+        path_len: u16 = 0,
+        file_size: u64 = 0,
+        mtime_sec: i64 = 0,
+        mtime_nsec: i64 = 0,
+        sha256: [32]u8 = @splat(0),
+    };
 
     fn init(
         allocator: std.mem.Allocator,
@@ -12554,6 +12733,9 @@ const GraphChatEngineRunner = struct {
         chat_tpl: aminfer.chat_template.ChatTemplate,
         max_seq_len: u32,
     ) !GraphChatEngineRunner {
+        if (model.hasVisionTower()) {
+            try model.preallocateMultimodalScratch(allocator, .{});
+        }
         var encode_scratch = try aminfer.tokenizer.EncodeScratch.init(
             allocator,
             @max(@as(usize, 8192), @as(usize, max_seq_len) * 2),
@@ -12716,6 +12898,103 @@ const GraphChatEngineRunner = struct {
         return false;
     }
 
+    fn hashAttachmentSha256Cached(
+        self: *GraphChatEngineRunner,
+        kind: aminfer.chat_repl.AttachmentKind,
+        path: []const u8,
+    ) ![32]u8 {
+        if (path.len == 0 or path.len >= std.fs.max_path_bytes) return error.InvalidPath;
+        var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
+        @memcpy(path_z_buf[0..path.len], path);
+        path_z_buf[path.len] = 0;
+        const path_z: [:0]const u8 = path_z_buf[0..path.len :0];
+
+        const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.FileOpenFailed;
+        defer _ = std.c.close(fd);
+
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(fd, &st) != 0) return error.FileStatFailed;
+        if (st.size <= 0) return error.InvalidFileSize;
+        const size: u64 = @intCast(st.size);
+        if (size > MAX_CHAT_MEDIA_FILE_BYTES) return error.FileTooLarge;
+        const mtime = st.mtime();
+        const m_sec: i64 = @intCast(mtime.sec);
+        const m_nsec: i64 = @intCast(mtime.nsec);
+
+        if (path.len <= 512) {
+            for (self.media_hash_cache) |entry| {
+                if (entry.valid and
+                    entry.kind == kind and
+                    entry.file_size == size and
+                    entry.mtime_sec == m_sec and
+                    entry.mtime_nsec == m_nsec and
+                    entry.path_len == path.len and
+                    std.mem.eql(u8, entry.path_buf[0..entry.path_len], path))
+                {
+                    return entry.sha256;
+                }
+            }
+        }
+
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        var buf: [16384]u8 = undefined;
+        var done: u64 = 0;
+        while (done < size) {
+            const want: usize = @intCast(@min(@as(u64, buf.len), size - done));
+            const rc = std.c.read(fd, &buf, want);
+            if (rc < 0) {
+                if (std.c.errno(rc) == .INTR) continue;
+                return error.FileReadFailed;
+            }
+            if (rc == 0) return error.UnexpectedEof;
+            const n: usize = @intCast(rc);
+            hasher.update(buf[0..n]);
+            done += n;
+        }
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+
+        if (path.len <= 512) {
+            var slot = &self.media_hash_cache[self.media_hash_cursor];
+            slot.* = .{
+                .valid = true,
+                .kind = kind,
+                .path_len = @intCast(path.len),
+                .file_size = size,
+                .mtime_sec = m_sec,
+                .mtime_nsec = m_nsec,
+                .sha256 = digest,
+            };
+            @memcpy(slot.path_buf[0..path.len], path);
+            self.media_hash_cursor = (self.media_hash_cursor + 1) % self.media_hash_cache.len;
+        }
+        return digest;
+    }
+
+    fn hashChatMediaSha256(
+        self: *GraphChatEngineRunner,
+        atts: []const aminfer.chat_repl.AttachmentView,
+    ) ![32]u8 {
+        if (atts.len == 1) {
+            return self.hashAttachmentSha256Cached(atts[0].kind, atts[0].path);
+        }
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("aminfer.chat.media.multi.v1");
+        for (atts) |att| {
+            const att_sha = try self.hashAttachmentSha256Cached(att.kind, att.path);
+            const k_byte: [1]u8 = .{switch (att.kind) {
+                .image => 1,
+                .video => 2,
+            }};
+            hasher.update(&k_byte);
+            hasher.update(&att_sha);
+        }
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        return digest;
+    }
+
     fn loadAttachmentCallback(
         ctx: *anyopaque,
         kind: aminfer.chat_repl.AttachmentKind,
@@ -12744,6 +13023,7 @@ const GraphChatEngineRunner = struct {
                 for (decoded) |f| f.close();
             },
         }
+        _ = self.hashAttachmentSha256Cached(kind, path) catch return error.BackendFailed;
         return @ptrFromInt(1);
     }
 
@@ -12797,39 +13077,7 @@ const GraphChatEngineRunner = struct {
         }
         const has_vision_attachments = (active_atts.len > 0);
         if (has_vision_attachments) {
-            var frames_buf: [MAX_SERVE_VISION_FRAMES]aminfer.metal.VisionFrame = undefined;
-            var frame_count: usize = 0;
-            defer for (frames_buf[0..frame_count]) |fr| fr.close();
-            defer self.model.compute.waitIdleBestEffort();
-
-            var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
-            for (active_atts) |att| {
-                if (frame_count >= frames_buf.len) return error.BackendFailed;
-                if (att.path.len == 0 or att.path.len >= path_z_buf.len) return error.BackendFailed;
-                @memcpy(path_z_buf[0..att.path.len], att.path);
-                path_z_buf[att.path.len] = 0;
-                const path_z: [:0]const u8 = path_z_buf[0..att.path.len :0];
-                switch (att.kind) {
-                    .image => {
-                        frames_buf[frame_count] = aminfer.metal.VisionFrame.loadImage(self.model.device, path_z) catch return error.BackendFailed;
-                        frame_count += 1;
-                    },
-                    .video => {
-                        if (self.chat_template.multimodal.video_tag.isEmpty()) return error.BackendFailed;
-                        const v_bytes = readFileAllocPosix(self.allocator, path_z, MAX_CHAT_MEDIA_FILE_BYTES) catch return error.BackendFailed;
-                        defer self.allocator.free(v_bytes);
-                        const rem = frames_buf.len - frame_count;
-                        const take = @min(rem, @as(usize, 8));
-                        const decoded = aminfer.vision_bridge.decodeVideoBytesInto(
-                            self.model.device,
-                            v_bytes,
-                            frames_buf[frame_count .. frame_count + take],
-                        ) catch return error.BackendFailed;
-                        frame_count += decoded.len;
-                    },
-                }
-            }
-            if (frame_count == 0) return error.BackendFailed;
+            const media_sha256 = self.hashChatMediaSha256(active_atts) catch return error.BackendFailed;
 
             const split = ServeRunner.splitVisionPrompt(req.chatml_prompt, &self.chat_template);
             const clean_suffix = stripLeadingContiguousVisionTags(split.suffix, &self.chat_template);
@@ -12865,6 +13113,18 @@ const GraphChatEngineRunner = struct {
                 self.penalty_tracker.recordSlice(prefix_ids);
                 self.penalty_tracker.recordSlice(suffix_ids);
             }
+            const mm_bndry = resolveMultimodalBoundaryOffset(
+                self.tok,
+                &self.encode_scratch,
+                req.chatml_prompt,
+                req.prompt_spans,
+                req.last_user_msg_byte_offset,
+                split.prefix.len,
+                suffix_start,
+                prefix_ids,
+                suffix_ids,
+                self.boundary_verify_buf,
+            );
 
             const vis_norm: aminfer.vision.NormParams = if (self.model.config.m82_family.isInkling2() or self.model.config.is_qwen3_5 or self.model.config.is_qwen4_exp or self.model.visionTowerConfig().posemb_grid_size > 0 or self.chat_template.dialect == .inkling2)
                 aminfer.vision.NormParams.SIGLIP_DEFAULT
@@ -12872,17 +13132,75 @@ const GraphChatEngineRunner = struct {
                 aminfer.vision.NormParams.QWEN_VL_DEFAULT;
 
             self.model.seedLoopCdStartInThink(req.starts_in_think);
-            const mm = self.model.prefillMultimodal(
+            // Zero-decode + zero-ViT lookup first so Turn 2+ follow-ups and `/retry` skip VisionFrame.loadImage and ViT.
+            const cached_mm = self.model.tryPrefillMultimodalCached(
                 self.allocator,
                 prefix_ids,
                 suffix_ids,
-                frames_buf[0..frame_count],
+                media_sha256,
                 .{
                     .norm = vis_norm,
                     .compute_logits = true,
+                    .boundary_in_prefix_tokens = mm_bndry.in_prefix,
+                    .boundary_in_suffix_tokens = mm_bndry.in_suffix,
+                    .save_pre_last_snapshot = true,
                 },
             ) catch return error.BackendFailed;
-            self.model.setSerialPrefixMediaDigest(computeChatAttachmentDigest(active_atts));
+
+            const mm: aminfer.graph.GraphModel.MultimodalPrefillResult = if (cached_mm) |hit_mm|
+                hit_mm
+            else blk_mm: {
+                var frames_buf: [MAX_SERVE_VISION_FRAMES]aminfer.metal.VisionFrame = undefined;
+                var frame_count: usize = 0;
+                defer for (frames_buf[0..frame_count]) |fr| fr.close();
+                defer self.model.compute.waitIdleBestEffort();
+
+                var path_z_buf: [std.fs.max_path_bytes]u8 = undefined;
+                for (active_atts) |att| {
+                    if (frame_count >= frames_buf.len) return error.BackendFailed;
+                    if (att.path.len == 0 or att.path.len >= path_z_buf.len) return error.BackendFailed;
+                    @memcpy(path_z_buf[0..att.path.len], att.path);
+                    path_z_buf[att.path.len] = 0;
+                    const path_z: [:0]const u8 = path_z_buf[0..att.path.len :0];
+                    switch (att.kind) {
+                        .image => {
+                            frames_buf[frame_count] = aminfer.metal.VisionFrame.loadImage(self.model.device, path_z) catch return error.BackendFailed;
+                            frame_count += 1;
+                        },
+                        .video => {
+                            if (self.chat_template.multimodal.video_tag.isEmpty()) return error.BackendFailed;
+                            const v_bytes = readFileAllocPosix(self.allocator, path_z, MAX_CHAT_MEDIA_FILE_BYTES) catch return error.BackendFailed;
+                            defer self.allocator.free(v_bytes);
+                            const rem = frames_buf.len - frame_count;
+                            const take = @min(rem, @as(usize, 8));
+                            const decoded = aminfer.vision_bridge.decodeVideoBytesInto(
+                                self.model.device,
+                                v_bytes,
+                                frames_buf[frame_count .. frame_count + take],
+                            ) catch return error.BackendFailed;
+                            frame_count += decoded.len;
+                        },
+                    }
+                }
+                if (frame_count == 0) return error.BackendFailed;
+
+                break :blk_mm self.model.prefillMultimodal(
+                    self.allocator,
+                    prefix_ids,
+                    suffix_ids,
+                    frames_buf[0..frame_count],
+                    .{
+                        .norm = vis_norm,
+                        .compute_logits = true,
+                        .media_sha256 = media_sha256,
+                        .skip_vision_cache_lookup = true,
+                        .boundary_in_prefix_tokens = mm_bndry.in_prefix,
+                        .boundary_in_suffix_tokens = mm_bndry.in_suffix,
+                        .save_pre_last_snapshot = true,
+                    },
+                ) catch return error.BackendFailed;
+            };
+            prefix_hit_tokens = mm.reused_prefix_tokens;
 
             prompt_len_u32 = mm.total_prompt_tokens;
             if (prompt_len_u32 + 1 >= self.max_seq_len) return error.PromptTooLarge;
@@ -13235,6 +13553,7 @@ fn runChatGraph(
         .ple_paths = ple_paths,
         .loop_adapter_amf_path = cli.m6.loop_adapter_amf_path,
         .vision_amf_path = cli.m6.vision_sidecar_path,
+        .vision_embed_cache_mib = cli.m6.vision_cache_mib,
         .max_loops_override = cli.m6.max_loops,
         .enable_loop_early_exit = cli.m6.loop_early_exit,
         .cold_slot_count = cli.cold_slots,

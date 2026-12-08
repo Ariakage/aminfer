@@ -5,6 +5,7 @@ const metal = @import("../../bridge/metal.zig");
 const page = @import("../../mem/page.zig");
 const budget_mod = @import("../../mem/budget.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const vision_cache_mod = @import("../../mem/vision_cache.zig");
 const quant = @import("../../quant/spec.zig");
 const quant_ref = @import("../../quant/formats.zig");
 const amf = @import("../../format/amf.zig");
@@ -433,6 +434,151 @@ pub fn visionAneCalibration(self: *const GraphModel) ?vision_mod.VisionAneCalibr
     return self.vision_state.ane_calibration;
 }
 
+pub fn visionEmbedCacheStats(self: *const GraphModel) ?vision_cache_mod.Stats {
+    const cache = &(self.vision_embed_cache orelse return null);
+    return cache.statsSnapshot();
+}
+
+pub fn resetVisionEmbedCacheStats(self: *GraphModel) void {
+    if (self.vision_embed_cache) |*cache| {
+        cache.resetStats();
+    }
+}
+
+/// Computes the deterministic pre-decode `VisionCacheKey` from `(media_sha256, opts, vcfg, hidden_size)`
+/// so `tryPrefillMultimodalCached` and `prefillMultimodal` share identical keys without decoding frames.
+pub fn computeVisionCacheKey(
+    self: *const GraphModel,
+    media_sha256: [32]u8,
+    opts: MultimodalPrefillOptions,
+) vision_cache_mod.VisionCacheKey {
+    const has_tower = self.vision_state.hasLoadedWeights();
+    const vcfg = self.vision_state.runtime.config;
+    const eff_norm: vision_mod.NormParams = opts.norm orelse if (has_tower)
+        (if (vcfg.is_inkling2_vision or vcfg.posemb_grid_size > 0 or self.config.is_qwen3_5 or self.config.is_qwen4_exp)
+            vision_mod.NormParams.SIGLIP_DEFAULT
+        else
+            vision_mod.NormParams.QWEN_VL_DEFAULT)
+    else
+        (if (self.config.is_qwen3_5 or self.config.is_qwen4_exp)
+            vision_mod.NormParams.SIGLIP_DEFAULT
+        else
+            vision_mod.NormParams.QWEN_VL_DEFAULT);
+
+    const grid_hash = vision_cache_mod.hashPreDecodeGridPlan(.{
+        .patch_size = if (has_tower) vcfg.patch_size else opts.patch_size,
+        .t_patch = if (has_tower) vcfg.t_patch else opts.t_patch,
+        .spatial_merge = if (has_tower) vcfg.spatial_merge else opts.spatial_merge,
+        .max_patches = if (has_tower) vcfg.max_patches else 0,
+        .anyres_mode = opts.anyres_mode,
+        .anyres_min_pixels = opts.anyres_min_pixels,
+        .anyres_tile_size = opts.anyres_tile_size,
+        .anyres_max_tiles = opts.anyres_max_tiles,
+        .anyres_include_thumbnail = opts.anyres_include_thumbnail,
+        .has_cls_token = if (has_tower) vcfg.has_cls_token else false,
+        .vision_placement = if (has_tower) self.vision_state.runtime.placement else .gpu,
+        .hidden_size = self.config.hidden_size,
+    });
+    // `media_sha256` already pins decoded color range, so pre-decode lookup and
+    // post-decode insertion both canonicalize `is_full_range = true`.
+    const norm_hash = vision_cache_mod.hashNormFields(
+        eff_norm,
+        true,
+        if (has_tower) vcfg.is_inkling2_vision else false,
+        if (has_tower) vcfg.posemb_grid_size else 0,
+    );
+    return .{
+        .media_sha256 = media_sha256,
+        .grid_hash = grid_hash,
+        .norm_hash = norm_hash,
+    };
+}
+
+fn hashFallbackMediaBytes(
+    grid: vision_mod.VisionGridSpec,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    embed_bytes: ?[]const u8,
+) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    const hdr = [_]u32{ width, height, frame_count, grid.grid_t, grid.grid_h, grid.grid_w, grid.temporal_stride };
+    for (std.mem.sliceAsBytes(&hdr)) |b| {
+        h ^= b;
+        h *%= 0x100000001b3;
+    }
+    if (embed_bytes) |eb| {
+        for (eb) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+    }
+    return if (h == 0) 1 else h;
+}
+
+fn resolveEffectiveMediaDigest(
+    opts: MultimodalPrefillOptions,
+    grid: vision_mod.VisionGridSpec,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    embed_bytes: ?[]const u8,
+) u64 {
+    if (opts.media_digest != 0) return opts.media_digest;
+    if (opts.media_sha256) |sha| return vision_cache_mod.mediaDigestFromSha256(sha);
+    return hashFallbackMediaBytes(grid, width, height, frame_count, embed_bytes);
+}
+
+fn computeMropeNextPosAt(
+    all_pos3d: []const hybrid.Pos3D,
+    prefix_u32: u32,
+    total_vis_tokens: u32,
+    split_pos: u32,
+    final_next_mrope_pos: u32,
+) u32 {
+    if (split_pos == 0) return 0;
+    if (split_pos >= all_pos3d.len) return final_next_mrope_pos;
+    if (split_pos <= prefix_u32) return split_pos;
+    if (split_pos >= prefix_u32 + total_vis_tokens) return all_pos3d[split_pos - 1].t + 1;
+    var max_coord: u32 = 0;
+    for (all_pos3d[0..split_pos]) |p| {
+        max_coord = @max(max_coord, @max(p.t, @max(p.h, p.w)));
+    }
+    return max_coord + 1;
+}
+
+fn tryInsertVisionEmbedCache(
+    self: *GraphModel,
+    opts: MultimodalPrefillOptions,
+    total_vis_tokens: u32,
+    grid: vision_mod.VisionGridSpec,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    src_bytes: []const u8,
+) MultimodalPrefillError!void {
+    const sha = opts.media_sha256 orelse return;
+    const cache = &(self.vision_embed_cache orelse return);
+    if (!cache.isEnabled()) return;
+    const byte_len = vision_cache_mod.EntryMeta.expectedByteLen(total_vis_tokens, self.config.hidden_size) catch return error.Overflow;
+    if (src_bytes.len < byte_len) return error.ByteLengthMismatch;
+    const key = self.computeVisionCacheKey(sha, opts);
+    const meta: vision_cache_mod.EntryMeta = .{
+        .vis_tokens = total_vis_tokens,
+        .hidden_size = self.config.hidden_size,
+        .grid_t = grid.grid_t,
+        .grid_h = grid.grid_h,
+        .grid_w = grid.grid_w,
+        .mrope_span = (try grid.maxDelta()) + 1,
+        .byte_len = byte_len,
+        .temporal_stride = grid.temporal_stride,
+        .frame_width = width,
+        .frame_height = height,
+        .frame_count = frame_count,
+    };
+    _ = try cache.putFromHost(key, meta, src_bytes[0..byte_len]);
+}
+
 /// Preallocates `MultimodalScratchCache` host token/MRoPE buffers (using the caller's
 /// explicit `allocator`) and, when needed, the aliased vision-embedding stage buffer
 /// (`M4`) so steady-state `prefillMultimodal` requests perform zero heap or `mmap`/`mlock`
@@ -519,6 +665,25 @@ pub fn prefillMultimodal(
     }
 
     if (self.vision_state.hasLoadedWeights()) {
+        if (opts.media_sha256) |sha| {
+            if (!opts.skip_vision_cache_lookup) {
+                if (try tryRunCachedPrefillFromFrames(
+                    self,
+                    allocator,
+                    prefix_tokens,
+                    suffix_tokens,
+                    sha,
+                    width,
+                    height,
+                    @intCast(frames.len),
+                    all_zc,
+                    all_aligned,
+                    opts,
+                )) |cached_res| {
+                    return cached_res;
+                }
+            }
+        }
         return self.prefillMultimodalVisionTower(
             allocator,
             prefix_tokens,
@@ -538,6 +703,26 @@ pub fn prefillMultimodal(
     // deterministic pseudo-random projection weights; tests must opt in explicitly.
     if (!self.allow_synthetic_vision_for_test) {
         return error.VisionWeightsMissing;
+    }
+
+    if (opts.media_sha256) |sha| {
+        if (!opts.skip_vision_cache_lookup) {
+            if (try tryRunCachedPrefillFromFrames(
+                self,
+                allocator,
+                prefix_tokens,
+                suffix_tokens,
+                sha,
+                width,
+                height,
+                @intCast(frames.len),
+                all_zc,
+                all_aligned,
+                opts,
+            )) |cached_res| {
+                return cached_res;
+            }
+        }
     }
 
     const eff_t_patch: u32 = if (opts.t_patch == 2 and frames.len >= 2) 2 else 1;
@@ -665,19 +850,25 @@ pub fn prefillMultimodal(
     const vis_t1 = try vmstat.nowNs();
     const vision_encode_us: f64 = @as(f64, @floatFromInt(vis_t1 - vis_t0)) / 1000.0;
 
-    // 2. Build deterministic 3D interleaved MRoPE positions `[prefix | grid(t,h,w) | suffix]`.
-    const mrope_res = try ingress.buildMropePositions(prefix_u32, grid, suffix_u32);
-    const all_pos3d = ingress.mropePos3d()[0..total_tokens];
-
-    // Build contiguous token ID sequence (placeholder ID 0 for visual positions; replaced on GPU by embedOutBinding).
-    return self.runMultimodalPrefillChunks(
+    const raw_vis_bytes = std.mem.sliceAsBytes(ingress.embedOutRawU16());
+    try tryInsertVisionEmbedCache(
+        self,
+        opts,
+        total_vis_tokens,
+        grid,
+        width,
+        height,
+        @intCast(frames.len),
+        raw_vis_bytes,
+    );
+    const eff_digest = resolveEffectiveMediaDigest(opts, grid, width, height, @intCast(frames.len), raw_vis_bytes);
+    return executeMultimodalPrefillWithEmbeddings(
+        self,
         allocator,
         prefix_tokens,
         suffix_tokens,
         total_vis_tokens,
         grid,
-        mrope_res.next_text_pos,
-        all_pos3d,
         ingress.embedOutBinding(),
         width,
         height,
@@ -685,10 +876,242 @@ pub fn prefillMultimodal(
         all_zc,
         all_aligned,
         vision_encode_us,
-        opts.compute_logits,
+        false,
         false,
         .gpu,
+        eff_digest,
+        opts,
     );
+}
+
+/// Zero-decode, zero-ViT multimodal prefill entrypoint (`R11` Part B, `ADR-0033`):
+/// looks up `media_sha256` + `opts` in `self.vision_embed_cache` BEFORE decoding image/video
+/// frames. On hit, skips ImageIO/VideoToolbox decode AND ViT GPU forward (`vision_encode_us = 0.0`,
+/// `vision_cache_hit = true`) and runs `prepareSerialPrefix` + `runMultimodalPrefillChunksFromOffset`.
+/// Returns `null` cleanly on miss or when `vision_embed_cache` is disabled.
+pub fn tryPrefillMultimodalCached(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    media_sha256: [32]u8,
+    opts: MultimodalPrefillOptions,
+) MultimodalPrefillError!?MultimodalPrefillResult {
+    return tryRunCachedPrefillFromFrames(
+        self,
+        allocator,
+        prefix_tokens,
+        suffix_tokens,
+        media_sha256,
+        null,
+        null,
+        null,
+        true,
+        true,
+        opts,
+    );
+}
+
+fn tryRunCachedPrefillFromFrames(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    media_sha256: [32]u8,
+    frame_width_override: ?u32,
+    frame_height_override: ?u32,
+    frame_count_override: ?u32,
+    all_zc: bool,
+    all_aligned: bool,
+    opts: MultimodalPrefillOptions,
+) MultimodalPrefillError!?MultimodalPrefillResult {
+    const cache = &(self.vision_embed_cache orelse return null);
+    if (!cache.isEnabled()) return null;
+    const key = self.computeVisionCacheKey(media_sha256, opts);
+    const hit = cache.lookup(key) orelse return null;
+    const vis_bind = hit.binding orelse return null;
+
+    const meta = hit.meta;
+    if (meta.hidden_size != self.config.hidden_size) return null;
+    const grid: vision_mod.VisionGridSpec = .{
+        .grid_t = meta.grid_t,
+        .grid_h = meta.grid_h,
+        .grid_w = meta.grid_w,
+        .temporal_stride = meta.temporal_stride,
+    };
+    try grid.validate();
+
+    const eff_digest: u64 = if (opts.media_digest != 0)
+        opts.media_digest
+    else
+        vision_cache_mod.mediaDigestFromSha256(media_sha256);
+
+    const has_tower = self.vision_state.hasLoadedWeights();
+    const res = try executeMultimodalPrefillWithEmbeddings(
+        self,
+        allocator,
+        prefix_tokens,
+        suffix_tokens,
+        meta.vis_tokens,
+        grid,
+        vis_bind,
+        frame_width_override orelse meta.frame_width,
+        frame_height_override orelse meta.frame_height,
+        frame_count_override orelse meta.frame_count,
+        all_zc,
+        all_aligned,
+        0.0,
+        true,
+        has_tower,
+        if (has_tower) self.vision_state.runtime.placement else .gpu,
+        eff_digest,
+        opts,
+    );
+    return res;
+}
+
+fn validateAndPopulateMultimodalTokens(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    total_vis_tokens: u32,
+) MultimodalPrefillError!struct { prefix_u32: u32, suffix_u32: u32, total_tokens: u32 } {
+    const prefix_u32: u32 = std.math.cast(u32, prefix_tokens.len) orelse return error.SequenceFull;
+    const suffix_u32: u32 = std.math.cast(u32, suffix_tokens.len) orelse return error.SequenceFull;
+    const pre_vis = std.math.add(u32, prefix_u32, total_vis_tokens) catch return error.SequenceFull;
+    const total_tokens = std.math.add(u32, pre_vis, suffix_u32) catch return error.SequenceFull;
+    if (total_tokens == 0) return error.InvalidBatchSize;
+    if (total_tokens > self.max_seq_len) return error.SequenceFull;
+    for (prefix_tokens) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
+    for (suffix_tokens) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
+
+    if (self.mm_scratch.full_toks.len < total_tokens or
+        self.mm_scratch.mrope_planar.len < @as(usize, total_tokens) * 3 or
+        self.mm_scratch.all_pos3d.len < total_tokens)
+    {
+        try self.mm_scratch.ensureHostBuffers(allocator, @max(total_tokens, self.max_seq_len));
+    }
+    const full_toks = self.mm_scratch.full_toks[0..total_tokens];
+    const vis_tok_id: u32 = if (self.config.image_token_id > 0 and self.config.image_token_id < self.config.vocab_size)
+        self.config.image_token_id
+    else
+        0;
+    @memcpy(full_toks[0..prefix_u32], prefix_tokens);
+    @memset(full_toks[prefix_u32 .. prefix_u32 + total_vis_tokens], vis_tok_id);
+    @memcpy(full_toks[prefix_u32 + total_vis_tokens .. total_tokens], suffix_tokens);
+    return .{ .prefix_u32 = prefix_u32, .suffix_u32 = suffix_u32, .total_tokens = total_tokens };
+}
+
+fn executeMultimodalPrefillWithEmbeddings(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    total_vis_tokens: u32,
+    grid: vision_mod.VisionGridSpec,
+    vis_embeds_bind: metal.BufferBinding,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    all_zc: bool,
+    all_aligned: bool,
+    vision_encode_us: f64,
+    vision_cache_hit: bool,
+    vision_tower_active: bool,
+    vision_placement: vision_mod.VisionPlacement,
+    eff_media_digest: u64,
+    opts: MultimodalPrefillOptions,
+) MultimodalPrefillError!MultimodalPrefillResult {
+    const tok_meta = try validateAndPopulateMultimodalTokens(
+        self,
+        allocator,
+        prefix_tokens,
+        suffix_tokens,
+        total_vis_tokens,
+    );
+    const prefix_u32 = tok_meta.prefix_u32;
+    const suffix_u32 = tok_meta.suffix_u32;
+    const total_tokens = tok_meta.total_tokens;
+
+    const mrope_planar = self.mm_scratch.mrope_planar[0 .. @as(usize, total_tokens) * 3];
+    const all_pos3d = self.mm_scratch.all_pos3d[0..total_tokens];
+    const mrope_res = try vision_mod.buildMultimodalMropePositions(prefix_u32, grid, suffix_u32, mrope_planar);
+    try vision_mod.packMropePlanarToPos3D(mrope_planar, mrope_res.total_tokens, all_pos3d);
+
+    const full_toks = self.mm_scratch.full_toks[0..total_tokens];
+    var start_offset: u32 = 0;
+    var reset_kv = true;
+    var reused_prefix_tokens: u32 = 0;
+    if (opts.enable_serial_prefix_reuse) {
+        const prep = try self.prepareSerialPrefix(full_toks, eff_media_digest);
+        start_offset = prep.start_pos;
+        // `prepareSerialPrefix` already called `resetKvCache()` and stamped
+        // `serial_prefix_media_digest = eff_media_digest` on `.full_reset`.
+        reset_kv = false;
+        reused_prefix_tokens = prep.start_pos;
+    }
+
+    var bndry_pos_opt: ?u32 = null;
+    var pre_last_pos_opt: ?u32 = null;
+    var save_post_prefill_slot: ?u8 = null;
+    if (opts.enable_serial_prefix_reuse and opts.save_serial_prefix_snapshots and self.serial_prefix_snapshot_slots > 0) {
+        if (opts.boundary_in_prefix_tokens) |bp| {
+            if (bp > start_offset and bp < total_tokens) bndry_pos_opt = bp;
+        } else if (opts.boundary_in_suffix_tokens) |bs| {
+            const b = std.math.add(u32, prefix_u32 + total_vis_tokens, bs) catch total_tokens;
+            if (b > start_offset and b < total_tokens) bndry_pos_opt = b;
+        }
+        if (opts.save_pre_last_snapshot and total_tokens >= 2) {
+            const pl = total_tokens - 1;
+            if (pl > start_offset and (bndry_pos_opt == null or pl != bndry_pos_opt.?)) {
+                pre_last_pos_opt = pl;
+            }
+        } else if (start_offset < total_tokens) {
+            if (self.serial_prefix_snapshot_slots >= 2) {
+                save_post_prefill_slot = 1;
+            } else if (bndry_pos_opt == null) {
+                save_post_prefill_slot = 0;
+            }
+        }
+    }
+
+    var res = try runMultimodalPrefillChunksInternal(
+        self,
+        allocator,
+        prefix_tokens,
+        suffix_tokens,
+        total_vis_tokens,
+        grid,
+        mrope_res.next_text_pos,
+        all_pos3d,
+        vis_embeds_bind,
+        width,
+        height,
+        frame_count,
+        all_zc,
+        all_aligned,
+        vision_encode_us,
+        opts.compute_logits,
+        vision_tower_active,
+        vision_placement,
+        start_offset,
+        reset_kv,
+        true,
+        bndry_pos_opt,
+        pre_last_pos_opt,
+        save_post_prefill_slot,
+    );
+    if (!opts.enable_serial_prefix_reuse) {
+        self.setSerialPrefixMediaDigest(eff_media_digest);
+    }
+    res.vision_cache_hit = vision_cache_hit;
+    res.reused_prefix_tokens = reused_prefix_tokens;
+    return res;
 }
 
 pub fn runMultimodalPrefillChunks(
@@ -757,6 +1180,60 @@ pub fn runMultimodalPrefillChunksFromOffset(
     start_offset: u32,
     reset_kv: bool,
 ) MultimodalPrefillError!MultimodalPrefillResult {
+    return runMultimodalPrefillChunksInternal(
+        self,
+        allocator,
+        prefix_tokens,
+        suffix_tokens,
+        total_vis_tokens,
+        grid,
+        next_mrope_pos,
+        all_pos3d,
+        vis_embeds_bind,
+        width,
+        height,
+        frame_count,
+        all_zc,
+        all_aligned,
+        vision_encode_us,
+        compute_logits,
+        vision_tower_active,
+        vision_placement,
+        start_offset,
+        reset_kv,
+        false,
+        null,
+        null,
+        null,
+    );
+}
+
+fn runMultimodalPrefillChunksInternal(
+    self: *GraphModel,
+    allocator: std.mem.Allocator,
+    prefix_tokens: []const u32,
+    suffix_tokens: []const u32,
+    total_vis_tokens: u32,
+    grid: vision_mod.VisionGridSpec,
+    next_mrope_pos: u32,
+    all_pos3d: []const hybrid.Pos3D,
+    vis_embeds_bind: metal.BufferBinding,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    all_zc: bool,
+    all_aligned: bool,
+    vision_encode_us: f64,
+    compute_logits: bool,
+    vision_tower_active: bool,
+    vision_placement: vision_mod.VisionPlacement,
+    start_offset: u32,
+    reset_kv: bool,
+    tokens_already_populated: bool,
+    bndry_pos_opt: ?u32,
+    pre_last_pos_opt: ?u32,
+    save_post_prefill_slot: ?u8,
+) MultimodalPrefillError!MultimodalPrefillResult {
     const prefix_u32: u32 = std.math.cast(u32, prefix_tokens.len) orelse return error.SequenceFull;
     const suffix_u32: u32 = std.math.cast(u32, suffix_tokens.len) orelse return error.SequenceFull;
     const pre_vis = std.math.add(u32, prefix_u32, total_vis_tokens) catch return error.SequenceFull;
@@ -769,20 +1246,23 @@ pub fn runMultimodalPrefillChunksFromOffset(
         if (start_offset > total_tokens or start_offset != self.seq_len) return error.InvalidBatchSize;
     }
 
-    if (self.mm_scratch.full_toks.len < total_tokens) {
-        try self.mm_scratch.ensureHostBuffers(allocator, @max(total_tokens, self.max_seq_len));
+    if (!tokens_already_populated) {
+        if (self.mm_scratch.full_toks.len < total_tokens) {
+            try self.mm_scratch.ensureHostBuffers(allocator, @max(total_tokens, self.max_seq_len));
+        }
+        const full_toks_init = self.mm_scratch.full_toks[0..total_tokens];
+        const vis_tok_id: u32 = if (self.config.image_token_id > 0 and self.config.image_token_id < self.config.vocab_size)
+            self.config.image_token_id
+        else
+            0;
+        @memcpy(full_toks_init[0..prefix_u32], prefix_tokens);
+        @memset(full_toks_init[prefix_u32 .. prefix_u32 + total_vis_tokens], vis_tok_id);
+        @memcpy(full_toks_init[prefix_u32 + total_vis_tokens .. total_tokens], suffix_tokens);
+        for (full_toks_init[start_offset..total_tokens]) |tid| {
+            if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+        }
     }
     const full_toks = self.mm_scratch.full_toks[0..total_tokens];
-    const vis_tok_id: u32 = if (self.config.image_token_id > 0 and self.config.image_token_id < self.config.vocab_size)
-        self.config.image_token_id
-    else
-        0;
-    @memcpy(full_toks[0..prefix_u32], prefix_tokens);
-    @memset(full_toks[prefix_u32 .. prefix_u32 + total_vis_tokens], vis_tok_id);
-    @memcpy(full_toks[prefix_u32 + total_vis_tokens .. total_tokens], suffix_tokens);
-    for (full_toks[start_offset..total_tokens]) |tid| {
-        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
-    }
 
     // Prefill `[prefix | vision | suffix]` in causal chunks with true 3D MRoPE + GPU visual embed injection.
     // Uses G35 wide chunks (`prefillWideChunkEx`, up to 512 tokens) when safe and enabled, or falls back
@@ -804,7 +1284,25 @@ pub fn runMultimodalPrefillChunksFromOffset(
         0;
 
     while (offset < total_tokens) {
-        const take: usize = @min(chunk_cap, total_tokens - offset);
+        var take: usize = @min(chunk_cap, total_tokens - offset);
+        var hit_bndry = false;
+        var hit_pre_last = false;
+        if (bndry_pos_opt) |bp| {
+            const bp_us: usize = bp;
+            if (bp_us > offset and offset + take >= bp_us) {
+                take = bp_us - offset;
+                hit_bndry = true;
+            }
+        }
+        if (!hit_bndry) {
+            if (pre_last_pos_opt) |pl| {
+                const pl_us: usize = pl;
+                if (pl_us > offset and offset + take >= pl_us) {
+                    take = pl_us - offset;
+                    hit_pre_last = true;
+                }
+            }
+        }
         const cur_base: u32 = @intCast(offset);
         const is_last_chunk = (offset + take == total_tokens);
 
@@ -869,8 +1367,21 @@ pub fn runMultimodalPrefillChunksFromOffset(
             }
         }
         offset += take;
+        if (hit_bndry) {
+            self.mrope_next_pos = computeMropeNextPosAt(all_pos3d, prefix_u32, total_vis_tokens, @intCast(offset), next_mrope_pos);
+            _ = try self.saveSerialPrefixSnapshot(0);
+        } else if (hit_pre_last) {
+            self.mrope_next_pos = computeMropeNextPosAt(all_pos3d, prefix_u32, total_vis_tokens, @intCast(offset), next_mrope_pos);
+            const pre_slot: u8 = if (self.serial_prefix_snapshot_slots >= 2) 1 else 0;
+            _ = try self.saveSerialPrefixSnapshot(pre_slot);
+        }
     }
     self.mrope_next_pos = next_mrope_pos;
+    if (save_post_prefill_slot) |post_slot| {
+        if (start_offset < total_tokens) {
+            _ = try self.saveSerialPrefixSnapshot(post_slot);
+        }
+    }
 
     return .{
         .first_token = first_tok,
@@ -1264,20 +1775,34 @@ pub fn prefillMultimodalVisionTower(
         .grid_w = ink_plan.merged_w,
         .temporal_stride = 1,
     } else anyres_plan_opt.?.toVisionGridSpec(tube_count, 1);
-    try self.mm_scratch.ensureHostBuffers(allocator, @max(total_tokens, self.max_seq_len));
-    const mrope_planar = self.mm_scratch.mrope_planar[0 .. @as(usize, total_tokens) * 3];
-    const all_pos3d = self.mm_scratch.all_pos3d[0..total_tokens];
-    const mrope_res = try vision_mod.buildMultimodalMropePositions(prefix_u32, grid, suffix_u32, mrope_planar);
-    try vision_mod.packMropePlanarToPos3D(mrope_planar, mrope_res.total_tokens, all_pos3d);
 
-    return self.runMultimodalPrefillChunks(
+    const vis_host_f16: []const f16 = if (need_stage and use_vision_prealloc_stage and self.vision_state.stage_arena != null)
+        @alignCast(std.mem.bytesAsSlice(f16, self.vision_state.stage_arena.?.bytes()))
+    else if (need_stage and self.mm_scratch.stage_arena != null)
+        @alignCast(std.mem.bytesAsSlice(f16, self.mm_scratch.stage_arena.?.bytes()))
+    else
+        sc.lmEmbedsF16();
+    const vis_byte_len = std.math.mul(usize, total_vis_tokens, @as(usize, self.config.hidden_size) * @sizeOf(f16)) catch return error.Overflow;
+    const vis_host_bytes = std.mem.sliceAsBytes(vis_host_f16)[0..vis_byte_len];
+    try tryInsertVisionEmbedCache(
+        self,
+        opts,
+        total_vis_tokens,
+        grid,
+        width,
+        height,
+        @intCast(frames.len),
+        vis_host_bytes,
+    );
+    const eff_digest = resolveEffectiveMediaDigest(opts, grid, width, height, @intCast(frames.len), vis_host_bytes);
+
+    return executeMultimodalPrefillWithEmbeddings(
+        self,
         allocator,
         prefix_tokens,
         suffix_tokens,
         total_vis_tokens,
         grid,
-        mrope_res.next_text_pos,
-        all_pos3d,
         vis_embeds_bind,
         width,
         height,
@@ -1285,9 +1810,11 @@ pub fn prefillMultimodalVisionTower(
         all_zc,
         all_aligned,
         vision_encode_us,
-        opts.compute_logits,
+        false,
         true,
         rt.placement,
+        eff_digest,
+        opts,
     );
 }
 
@@ -2842,4 +3369,523 @@ test "M9.23 G35 incremental multimodal offset prefill (0-ULP aligned + arbitrary
             true,
         ),
     );
+}
+
+fn readTestFileBytesPosix(allocator: std.mem.Allocator, path_z: [:0]const u8, max_bytes: usize) ![]u8 {
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FileOpenFailed;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0 or st.size <= 0) return error.FileStatFailed;
+    const size: usize = @intCast(st.size);
+    if (size > max_bytes) return error.FileTooLarge;
+    const buf = try allocator.alloc(u8, size);
+    errdefer allocator.free(buf);
+    var done: usize = 0;
+    while (done < size) {
+        const rc = std.c.read(fd, buf.ptr + done, size - done);
+        if (rc < 0) {
+            if (std.c.errno(rc) == .INTR) continue;
+            return error.FileReadFailed;
+        }
+        if (rc == 0) return error.UnexpectedEof;
+        done += @intCast(rc);
+    }
+    return buf;
+}
+
+fn writeSynthTestPngAlloc(
+    allocator: std.mem.Allocator,
+    device: metal.Device,
+    path_z: [:0]const u8,
+    width: u32,
+    height: u32,
+    seed: u32,
+) ![]u8 {
+    const frame = try metal.VisionFrame.init(device, .bgra8, width, height);
+    defer frame.close();
+    {
+        var lock = try frame.lockPlane(0, false);
+        errdefer lock.release();
+        for (0..height) |y| {
+            const row = lock.rowBytes(@intCast(y));
+            for (0..width) |x| {
+                const off = x * 4;
+                row[off + 0] = @intCast((x * 7 + y * 13 + seed * 31) & 0xff);
+                row[off + 1] = @intCast((x * 11 + y * 5 + seed * 53) & 0xff);
+                row[off + 2] = @intCast((x * 3 + y * 17 + seed * 71) & 0xff);
+                row[off + 3] = 255;
+            }
+        }
+        try lock.unlock();
+    }
+    try frame.writePng(path_z);
+    return readTestFileBytesPosix(allocator, path_z, 8 * 1024 * 1024);
+}
+
+test "M9.23 R11+G35 multi-turn multimodal chat hits VisionEmbedCache and serial prefix LCP with 0-ULP parity" {
+    const synth_fixtures = @import("synth_fixtures.zig");
+    const allocator = std.testing.allocator;
+
+    const tmp_dir = try synth_fixtures.makeTestTempDir(allocator, "m923_r11_mm_turn");
+    defer {
+        synth_fixtures.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthQwen4TestBundle(allocator, 8, 2, 0, 1, 0, null);
+    defer bundle.deinit(allocator);
+    bundle.cfg.qsa_window_size = 0;
+
+    const vis_bytes = try synth_fixtures.buildSynthVisionTowerAmfBytes(allocator, .{
+        .num_layers = 2,
+        .vis_hidden = 64,
+        .vis_intermediate = 128,
+        .lm_hidden = bundle.cfg.hidden_size,
+        .merger_hidden = 128,
+        .patch_size = 16,
+        .t_patch = 1,
+        .spatial_merge = 2,
+        .q4_qkv = true,
+    });
+    defer allocator.free(vis_bytes);
+    const vis_path = try std.fs.path.joinZ(allocator, &.{ tmp_dir, "vision_r11.amf" });
+    defer {
+        synth_fixtures.removeTestFile(vis_path);
+        allocator.free(vis_path);
+    }
+    try synth_fixtures.writeBytesFile(vis_path, vis_bytes);
+
+    var disabled_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+        .vision_embed_cache_mib = 0,
+    });
+    defer disabled_m.deinit(allocator);
+    try std.testing.expectEqual(@as(?vision_cache_mod.Stats, null), disabled_m.visionEmbedCacheStats());
+
+    var single_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+        .vision_embed_cache_mib = 0,
+    });
+    defer single_m.deinit(allocator);
+
+    var chat_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+        .vision_embed_cache_mib = 16,
+    });
+    defer chat_m.deinit(allocator);
+    try std.testing.expect(chat_m.visionEmbedCacheStats() != null);
+    try std.testing.expect(chat_m.visionEmbedCacheStats().?.capacity_slots >= 1);
+
+    const png_a_path = try std.fs.path.joinZ(allocator, &.{ tmp_dir, "img_a.png" });
+    defer {
+        synth_fixtures.removeTestFile(png_a_path);
+        allocator.free(png_a_path);
+    }
+    const png_a_bytes = try writeSynthTestPngAlloc(allocator, chat_m.device, png_a_path, 192, 192, 1);
+    defer allocator.free(png_a_bytes);
+    const sha_a = vision_cache_mod.hashMediaBytes(png_a_bytes);
+
+    try std.testing.expectEqual(
+        @as(?GraphModel.MultimodalPrefillResult, null),
+        try disabled_m.tryPrefillMultimodalCached(allocator, &.{ 1, 2 }, &.{ 3, 4 }, sha_a, .{}),
+    );
+
+    // 192x192 PNG -> 12x12 patches -> 2x2 merge -> 6x6 = 36 visual tokens.
+    // turn1_len = 12 prefix + 36 vision + 16 suffix_t1 = 64 (exact wide_prefill_chunk_tokens alignment).
+    const prefix = [_]u32{ 1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34 };
+    const suffix_t1 = [_]u32{ 2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47 };
+    const suffix_t2 = [_]u32{ 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36, 39, 42, 45, 48, 51, 54, 57 };
+    const suffix_full = suffix_t1 ++ suffix_t2;
+    const turn1_len: u32 = 64;
+
+    try chat_m.preallocateMultimodalScratch(allocator, .{});
+    const host_allocs_pre = chat_m.mm_scratch.host_alloc_count;
+    const stage_allocs_pre = chat_m.mm_scratch.stage_alloc_count;
+
+    // Turn 1: zero-decode lookup misses -> decode PNG -> ViT -> insert VisionEmbedCache.
+    try std.testing.expectEqual(
+        @as(?GraphModel.MultimodalPrefillResult, null),
+        try chat_m.tryPrefillMultimodalCached(allocator, &prefix, &suffix_t1, sha_a, .{ .compute_logits = false }),
+    );
+    {
+        const frame_a = try metal.VisionFrame.loadImage(chat_m.device, png_a_path);
+        defer frame_a.close();
+        const res_t1 = try chat_m.prefillMultimodal(allocator, &prefix, &suffix_t1, &.{frame_a}, .{
+            .media_sha256 = sha_a,
+            .skip_vision_cache_lookup = true,
+            .compute_logits = false,
+        });
+        try std.testing.expect(!res_t1.vision_cache_hit);
+        try std.testing.expect(res_t1.vision_encode_us > 0.0);
+        try std.testing.expectEqual(@as(u32, 0), res_t1.reused_prefix_tokens);
+        try std.testing.expectEqual(turn1_len, res_t1.total_prompt_tokens);
+    }
+    const st1 = chat_m.visionEmbedCacheStats().?;
+    try std.testing.expectEqual(@as(u64, 1), st1.misses);
+    try std.testing.expectEqual(@as(u64, 1), st1.inserts);
+    try std.testing.expectEqual(@as(u64, 0), st1.hits);
+
+    // Turn 2: zero-decode + zero-ViT cache HIT AND serial prefix LCP continuation (`reused_prefix_tokens == 64`).
+    const res_t2 = (try chat_m.tryPrefillMultimodalCached(allocator, &prefix, &suffix_full, sha_a, .{
+        .compute_logits = true,
+    })) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(res_t2.vision_cache_hit);
+    try std.testing.expectEqual(@as(f64, 0.0), res_t2.vision_encode_us);
+    try std.testing.expectEqual(turn1_len, res_t2.reused_prefix_tokens);
+    try std.testing.expectEqual(host_allocs_pre, chat_m.mm_scratch.host_alloc_count);
+    try std.testing.expectEqual(stage_allocs_pre, chat_m.mm_scratch.stage_alloc_count);
+    try std.testing.expectEqual(@as(u64, 1), chat_m.visionEmbedCacheStats().?.hits);
+
+    // Single-shot reference on isolated `single_m`.
+    const frame_single = try metal.VisionFrame.loadImage(single_m.device, png_a_path);
+    defer frame_single.close();
+    const res_single = try single_m.prefillMultimodal(allocator, &prefix, &suffix_full, &.{frame_single}, .{
+        .enable_serial_prefix_reuse = false,
+        .compute_logits = true,
+    });
+
+    try std.testing.expectEqual(res_single.total_prompt_tokens, res_t2.total_prompt_tokens);
+    try std.testing.expectEqual(res_single.next_mrope_pos, res_t2.next_mrope_pos);
+    try std.testing.expectEqual(single_m.seq_len, chat_m.seq_len);
+    try std.testing.expectEqual(single_m.mrope_next_pos, chat_m.mrope_next_pos);
+    try std.testing.expectEqualSlices(
+        u32,
+        single_m.token_history[0..res_single.total_prompt_tokens],
+        chat_m.token_history[0..res_t2.total_prompt_tokens],
+    );
+    try std.testing.expectEqual(res_single.first_token, res_t2.first_token);
+
+    const logits_s = single_m.readLastLogitsF16();
+    const logits_c = chat_m.readLastLogitsF16();
+    for (logits_s, logits_c) |ls, lc| {
+        try std.testing.expectEqual(@as(u16, @bitCast(ls)), @as(u16, @bitCast(lc)));
+    }
+
+    var tok_s = res_single.first_token;
+    var tok_c = res_t2.first_token;
+    for (0..4) |step| {
+        const pos = res_single.total_prompt_tokens + @as(u32, @intCast(step));
+        tok_s = try single_m.stepDecode(tok_s, pos);
+        tok_c = try chat_m.stepDecode(tok_c, pos);
+        try std.testing.expectEqual(tok_s, tok_c);
+        try std.testing.expectEqual(single_m.mrope_next_pos, chat_m.mrope_next_pos);
+    }
+
+    // Turn 3 after stepDecode: follow-up appends new user text after the 4 decoded tokens.
+    const gen_tail = [_]u32{
+        chat_m.token_history[res_t2.total_prompt_tokens],
+        chat_m.token_history[res_t2.total_prompt_tokens + 1],
+        chat_m.token_history[res_t2.total_prompt_tokens + 2],
+        chat_m.token_history[res_t2.total_prompt_tokens + 3],
+    };
+    const suffix_t3 = suffix_full ++ gen_tail ++ [_]u32{ 5, 9, 13, 17 };
+    const res_t3 = (try chat_m.tryPrefillMultimodalCached(allocator, &prefix, &suffix_t3, sha_a, .{
+        .compute_logits = true,
+    })) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(res_t3.vision_cache_hit);
+    try std.testing.expectEqual(@as(f64, 0.0), res_t3.vision_encode_us);
+    try std.testing.expectEqual(res_t2.total_prompt_tokens + 4, res_t3.reused_prefix_tokens);
+    try std.testing.expectEqual(@as(u64, 2), chat_m.visionEmbedCacheStats().?.hits);
+    const res_single_t3 = try single_m.prefillMultimodal(allocator, &prefix, &suffix_t3, &.{frame_single}, .{
+        .enable_serial_prefix_reuse = false,
+        .compute_logits = true,
+    });
+    try std.testing.expectEqual(res_single_t3.first_token, res_t3.first_token);
+    try std.testing.expectEqual(single_m.mrope_next_pos, chat_m.mrope_next_pos);
+    const parity_t3 = computeLogitsParity(single_m.readLastLogitsF16(), chat_m.readLastLogitsF16());
+    try std.testing.expect(parity_t3.cos_sim >= 0.99999);
+    try std.testing.expect(parity_t3.max_abs_diff <= 0.05);
+}
+
+test "M9.23 R11+G35 repeated image with different prefix and /retry snapshot hits VisionEmbedCache with parity" {
+    const synth_fixtures = @import("synth_fixtures.zig");
+    const allocator = std.testing.allocator;
+
+    const tmp_dir = try synth_fixtures.makeTestTempDir(allocator, "m923_r11_mm_retry");
+    defer {
+        synth_fixtures.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthQwen4TestBundle(allocator, 8, 2, 0, 1, 0, null);
+    defer bundle.deinit(allocator);
+    bundle.cfg.qsa_window_size = 0;
+
+    const vis_bytes = try synth_fixtures.buildSynthVisionTowerAmfBytes(allocator, .{
+        .num_layers = 2,
+        .vis_hidden = 64,
+        .vis_intermediate = 128,
+        .lm_hidden = bundle.cfg.hidden_size,
+        .merger_hidden = 128,
+        .patch_size = 16,
+        .t_patch = 1,
+        .spatial_merge = 2,
+        .q4_qkv = true,
+    });
+    defer allocator.free(vis_bytes);
+    const vis_path = try std.fs.path.joinZ(allocator, &.{ tmp_dir, "vision_r11_retry.amf" });
+    defer {
+        synth_fixtures.removeTestFile(vis_path);
+        allocator.free(vis_path);
+    }
+    try synth_fixtures.writeBytesFile(vis_path, vis_bytes);
+
+    var cached_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+        .vision_embed_cache_mib = 16,
+    });
+    defer cached_m.deinit(allocator);
+
+    var fresh_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+        .vision_embed_cache_mib = 0,
+    });
+    defer fresh_m.deinit(allocator);
+
+    const png_path = try std.fs.path.joinZ(allocator, &.{ tmp_dir, "img_shared.png" });
+    defer {
+        synth_fixtures.removeTestFile(png_path);
+        allocator.free(png_path);
+    }
+    const png_bytes = try writeSynthTestPngAlloc(allocator, cached_m.device, png_path, 192, 192, 7);
+    defer allocator.free(png_bytes);
+    const sha = vision_cache_mod.hashMediaBytes(png_bytes);
+
+    // Seed VisionEmbedCache with prefix A.
+    const prefix_a = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const suffix_a = [_]u32{ 9, 10, 11, 12 };
+    {
+        const frame = try metal.VisionFrame.loadImage(cached_m.device, png_path);
+        defer frame.close();
+        const res_a = try cached_m.prefillMultimodal(allocator, &prefix_a, &suffix_a, &.{frame}, .{
+            .media_sha256 = sha,
+            .compute_logits = true,
+        });
+        try std.testing.expect(!res_a.vision_cache_hit);
+        try std.testing.expect(res_a.vision_encode_us > 0.0);
+    }
+
+    // Subtest A: Repeated same image with DIFFERENT prefix B -> VisionEmbedCache HIT (0-ULP vs fresh uncached).
+    const prefix_b = [_]u32{ 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 };
+    const suffix_b = [_]u32{ 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48 }; // 10+36+18 = 64
+    const res_diff = (try cached_m.tryPrefillMultimodalCached(allocator, &prefix_b, &suffix_b, sha, .{
+        .compute_logits = true,
+        .save_pre_last_snapshot = true,
+        .boundary_in_suffix_tokens = 6,
+    })) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(res_diff.vision_cache_hit);
+    try std.testing.expectEqual(@as(f64, 0.0), res_diff.vision_encode_us);
+    try std.testing.expectEqual(@as(u32, 0), res_diff.reused_prefix_tokens);
+
+    const frame_fresh = try metal.VisionFrame.loadImage(fresh_m.device, png_path);
+    defer frame_fresh.close();
+    const res_fresh = try fresh_m.prefillMultimodal(allocator, &prefix_b, &suffix_b, &.{frame_fresh}, .{
+        .enable_serial_prefix_reuse = false,
+        .compute_logits = true,
+    });
+    try std.testing.expectEqual(res_fresh.first_token, res_diff.first_token);
+    try std.testing.expectEqual(fresh_m.mrope_next_pos, cached_m.mrope_next_pos);
+    const parity_diff = computeLogitsParity(fresh_m.readLastLogitsF16(), cached_m.readLastLogitsF16());
+    try std.testing.expect(parity_diff.cos_sim >= 0.99999);
+    try std.testing.expect(parity_diff.max_abs_diff <= 0.05);
+
+    // Also verify unsplit cached vs unsplit fresh achieves literal 0-ULP bit-exact parity.
+    const res_diff_unsplit = (try cached_m.tryPrefillMultimodalCached(allocator, &prefix_b, &suffix_b, sha, .{
+        .enable_serial_prefix_reuse = false,
+        .compute_logits = true,
+    })) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(res_diff_unsplit.vision_cache_hit);
+    try std.testing.expectEqual(@as(f64, 0.0), res_diff_unsplit.vision_encode_us);
+    for (fresh_m.readLastLogitsF16(), cached_m.readLastLogitsF16()) |lf, lc| {
+        try std.testing.expectEqual(@as(u16, @bitCast(lf)), @as(u16, @bitCast(lc)));
+    }
+
+    // Subtest B: /retry after generating decode steps restores pre-last snapshot (`reused_prefix == 63`).
+    const res_seed_retry = (try cached_m.tryPrefillMultimodalCached(allocator, &prefix_b, &suffix_b, sha, .{
+        .compute_logits = true,
+        .save_pre_last_snapshot = true,
+        .boundary_in_suffix_tokens = 6,
+    })) orelse return error.TestUnexpectedResult;
+    var dt = res_seed_retry.first_token;
+    for (0..2) |step| {
+        dt = try cached_m.stepDecode(dt, res_seed_retry.total_prompt_tokens + @as(u32, @intCast(step)));
+    }
+    const res_retry = (try cached_m.tryPrefillMultimodalCached(allocator, &prefix_b, &suffix_b, sha, .{
+        .compute_logits = true,
+    })) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(res_retry.vision_cache_hit);
+    try std.testing.expectEqual(@as(f64, 0.0), res_retry.vision_encode_us);
+    try std.testing.expectEqual(res_seed_retry.total_prompt_tokens - 1, res_retry.reused_prefix_tokens);
+    try std.testing.expectEqual(res_seed_retry.first_token, res_retry.first_token);
+
+    // Subtest C: /edit at boundary_in_suffix_tokens=6 restores slot 0 (`reused_prefix == 10 + 36 + 6 = 52`).
+    const suffix_edited = suffix_b[0..6].* ++ [_]u32{ 70, 71, 72, 73, 74, 75 };
+    const res_edit = (try cached_m.tryPrefillMultimodalCached(allocator, &prefix_b, &suffix_edited, sha, .{
+        .compute_logits = true,
+    })) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(res_edit.vision_cache_hit);
+    try std.testing.expectEqual(@as(f64, 0.0), res_edit.vision_encode_us);
+    try std.testing.expectEqual(@as(u32, 52), res_edit.reused_prefix_tokens);
+    const res_fresh_edit = try fresh_m.prefillMultimodal(allocator, &prefix_b, &suffix_edited, &.{frame_fresh}, .{
+        .enable_serial_prefix_reuse = false,
+        .compute_logits = true,
+    });
+    try std.testing.expectEqual(res_fresh_edit.first_token, res_edit.first_token);
+    try std.testing.expectEqual(fresh_m.mrope_next_pos, cached_m.mrope_next_pos);
+    const parity_edit = computeLogitsParity(fresh_m.readLastLogitsF16(), cached_m.readLastLogitsF16());
+    try std.testing.expect(parity_edit.cos_sim >= 0.99999);
+    try std.testing.expect(parity_edit.max_abs_diff <= 0.05);
+}
+
+test "M9.23 R11+G35 different image bytes miss both VisionEmbedCache and serial_prefix with zero contamination" {
+    const synth_fixtures = @import("synth_fixtures.zig");
+    const allocator = std.testing.allocator;
+
+    const tmp_dir = try synth_fixtures.makeTestTempDir(allocator, "m923_r11_mm_diff");
+    defer {
+        synth_fixtures.removeTestDir(allocator, tmp_dir);
+        allocator.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthQwen4TestBundle(allocator, 8, 2, 0, 1, 0, null);
+    defer bundle.deinit(allocator);
+    bundle.cfg.qsa_window_size = 0;
+
+    const vis_bytes = try synth_fixtures.buildSynthVisionTowerAmfBytes(allocator, .{
+        .num_layers = 2,
+        .vis_hidden = 64,
+        .vis_intermediate = 128,
+        .lm_hidden = bundle.cfg.hidden_size,
+        .merger_hidden = 128,
+        .patch_size = 16,
+        .t_patch = 1,
+        .spatial_merge = 2,
+        .q4_qkv = true,
+    });
+    defer allocator.free(vis_bytes);
+    const vis_path = try std.fs.path.joinZ(allocator, &.{ tmp_dir, "vision_r11_diff.amf" });
+    defer {
+        synth_fixtures.removeTestFile(vis_path);
+        allocator.free(vis_path);
+    }
+    try synth_fixtures.writeBytesFile(vis_path, vis_bytes);
+
+    var cached_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+        .vision_embed_cache_mib = 16,
+    });
+    defer cached_m.deinit(allocator);
+
+    var fresh_b_m = try GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 256,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .wide_prefill_chunk_tokens = 64,
+        .vision_amf_path = vis_path,
+        .vision_max_patches = 256,
+        .vision_embed_cache_mib = 0,
+    });
+    defer fresh_b_m.deinit(allocator);
+
+    const png_a_path = try std.fs.path.joinZ(allocator, &.{ tmp_dir, "diff_a.png" });
+    defer {
+        synth_fixtures.removeTestFile(png_a_path);
+        allocator.free(png_a_path);
+    }
+    const png_b_path = try std.fs.path.joinZ(allocator, &.{ tmp_dir, "diff_b.png" });
+    defer {
+        synth_fixtures.removeTestFile(png_b_path);
+        allocator.free(png_b_path);
+    }
+
+    const bytes_a = try writeSynthTestPngAlloc(allocator, cached_m.device, png_a_path, 192, 192, 11);
+    defer allocator.free(bytes_a);
+    const bytes_b = try writeSynthTestPngAlloc(allocator, cached_m.device, png_b_path, 192, 192, 99);
+    defer allocator.free(bytes_b);
+    const sha_a = vision_cache_mod.hashMediaBytes(bytes_a);
+    const sha_b = vision_cache_mod.hashMediaBytes(bytes_b);
+    try std.testing.expect(!std.mem.eql(u8, &sha_a, &sha_b));
+
+    const prefix = [_]u32{ 1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34 };
+    const suffix = [_]u32{ 2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41, 44, 47 };
+
+    // 1. Run Image A on `cached_m` (`prefix` + `suffix` identical to Image B run).
+    {
+        const frame_a = try metal.VisionFrame.loadImage(cached_m.device, png_a_path);
+        defer frame_a.close();
+        const res_a = try cached_m.prefillMultimodal(allocator, &prefix, &suffix, &.{frame_a}, .{
+            .media_sha256 = sha_a,
+            .compute_logits = true,
+        });
+        try std.testing.expect(!res_a.vision_cache_hit);
+        try std.testing.expect(cached_m.serialPrefixMediaDigest() != 0);
+    }
+    var logits_a_copy: [128]f16 = undefined;
+    const logits_a_sl = cached_m.readLastLogitsF16();
+    @memcpy(logits_a_copy[0..logits_a_sl.len], logits_a_sl);
+
+    // 2. Query Image B with IDENTICAL prefix/suffix -> must MISS VisionEmbedCache AND MISS serial_prefix.
+    try std.testing.expectEqual(
+        @as(?GraphModel.MultimodalPrefillResult, null),
+        try cached_m.tryPrefillMultimodalCached(allocator, &prefix, &suffix, sha_b, .{ .compute_logits = true }),
+    );
+    const frame_b = try metal.VisionFrame.loadImage(cached_m.device, png_b_path);
+    defer frame_b.close();
+    const res_b = try cached_m.prefillMultimodal(allocator, &prefix, &suffix, &.{frame_b}, .{
+        .media_sha256 = sha_b,
+        .skip_vision_cache_lookup = true,
+        .compute_logits = true,
+    });
+    try std.testing.expect(!res_b.vision_cache_hit);
+    try std.testing.expect(res_b.vision_encode_us > 0.0);
+    try std.testing.expectEqual(@as(u32, 0), res_b.reused_prefix_tokens);
+    try std.testing.expectEqual(vision_cache_mod.mediaDigestFromSha256(sha_b), cached_m.serialPrefixMediaDigest());
+
+    // 3. Compare Image B logits against fresh isolated `fresh_b_m`: 0-ULP bit-exact parity, zero contamination.
+    const frame_b_fresh = try metal.VisionFrame.loadImage(fresh_b_m.device, png_b_path);
+    defer frame_b_fresh.close();
+    const res_b_fresh = try fresh_b_m.prefillMultimodal(allocator, &prefix, &suffix, &.{frame_b_fresh}, .{
+        .enable_serial_prefix_reuse = false,
+        .compute_logits = true,
+    });
+    try std.testing.expectEqual(res_b_fresh.first_token, res_b.first_token);
+    const logits_b_cached = cached_m.readLastLogitsF16();
+    const logits_b_fresh = fresh_b_m.readLastLogitsF16();
+    var any_diff_from_a = false;
+    for (logits_b_fresh, logits_b_cached, logits_a_copy[0..logits_b_fresh.len]) |lf, lc, la| {
+        try std.testing.expectEqual(@as(u16, @bitCast(lf)), @as(u16, @bitCast(lc)));
+        if (@as(u16, @bitCast(lf)) != @as(u16, @bitCast(la))) any_diff_from_a = true;
+    }
+    try std.testing.expect(any_diff_from_a);
 }

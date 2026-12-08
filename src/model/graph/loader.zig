@@ -6,6 +6,7 @@ const expert = @import("../../expert/source.zig");
 const page = @import("../../mem/page.zig");
 const budget_mod = @import("../../mem/budget.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const vision_cache_mod = @import("../../mem/vision_cache.zig");
 const quant = @import("../../quant/spec.zig");
 const amf = @import("../../format/amf.zig");
 const dequant = @import("../../gpu/dequant.zig");
@@ -139,6 +140,10 @@ pub fn deinit(self: *GraphModel, allocator: std.mem.Allocator) void {
     }
     self.lora_registry = null;
     self.active_lora_slot = lora.NO_ADAPTER;
+    if (self.vision_embed_cache) |*vc| {
+        vc.deinit(allocator);
+        self.vision_embed_cache = null;
+    }
     self.mm_scratch.deinit(self.compute);
     self.vision_state.deinit(allocator, self.compute);
     if (self.adapter_rt) |art| {
@@ -5275,6 +5280,55 @@ pub fn loadInternal(
     );
     errdefer vision_state.deinit(allocator, compute);
 
+    var vision_embed_cache_opt: ?vision_cache_mod.VisionEmbedCache = null;
+    errdefer if (vision_embed_cache_opt) |*vc| vc.deinit(allocator);
+    if (vision_state.runtime.isActive() and options.vision_embed_cache_mib > 0) {
+        const vcfg = vision_state.runtime.config;
+        const max_vis_toks = try vcfg.maxMergedTokens();
+        const max_vis_bytes_raw = std.math.mul(usize, max_vis_toks, @as(usize, h) * @sizeOf(f16)) catch return error.Overflow;
+        const max_entry_bytes = try page.alignUp(@max(vision_cache_mod.DEFAULT_SLOT_BYTES, max_vis_bytes_raw));
+        const req_cache_bytes = std.math.mul(usize, options.vision_embed_cache_mib, 1024 * 1024) catch return error.Overflow;
+
+        const vis_cache_budget: budget_mod.Budget = if (wired_budget.enforce_process_ledger)
+            wired_budget
+        else blk_vc_budget: {
+            const rem_raw = wired_budget.limit_bytes -| total_wired_bytes;
+            const rem_aligned = rem_raw - (rem_raw % page.APPLE_PAGE_SIZE);
+            break :blk_vc_budget .{
+                .limit_bytes = rem_aligned,
+                .binding_limit = wired_budget.binding_limit,
+                .raw_limit_bytes = rem_raw,
+                .enforce_process_ledger = false,
+            };
+        };
+        const vis_live_reclaimable: u64 = if (options.live_reclaimable_override != null)
+            (live_reclaimable_bytes -| total_wired_bytes)
+        else
+            (try vmstat.Snapshot.capture()).liveZeroSwapReclaimableBytes();
+
+        var vis_cache = vision_cache_mod.VisionEmbedCache.init(allocator, vis_cache_budget, .{
+            .cache_bytes = req_cache_bytes,
+            .max_entry_bytes = max_entry_bytes,
+            .reserved_wired_bytes = options.external_wired_reserve_bytes,
+            .live_reclaimable_bytes = vis_live_reclaimable,
+            .live_ram_config = .{
+                .live_safety_margin_bytes = options.live_safety_margin_bytes,
+                .strict_live_ram = options.strict_live_ram,
+            },
+            .device = device,
+            .compute = &compute,
+        }) catch |err| switch (err) {
+            error.BudgetExceeded, error.ExceedsLiveZeroSwapRam, error.WireLimitExceeded => vision_cache_mod.VisionEmbedCache{},
+            else => return err,
+        };
+        if (vis_cache.isEnabled()) {
+            total_wired_bytes += vis_cache.wiredBytes();
+            vision_embed_cache_opt = vis_cache;
+        } else {
+            vis_cache.deinit(allocator);
+        }
+    }
+
     const aux_ids: [3]u32 = options.aux_layer_ids orelse if (config.dspark_target_layer_ids.len >= 3)
         .{ config.dspark_target_layer_ids[0], config.dspark_target_layer_ids[1], config.dspark_target_layer_ids[2] }
     else
@@ -5588,6 +5642,7 @@ pub fn loadInternal(
         .loop_cd_strong_f32 = loop_cd_strong_f32,
         .loop_cd_weak_f32 = loop_cd_weak_f32,
         .vision_state = vision_state,
+        .vision_embed_cache = vision_embed_cache_opt,
         .qf_pipes = qf_pipes,
         .act_quant_policy = options.act_quant_policy,
         .qf_tile_region = qf_tile_region,

@@ -6,6 +6,7 @@ const expert = @import("../../expert/source.zig");
 const page = @import("../../mem/page.zig");
 const budget_mod = @import("../../mem/budget.zig");
 const arena_mod = @import("../../mem/arena.zig");
+const vision_cache_mod = @import("../../mem/vision_cache.zig");
 const quant = @import("../../quant/spec.zig");
 const amf = @import("../../format/amf.zig");
 const dequant = @import("../../gpu/dequant.zig");
@@ -221,6 +222,11 @@ pub const GraphLoadOptions = struct {
     load_workers: u32 = 0,
     /// Optional contiguous `F_NOCACHE` `pread` coalescing cap in bytes (`0` = default).
     load_coalesce_bytes: usize = 0,
+
+    // M9.23 (`R11` Part B, ADR-0033): Startup-preallocated visual embedding LRU cache
+    /// Target wired slab size in MiB for `VisionEmbedCache` (`32` default; non-zero clamps to
+    /// `16..64 MiB` and remaining wired/live-RAM headroom; `0` disables cleanly with zero RAM).
+    vision_embed_cache_mib: u32 = 32,
 };
 
 pub const M7Stats = struct {
@@ -339,7 +345,8 @@ pub const GraphLoadError = error{
     moe.WorkspaceError || ple_mod.Error || sme.WiredScratchError || vision_mod.Error ||
     cache_mod.PoolError || cache_mod.CacheError || aio.EcorePoolError ||
     predictor_mod.AneExpertPredictor.Error || xlp_mod.XlpError ||
-    ink_gpu.EncodeError || ink_gpu.ArenaError || ink_gpu.DeinterleaveError || ink_ctrl.Error;
+    ink_gpu.EncodeError || ink_gpu.ArenaError || ink_gpu.DeinterleaveError || ink_ctrl.Error ||
+    vision_cache_mod.Error;
 
 pub const GraphStepError = error{
     SequenceFull,
@@ -1342,6 +1349,8 @@ pub const GraphModel = struct {
 
     // M7.8 Native Full Vision Tower (`W20`, `G22`, `C16`/`D5`, ADR-0023 §5)
     vision_state: GraphVisionState = .{},
+    /// Startup-preallocated `16 KiB`-aligned wired LRU cache for post-merger `f16` ViT embeddings (`R11`, ADR-0033).
+    vision_embed_cache: ?vision_cache_mod.VisionEmbedCache = null,
     /// Reusable multimodal prefill scratch cache (`F21.2`, `F15.4`, `M4`: zero steady-state alloc/mlock).
     mm_scratch: MultimodalScratchCache = .{},
     /// Test-only opt-in allowing deterministic synthetic vision projection when no vision
@@ -1578,7 +1587,7 @@ pub const GraphModel = struct {
         }
     };
 
-    /// M6.5 G14 / M7.8 G22 / M9.7 multimodal prefill options for zero-copy `IOSurface` vision/video ingress.
+    /// M6.5 G14 / M7.8 G22 / M9.7 / M9.23 multimodal prefill options for zero-copy `IOSurface` vision/video ingress.
     pub const MultimodalPrefillOptions = struct {
         patch_size: u32 = 16,
         t_patch: u32 = 1,
@@ -1593,6 +1602,22 @@ pub const GraphModel = struct {
         anyres_max_tiles: u32 = 6,
         anyres_include_thumbnail: bool = true,
         anyres_min_pixels: u32 = 16 * 16,
+        /// Optional raw encoded media SHA-256 (`R11` `VisionEmbedCache` key + non-zero `media_digest` source).
+        media_sha256: ?[32]u8 = null,
+        /// Optional explicit non-zero serial-prefix media digest (`0` derives from `media_sha256` or embeddings).
+        media_digest: u64 = 0,
+        /// Enables `R11` serial multi-turn prefix reuse (`prepareSerialPrefix` + `runMultimodalPrefillChunksFromOffset`).
+        enable_serial_prefix_reuse: bool = true,
+        /// Optional token boundary inside `prefix_tokens` (`< prefix_tokens.len`) for Tier 2 `slot 0` checkpointing.
+        boundary_in_prefix_tokens: ?u32 = null,
+        /// Optional token boundary inside `suffix_tokens` (`< suffix_tokens.len`) for Tier 2 `slot 0` checkpointing.
+        boundary_in_suffix_tokens: ?u32 = null,
+        /// Saves Tier 2 boundary checkpoints when `serial_prefix_snapshot_slots > 0`.
+        save_serial_prefix_snapshots: bool = true,
+        /// When `true`, splits and checkpoints `slot 1` at `total_tokens - 1` so `/retry` on Turn 1 restores `total_tokens - 1`.
+        save_pre_last_snapshot: bool = false,
+        /// Internal toggle when caller already called `tryPrefillMultimodalCached` and missed (avoids double-counting misses).
+        skip_vision_cache_lookup: bool = false,
     };
 
     pub const MultimodalPrefillResult = struct {
@@ -1611,6 +1636,8 @@ pub const GraphModel = struct {
         vision_encode_us: f64,
         vision_tower_active: bool = false,
         vision_placement: vision_mod.VisionPlacement = .gpu,
+        vision_cache_hit: bool = false,
+        reused_prefix_tokens: u32 = 0,
     };
 
     pub const MultimodalPreallocOptions = struct {
@@ -1625,7 +1652,7 @@ pub const GraphModel = struct {
     pub const MultimodalPrefillError = GraphStepError || vision_mod.VisionIngress.InitError ||
         vision_mod.EncodeError || vision_mod.MropeError || sysinfo.Error || vmstat.Error ||
         budget_mod.PlanError || arena_mod.WiredArena.InitError ||
-        arena_mod.WiredArena.AllocError || metal.WrapError || error{
+        arena_mod.WiredArena.AllocError || metal.WrapError || vision_cache_mod.Error || error{
         EmptyFrames,
         FrameGeometryMismatch,
         UnsupportedVisionFormat,
@@ -1926,9 +1953,14 @@ pub const GraphModel = struct {
     pub const visionAliasedSavedBytes = multimodal_lora_mod.visionAliasedSavedBytes;
     pub const visionPlacement = multimodal_lora_mod.visionPlacement;
     pub const visionAneCalibration = multimodal_lora_mod.visionAneCalibration;
+    pub const visionEmbedCacheStats = multimodal_lora_mod.visionEmbedCacheStats;
+    pub const resetVisionEmbedCacheStats = multimodal_lora_mod.resetVisionEmbedCacheStats;
+    pub const computeVisionCacheKey = multimodal_lora_mod.computeVisionCacheKey;
     pub const preallocateMultimodalScratch = multimodal_lora_mod.preallocateMultimodalScratch;
+    pub const tryPrefillMultimodalCached = multimodal_lora_mod.tryPrefillMultimodalCached;
     pub const prefillMultimodal = multimodal_lora_mod.prefillMultimodal;
     pub const runMultimodalPrefillChunks = multimodal_lora_mod.runMultimodalPrefillChunks;
+    pub const runMultimodalPrefillChunksFromOffset = multimodal_lora_mod.runMultimodalPrefillChunksFromOffset;
     pub const prefillMultimodalVisionTower = multimodal_lora_mod.prefillMultimodalVisionTower;
 
     // --- Wide GPU prefill (exec_wide.zig) ---
