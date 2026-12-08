@@ -51,6 +51,7 @@ items. ADRs record decisions, not capability status — that lives in
 | [0031](0031-a2-predictor-and-power-telemetry.md) | Raw-linear ANE expert prediction (no learned artifact) and macmon-class power telemetry design | Accepted | 2026-12-06 |
 | [0032](0032-m920-followup-perf-optimization-and-scheduling.md) | Post-`M9.20` performance optimization adoption, rejections, and accelerated milestone schedule (`M9.20.1`–`M9.22`) | Accepted | 2026-12-08 |
 | [0033](0033-cross-report-audit-serial-prefix-reuse-and-eval-additions.md) | Cross-report optimization audit: serial `GraphModel` prefix reuse (`M9.23`), evaluation additions, and standalone Spikes (`S10`–`S11`) | Accepted | 2026-12-08 |
+| [0034](0034-spec-gate-draft-head-cooldown-batch-catchup.md) | Zero-alloc batched `DraftHead` KV catch-up on `B3` speculative gate cooldown exit | Accepted | 2026-12-08 |
 
 ## Template
 

@@ -1064,6 +1064,27 @@ pub const TargetModel = union(enum) {
         };
     }
 
+    pub fn acceptedAuxHost(self: TargetModel) []f16 {
+        return switch (self) {
+            .qwen3 => |m| m.accepted_aux_host,
+            .graph => |g| g.accepted_aux_host,
+        };
+    }
+
+    pub fn acceptedTopHost(self: TargetModel) []f16 {
+        return switch (self) {
+            .qwen3 => |m| m.accepted_top_host,
+            .graph => |g| g.accepted_top_host,
+        };
+    }
+
+    pub fn acceptedTopHcHost(self: TargetModel) ?[]f16 {
+        return switch (self) {
+            .qwen3 => null,
+            .graph => |g| if (g.has_qwen4_hc and g.accepted_top_hc_host.len > 0) g.accepted_top_hc_host else null,
+        };
+    }
+
     pub fn resetState(self: TargetModel) void {
         switch (self) {
             .qwen3 => |m| m.seq_len = 0,
@@ -1952,6 +1973,13 @@ pub const SpecEngine = struct {
     spec_gate_low_streak: u16 = 0,
     spec_gate_cooldown_remaining: u16 = 0,
     spec_gate_reprobe_eval_remaining: u16 = 0,
+    // ADR-0034: startup-preallocated DraftHead cooldown feature staging (zero hot-path allocs).
+    spec_gate_dh_feat_buf: []f16 = &.{},
+    spec_gate_dh_tokens: [MAX_TREE_NODES]u32 = @splat(0),
+    spec_gate_dh_start_pos: u32 = 0,
+    spec_gate_dh_count: u16 = 0,
+    spec_gate_dh_cap_rows: u16 = 0,
+    spec_gate_dh_row_elems: usize = 0,
     spec_gate_test_timing_ctx: ?*anyopaque = null,
     spec_gate_test_timing_fn: ?*const fn (ctx: ?*anyopaque, is_plain_step: bool, round_index: u64) TestTimingSample = null,
 
@@ -2178,6 +2206,28 @@ pub const SpecEngine = struct {
         else
             &.{};
         errdefer if (dspark_aux_taps_scratch.len > 0) allocator.free(dspark_aux_taps_scratch);
+        var spec_gate_dh_feat_buf: []f16 = &.{};
+        var spec_gate_dh_cap_rows: u16 = 0;
+        var spec_gate_dh_row_elems: usize = 0;
+        if (draft_head) |dh| {
+            const feat_mult: usize = switch (dh.config.format) {
+                .eagle3 => 3,
+                .eagle2 => 1,
+                .mtp => if (dh.config.isQwen4ExpMtp() and target.acceptedTopHcBind() != null)
+                    @as(usize, dh.config.hc_count)
+                else
+                    1,
+                .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2, .dmtp => 1,
+            };
+            const row_elems: usize = @as(usize, target.hiddenSize()) * feat_mult;
+            const cap_rows: u16 = @intCast(@min(@max(@as(usize, config.spec_gate_cooldown_rounds), 1), MAX_TREE_NODES));
+            if (row_elems > 0) {
+                spec_gate_dh_feat_buf = try allocator.alloc(f16, @as(usize, cap_rows) * row_elems);
+                spec_gate_dh_cap_rows = cap_rows;
+                spec_gate_dh_row_elems = row_elems;
+            }
+        }
+        errdefer if (spec_gate_dh_feat_buf.len > 0) allocator.free(spec_gate_dh_feat_buf);
         const penalty_tracker = try allocator.create(sampling_mod.DefaultPenaltyTracker);
         errdefer allocator.destroy(penalty_tracker);
         penalty_tracker.* = sampling_mod.DefaultPenaltyTracker.init();
@@ -2328,6 +2378,9 @@ pub const SpecEngine = struct {
             .router_dequant_row_scratch = router_dequant_row_scratch,
             .router_logits_scratch = router_logits_scratch,
             .dspark_aux_taps_scratch = dspark_aux_taps_scratch,
+            .spec_gate_dh_feat_buf = spec_gate_dh_feat_buf,
+            .spec_gate_dh_cap_rows = spec_gate_dh_cap_rows,
+            .spec_gate_dh_row_elems = spec_gate_dh_row_elems,
             .penalty_tracker = penalty_tracker,
             .gpu_sampler = gpu_sampler_opt,
             .gpu_sampler_wired_bytes = gpu_sampler_wired,
@@ -2362,6 +2415,7 @@ pub const SpecEngine = struct {
         if (self.expert_bytes_sampled.len > 0) allocator.free(self.expert_bytes_sampled);
         if (self.expert_bw_sampled.len > 0) allocator.free(self.expert_bw_sampled);
         allocator.destroy(self.penalty_tracker);
+        if (self.spec_gate_dh_feat_buf.len > 0) allocator.free(self.spec_gate_dh_feat_buf);
         if (self.dspark_aux_taps_scratch.len > 0) allocator.free(self.dspark_aux_taps_scratch);
         allocator.free(self.router_logits_scratch);
         allocator.free(self.router_dequant_row_scratch);
@@ -2460,6 +2514,8 @@ pub const SpecEngine = struct {
         self.spec_gate_low_streak = 0;
         self.spec_gate_cooldown_remaining = 0;
         self.spec_gate_reprobe_eval_remaining = 0;
+        self.spec_gate_dh_start_pos = 0;
+        self.spec_gate_dh_count = 0;
         self.pearl_enabled = computeInitialPearlEnabled(self.config, self.small_draft, self.cost_model);
         self.next_pos = 0;
         self.last_token = 0;
@@ -2539,6 +2595,18 @@ pub const SpecEngine = struct {
                 (self.target.acceptedTopHcBind() orelse self.target.acceptedTopBind())
             else
                 self.target.acceptedTopBind(),
+            .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2, .dmtp => unreachable,
+        };
+    }
+
+    fn targetFeatureHost(self: *const SpecEngine, dh: *const draft_mod.DraftHead) []f16 {
+        return switch (dh.config.format) {
+            .eagle3 => self.target.acceptedAuxHost(),
+            .eagle2 => self.target.acceptedTopHost(),
+            .mtp => if (dh.config.isQwen4ExpMtp())
+                (self.target.acceptedTopHcHost() orelse self.target.acceptedTopHost())
+            else
+                self.target.acceptedTopHost(),
             .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2, .dmtp => unreachable,
         };
     }
@@ -4109,7 +4177,11 @@ pub const SpecEngine = struct {
             self.stats.spec_gate_bypassed_tokens += acc.emitted_token_count;
             self.spec_gate_cooldown_remaining -= 1;
             self.has_pearl_ready_tree = false;
-            if (self.spec_gate_cooldown_remaining == 0) {
+            const exiting_cooldown = (self.spec_gate_cooldown_remaining == 0);
+            if (self.draft_head) |dh| {
+                try self.recordAndMaybeFlushDraftHeadCooldown(dh, emitted, base_pos, max_seq, exiting_cooldown);
+            }
+            if (exiting_cooldown) {
                 // Exiting cooldown: mark re-probe and prime drafter for the next round.
                 self.stats.spec_gate_reprobes += 1;
                 self.stats.spec_gate_bypass_active = false;
@@ -4118,8 +4190,8 @@ pub const SpecEngine = struct {
                 self.spec_gate_rounds_since_probe = 0;
                 self.spec_gate_reprobe_eval_remaining = 2;
 
-                if (self.draft_head) |dh| {
-                    try self.syncDraftHeadTokens(dh, emitted, base_pos, max_seq);
+                if (self.draft_head != null) {
+                    // Already caught up via single batched `recordAndMaybeFlushDraftHeadCooldown` (ADR-0034).
                 } else if (self.small_draft) |sd| {
                     if (base_pos + acc.emitted_token_count < max_seq) {
                         const sd_sync_k = self.queryDraftTopK(sd.model.config.vocab_size);
@@ -4304,6 +4376,112 @@ pub const SpecEngine = struct {
             .ngram_match_len = ngram_match_len,
             .pearl_hit = used_pearl_tree or round_pearl_hit,
         };
+    }
+
+    /// ADR-0034: records per-step target hidden features during `B3` cooldown bypass
+    /// into startup-preallocated staging memory (`0` hot-path heap allocations) and
+    /// flushes all missed positions in a single batched `syncDraftHead` pass on
+    /// cooldown exit (or when the fixed staging buffer fills for `cooldown > 64`).
+    fn recordAndMaybeFlushDraftHeadCooldown(
+        self: *SpecEngine,
+        dh: *draft_mod.DraftHead,
+        emitted: []const u32,
+        base_pos: u32,
+        max_seq: u32,
+        exiting_cooldown: bool,
+    ) RunError!void {
+        const row_elems = self.spec_gate_dh_row_elems;
+        const cap_rows: usize = self.spec_gate_dh_cap_rows;
+        const target_feat_host = self.targetFeatureHost(dh);
+        if (emitted.len == 0 or row_elems == 0 or cap_rows == 0 or target_feat_host.len < emitted.len * row_elems) {
+            if (exiting_cooldown and emitted.len > 0) {
+                try self.syncDraftHeadTokens(dh, emitted, base_pos, max_seq);
+            }
+            self.spec_gate_dh_count = 0;
+            self.spec_gate_dh_start_pos = 0;
+            return;
+        }
+
+        for (emitted, 0..) |tok, i| {
+            const cur_pos: u32 = base_pos + @as(u32, @intCast(i));
+            if (cur_pos >= max_seq) break;
+
+            if (self.spec_gate_dh_count > 0 and
+                self.spec_gate_dh_start_pos + @as(u32, self.spec_gate_dh_count) != cur_pos)
+            {
+                try self.flushDraftHeadCooldown(dh, max_seq, false);
+            }
+            if (self.spec_gate_dh_count == 0) {
+                self.spec_gate_dh_start_pos = cur_pos;
+            }
+            const dst_idx: usize = self.spec_gate_dh_count;
+            self.spec_gate_dh_tokens[dst_idx] = tok;
+            @memcpy(
+                self.spec_gate_dh_feat_buf[dst_idx * row_elems ..][0..row_elems],
+                target_feat_host[i * row_elems ..][0..row_elems],
+            );
+            self.spec_gate_dh_count += 1;
+
+            if (@as(usize, self.spec_gate_dh_count) == cap_rows) {
+                const is_final_tok = exiting_cooldown and (i + 1 == emitted.len or cur_pos + 1 >= max_seq);
+                try self.flushDraftHeadCooldown(dh, max_seq, is_final_tok);
+            }
+        }
+
+        if (exiting_cooldown and self.spec_gate_dh_count > 0) {
+            try self.flushDraftHeadCooldown(dh, max_seq, true);
+        }
+    }
+
+    fn flushDraftHeadCooldown(
+        self: *SpecEngine,
+        dh: *draft_mod.DraftHead,
+        max_seq: u32,
+        compute_root_topk: bool,
+    ) RunError!void {
+        const count: usize = self.spec_gate_dh_count;
+        const start_pos: u32 = self.spec_gate_dh_start_pos;
+        defer {
+            self.spec_gate_dh_count = 0;
+            self.spec_gate_dh_start_pos = 0;
+        }
+        if (count == 0 or start_pos >= max_seq) return;
+
+        const row_elems = self.spec_gate_dh_row_elems;
+        const target_feat_host = self.targetFeatureHost(dh);
+        const target_feat_cap_rows: usize = target_feat_host.len / row_elems;
+        if (target_feat_cap_rows == 0) return;
+
+        const max_valid: usize = @min(count, @as(usize, max_seq - start_pos));
+        const chunk_cap: usize = @min(@as(usize, dh.max_tree_slots), @min(MAX_TREE_NODES, target_feat_cap_rows));
+        const feat_base = self.targetFeatureBinding(dh);
+
+        var off: usize = 0;
+        while (off < max_valid) {
+            const take: usize = @min(chunk_cap, max_valid - off);
+            const cur_pos: u32 = start_pos + @as(u32, @intCast(off));
+            const is_last_chunk = (off + take == max_valid);
+            const top_k: u32 = if (compute_root_topk and is_last_chunk and cur_pos + @as(u32, @intCast(take)) < max_seq)
+                self.queryDraftTopK(dh.config.draft_vocab_size)
+            else
+                0;
+
+            // Stage directly back into `targetFeatureHost(dh)` so `feat_base` reuses
+            // the target's unified-memory buffer (preserving both GPU `C1` `tile_m=16`
+            // and `D13 SME2` buffer-handle eligibility at `draft.zig:3313`).
+            @memcpy(
+                target_feat_host[0 .. take * row_elems],
+                self.spec_gate_dh_feat_buf[off * row_elems ..][0 .. take * row_elems],
+            );
+            try self.target.syncDraftHead(
+                dh,
+                self.spec_gate_dh_tokens[off .. off + take],
+                feat_base,
+                cur_pos,
+                top_k,
+            );
+            off += take;
+        }
     }
 
     fn syncDraftHeadTokens(
@@ -11098,6 +11276,8 @@ test "M9.20.2 B3: SpecEngine closed-loop net-gain gate bypass, cooldown re-probe
     try std.testing.expect(!eng_gate.spec_gate_has_spec_ema);
     try std.testing.expect(!eng_gate.spec_gate_has_plain_ema);
     try std.testing.expectEqual(@as(u16, 0), eng_gate.spec_gate_cooldown_remaining);
+    try std.testing.expectEqual(@as(u16, 0), eng_gate.spec_gate_dh_count);
+    try std.testing.expectEqual(@as(u32, 0), eng_gate.spec_gate_dh_start_pos);
 
     // 2. `--no-spec-gate` (`enable_spec_gate = false`): never bypasses even under sustained slow draft,
     //    and matches `gate ON` and `ref_out` bit-for-bit at `T = 0`.
@@ -11138,4 +11318,182 @@ test "M9.20.2 B3: SpecEngine closed-loop net-gain gate bypass, cooldown re-probe
     try std.testing.expectEqual(@as(u64, 0), eng_off.stats.spec_gate_reprobes);
     try std.testing.expect(!eng_off.stats.spec_gate_bypass_active);
     try std.testing.expect(eng_off.stats.single_commit_rounds <= 1);
+}
+
+test "ADR-0034: B3 cooldown exit batched DraftHead catch-up eliminates KV holes vs continuous sync" {
+    const synth_fixtures = @import("../model/graph/synth_fixtures.zig");
+    const gpa = std.testing.allocator;
+    const tmp_dir = try graph.makeTestTempDir(gpa, "adr0034_dh_cooldown_catchup");
+    defer {
+        graph.removeTestDir(gpa, tmp_dir);
+        gpa.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthDmtpBundle(gpa, .{
+        .use_q4_dmtp = false,
+        .use_q4_codebooks = false,
+        .use_q4_target_experts = false,
+        .seed = 0xAD34_0001,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(gpa);
+
+    const prompt = [_]u32{ 2, 5, 9, 13, 17, 21 };
+    const n_gen: usize = 24;
+
+    // 1. Continuous oracle: run target step-by-step syncing DraftHead on EVERY token (0 KV holes).
+    var oracle_target = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = true,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &bundle.target_layer_ids,
+        .startup_canary = false,
+    });
+    defer oracle_target.deinit(gpa);
+
+    const mtp_cfg = try draft_mod.DraftConfig.fromJson(gpa, bundle.mtp_config_json);
+    var oracle_dh = try draft_mod.DraftHead.loadFromFileForGraph(gpa, &oracle_target, bundle.mtp_amf_path.?, mtp_cfg, .{
+        .placement = .gpu,
+        .max_seq_len = 64,
+        .max_tree_slots = 16,
+    });
+    defer oracle_dh.deinitForGraph(gpa, &oracle_target);
+
+    const oracle_dmtp = try LoadedDFlareProposer.loadFromFile(
+        gpa,
+        &oracle_target,
+        bundle.dmtp_amf_path.?,
+        bundle.dmtp_config_json,
+        null,
+        null,
+    );
+    defer oracle_dmtp.deinit(gpa);
+
+    // 2. Gated engine under test: force B3 cooldown of 4 tokens, exit cooldown, and stop at exact exit token.
+    var hot_counter: HotPathCountingAllocator = .{ .child = gpa };
+    const tracked_alloc = hot_counter.allocator();
+
+    var target = try graph.GraphModel.loadFromBytes(tracked_alloc, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = true,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &bundle.target_layer_ids,
+        .startup_canary = false,
+    });
+    defer target.deinit(tracked_alloc);
+
+    var dh = try draft_mod.DraftHead.loadFromFileForGraph(tracked_alloc, &target, bundle.mtp_amf_path.?, mtp_cfg, .{
+        .placement = .gpu,
+        .max_seq_len = 64,
+        .max_tree_slots = 16,
+    });
+    defer dh.deinitForGraph(tracked_alloc, &target);
+
+    const dmtp_loaded = try LoadedDFlareProposer.loadFromFile(
+        tracked_alloc,
+        &target,
+        bundle.dmtp_amf_path.?,
+        bundle.dmtp_config_json,
+        null,
+        null,
+    );
+    defer dmtp_loaded.deinit(tracked_alloc);
+
+    const SlowTiming = struct {
+        fn sample(_: ?*anyopaque, _: bool, _: u64) TestTimingSample {
+            return .{ .round_ns = 120_000_000, .plain_step_ns = 50_000_000 };
+        }
+    };
+
+    var eng_gate = try SpecEngine.initWithDmtp(tracked_alloc, &target, &dh, dmtp_loaded.proposer(), .{
+        .mode = .dmtp,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 7,
+        .top_k_per_node = 1,
+        .temperature = 0.0,
+        .enable_pruning = false,
+        .spec_gate_warmup_rounds = 1,
+        .spec_gate_ema_alpha = 0.5,
+        .spec_gate_cooldown_rounds = 4,
+        .spec_gate_probe_interval = 0,
+        .spec_gate_net_gain_margin = 0.98,
+        .spec_gate_hysteresis_rounds = 2,
+    });
+    defer eng_gate.deinit(tracked_alloc);
+    eng_gate.spec_gate_test_timing_fn = SlowTiming.sample;
+
+    var gate_out: [n_gen]u32 = undefined;
+    gate_out[0] = try eng_gate.prefill(&prompt, null);
+    const allocs_before = hot_counter.totalOps();
+    var prod: usize = 1;
+    var exited_cooldown = false;
+    while (prod < n_gen) {
+        const prev_reprobes = eng_gate.stats.spec_gate_reprobes;
+        const rs = try eng_gate.stepRound(null, gate_out[prod..n_gen]);
+        prod += rs.emitted_count;
+        if (eng_gate.stats.spec_gate_reprobes > prev_reprobes) {
+            exited_cooldown = true;
+            break;
+        }
+    }
+    try std.testing.expect(exited_cooldown);
+    try std.testing.expectEqual(allocs_before, hot_counter.totalOps());
+    try std.testing.expectEqual(@as(u16, 0), eng_gate.spec_gate_dh_count);
+    try std.testing.expectEqual(@as(u64, 4), eng_gate.stats.spec_gate_bypassed_tokens);
+
+    // Run continuous oracle (`enable_spec_gate = false`) to the EXACT same generated token count `prod`.
+    var eng_oracle = try SpecEngine.initWithDmtp(gpa, &oracle_target, &oracle_dh, oracle_dmtp.proposer(), .{
+        .mode = .dmtp,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 7,
+        .top_k_per_node = 1,
+        .temperature = 0.0,
+        .enable_pruning = false,
+        .enable_spec_gate = false,
+    });
+    defer eng_oracle.deinit(gpa);
+
+    var oracle_out: [n_gen]u32 = undefined;
+    oracle_out[0] = try eng_oracle.prefill(&prompt, null);
+    var o_prod: usize = 1;
+    while (o_prod < prod) {
+        const rs = try eng_oracle.stepRound(null, oracle_out[o_prod..prod]);
+        o_prod += rs.emitted_count;
+    }
+    try std.testing.expectEqual(prod, o_prod);
+    try std.testing.expectEqualSlices(u32, oracle_out[0..prod], gate_out[0..prod]);
+
+    // Compare DraftHead seq_len, root hidden state, and top-1 candidate right after cooldown exit vs continuous oracle.
+    // Any unwritten KV holes during the 4-token bypass would perturb DraftHead's self-attention output.
+    try std.testing.expectEqual(eng_gate.next_pos, dh.seq_len);
+    try std.testing.expectEqual(oracle_dh.seq_len, dh.seq_len);
+    const got_h = dh.hiddenPoolRowHost(0);
+    const ref_h = oracle_dh.hiddenPoolRowHost(0);
+    try std.testing.expectEqual(ref_h.len, got_h.len);
+    var dot: f64 = 0.0;
+    var norm_g: f64 = 0.0;
+    var norm_r: f64 = 0.0;
+    var max_abs: f32 = 0.0;
+    for (got_h, ref_h) |gv, rv| {
+        const gf: f64 = @floatCast(gv);
+        const rf: f64 = @floatCast(rv);
+        dot += gf * rf;
+        norm_g += gf * gf;
+        norm_r += rf * rf;
+        const d: f32 = @abs(@as(f32, @floatCast(gv)) - @as(f32, @floatCast(rv)));
+        if (d > max_abs) max_abs = d;
+    }
+    const cos_sim: f64 = dot / (@sqrt(norm_g) * @sqrt(norm_r));
+    try std.testing.expect(cos_sim >= 0.99999);
+    try std.testing.expect(max_abs <= 0.01);
+    const got_cands = dh.rootCandidates();
+    const ref_cands = oracle_dh.rootCandidates();
+    try std.testing.expect(got_cands.len > 0 and ref_cands.len > 0);
+    try std.testing.expectEqual(ref_cands[0].token_id, got_cands[0].token_id);
 }
