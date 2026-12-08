@@ -15369,10 +15369,25 @@ pub const M75Config = struct {
     rerank_iters: u32 = 8,
     disk_prefix_tokens: u32 = 512,
     disk_prefix_kv_bytes: usize = 256 * 1024,
+    r10_m5_payload_cap_bytes: usize = 0,
     sdk_create_destroy_iters: u32 = 4,
     skip_real_checkpoints: bool = false,
     models_dir: ?[]const u8 = null,
     swap_policy: vmstat.SwapPolicy = vmstat.defaultBenchPolicy(),
+};
+
+pub const M75R10M5Point = struct {
+    prefix_label: []const u8 = "",
+    prefix_tokens: u32 = 0,
+    payload_bytes: usize = 0,
+    write_chunk_bytes: usize = 0,
+    spill_us: f64 = 0.0,
+    spill_mbs: f64 = 0.0,
+    reload_us: f64 = 0.0,
+    reload_mbs: f64 = 0.0,
+    io_yields_for_cold_reads: u64 = 0,
+    preempt_latency_us: f64 = 0.0,
+    verified: bool = false,
 };
 
 pub const M75CheckpointCheck = struct {
@@ -15444,6 +15459,8 @@ pub const M75Report = struct {
     r10_reload_gbs: f64,
     r10_token_verified: bool,
     r10_collision_rejected: bool,
+    r10_m5_sweep: [9]M75R10M5Point = @splat(.{}),
+    r10_m5_count: usize = 0,
 
     // C17: C-ABI `libaminfer` create/destroy loop (`0` leaked wired pages, `0` swapouts) + optional real checkpoints
     c17_dylib_loaded: bool,
@@ -15511,10 +15528,6 @@ pub const M75Report = struct {
         try out.print(
             \\bench.m75.c21.embed_rerank       embed_dim={d} embed_us={d:.2} l2_norm={d:.4} rerank_docs={d} rerank_us={d:.2} sorted_ok={s} malloc_blocks_delta={d}
             \\bench.m75.r10.disk_prefix_cache  artifact_KiB={d} spill_us={d:.2} spill_GBs={d:.2} cold_reload_us={d:.2} reload_GBs={d:.2} token_verified={s} collision_rejected={s}
-            \\bench.m75.c17.c_abi_lifecycle    dylib_dlopen={s} cycles={d} mean_cycle_ms={d:.3} leaked_wired_pages={d}
-            \\bench.m75.real.qwen3_0_6b        status={s} wired_MiB={d} prefill_ms={d:.3} decode_ms_per_tok={d:.3} decode_tok_s={d:.2}
-            \\bench.m75.real.qwen3_14b_4bit    status={s} wired_MiB={d} prefill_ms={d:.3} decode_ms_per_tok={d:.3} decode_tok_s={d:.2}
-            \\bench.m75.swapouts_delta         {d}
             \\
         , .{
             self.c21_embed_dim,
@@ -15531,6 +15544,49 @@ pub const M75Report = struct {
             self.r10_reload_gbs,
             if (self.r10_token_verified) "yes" else "no",
             if (self.r10_collision_rejected) "yes" else "no",
+        });
+        for (self.r10_m5_sweep[0..self.r10_m5_count]) |pt| {
+            try out.print(
+                "bench.m75.r10.m5_sweep           prefix={s} tok={d} payload_KiB={d} chunk_KiB={d} spill_MBs={d:.2} reload_MBs={d:.2} cold_yields={d} preempt_us={d:.2} verified={s}\n",
+                .{
+                    pt.prefix_label,
+                    pt.prefix_tokens,
+                    pt.payload_bytes / 1024,
+                    pt.write_chunk_bytes / 1024,
+                    pt.spill_mbs,
+                    pt.reload_mbs,
+                    pt.io_yields_for_cold_reads,
+                    pt.preempt_latency_us,
+                    if (pt.verified) "yes" else "no",
+                },
+            );
+        }
+        if (self.r10_m5_count > 0) {
+            var max_spill_mbs: f64 = 0.0;
+            var max_reload_mbs: f64 = 0.0;
+            var all_ok = true;
+            for (self.r10_m5_sweep[0..self.r10_m5_count]) |pt| {
+                if (pt.spill_mbs > max_spill_mbs) max_spill_mbs = pt.spill_mbs;
+                if (pt.reload_mbs > max_reload_mbs) max_reload_mbs = pt.reload_mbs;
+                if (!pt.verified) all_ok = false;
+            }
+            try out.print(
+                "bench.m75.r10.m5_summary         points={d} max_spill_MBs={d:.2} max_reload_MBs={d:.2} all_verified={s}\n",
+                .{
+                    self.r10_m5_count,
+                    max_spill_mbs,
+                    max_reload_mbs,
+                    if (all_ok) "yes" else "no",
+                },
+            );
+        }
+        try out.print(
+            \\bench.m75.c17.c_abi_lifecycle    dylib_dlopen={s} cycles={d} mean_cycle_ms={d:.3} leaked_wired_pages={d}
+            \\bench.m75.real.qwen3_0_6b        status={s} wired_MiB={d} prefill_ms={d:.3} decode_ms_per_tok={d:.3} decode_tok_s={d:.2}
+            \\bench.m75.real.qwen3_14b_4bit    status={s} wired_MiB={d} prefill_ms={d:.3} decode_ms_per_tok={d:.3} decode_tok_s={d:.2}
+            \\bench.m75.swapouts_delta         {d}
+            \\
+        , .{
             if (self.c17_dylib_loaded) "yes" else "in_process",
             self.c17_cycles,
             self.c17_cycle_ms,
@@ -16131,6 +16187,238 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
     else
         0.0;
 
+    // 6b. M5: Multi-MiB (256 KiB / 4 MiB / 64 MiB; 2K / 8K / 32K) & chunk-size (64 / 256 / 1024 KiB) NVMe sweep
+    var m5_sweep: [9]M75R10M5Point = @splat(.{});
+    var m5_count: usize = 0;
+    {
+        const PayloadSpec = struct {
+            label: []const u8,
+            prefix_tokens: u32,
+            bytes: usize,
+        };
+        const payload_specs = [_]PayloadSpec{
+            .{ .label = "2K", .prefix_tokens = 2048, .bytes = 256 * 1024 },
+            .{ .label = "8K", .prefix_tokens = 8192, .bytes = 4 * 1024 * 1024 },
+            .{ .label = "32K", .prefix_tokens = 32768, .bytes = 64 * 1024 * 1024 },
+        };
+        const chunk_sizes = [_]usize{ 64 * 1024, 256 * 1024, 1024 * 1024 };
+
+        const max_m5_bytes_raw: usize = if (cfg.r10_m5_payload_cap_bytes > 0)
+            @min(@as(usize, 64 * 1024 * 1024), cfg.r10_m5_payload_cap_bytes)
+        else
+            64 * 1024 * 1024;
+        const max_m5_bytes = try page.alignUp(@max(@as(usize, page.APPLE_PAGE_SIZE), max_m5_bytes_raw));
+        const max_m5_tokens: u32 = 32768;
+
+        const m5_tokens = try allocator.alloc(u32, max_m5_tokens);
+        defer allocator.free(m5_tokens);
+        for (m5_tokens, 0..) |*t, i| t.* = @intCast((i * 19 + 11) % 32768);
+
+        const m5_src = try allocator.alloc(u8, max_m5_bytes);
+        defer allocator.free(m5_src);
+        for (m5_src, 0..) |*b, i| b.* = @intCast((i * 37 + 23) & 0xFF);
+
+        const m5_dst = try allocator.alloc(u8, max_m5_bytes);
+        defer allocator.free(m5_dst);
+
+        var m5_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const m5_dir_raw = try std.fmt.bufPrint(m5_dir_buf[0 .. m5_dir_buf.len - 1], "{s}/aminfer_m75_m5_{d}_{d}", .{ tmp_root, pid, stamp });
+        m5_dir_buf[m5_dir_raw.len] = 0;
+        const m5_dir: [:0]const u8 = m5_dir_buf[0..m5_dir_raw.len :0];
+        defer _ = std.c.rmdir(m5_dir.ptr);
+
+        for (payload_specs) |ps| {
+            const pay_bytes = if (cfg.r10_m5_payload_cap_bytes > 0)
+                try page.alignUp(@max(@as(usize, page.APPLE_PAGE_SIZE), @min(ps.bytes, cfg.r10_m5_payload_cap_bytes)))
+            else
+                ps.bytes;
+            const tok_slice = m5_tokens[0..ps.prefix_tokens];
+            const base_hash = prefix_cache.hashPrefix(tok_slice, ps.prefix_tokens);
+
+            for (chunk_sizes) |chunk_bytes| {
+                const sync_hash = base_hash ^ @as(u64, chunk_bytes);
+                const preempt_hash = sync_hash ^ 0xA5A5_5A5A;
+
+                var sync_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const sync_path_raw = try std.fmt.bufPrint(sync_path_buf[0 .. sync_path_buf.len - 1], "{s}/pc_{x:0>8}_{x:0>8}_{x:0>16}.amkvc", .{
+                    m5_dir,
+                    first_info.header_crc32,
+                    first_info.directory_crc32,
+                    sync_hash,
+                });
+                sync_path_buf[sync_path_raw.len] = 0;
+                const sync_path_z: [:0]const u8 = sync_path_buf[0..sync_path_raw.len :0];
+                defer _ = std.c.unlink(sync_path_z.ptr);
+
+                var preempt_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const preempt_path_raw = try std.fmt.bufPrint(preempt_path_buf[0 .. preempt_path_buf.len - 1], "{s}/pc_{x:0>8}_{x:0>8}_{x:0>16}.amkvc", .{
+                    m5_dir,
+                    first_info.header_crc32,
+                    first_info.directory_crc32,
+                    preempt_hash,
+                });
+                preempt_path_buf[preempt_path_raw.len] = 0;
+                const preempt_path_z: [:0]const u8 = preempt_path_buf[0..preempt_path_raw.len :0];
+                defer _ = std.c.unlink(preempt_path_z.ptr);
+
+                var sp_us: f64 = 0.0;
+                {
+                    var m5_writer = try prefix_cache.DiskPrefixCache.init(allocator, .{
+                        .cache_dir = m5_dir,
+                        .amf_header_crc32 = first_info.header_crc32,
+                        .amf_dir_crc32 = first_info.directory_crc32,
+                        .max_tokens_per_artifact = ps.prefix_tokens,
+                        .max_kv_bytes_per_artifact = pay_bytes,
+                        .max_gdn_bytes_per_artifact = 0,
+                        .max_pending_spills = 1,
+                        .write_chunk_bytes = chunk_bytes,
+                        .enable_async_worker = false,
+                        .durability = .best_effort,
+                    });
+                    defer m5_writer.deinit(allocator);
+
+                    const t0 = try vmstat.nowNs();
+                    try m5_writer.spillSync(.{
+                        .prefix_hash = sync_hash,
+                        .tokens = tok_slice,
+                        .num_kv_layers = 2,
+                        .kv_format = .retired_q8,
+                        .quant_profile_tag = 4,
+                        .kv_bytes_per_layer = @intCast(pay_bytes / 2),
+                        .kv_bytes = m5_src[0..pay_bytes],
+                    });
+                    const t1 = try vmstat.nowNs();
+                    sp_us = @as(f64, @floatFromInt(t1 -| t0)) / 1000.0;
+                }
+
+                var rl_us: f64 = 0.0;
+                var verified = false;
+                {
+                    var m5_reader = try prefix_cache.DiskPrefixCache.init(allocator, .{
+                        .cache_dir = m5_dir,
+                        .amf_header_crc32 = first_info.header_crc32,
+                        .amf_dir_crc32 = first_info.directory_crc32,
+                        .max_tokens_per_artifact = ps.prefix_tokens,
+                        .max_kv_bytes_per_artifact = pay_bytes,
+                        .max_gdn_bytes_per_artifact = 0,
+                        .max_pending_spills = 1,
+                        .enable_async_worker = false,
+                    });
+                    defer m5_reader.deinit(allocator);
+
+                    @memset(m5_dst[0..pay_bytes], 0);
+                    const t0 = try vmstat.nowNs();
+                    const hit_opt = try m5_reader.reload(sync_hash, tok_slice, .retired_q8, 4, m5_dst[0..pay_bytes], null);
+                    const t1 = try vmstat.nowNs();
+                    rl_us = @as(f64, @floatFromInt(t1 -| t0)) / 1000.0;
+                    if (hit_opt) |hit| {
+                        verified = (hit.kv_bytes_loaded == pay_bytes) and
+                            std.mem.eql(u8, m5_src[0..pay_bytes], m5_dst[0..pay_bytes]);
+                    }
+                }
+
+                // Cold-read preemption yield probe with simulated atomic toggle.
+                var cold_yields: u64 = 0;
+                var preempt_us: f64 = 0.0;
+                {
+                    var sim_cold_read: std.atomic.Value(u32) = .init(0);
+                    var m5_preempt = try prefix_cache.DiskPrefixCache.init(allocator, .{
+                        .cache_dir = m5_dir,
+                        .amf_header_crc32 = first_info.header_crc32,
+                        .amf_dir_crc32 = first_info.directory_crc32,
+                        .max_tokens_per_artifact = ps.prefix_tokens,
+                        .max_kv_bytes_per_artifact = pay_bytes,
+                        .max_gdn_bytes_per_artifact = 0,
+                        .max_pending_spills = 1,
+                        .write_chunk_bytes = chunk_bytes,
+                        .enable_async_worker = true,
+                        .durability = .best_effort,
+                        .external_cold_read_inflight = &sim_cold_read,
+                    });
+                    defer m5_preempt.deinit(allocator);
+
+                    const accepted = try m5_preempt.spillAsync(.{
+                        .prefix_hash = preempt_hash,
+                        .tokens = tok_slice,
+                        .num_kv_layers = 2,
+                        .kv_format = .retired_q8,
+                        .quant_profile_tag = 4,
+                        .kv_bytes_per_layer = @intCast(pay_bytes / 2),
+                        .kv_bytes = m5_src[0..pay_bytes],
+                    });
+                    if (accepted) {
+                        var poll_ts: std.c.timespec = .{ .sec = 0, .nsec = 10_000 }; // 10 us
+                        const start_wait = try vmstat.nowNs();
+                        while (m5_preempt.stats().bytes_written == 0 and m5_preempt.stats().spills_completed == 0) {
+                            if ((try vmstat.nowNs()) -| start_wait > 10_000_000) break;
+                            _ = std.c.nanosleep(&poll_ts, null);
+                        }
+                        if (m5_preempt.stats().spills_completed == 0) {
+                            const y_before = m5_preempt.stats().io_yields_for_cold_reads;
+                            sim_cold_read.store(1, .release);
+                            const t_req = try vmstat.nowNs();
+                            while (m5_preempt.stats().io_yields_for_cold_reads == y_before and
+                                m5_preempt.stats().spills_completed == 0)
+                            {
+                                if ((try vmstat.nowNs()) -| t_req > 50_000_000) break;
+                                _ = std.c.nanosleep(&poll_ts, null);
+                            }
+                            const t_yield = try vmstat.nowNs();
+                            preempt_us = @as(f64, @floatFromInt(t_yield -| t_req)) / 1000.0;
+                            var hold_ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000 };
+                            _ = std.c.nanosleep(&hold_ts, null);
+                            sim_cold_read.store(0, .release);
+                        }
+                        m5_preempt.flush();
+                        cold_yields = m5_preempt.stats().io_yields_for_cold_reads;
+                        if (cold_yields == 0) {
+                            // Small payload completed before mid-flight toggle: probe initial-chunk yield.
+                            sim_cold_read.store(1, .release);
+                            const y_accepted = try m5_preempt.spillAsync(.{
+                                .prefix_hash = preempt_hash,
+                                .tokens = tok_slice,
+                                .num_kv_layers = 2,
+                                .kv_format = .retired_q8,
+                                .quant_profile_tag = 4,
+                                .kv_bytes_per_layer = @intCast(pay_bytes / 2),
+                                .kv_bytes = m5_src[0..pay_bytes],
+                            });
+                            if (y_accepted) {
+                                const t_req = try vmstat.nowNs();
+                                while (m5_preempt.stats().io_yields_for_cold_reads == 0) {
+                                    if ((try vmstat.nowNs()) -| t_req > 50_000_000) break;
+                                    _ = std.c.nanosleep(&poll_ts, null);
+                                }
+                                const t_yield = try vmstat.nowNs();
+                                preempt_us = @as(f64, @floatFromInt(t_yield -| t_req)) / 1000.0;
+                            }
+                            sim_cold_read.store(0, .release);
+                            m5_preempt.flush();
+                            cold_yields = m5_preempt.stats().io_yields_for_cold_reads;
+                        }
+                    }
+                }
+
+                const sp_mbs = if (sp_us > 0.0) (@as(f64, @floatFromInt(pay_bytes)) / sp_us) else 0.0;
+                const rl_mbs = if (rl_us > 0.0) (@as(f64, @floatFromInt(pay_bytes)) / rl_us) else 0.0;
+                m5_sweep[m5_count] = .{
+                    .prefix_label = ps.label,
+                    .prefix_tokens = ps.prefix_tokens,
+                    .payload_bytes = pay_bytes,
+                    .write_chunk_bytes = chunk_bytes,
+                    .spill_us = sp_us,
+                    .spill_mbs = sp_mbs,
+                    .reload_us = rl_us,
+                    .reload_mbs = rl_mbs,
+                    .io_yields_for_cold_reads = cold_yields,
+                    .preempt_latency_us = preempt_us,
+                    .verified = verified,
+                };
+                m5_count += 1;
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 7. C17: C-ABI `libaminfer` create/destroy loop (`0` leaked wired pages)
     // -----------------------------------------------------------------------
@@ -16334,6 +16622,8 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
         .r10_reload_gbs = r10_reload_gbs,
         .r10_token_verified = r10_verified,
         .r10_collision_rejected = r10_collision_rejected,
+        .r10_m5_sweep = m5_sweep,
+        .r10_m5_count = m5_count,
         .c17_dylib_loaded = dylib_loaded,
         .c17_cycles = sdk_cycles,
         .c17_cycle_ms = c17_cycle_ms,
@@ -16362,6 +16652,7 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
         .rerank_iters = 2,
         .disk_prefix_tokens = 128,
         .disk_prefix_kv_bytes = 64 * 1024,
+        .r10_m5_payload_cap_bytes = 2 * 1024 * 1024,
         .sdk_create_destroy_iters = 2,
         .skip_real_checkpoints = true,
     });
@@ -16378,6 +16669,11 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
     try std.testing.expect(report.c21_rerank_sorted_ok);
     try std.testing.expect(report.r10_token_verified);
     try std.testing.expect(report.r10_collision_rejected);
+    try std.testing.expectEqual(@as(usize, 9), report.r10_m5_count);
+    for (report.r10_m5_sweep[0..report.r10_m5_count]) |pt| {
+        try std.testing.expect(pt.verified);
+        try std.testing.expect(pt.io_yields_for_cold_reads >= 1);
+    }
     try std.testing.expectEqual(@as(i64, 0), report.c17_leaked_wired_pages);
     try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
@@ -16387,6 +16683,8 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
     const rendered = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.w18.single_file_amf") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.disk_prefix_cache") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.m5_sweep") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.m5_summary") != null);
 }
 
 // ===========================================================================

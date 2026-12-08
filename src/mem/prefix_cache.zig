@@ -20,6 +20,7 @@
 //!   evicted in deterministic O(1) LRU order with `0` heap allocations after
 //!   `init` (all metadata and token storage are carved from `WiredArena`).
 
+const builtin = @import("builtin");
 const std = @import("std");
 const page = @import("page.zig");
 const arena_mod = @import("arena.zig");
@@ -124,6 +125,7 @@ pub const Entry = struct {
     pin_count: u32,
     child_count: u32,
     gdn_snapshot_id: u32,
+    hit_count: u32 = 0,
     in_use: bool,
     in_evict_list: bool,
     in_hash_table: bool,
@@ -132,6 +134,9 @@ pub const Entry = struct {
     /// this unreferenced leaf is always evicted (in LRU order) before any
     /// canonical (`evict_first == false`) entry.
     evict_first: bool = false,
+    /// Set via `PrefixCache.markSpilledToDisk` once the entry has been admitted
+    /// and persisted to `DiskPrefixCache` so duplicate spills are skipped.
+    spilled_to_disk: bool = false,
 };
 
 /// Metadata returned when an unreferenced entry is evicted so the caller can
@@ -144,6 +149,11 @@ pub const EvictedEntry = struct {
     gdn_snapshot_id: u32,
     num_kv_layers: u32,
     evict_first: bool = false,
+    hit_count: u32 = 0,
+    spilled_to_disk: bool = false,
+    token_len: u32 = 0,
+    prefix_hash: u64 = 0,
+    parent_hash: u64 = 0,
 };
 
 pub const InsertOptions = struct {
@@ -366,11 +376,13 @@ pub const PrefixCache = struct {
                 .pin_count = 0,
                 .child_count = 0,
                 .gdn_snapshot_id = NO_SNAPSHOT,
+                .hit_count = 0,
                 .in_use = false,
                 .in_evict_list = false,
                 .in_hash_table = false,
                 .is_root_tail = false,
                 .evict_first = false,
+                .spilled_to_disk = false,
             };
             self.hash_next[i] = NONE_ID;
         }
@@ -420,6 +432,24 @@ pub const PrefixCache = struct {
             return error.InvalidEntry;
         }
         return self.entries[entry_id];
+    }
+
+    /// Marks live entry `entry_id` as already spilled to `DiskPrefixCache` (`E1`).
+    pub fn markSpilledToDisk(self: *PrefixCache, entry_id: u32) Error!void {
+        if (entry_id >= self.spec.max_entries or !self.entries[entry_id].in_use) {
+            return error.InvalidEntry;
+        }
+        self.entries[entry_id].spilled_to_disk = true;
+    }
+
+    /// Returns the chained 64-bit hash of `entry_id`'s parent (`0` if root).
+    pub fn entryParentHash(self: *const PrefixCache, entry_id: u32) Error!u64 {
+        const e = try self.entryInfo(entry_id);
+        if (e.parent_id == NONE_ID) return 0;
+        if (e.parent_id >= self.spec.max_entries or !self.entries[e.parent_id].in_use) {
+            return error.InvalidParent;
+        }
+        return self.entries[e.parent_id].hash;
     }
 
     /// Inserts a full `block_tokens` (`512`-token) prefix block chained to
@@ -496,11 +526,13 @@ pub const PrefixCache = struct {
             .pin_count = 0,
             .child_count = 0,
             .gdn_snapshot_id = opts.gdn_snapshot_id,
+            .hit_count = 0,
             .in_use = true,
             .in_evict_list = false,
             .in_hash_table = false,
             .is_root_tail = false,
             .evict_first = opts.evict_first,
+            .spilled_to_disk = false,
         };
 
         const tok_start = @as(usize, id) * self.spec.block_tokens;
@@ -616,11 +648,13 @@ pub const PrefixCache = struct {
             .pin_count = 0,
             .child_count = 0,
             .gdn_snapshot_id = opts.gdn_snapshot_id,
+            .hit_count = 0,
             .in_use = true,
             .in_evict_list = false,
             .in_hash_table = false,
             .is_root_tail = (parent_id == NONE_ID),
             .evict_first = opts.evict_first,
+            .spilled_to_disk = false,
         };
 
         const tok_start = @as(usize, id) * self.spec.block_tokens;
@@ -807,12 +841,14 @@ pub const PrefixCache = struct {
             self.boundary_hits += 1;
         }
 
-        // Pin all matched full blocks + tail source and bump LRU recency.
+        // Pin all matched full blocks + tail source, increment SARIA hit_count, and bump LRU recency.
         for (full_ids_out[0..matched_full]) |id| {
+            self.entries[id].hit_count +|= 1;
             self.touchEntry(id);
             self.pinUnchecked(id);
         }
         if (tail_entry != NONE_ID) {
+            self.entries[tail_entry].hit_count +|= 1;
             self.touchEntry(tail_entry);
             self.pinUnchecked(tail_entry);
         }
@@ -952,6 +988,7 @@ pub const PrefixCache = struct {
 
         const e = self.entries[victim];
         std.debug.assert(e.in_use and e.pin_count == 0 and e.child_count == 0);
+        const parent_hash: u64 = if (e.parent_id != NONE_ID) self.entries[e.parent_id].hash else 0;
 
         self.evictRemove(victim);
         if (e.evict_first) {
@@ -973,12 +1010,20 @@ pub const PrefixCache = struct {
             .gdn_snapshot_id = e.gdn_snapshot_id,
             .num_kv_layers = self.spec.num_kv_layers,
             .evict_first = e.evict_first,
+            .hit_count = e.hit_count,
+            .spilled_to_disk = e.spilled_to_disk,
+            .token_len = e.valid_tokens,
+            .prefix_hash = e.hash,
+            .parent_hash = parent_hash,
         };
 
         self.entries[victim].in_use = false;
         self.entries[victim].in_hash_table = false;
         self.entries[victim].is_root_tail = false;
         self.entries[victim].evict_first = false;
+        self.entries[victim].spilled_to_disk = false;
+        self.entries[victim].hit_count = 0;
+        self.entries[victim].hash = 0;
         self.entries[victim].parent_id = NONE_ID;
         self.entries[victim].gdn_snapshot_id = NO_SNAPSHOT;
         self.entries[victim].valid_tokens = 0;
@@ -1342,7 +1387,7 @@ pub const PrefixCache = struct {
 };
 
 // ===========================================================================
-// R10: Opt-In NVMe Persistent Prefix KV (`q8` / `FP4`) & `GDN` Cache
+// R10: Opt-In NVMe Persistent Prefix KV (`q8` / `FP4` / `fp16_tile`) & `GDN` Cache
 // ===========================================================================
 
 pub const DISK_PREFIX_MAGIC: [8]u8 = .{ 'A', 'M', 'K', 'V', 'P', 'C', '0', '1' };
@@ -1352,13 +1397,70 @@ pub const DiskKvFormat = enum(u8) {
     none = 0,
     retired_q8 = 1,
     mla_fp4 = 2,
+    fp16_tile = 3,
 
     pub fn label(self: DiskKvFormat) []const u8 {
         return switch (self) {
             .none => "none",
             .retired_q8 => "retired_q8",
             .mla_fp4 => "mla_fp4",
+            .fp16_tile => "fp16_tile",
         };
+    }
+
+    pub fn bytesPerLayer(
+        self: DiskKvFormat,
+        num_kv_heads: u32,
+        head_dim: u32,
+        chunk_tokens: u32,
+    ) DiskPrefixError!u32 {
+        return DiskPrefixCache.kvBytesPerLayer(self, num_kv_heads, head_dim, chunk_tokens);
+    }
+};
+
+/// Explicit SSD durability policy (`L3`, `ADR-0032`).
+pub const DurabilityMode = enum(u8) {
+    /// `F_NOCACHE` writes + atomic `rename` without `F_FULLFSYNC` stall;
+    /// cache artifacts are reconstructible and guarded by full CRC-32.
+    best_effort = 0,
+    /// Flush file via `F_FULLFSYNC` (or `fsync` fallback) prior to `close` +
+    /// `rename`, and `fsync` the parent directory fd after `rename`.
+    full_fsync = 1,
+};
+
+/// SARIA selective SSD spill admission policy (`E1`, `arXiv:2610.31169`, `ADR-0032`).
+pub const SariaAdmissionConfig = struct {
+    enabled: bool = true,
+    /// Minimum `PrefixCache` reuse count (`hit_count >= min_hit_count`) before
+    /// spilling to SSD (`0` admits cold single-use prefixes).
+    min_hit_count: u32 = 1,
+    /// Minimum prefix token count required before SSD spill (`512` default).
+    min_prefix_tokens: u32 = DEFAULT_BLOCK_TOKENS,
+    /// When `evict_first == true` (e.g. intra-tile ChatML boundary checkpoints),
+    /// require `hit_count >= min_hit_count + 1` to prioritize canonical blocks.
+    prefer_message_boundary: bool = true,
+    /// Rolling 24-hour SSD write budget in bytes (`8 GiB/day` default; `0` = unlimited).
+    daily_write_budget_bytes: u64 = 8 * 1024 * 1024 * 1024,
+};
+
+pub const SpillAdmissionCandidate = struct {
+    hit_count: u32 = 0,
+    prefix_tokens: u32 = 0,
+    evict_first: bool = false,
+    already_spilled: bool = false,
+    estimated_bytes: u64 = 0,
+};
+
+pub const AdmissionDecision = enum(u8) {
+    admit = 0,
+    reject_already_spilled = 1,
+    reject_low_hits = 2,
+    reject_short_prefix = 3,
+    reject_evict_first = 4,
+    reject_daily_budget = 5,
+
+    pub fn isAdmitted(self: AdmissionDecision) bool {
+        return self == .admit;
     }
 };
 
@@ -1395,7 +1497,7 @@ pub const DiskPrefixHeader = extern struct {
     pub fn computeCrc32(self: *const DiskPrefixHeader) u32 {
         var copy = self.*;
         copy.header_crc32 = 0;
-        return std.hash.Crc32.hash(std.mem.asBytes(&copy));
+        return amf.crc32(std.mem.asBytes(&copy));
     }
 
     pub fn kvFormat(self: *const DiskPrefixHeader) ?DiskKvFormat {
@@ -1451,6 +1553,12 @@ pub const DiskPrefixCacheConfig = struct {
     worker_io_policy: qos.DiskIoPolicy = .throttle,
     /// Optional external atomic counter incremented by `C3`–`C5` decode-critical cold-expert reads.
     external_cold_read_inflight: ?*const std.atomic.Value(u32) = null,
+    /// Maximum total bytes of `.amkvc` files retained in `cache_dir` (`0` = unlimited).
+    max_dir_bytes: u64 = 0,
+    /// Explicit durability mode (`best_effort` default vs `full_fsync`).
+    durability: DurabilityMode = .best_effort,
+    /// SARIA selective SSD spill admission policy (`E1`).
+    saria: SariaAdmissionConfig = .{},
 };
 
 pub const DiskSpillPayload = struct {
@@ -1484,6 +1592,13 @@ pub const DiskPrefixStats = struct {
     bytes_written: u64 = 0,
     bytes_read: u64 = 0,
     io_yields_for_cold_reads: u64 = 0,
+    orphans_cleaned: u64 = 0,
+    dir_evictions: u64 = 0,
+    spills_rejected_low_hits: u64 = 0,
+    spills_rejected_short: u64 = 0,
+    spills_rejected_evict_first: u64 = 0,
+    spills_rejected_daily_budget: u64 = 0,
+    daily_bytes_written: u64 = 0,
 };
 
 /// Opt-in NVMe persistent prefix KV (`R5` `q8` / `R7` `FP4`) & `GDN` snapshot
@@ -1513,6 +1628,9 @@ pub const DiskPrefixCache = struct {
         worker_qos: qos.QosClass,
         worker_io_policy: qos.DiskIoPolicy,
         external_cold_read_inflight: ?*const std.atomic.Value(u32),
+        max_dir_bytes: u64,
+        durability: DurabilityMode,
+        saria: SariaAdmissionConfig,
         internal_cold_reads: std.atomic.Value(u32),
 
         slots: []StagingSlot,
@@ -1528,9 +1646,14 @@ pub const DiskPrefixCache = struct {
         worker_init_err: ?qos.Error,
 
         mutex: std.c.pthread_mutex_t,
+        evict_mutex: std.c.pthread_mutex_t,
         work_cond: std.c.pthread_cond_t,
         done_cond: std.c.pthread_cond_t,
         init_cond: std.c.pthread_cond_t,
+
+        hourly_bytes: [24]u64,
+        last_budget_hour: i64,
+        pending_budget_bytes: u64,
 
         spills_enqueued: std.atomic.Value(u64),
         spills_completed: std.atomic.Value(u64),
@@ -1538,9 +1661,50 @@ pub const DiskPrefixCache = struct {
         spills_dropped_full: std.atomic.Value(u64),
         bytes_written: std.atomic.Value(u64),
         io_yields_for_cold_reads: std.atomic.Value(u64),
+        dir_evictions: std.atomic.Value(u64),
+        spills_rejected_low_hits: std.atomic.Value(u64),
+        spills_rejected_short: std.atomic.Value(u64),
+        spills_rejected_evict_first: std.atomic.Value(u64),
+        spills_rejected_daily_budget: std.atomic.Value(u64),
 
         fn cacheDirSlice(self: *const SharedState) []const u8 {
             return self.cache_dir[0..self.cache_dir_len];
+        }
+
+        fn monotonicHourIndex() i64 {
+            var ts: std.c.timespec = undefined;
+            if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) != 0) return 0;
+            const sec: i64 = @intCast(ts.sec);
+            return @divFloor(sec, 3600);
+        }
+
+        fn advanceBudgetHourLocked(self: *SharedState, now_hour: i64) void {
+            if (now_hour <= self.last_budget_hour) return;
+            const diff = now_hour - self.last_budget_hour;
+            if (diff >= 24) {
+                self.hourly_bytes = @splat(0);
+            } else {
+                var h = self.last_budget_hour + 1;
+                while (h <= now_hour) : (h += 1) {
+                    const idx: usize = @intCast(@mod(h, 24));
+                    self.hourly_bytes[idx] = 0;
+                }
+            }
+            self.last_budget_hour = now_hour;
+        }
+
+        fn recordDailyBytesLocked(self: *SharedState, bytes: u64) void {
+            const now_hour = monotonicHourIndex();
+            self.advanceBudgetHourLocked(now_hour);
+            const idx: usize = @intCast(@mod(now_hour, 24));
+            self.hourly_bytes[idx] +|= bytes;
+        }
+
+        fn currentDailyBytesLocked(self: *SharedState) u64 {
+            self.advanceBudgetHourLocked(monotonicHourIndex());
+            var sum: u64 = 0;
+            for (self.hourly_bytes) |b| sum +|= b;
+            return sum;
         }
 
         fn shouldYieldToColdReads(self: *const SharedState) bool {
@@ -1567,11 +1731,78 @@ pub const DiskPrefixCache = struct {
     max_gdn_bytes: usize,
     slot_capacity_bytes: usize,
     reload_scratch: []align(page.APPLE_PAGE_SIZE) u8,
+    reload_kv_staging: []align(page.APPLE_PAGE_SIZE) u8,
+    reload_gdn_staging: []align(page.APPLE_PAGE_SIZE) u8,
+    orphans_cleaned: u64,
     reloads_hit: u64,
     reloads_miss: u64,
     reloads_rejected_collision: u64,
     reloads_rejected_corrupt: u64,
     bytes_read: u64,
+
+    fn emptyPageAlignedSlice() []align(page.APPLE_PAGE_SIZE) u8 {
+        const ptr: [*]align(page.APPLE_PAGE_SIZE) u8 = @ptrFromInt(page.APPLE_PAGE_SIZE);
+        return ptr[0..0];
+    }
+
+    /// Exact lossless `fp16` `KvTilePair` (`K + V`) byte footprint per layer
+    /// (`(k_head_dim + v_head_dim) * 2 * num_kv_heads * chunk_tokens`, matching
+    /// `ami_kv_tile_create` IOSurface `data_bytes` for both K and V tiles).
+    pub fn fp16TilePairBytes(
+        num_kv_heads: u32,
+        k_head_dim: u32,
+        v_head_dim: u32,
+        chunk_tokens: u32,
+    ) DiskPrefixError!u32 {
+        if (num_kv_heads == 0 or k_head_dim == 0 or v_head_dim == 0 or chunk_tokens == 0) {
+            return error.InvalidConfig;
+        }
+        const rows = std.math.mul(usize, num_kv_heads, chunk_tokens) catch return error.Overflow;
+        const sum_dims = std.math.add(usize, k_head_dim, v_head_dim) catch return error.Overflow;
+        const elems = std.math.mul(usize, rows, sum_dims) catch return error.Overflow;
+        const bytes = std.math.mul(usize, elems, @sizeOf(f16)) catch return error.Overflow;
+        return std.math.cast(u32, bytes) orelse return error.Overflow;
+    }
+
+    /// Exact per-layer byte footprint for `kv_format`:
+    /// - `.retired_q8`: `RetiredKvQ8Pool.chunkStrideBytes` (`68 B / 64 dims`, 64-byte aligned per plane)
+    /// - `.fp16_tile`: lossless `2 * chunk_tokens * num_kv_heads * head_dim * 2`
+    /// - `.none`: `0`
+    /// (`mla_fp4` uses `hybrid.MlaFp4KvSpec.bytesPerToken() * chunk_tokens` and returns `error.FormatMismatch` here.)
+    pub fn kvBytesPerLayer(
+        kv_format: DiskKvFormat,
+        num_kv_heads: u32,
+        head_dim: u32,
+        chunk_tokens: u32,
+    ) DiskPrefixError!u32 {
+        return switch (kv_format) {
+            .none => 0,
+            .retired_q8 => attention.RetiredKvQ8Pool.chunkStrideBytes(.{
+                .num_kv_heads = num_kv_heads,
+                .head_dim = head_dim,
+                .chunk_tokens = chunk_tokens,
+                .max_chunks = 1,
+            }) catch |err| switch (err) {
+                error.Overflow => return error.Overflow,
+                else => return error.InvalidConfig,
+            },
+            .fp16_tile => try fp16TilePairBytes(num_kv_heads, head_dim, head_dim, chunk_tokens),
+            .mla_fp4 => return error.FormatMismatch,
+        };
+    }
+
+    /// Exact total KV bytes per persisted prefix artifact across `num_kv_layers`.
+    pub fn kvBytesPerArtifact(
+        kv_format: DiskKvFormat,
+        num_kv_layers: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        chunk_tokens: u32,
+    ) DiskPrefixError!usize {
+        if (num_kv_layers == 0) return error.InvalidConfig;
+        const per_layer = try kvBytesPerLayer(kv_format, num_kv_heads, head_dim, chunk_tokens);
+        return std.math.mul(usize, num_kv_layers, per_layer) catch return error.Overflow;
+    }
 
     pub fn init(allocator: std.mem.Allocator, cfg: DiskPrefixCacheConfig) DiskPrefixError!DiskPrefixCache {
         if (cfg.cache_dir.len == 0 or cfg.cache_dir.len + 96 >= std.fs.max_path_bytes) return error.PathTooLong;
@@ -1593,10 +1824,7 @@ pub const DiskPrefixCache = struct {
         else
             0;
         const slot_cap = page.APPLE_PAGE_SIZE + max_tok_bytes + max_kv_aligned + max_gdn_aligned;
-        const reload_scratch_len = @max(
-            @max(page.APPLE_PAGE_SIZE, max_tok_bytes),
-            @min(@max(max_kv_aligned, max_gdn_aligned), @as(usize, 256 * 1024)),
-        );
+        const reload_scratch_len = @max(page.APPLE_PAGE_SIZE, max_tok_bytes);
 
         const state = try allocator.create(SharedState);
         errdefer allocator.destroy(state);
@@ -1615,6 +1843,19 @@ pub const DiskPrefixCache = struct {
         const reload_scratch = try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), reload_scratch_len);
         errdefer allocator.free(reload_scratch);
 
+        const reload_kv_staging = if (max_kv_aligned > 0)
+            try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), max_kv_aligned)
+        else
+            emptyPageAlignedSlice();
+        errdefer if (reload_kv_staging.len > 0) allocator.free(reload_kv_staging);
+
+        const reload_gdn_staging = if (max_gdn_aligned > 0)
+            try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), max_gdn_aligned)
+        else
+            emptyPageAlignedSlice();
+        errdefer if (reload_gdn_staging.len > 0) allocator.free(reload_gdn_staging);
+
+        const init_hour = SharedState.monotonicHourIndex();
         state.* = .{
             .cache_dir = @splat(0),
             .cache_dir_len = cfg.cache_dir.len,
@@ -1624,6 +1865,9 @@ pub const DiskPrefixCache = struct {
             .worker_qos = cfg.worker_qos,
             .worker_io_policy = cfg.worker_io_policy,
             .external_cold_read_inflight = cfg.external_cold_read_inflight,
+            .max_dir_bytes = cfg.max_dir_bytes,
+            .durability = cfg.durability,
+            .saria = cfg.saria,
             .internal_cold_reads = .init(0),
             .slots = slots,
             .queue = @splat(0),
@@ -1636,15 +1880,24 @@ pub const DiskPrefixCache = struct {
             .worker_ready = .init(false),
             .worker_init_err = null,
             .mutex = std.c.PTHREAD_MUTEX_INITIALIZER,
+            .evict_mutex = std.c.PTHREAD_MUTEX_INITIALIZER,
             .work_cond = std.c.PTHREAD_COND_INITIALIZER,
             .done_cond = std.c.PTHREAD_COND_INITIALIZER,
             .init_cond = std.c.PTHREAD_COND_INITIALIZER,
+            .hourly_bytes = @splat(0),
+            .last_budget_hour = init_hour,
+            .pending_budget_bytes = 0,
             .spills_enqueued = .init(0),
             .spills_completed = .init(0),
             .spills_failed = .init(0),
             .spills_dropped_full = .init(0),
             .bytes_written = .init(0),
             .io_yields_for_cold_reads = .init(0),
+            .dir_evictions = .init(0),
+            .spills_rejected_low_hits = .init(0),
+            .spills_rejected_short = .init(0),
+            .spills_rejected_evict_first = .init(0),
+            .spills_rejected_daily_budget = .init(0),
         };
         @memcpy(state.cache_dir[0..cfg.cache_dir.len], cfg.cache_dir);
 
@@ -1656,6 +1909,9 @@ pub const DiskPrefixCache = struct {
             .max_gdn_bytes = cfg.max_gdn_bytes_per_artifact,
             .slot_capacity_bytes = slot_cap,
             .reload_scratch = reload_scratch,
+            .reload_kv_staging = reload_kv_staging,
+            .reload_gdn_staging = reload_gdn_staging,
+            .orphans_cleaned = 0,
             .reloads_hit = 0,
             .reloads_miss = 0,
             .reloads_rejected_collision = 0,
@@ -1663,8 +1919,10 @@ pub const DiskPrefixCache = struct {
             .bytes_read = 0,
         };
         // Only stop workers and destroy pthread sync primitives here; per-field
-        // errdefers above own freeing reload_scratch, staging slots, and state.
+        // errdefers above own freeing staging buffers, slots, and state.
         errdefer cache.stopWorkersAndDestroySync();
+
+        cache.orphans_cleaned = try cleanupOrphanTempFiles(state.cacheDirSlice());
 
         if (cfg.enable_async_worker) {
             cache.worker_thread = try std.Thread.spawn(.{}, workerMain, .{state});
@@ -1692,6 +1950,7 @@ pub const DiskPrefixCache = struct {
         _ = std.c.pthread_cond_destroy(&st.init_cond);
         _ = std.c.pthread_cond_destroy(&st.done_cond);
         _ = std.c.pthread_cond_destroy(&st.work_cond);
+        _ = std.c.pthread_mutex_destroy(&st.evict_mutex);
         _ = std.c.pthread_mutex_destroy(&st.mutex);
     }
 
@@ -1699,6 +1958,8 @@ pub const DiskPrefixCache = struct {
         const st = self.state;
         self.stopWorkersAndDestroySync();
 
+        if (self.reload_gdn_staging.len > 0) allocator.free(self.reload_gdn_staging);
+        if (self.reload_kv_staging.len > 0) allocator.free(self.reload_kv_staging);
         allocator.free(self.reload_scratch);
         for (st.slots) |slot| allocator.free(slot.buf);
         allocator.free(st.slots);
@@ -1719,6 +1980,9 @@ pub const DiskPrefixCache = struct {
 
     pub fn stats(self: *const DiskPrefixCache) DiskPrefixStats {
         const st = self.state;
+        _ = std.c.pthread_mutex_lock(&st.mutex);
+        const daily = st.currentDailyBytesLocked();
+        _ = std.c.pthread_mutex_unlock(&st.mutex);
         return .{
             .spills_enqueued = st.spills_enqueued.load(.monotonic),
             .spills_completed = st.spills_completed.load(.monotonic),
@@ -1731,7 +1995,74 @@ pub const DiskPrefixCache = struct {
             .bytes_written = st.bytes_written.load(.monotonic),
             .bytes_read = self.bytes_read,
             .io_yields_for_cold_reads = st.io_yields_for_cold_reads.load(.monotonic),
+            .orphans_cleaned = self.orphans_cleaned,
+            .dir_evictions = st.dir_evictions.load(.monotonic),
+            .spills_rejected_low_hits = st.spills_rejected_low_hits.load(.monotonic),
+            .spills_rejected_short = st.spills_rejected_short.load(.monotonic),
+            .spills_rejected_evict_first = st.spills_rejected_evict_first.load(.monotonic),
+            .spills_rejected_daily_budget = st.spills_rejected_daily_budget.load(.monotonic),
+            .daily_bytes_written = daily,
         };
+    }
+
+    /// Evaluates SARIA selective admission (`E1`) against hit count, prefix
+    /// token length, `evict_first` boundary preference, and rolling 24-hour SSD
+    /// write budget. Updates the corresponding rejection counters in `stats()`.
+    pub fn shouldAdmitSpill(self: *DiskPrefixCache, cand: SpillAdmissionCandidate) AdmissionDecision {
+        const st = self.state;
+        const saria = st.saria;
+        if (!saria.enabled) return .admit;
+        if (cand.already_spilled) return .reject_already_spilled;
+
+        if (cand.hit_count < saria.min_hit_count) {
+            _ = st.spills_rejected_low_hits.fetchAdd(1, .monotonic);
+            return .reject_low_hits;
+        }
+        if (cand.prefix_tokens < saria.min_prefix_tokens) {
+            _ = st.spills_rejected_short.fetchAdd(1, .monotonic);
+            return .reject_short_prefix;
+        }
+        if (saria.prefer_message_boundary and cand.evict_first) {
+            const req_hits = saria.min_hit_count +| 1;
+            if (cand.hit_count < req_hits) {
+                _ = st.spills_rejected_evict_first.fetchAdd(1, .monotonic);
+                return .reject_evict_first;
+            }
+        }
+        if (saria.daily_write_budget_bytes > 0) {
+            _ = std.c.pthread_mutex_lock(&st.mutex);
+            const daily = st.currentDailyBytesLocked() +| st.pending_budget_bytes;
+            _ = std.c.pthread_mutex_unlock(&st.mutex);
+            if (daily >= saria.daily_write_budget_bytes or
+                (cand.estimated_bytes > 0 and (daily +| cand.estimated_bytes) > saria.daily_write_budget_bytes))
+            {
+                _ = st.spills_rejected_daily_budget.fetchAdd(1, .monotonic);
+                return .reject_daily_budget;
+            }
+        }
+        return .admit;
+    }
+
+    /// Shifts the rolling 24h budget window forward by `hours` (for deterministic tests).
+    pub fn advanceDailyBudgetHoursForTest(self: *DiskPrefixCache, hours: u32) void {
+        const st = self.state;
+        _ = std.c.pthread_mutex_lock(&st.mutex);
+        defer _ = std.c.pthread_mutex_unlock(&st.mutex);
+        if (hours == 0) return;
+        if (hours >= 24) {
+            st.hourly_bytes = @splat(0);
+            return;
+        }
+        const now_hour = SharedState.monotonicHourIndex();
+        st.advanceBudgetHourLocked(now_hour);
+        var shifted: [24]u64 = @splat(0);
+        const shift: usize = @intCast(hours);
+        for (shift..24) |age| {
+            const src_hour = now_hour - @as(i64, @intCast(age - shift));
+            const dst_hour = now_hour - @as(i64, @intCast(age));
+            shifted[@intCast(@mod(dst_hour, 24))] = st.hourly_bytes[@intCast(@mod(src_hour, 24))];
+        }
+        st.hourly_bytes = shifted;
     }
 
     /// Packs `payload` into a preallocated 16 KiB-aligned staging slot with ZERO
@@ -1781,10 +2112,28 @@ pub const DiskPrefixCache = struct {
         st.queue[st.q_tail] = @intCast(slot_idx);
         st.q_tail = (st.q_tail + 1) % MAX_STAGING_SLOTS;
         st.q_count += 1;
+        st.pending_budget_bytes +|= total_bytes;
         _ = st.spills_enqueued.fetchAdd(1, .monotonic);
         _ = std.c.pthread_cond_signal(&st.work_cond);
         _ = std.c.pthread_mutex_unlock(&st.mutex);
         return true;
+    }
+
+    /// Evaluates SARIA admission (`shouldAdmitSpill`) and, if admitted, queues
+    /// `payload` via `spillAsync`. Returns `false` if rejected by SARIA or if
+    /// all staging slots are busy.
+    pub fn spillAsyncWithAdmission(
+        self: *DiskPrefixCache,
+        payload: DiskSpillPayload,
+        cand: SpillAdmissionCandidate,
+    ) DiskPrefixError!bool {
+        try self.validatePayload(payload);
+        var adj = cand;
+        if (adj.estimated_bytes == 0) {
+            adj.estimated_bytes = try estimateArtifactBytes(payload);
+        }
+        if (!self.shouldAdmitSpill(adj).isAdmitted()) return false;
+        return self.spillAsync(payload);
     }
 
     /// Synchronously writes a 16 KiB-aligned `F_NOCACHE` prefix artifact using
@@ -1824,12 +2173,33 @@ pub const DiskPrefixCache = struct {
             payload,
             st.slots[slot_idx].buf,
         );
+        _ = std.c.pthread_mutex_lock(&st.mutex);
+        st.pending_budget_bytes +|= total_bytes;
+        _ = std.c.pthread_mutex_unlock(&st.mutex);
+
         _ = st.spills_enqueued.fetchAdd(1, .monotonic);
-        writeArtifactAtomic(st, payload.prefix_hash, st.slots[slot_idx].buf[0..total_bytes]) catch |err| {
+        writeArtifactAtomic(st, payload.prefix_hash, st.slots[slot_idx].buf[0..total_bytes], total_bytes) catch |err| {
             _ = st.spills_failed.fetchAdd(1, .monotonic);
             return err;
         };
         _ = st.spills_completed.fetchAdd(1, .monotonic);
+    }
+
+    /// Evaluates SARIA admission (`shouldAdmitSpill`) and, if admitted, writes
+    /// `payload` synchronously via `spillSync`. Returns `false` if rejected by SARIA.
+    pub fn spillSyncWithAdmission(
+        self: *DiskPrefixCache,
+        payload: DiskSpillPayload,
+        cand: SpillAdmissionCandidate,
+    ) DiskPrefixError!bool {
+        try self.validatePayload(payload);
+        var adj = cand;
+        if (adj.estimated_bytes == 0) {
+            adj.estimated_bytes = try estimateArtifactBytes(payload);
+        }
+        if (!self.shouldAdmitSpill(adj).isAdmitted()) return false;
+        try self.spillSync(payload);
+        return true;
     }
 
     /// Blocks until all queued asynchronous spill writes finish.
@@ -1986,10 +2356,22 @@ pub const DiskPrefixCache = struct {
             return error.CorruptHeader;
         }
 
-        if (hdr.kv_data_bytes > kv_dst.len) return error.BufferTooSmall;
-        if (hdr.has_gdn_snapshot != 0 and hdr.gdn_state_bytes > 0) {
+        var kv_blob_usize: usize = 0;
+        var kv_len: usize = 0;
+        if (hdr.kv_blob_bytes > 0) {
+            kv_blob_usize = std.math.cast(usize, hdr.kv_blob_bytes) orelse return error.BufferTooSmall;
+            if (kv_blob_usize > self.reload_kv_staging.len) return error.BufferTooSmall;
+            kv_len = @intCast(hdr.kv_data_bytes);
+            if (kv_len > kv_dst.len) return error.BufferTooSmall;
+        }
+        var gdn_blob_usize: usize = 0;
+        var gdn_len: usize = 0;
+        if (hdr.has_gdn_snapshot != 0 and hdr.gdn_blob_bytes > 0) {
+            gdn_blob_usize = std.math.cast(usize, hdr.gdn_blob_bytes) orelse return error.BufferTooSmall;
+            if (gdn_blob_usize > self.reload_gdn_staging.len) return error.BufferTooSmall;
+            gdn_len = @intCast(hdr.gdn_state_bytes);
             const gd = gdn_dst orelse return error.BufferTooSmall;
-            if (hdr.gdn_state_bytes > gd.len) return error.BufferTooSmall;
+            if (gdn_len > gd.len) return error.BufferTooSmall;
         }
 
         // 2. Read full token slice blob, verify CRC32, and verify exact token equality.
@@ -1999,7 +2381,7 @@ pub const DiskPrefixCache = struct {
         try diskPreadExact(fd, tok_buf, hdr.tokens_offset);
         self.bytes_read += tok_blob_usize;
 
-        if (std.hash.Crc32.hash(tok_buf) != hdr.tokens_crc32) {
+        if (amf.crc32(tok_buf) != hdr.tokens_crc32) {
             self.reloads_rejected_corrupt += 1;
             return error.ChecksumMismatch;
         }
@@ -2009,25 +2391,35 @@ pub const DiskPrefixCache = struct {
             return null;
         }
 
-        // 3. Stream compressed KV tiles (`q8` or `FP4`) via F_NOCACHE pread and verify CRC32.
-        const kv_len: usize = @intCast(hdr.kv_data_bytes);
-        if (hdr.kv_blob_bytes > 0) {
-            const kv_crc = try self.streamSectionFromDisk(fd, hdr.kv_offset, hdr.kv_blob_bytes, kv_dst[0..kv_len]);
-            if (kv_crc != hdr.kv_crc32) {
+        // 3. L1 hardening: stream KV & GDN blobs into 16 KiB-aligned staging buffers
+        //    and validate BOTH CRC-32s with ARMv8 HW `amf.crc32` BEFORE touching caller
+        //    `kv_dst` / `gdn_dst` (prevents silent corruption on `ChecksumMismatch`).
+        if (kv_blob_usize > 0) {
+            const kv_stage = self.reload_kv_staging[0..kv_blob_usize];
+            try diskPreadExact(fd, kv_stage, hdr.kv_offset);
+            self.bytes_read += kv_blob_usize;
+            if (amf.crc32(kv_stage) != hdr.kv_crc32) {
                 self.reloads_rejected_corrupt += 1;
                 return error.ChecksumMismatch;
             }
         }
 
-        // 4. Stream optional GDN recurrent state snapshot and verify CRC32.
-        var gdn_len: usize = 0;
-        if (hdr.has_gdn_snapshot != 0 and hdr.gdn_blob_bytes > 0) {
-            gdn_len = @intCast(hdr.gdn_state_bytes);
-            const gdn_crc = try self.streamSectionFromDisk(fd, hdr.gdn_offset, hdr.gdn_blob_bytes, gdn_dst.?[0..gdn_len]);
-            if (gdn_crc != hdr.gdn_crc32) {
+        if (gdn_blob_usize > 0) {
+            const gdn_stage = self.reload_gdn_staging[0..gdn_blob_usize];
+            try diskPreadExact(fd, gdn_stage, hdr.gdn_offset);
+            self.bytes_read += gdn_blob_usize;
+            if (amf.crc32(gdn_stage) != hdr.gdn_crc32) {
                 self.reloads_rejected_corrupt += 1;
                 return error.ChecksumMismatch;
             }
+        }
+
+        // 4. All CRCs and exact token equality succeeded: commit staged payload to caller buffers.
+        if (kv_len > 0) {
+            @memcpy(kv_dst[0..kv_len], self.reload_kv_staging[0..kv_len]);
+        }
+        if (gdn_len > 0) {
+            @memcpy(gdn_dst.?[0..gdn_len], self.reload_gdn_staging[0..gdn_len]);
         }
 
         self.reloads_hit += 1;
@@ -2057,12 +2449,31 @@ pub const DiskPrefixCache = struct {
 
         var count: u32 = 0;
         while (std.c.readdir(dp)) |ent| {
-            const name = ent.name[0..ent.namlen];
+            const name = direntName(ent);
             if (std.mem.startsWith(u8, name, prefix) and std.mem.endsWith(u8, name, ".amkvc")) {
                 count += 1;
             }
         }
         return count;
+    }
+
+    fn direntName(ent: *const std.c.dirent) []const u8 {
+        if (comptime @hasField(std.c.dirent, "namlen")) {
+            return ent.name[0..ent.namlen];
+        } else {
+            return std.mem.sliceTo(&ent.name, 0);
+        }
+    }
+
+    fn estimateArtifactBytes(payload: DiskSpillPayload) DiskPrefixError!usize {
+        const tok_raw_bytes = std.math.mul(usize, payload.tokens.len, @sizeOf(u32)) catch return error.PayloadTooLarge;
+        const tok_blob_bytes = try page.alignUp(tok_raw_bytes);
+        const kv_blob_bytes = if (payload.kv_bytes.len > 0) try page.alignUp(payload.kv_bytes.len) else 0;
+        const gdn_slice = payload.gdn_bytes orelse &.{};
+        const gdn_blob_bytes = if (gdn_slice.len > 0) try page.alignUp(gdn_slice.len) else 0;
+        const sum1 = std.math.add(usize, page.APPLE_PAGE_SIZE, tok_blob_bytes) catch return error.PayloadTooLarge;
+        const sum2 = std.math.add(usize, sum1, kv_blob_bytes) catch return error.PayloadTooLarge;
+        return std.math.add(usize, sum2, gdn_blob_bytes) catch return error.PayloadTooLarge;
     }
 
     fn validatePayload(self: *const DiskPrefixCache, payload: DiskSpillPayload) DiskPrefixError!void {
@@ -2073,30 +2484,6 @@ pub const DiskPrefixCache = struct {
         if (payload.gdn_bytes) |gb| {
             if (gb.len > self.max_gdn_bytes) return error.PayloadTooLarge;
         }
-    }
-
-    fn streamSectionFromDisk(
-        self: *DiskPrefixCache,
-        fd: std.c.fd_t,
-        file_offset: u64,
-        blob_bytes: u64,
-        dst: []u8,
-    ) DiskPrefixError!u32 {
-        var hasher = std.hash.Crc32.init();
-        var done: u64 = 0;
-        while (done < blob_bytes) {
-            const take: usize = @intCast(@min(blob_bytes - done, @as(u64, self.reload_scratch.len)));
-            const chunk = self.reload_scratch[0..take];
-            try diskPreadExact(fd, chunk, file_offset + done);
-            self.bytes_read += take;
-            hasher.update(chunk);
-            if (done < dst.len) {
-                const copy_n: usize = @min(dst.len - @as(usize, @intCast(done)), take);
-                @memcpy(dst[@intCast(done) .. @as(usize, @intCast(done)) + copy_n], chunk[0..copy_n]);
-            }
-            done += take;
-        }
-        return hasher.final();
     }
 
     fn packArtifactIntoBuffer(
@@ -2121,18 +2508,18 @@ pub const DiskPrefixCache = struct {
         @memset(buf[0..total_bytes], 0);
 
         @memcpy(buf[tokens_offset .. tokens_offset + tok_raw_bytes], std.mem.sliceAsBytes(payload.tokens));
-        const tok_crc = std.hash.Crc32.hash(buf[tokens_offset .. tokens_offset + tok_blob_bytes]);
+        const tok_crc = amf.crc32(buf[tokens_offset .. tokens_offset + tok_blob_bytes]);
 
         var kv_crc: u32 = 0;
         if (kv_blob_bytes > 0) {
             @memcpy(buf[kv_offset .. kv_offset + payload.kv_bytes.len], payload.kv_bytes);
-            kv_crc = std.hash.Crc32.hash(buf[kv_offset .. kv_offset + kv_blob_bytes]);
+            kv_crc = amf.crc32(buf[kv_offset .. kv_offset + kv_blob_bytes]);
         }
 
         var gdn_crc: u32 = 0;
         if (gdn_blob_bytes > 0) {
             @memcpy(buf[gdn_offset .. gdn_offset + gdn_slice.len], gdn_slice);
-            gdn_crc = std.hash.Crc32.hash(buf[gdn_offset .. gdn_offset + gdn_blob_bytes]);
+            gdn_crc = amf.crc32(buf[gdn_offset .. gdn_offset + gdn_blob_bytes]);
         }
 
         var hdr: DiskPrefixHeader = .{
@@ -2168,7 +2555,12 @@ pub const DiskPrefixCache = struct {
         return total_bytes;
     }
 
-    fn writeArtifactAtomic(st: *SharedState, prefix_hash: u64, data: []const u8) DiskPrefixError!void {
+    fn writeArtifactAtomic(
+        st: *SharedState,
+        prefix_hash: u64,
+        data: []const u8,
+        pending_reserved: usize,
+    ) DiskPrefixError!void {
         std.debug.assert((data.len % page.APPLE_PAGE_SIZE) == 0);
         var final_buf: [std.fs.max_path_bytes]u8 = undefined;
         const final_z = try formatArtifactPath(
@@ -2178,19 +2570,39 @@ pub const DiskPrefixCache = struct {
             prefix_hash,
             &final_buf,
         );
+        const final_name = if (std.mem.lastIndexOfScalar(u8, final_z, '/')) |slash|
+            final_z[slash + 1 ..]
+        else
+            final_z[0..];
 
+        const pid = std.c.getpid();
         const seq = st.temp_seq.fetchAdd(1, .monotonic);
         var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const tmp_raw = std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}.tmp.{d}", .{
+        const tmp_raw = std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}.tmp.{d}.{d}", .{
             final_z,
+            pid,
             seq,
-        }) catch return error.PathTooLong;
+        }) catch {
+            _ = std.c.pthread_mutex_lock(&st.mutex);
+            st.pending_budget_bytes -|= pending_reserved;
+            _ = std.c.pthread_mutex_unlock(&st.mutex);
+            return error.PathTooLong;
+        };
         tmp_buf[tmp_raw.len] = 0;
         const tmp_z: [:0]const u8 = tmp_buf[0..tmp_raw.len :0];
 
+        var written: usize = 0;
+        var budget_recorded = false;
+        errdefer if (!budget_recorded) {
+            _ = std.c.pthread_mutex_lock(&st.mutex);
+            if (written > 0) st.recordDailyBytesLocked(@intCast(written));
+            st.pending_budget_bytes -|= pending_reserved;
+            _ = std.c.pthread_mutex_unlock(&st.mutex);
+        };
+
         const fd = std.c.open(
             tmp_z.ptr,
-            .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+            .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true },
             @as(std.c.mode_t, 0o644),
         );
         if (fd < 0) return error.OpenFailed;
@@ -2202,7 +2614,6 @@ pub const DiskPrefixCache = struct {
 
         if (std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1)) != 0) return error.FcntlFailed;
 
-        var written: usize = 0;
         while (written < data.len) {
             st.waitWhileColdReadsActive();
             const take = @min(st.write_chunk_bytes, data.len - written);
@@ -2210,12 +2621,174 @@ pub const DiskPrefixCache = struct {
             written += take;
             _ = st.bytes_written.fetchAdd(take, .monotonic);
         }
-        st.waitWhileColdReadsActive();
-        if (std.c.fsync(fd) != 0) return error.WriteFailed;
+
+        _ = std.c.pthread_mutex_lock(&st.mutex);
+        st.recordDailyBytesLocked(@intCast(written));
+        st.pending_budget_bytes -|= pending_reserved;
+        _ = std.c.pthread_mutex_unlock(&st.mutex);
+        budget_recorded = true;
+
+        if (st.durability == .full_fsync) {
+            st.waitWhileColdReadsActive();
+            try syncFileFull(fd);
+        }
         _ = std.c.close(fd);
         closed = true;
 
         if (std.c.rename(tmp_z.ptr, final_z.ptr) != 0) return error.RenameFailed;
+        if (st.durability == .full_fsync) {
+            try syncDirectory(st.cacheDirSlice());
+        }
+        if (st.max_dir_bytes > 0) {
+            try evictDirIfOverBudget(st, final_name);
+        }
+    }
+
+    fn syncFileFull(fd: std.c.fd_t) DiskPrefixError!void {
+        if (comptime @hasDecl(std.c.F, "FULLFSYNC")) {
+            if (std.c.fcntl(fd, std.c.F.FULLFSYNC, @as(c_int, 0)) != 0) return error.WriteFailed;
+        } else {
+            if (std.c.fsync(fd) != 0) return error.WriteFailed;
+        }
+    }
+
+    fn syncDirectory(dir_path: []const u8) DiskPrefixError!void {
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (dir_path.len == 0 or dir_path.len >= dir_buf.len) return error.PathTooLong;
+        @memcpy(dir_buf[0..dir_path.len], dir_path);
+        dir_buf[dir_path.len] = 0;
+        const dir_z: [:0]const u8 = dir_buf[0..dir_path.len :0];
+        const dfd = std.c.open(dir_z.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, @as(std.c.mode_t, 0));
+        if (dfd < 0) return error.DirectoryFailed;
+        defer _ = std.c.close(dfd);
+        if (std.c.fsync(dfd) != 0) return error.WriteFailed;
+    }
+
+    fn joinDirPathZ(
+        dir_path: []const u8,
+        name: []const u8,
+        buf: *[std.fs.max_path_bytes]u8,
+    ) DiskPrefixError![:0]const u8 {
+        const sep = if (std.mem.endsWith(u8, dir_path, "/")) "" else "/";
+        const raw = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}{s}{s}", .{
+            dir_path,
+            sep,
+            name,
+        }) catch return error.PathTooLong;
+        buf[raw.len] = 0;
+        return buf[0..raw.len :0];
+    }
+
+    fn cleanupOrphanTempFiles(dir_path: []const u8) DiskPrefixError!u64 {
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (dir_path.len == 0 or dir_path.len >= dir_buf.len) return error.PathTooLong;
+        @memcpy(dir_buf[0..dir_path.len], dir_path);
+        dir_buf[dir_path.len] = 0;
+        const dp = std.c.opendir(dir_buf[0..dir_path.len :0].ptr) orelse return error.DirectoryFailed;
+        defer _ = std.c.closedir(dp);
+
+        var cleaned: u64 = 0;
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        while (std.c.readdir(dp)) |ent| {
+            const name = direntName(ent);
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            const tmp_idx = std.mem.indexOf(u8, name, ".tmp.") orelse continue;
+            if (tmp_idx + 5 >= name.len) continue;
+            const path_z = try joinDirPathZ(dir_path, name, &path_buf);
+            var st_file: std.c.Stat = undefined;
+            if (std.c.stat(path_z.ptr, &st_file) != 0) continue;
+            if (!std.c.S.ISREG(st_file.mode)) continue;
+            if (std.c.unlink(path_z.ptr) == 0) {
+                cleaned += 1;
+            }
+        }
+        return cleaned;
+    }
+
+    fn evictDirIfOverBudget(st_shared: *SharedState, protected_name: []const u8) DiskPrefixError!void {
+        _ = std.c.pthread_mutex_lock(&st_shared.evict_mutex);
+        defer _ = std.c.pthread_mutex_unlock(&st_shared.evict_mutex);
+
+        const Cand = struct {
+            name: [256]u8 = undefined,
+            name_len: u16 = 0,
+            size: u64 = 0,
+            mtime_sec: i64 = 0,
+            mtime_nsec: i64 = 0,
+
+            fn olderThan(a: @This(), b: @This()) bool {
+                if (a.mtime_sec != b.mtime_sec) return a.mtime_sec < b.mtime_sec;
+                return a.mtime_nsec < b.mtime_nsec;
+            }
+        };
+
+        const dir_slice = st_shared.cacheDirSlice();
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (dir_slice.len == 0 or dir_slice.len >= dir_buf.len) return error.PathTooLong;
+        @memcpy(dir_buf[0..dir_slice.len], dir_slice);
+        dir_buf[dir_slice.len] = 0;
+        const dir_z: [:0]const u8 = dir_buf[0..dir_slice.len :0];
+
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        while (true) {
+            var oldest: [16]Cand = undefined;
+            var oldest_len: usize = 0;
+            var total_bytes: u64 = 0;
+
+            {
+                const dp = std.c.opendir(dir_z.ptr) orelse return error.DirectoryFailed;
+                defer _ = std.c.closedir(dp);
+
+                while (std.c.readdir(dp)) |ent| {
+                    const name = direntName(ent);
+                    if (!std.mem.endsWith(u8, name, ".amkvc")) continue;
+                    if (name.len == 0 or name.len > 255) continue;
+                    const path_z = try joinDirPathZ(dir_slice, name, &path_buf);
+                    var st_file: std.c.Stat = undefined;
+                    if (std.c.stat(path_z.ptr, &st_file) != 0) continue;
+                    if (!std.c.S.ISREG(st_file.mode)) continue;
+
+                    const fsize: u64 = @intCast(@max(@as(i64, 0), st_file.size));
+                    total_bytes +|= fsize;
+                    if (std.mem.eql(u8, name, protected_name)) continue;
+
+                    const mt = st_file.mtime();
+                    var cand: Cand = .{
+                        .name_len = @intCast(name.len),
+                        .size = fsize,
+                        .mtime_sec = @intCast(mt.sec),
+                        .mtime_nsec = @intCast(mt.nsec),
+                    };
+                    @memcpy(cand.name[0..name.len], name);
+
+                    var pos = oldest_len;
+                    while (pos > 0 and cand.olderThan(oldest[pos - 1])) : (pos -= 1) {
+                        if (pos < oldest.len) {
+                            oldest[pos] = oldest[pos - 1];
+                        }
+                    }
+                    if (pos < oldest.len) {
+                        oldest[pos] = cand;
+                        if (oldest_len < oldest.len) oldest_len += 1;
+                    }
+                }
+            }
+
+            if (total_bytes <= st_shared.max_dir_bytes or oldest_len == 0) break;
+
+            var unlinked_any = false;
+            for (oldest[0..oldest_len]) |cand| {
+                if (total_bytes <= st_shared.max_dir_bytes) break;
+                const cname = cand.name[0..cand.name_len];
+                const path_z = try joinDirPathZ(dir_slice, cname, &path_buf);
+                if (std.c.unlink(path_z.ptr) == 0) {
+                    total_bytes -|= cand.size;
+                    _ = st_shared.dir_evictions.fetchAdd(1, .monotonic);
+                    unlinked_any = true;
+                }
+            }
+            if (total_bytes <= st_shared.max_dir_bytes or !unlinked_any) break;
+        }
     }
 
     fn workerMain(st: *SharedState) void {
@@ -2252,7 +2825,7 @@ pub const DiskPrefixCache = struct {
             const prefix_hash = st.slots[slot_idx].prefix_hash;
             _ = std.c.pthread_mutex_unlock(&st.mutex);
 
-            if (writeArtifactAtomic(st, prefix_hash, st.slots[slot_idx].buf[0..total_bytes])) {
+            if (writeArtifactAtomic(st, prefix_hash, st.slots[slot_idx].buf[0..total_bytes], total_bytes)) {
                 _ = st.spills_completed.fetchAdd(1, .monotonic);
             } else |_| {
                 _ = st.spills_failed.fetchAdd(1, .monotonic);
@@ -3715,7 +4288,7 @@ test "H1 DiskPrefixCache.init worker QoS failure cleans up without double-free o
     }));
 
     // Verify pre-spawn allocation failures also unwind cleanly with zero leaks.
-    for (0..5) |fail_idx| {
+    for (0..7) |fail_idx| {
         var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
         try std.testing.expectError(error.OutOfMemory, DiskPrefixCache.init(fa.allocator(), .{
             .cache_dir = cache_dir,
@@ -3723,10 +4296,463 @@ test "H1 DiskPrefixCache.init worker QoS failure cleans up without double-free o
             .amf_dir_crc32 = 0x5566_7788,
             .max_tokens_per_artifact = 16,
             .max_kv_bytes_per_artifact = page.APPLE_PAGE_SIZE,
-            .max_gdn_bytes_per_artifact = 0,
+            .max_gdn_bytes_per_artifact = page.APPLE_PAGE_SIZE,
             .max_pending_spills = 2,
             .write_chunk_bytes = page.APPLE_PAGE_SIZE,
             .enable_async_worker = true,
         }));
     }
+}
+
+test "L1 DiskPrefixCache.reload validates KV and GDN CRC-32 in staging before touching dst buffers" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/l1_staging", .{tmp.sub_path});
+
+    // Verify amf.crc32 is bit-identical to std.hash.Crc32 across alignments & lengths.
+    var pattern: [page.APPLE_PAGE_SIZE + 65]u8 = undefined;
+    for (&pattern, 0..) |*b, i| b.* = @truncate((i * 73 + 19) & 0xFF);
+    for ([_]usize{ 0, 1, 3, 7, 13, 64, 144, 1024, page.APPLE_PAGE_SIZE }) |len| {
+        for ([_]usize{ 0, 1, 3, 7 }) |off| {
+            const slice = pattern[off .. off + len];
+            try std.testing.expectEqual(std.hash.Crc32.hash(slice), amf.crc32(slice));
+        }
+    }
+
+    const amf_hdr_crc: u32 = 0x2233_4455;
+    const amf_dir_crc: u32 = 0x6677_8899;
+    const tokens = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    const p_hash = hashPrefix(&tokens, 8);
+    const kv_len: usize = 8192;
+    const gdn_len: usize = 4096;
+
+    const kv_src = try gpa.alloc(u8, kv_len);
+    defer gpa.free(kv_src);
+    for (kv_src, 0..) |*b, i| b.* = @truncate((i * 17 + 3) & 0xFF);
+
+    const gdn_src = try gpa.alloc(u8, gdn_len);
+    defer gpa.free(gdn_src);
+    for (gdn_src, 0..) |*b, i| b.* = @truncate((i * 29 + 11) & 0xFF);
+
+    var disk = try DiskPrefixCache.init(gpa, .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = amf_hdr_crc,
+        .amf_dir_crc32 = amf_dir_crc,
+        .max_tokens_per_artifact = 16,
+        .max_kv_bytes_per_artifact = kv_len,
+        .max_gdn_bytes_per_artifact = gdn_len,
+        .enable_async_worker = false,
+    });
+    defer disk.deinit(gpa);
+
+    try disk.spillSync(.{
+        .prefix_hash = p_hash,
+        .tokens = &tokens,
+        .num_kv_layers = 2,
+        .kv_format = .retired_q8,
+        .quant_profile_tag = 0x0840,
+        .kv_bytes_per_layer = kv_len / 2,
+        .kv_bytes = kv_src,
+        .gdn_bytes = gdn_src,
+    });
+
+    var art_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const art_z = try DiskPrefixCache.formatArtifactPath(cache_dir, amf_hdr_crc, amf_dir_crc, p_hash, &art_buf);
+
+    // Read header to locate KV & GDN offsets.
+    var page0: [page.APPLE_PAGE_SIZE]u8 = undefined;
+    {
+        const rfd = std.c.open(art_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        try std.testing.expect(rfd >= 0);
+        defer _ = std.c.close(rfd);
+        try DiskPrefixCache.diskPreadExact(rfd, &page0, 0);
+    }
+    var hdr: DiskPrefixHeader = undefined;
+    @memcpy(std.mem.asBytes(&hdr), page0[0..@sizeOf(DiskPrefixHeader)]);
+
+    const kv_dst = try gpa.alloc(u8, kv_len);
+    defer gpa.free(kv_dst);
+    const gdn_dst = try gpa.alloc(u8, gdn_len);
+    defer gpa.free(gdn_dst);
+
+    // 1. Corrupt 1 byte in KV blob -> ChecksumMismatch AND 0xA5 sentinels untouched!
+    {
+        const wfd = std.c.open(art_z.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+        try std.testing.expect(wfd >= 0);
+        defer _ = std.c.close(wfd);
+        var b: [1]u8 = undefined;
+        try DiskPrefixCache.diskPreadExact(wfd, &b, hdr.kv_offset + 7);
+        b[0] ^= 0x01;
+        try DiskPrefixCache.diskPwriteExact(wfd, &b, hdr.kv_offset + 7);
+    }
+    @memset(kv_dst, 0xA5);
+    @memset(gdn_dst, 0xA5);
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        disk.reload(p_hash, &tokens, .retired_q8, 0x0840, kv_dst, gdn_dst),
+    );
+    try std.testing.expect(std.mem.allEqual(u8, kv_dst, 0xA5));
+    try std.testing.expect(std.mem.allEqual(u8, gdn_dst, 0xA5));
+
+    // Restore KV byte, then flip 1 byte in GDN blob -> ChecksumMismatch AND BOTH 0xA5 sentinels untouched!
+    {
+        const wfd = std.c.open(art_z.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+        try std.testing.expect(wfd >= 0);
+        defer _ = std.c.close(wfd);
+        var b: [1]u8 = undefined;
+        try DiskPrefixCache.diskPreadExact(wfd, &b, hdr.kv_offset + 7);
+        b[0] ^= 0x01;
+        try DiskPrefixCache.diskPwriteExact(wfd, &b, hdr.kv_offset + 7);
+
+        try DiskPrefixCache.diskPreadExact(wfd, &b, hdr.gdn_offset + 13);
+        b[0] ^= 0x80;
+        try DiskPrefixCache.diskPwriteExact(wfd, &b, hdr.gdn_offset + 13);
+    }
+    @memset(kv_dst, 0xA5);
+    @memset(gdn_dst, 0xA5);
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        disk.reload(p_hash, &tokens, .retired_q8, 0x0840, kv_dst, gdn_dst),
+    );
+    try std.testing.expect(std.mem.allEqual(u8, kv_dst, 0xA5));
+    try std.testing.expect(std.mem.allEqual(u8, gdn_dst, 0xA5));
+}
+
+test "L2 DiskPrefixCache cleans orphan temp files on init and enforces max_dir_bytes oldest-mtime LRU eviction" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/l2_evict", .{tmp.sub_path});
+    try DiskPrefixCache.ensureDirExists(cache_dir);
+
+    // Pre-create stale *.tmp.99999.0 orphan and an unrelated non-.amkvc sentinel file.
+    var orphan_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const orphan_z = try DiskPrefixCache.joinDirPathZ(cache_dir, "pc_11223344_55667788_0000000000000001.amkvc.tmp.99999.0", &orphan_buf);
+    {
+        const ofd = std.c.open(orphan_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(ofd >= 0);
+        _ = std.c.close(ofd);
+    }
+    var keep_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const keep_z = try DiskPrefixCache.joinDirPathZ(cache_dir, "sentinel_keep.txt", &keep_buf);
+    {
+        const kfd = std.c.open(keep_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try std.testing.expect(kfd >= 0);
+        _ = std.c.close(kfd);
+    }
+
+    const kv_len: usize = page.APPLE_PAGE_SIZE;
+    // Each artifact is 3 pages (48 KiB): page0 + tokens page + kv page. Cap dir at 2 artifacts (96 KiB).
+    const one_artifact_bytes: u64 = 3 * page.APPLE_PAGE_SIZE;
+    var disk = try DiskPrefixCache.init(gpa, .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = 0x1122_3344,
+        .amf_dir_crc32 = 0x5566_7788,
+        .max_tokens_per_artifact = 16,
+        .max_kv_bytes_per_artifact = kv_len,
+        .max_dir_bytes = one_artifact_bytes * 2,
+        .enable_async_worker = false,
+    });
+    defer disk.deinit(gpa);
+
+    try std.testing.expectEqual(@as(u64, 1), disk.stats().orphans_cleaned);
+    var st_orphan: std.c.Stat = undefined;
+    try std.testing.expect(std.c.stat(orphan_z.ptr, &st_orphan) != 0);
+
+    var kv_src: [kv_len]u8 = undefined;
+    var kv_out: [kv_len]u8 = undefined;
+    var hashes: [4]u64 = undefined;
+    var toks_all: [4][4]u32 = undefined;
+    for (0..4) |i| {
+        toks_all[i] = .{ @intCast(100 + i), 1, 2, 3 };
+        hashes[i] = hashPrefix(&toks_all[i], 4);
+        @memset(&kv_src, @intCast(0x20 + i));
+        try disk.spillSync(.{
+            .prefix_hash = hashes[i],
+            .tokens = &toks_all[i],
+            .num_kv_layers = 1,
+            .kv_format = .retired_q8,
+            .quant_profile_tag = 0x0840,
+            .kv_bytes_per_layer = kv_len,
+            .kv_bytes = &kv_src,
+        });
+        var ts: std.c.timespec = .{ .sec = 0, .nsec = 5 * std.time.ns_per_ms };
+        _ = std.c.nanosleep(&ts, null);
+    }
+
+    const st = disk.stats();
+    try std.testing.expect(st.dir_evictions >= 2);
+    try std.testing.expectEqual(@as(u32, 2), try disk.countModelArtifacts());
+
+    // Oldest 2 evicted, newest 2 still reload cleanly, and non-.amkvc file untouched.
+    try std.testing.expect((try disk.reload(hashes[0], &toks_all[0], .retired_q8, 0x0840, &kv_out, null)) == null);
+    try std.testing.expect((try disk.reload(hashes[1], &toks_all[1], .retired_q8, 0x0840, &kv_out, null)) == null);
+    for ([_]usize{ 2, 3 }) |idx| {
+        const hit = (try disk.reload(hashes[idx], &toks_all[idx], .retired_q8, 0x0840, &kv_out, null)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(kv_len, hit.kv_bytes_loaded);
+        try std.testing.expect(std.mem.allEqual(u8, &kv_out, @intCast(0x20 + idx)));
+    }
+    var st_keep: std.c.Stat = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.stat(keep_z.ptr, &st_keep));
+}
+
+test "L3 DiskPrefixCache supports explicit best_effort and full_fsync durability modes" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const kv_len: usize = page.APPLE_PAGE_SIZE;
+    var kv_src: [kv_len]u8 = undefined;
+    var kv_out: [kv_len]u8 = undefined;
+    const tokens = [_]u32{ 501, 502, 503, 504 };
+    const p_hash = hashPrefix(&tokens, 4);
+
+    for ([_]DurabilityMode{ .best_effort, .full_fsync }) |mode| {
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/l3_{s}", .{
+            tmp.sub_path,
+            @tagName(mode),
+        });
+        @memset(&kv_src, if (mode == .best_effort) 0x4B else 0x5A);
+
+        var disk = try DiskPrefixCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = 0xCAFE_BABE,
+            .amf_dir_crc32 = 0xDEAD_BEEF,
+            .max_tokens_per_artifact = 16,
+            .max_kv_bytes_per_artifact = kv_len,
+            .durability = mode,
+            .enable_async_worker = true,
+        });
+        defer disk.deinit(gpa);
+
+        try std.testing.expect(try disk.spillAsync(.{
+            .prefix_hash = p_hash,
+            .tokens = &tokens,
+            .num_kv_layers = 1,
+            .kv_format = .retired_q8,
+            .quant_profile_tag = 0x0840,
+            .kv_bytes_per_layer = kv_len,
+            .kv_bytes = &kv_src,
+        }));
+        disk.flush();
+
+        @memset(&kv_out, 0);
+        const hit = (try disk.reload(p_hash, &tokens, .retired_q8, 0x0840, &kv_out, null)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(kv_len, hit.kv_bytes_loaded);
+        try std.testing.expectEqualSlices(u8, &kv_src, &kv_out);
+    }
+}
+
+test "E1 SARIA selective admission filters cold/short/evict_first spills, enforces daily budget, and tracks PrefixCache hit_count" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/e1_saria", .{tmp.sub_path});
+
+    // 1. PrefixCache hit_count tracking on matchAndPin + markSpilledToDisk + EvictedEntry propagation.
+    {
+        const spec: PrefixCacheSpec = .{ .max_entries = 4, .block_tokens = 4, .num_kv_layers = 1 };
+        const need = try PrefixCache.requiredBytes(spec);
+        var arena = try arena_mod.WiredArena.init(need, makeTestBudget(need));
+        defer arena.deinit();
+
+        var pc = try PrefixCache.init(&arena, spec);
+        const h0 = [1]KvBlockHandle{.{ .k_tex_id = 1, .v_tex_id = 2, .pool_slot_id = 0, .storage = .active_tile }};
+        const blk0 = [_]u32{ 10, 11, 12, 13 };
+        const blk1 = [_]u32{ 20, 21, 22, 23 };
+
+        const r0 = try pc.insertFullBlock(NONE_ID, &blk0, &h0, .{});
+        const r1 = try pc.insertFullBlock(r0.entry_id, &blk1, &h0, .{});
+        try std.testing.expectEqual(@as(u32, 0), (try pc.entryInfo(r0.entry_id)).hit_count);
+        try std.testing.expectEqual(@as(u32, 0), (try pc.entryInfo(r1.entry_id)).hit_count);
+
+        var prompt = [_]u32{ 10, 11, 12, 13, 20, 21, 22, 23 };
+        var full_ids: [2]u32 = undefined;
+        var m1 = try pc.matchAndPin(&prompt, &full_ids, .{});
+        try pc.releaseMatch(&m1, &full_ids);
+        var m2 = try pc.matchAndPin(&prompt, &full_ids, .{});
+        try pc.releaseMatch(&m2, &full_ids);
+
+        try std.testing.expectEqual(@as(u32, 2), (try pc.entryInfo(r1.entry_id)).hit_count);
+        try pc.markSpilledToDisk(r1.entry_id);
+        try std.testing.expect((try pc.entryInfo(r1.entry_id)).spilled_to_disk);
+        try std.testing.expectEqual(hashBlock(0, &blk0), try pc.entryParentHash(r1.entry_id));
+
+        const ev1 = try pc.evictLru(null);
+        try std.testing.expectEqual(@as(u32, 2), ev1.hit_count);
+        try std.testing.expect(ev1.spilled_to_disk);
+        try std.testing.expectEqual(@as(u32, 4), ev1.token_len);
+        try std.testing.expectEqual(hashBlock(hashBlock(0, &blk0), &blk1), ev1.prefix_hash);
+        try std.testing.expectEqual(hashBlock(0, &blk0), ev1.parent_hash);
+    }
+
+    // 2. DiskPrefixCache SARIA policy gating & rolling daily write budget.
+    const kv_len: usize = page.APPLE_PAGE_SIZE;
+    // One artifact with <= 512 tokens + 16 KiB KV = 48 KiB (page0 + tok page + kv page).
+    const one_art_bytes: u64 = 3 * page.APPLE_PAGE_SIZE;
+    var disk = try DiskPrefixCache.init(gpa, .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = 0x1357_2468,
+        .amf_dir_crc32 = 0xACE0_BDF1,
+        .max_tokens_per_artifact = DEFAULT_BLOCK_TOKENS,
+        .max_kv_bytes_per_artifact = kv_len,
+        .enable_async_worker = false,
+        .saria = .{
+            .enabled = true,
+            .min_hit_count = 1,
+            .min_prefix_tokens = DEFAULT_BLOCK_TOKENS,
+            .prefer_message_boundary = true,
+            .daily_write_budget_bytes = one_art_bytes, // fits exactly 1 artifact
+        },
+    });
+    defer disk.deinit(gpa);
+
+    // Rejects hit_count == 0
+    try std.testing.expectEqual(
+        AdmissionDecision.reject_low_hits,
+        disk.shouldAdmitSpill(.{ .hit_count = 0, .prefix_tokens = DEFAULT_BLOCK_TOKENS, .evict_first = false }),
+    );
+    // Rejects short < min_prefix_tokens
+    try std.testing.expectEqual(
+        AdmissionDecision.reject_short_prefix,
+        disk.shouldAdmitSpill(.{ .hit_count = 1, .prefix_tokens = DEFAULT_BLOCK_TOKENS - 1, .evict_first = false }),
+    );
+    // Rejects evict_first == true at hit_count == 1
+    try std.testing.expectEqual(
+        AdmissionDecision.reject_evict_first,
+        disk.shouldAdmitSpill(.{ .hit_count = 1, .prefix_tokens = DEFAULT_BLOCK_TOKENS, .evict_first = true }),
+    );
+    // Admits evict_first == true when hit_count >= min_hit_count + 1
+    try std.testing.expectEqual(
+        AdmissionDecision.admit,
+        disk.shouldAdmitSpill(.{ .hit_count = 2, .prefix_tokens = DEFAULT_BLOCK_TOKENS, .evict_first = true }),
+    );
+    // Admits hit_count == 1 canonical boundary
+    try std.testing.expectEqual(
+        AdmissionDecision.admit,
+        disk.shouldAdmitSpill(.{ .hit_count = 1, .prefix_tokens = DEFAULT_BLOCK_TOKENS, .evict_first = false }),
+    );
+
+    var toks: [DEFAULT_BLOCK_TOKENS]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    var kv_src: [kv_len]u8 = @splat(0x77);
+    const p_hash1 = hashPrefix(&toks, DEFAULT_BLOCK_TOKENS);
+    try std.testing.expect(try disk.spillSyncWithAdmission(.{
+        .prefix_hash = p_hash1,
+        .tokens = &toks,
+        .num_kv_layers = 1,
+        .kv_format = .retired_q8,
+        .quant_profile_tag = 0x0840,
+        .kv_bytes_per_layer = kv_len,
+        .kv_bytes = &kv_src,
+    }, .{ .hit_count = 1, .prefix_tokens = DEFAULT_BLOCK_TOKENS, .evict_first = false }));
+
+    // Daily budget now exhausted -> next spill rejected cleanly without touching disk.
+    toks[0] = 9999;
+    const p_hash2 = hashPrefix(&toks, DEFAULT_BLOCK_TOKENS);
+    try std.testing.expect(!(try disk.spillSyncWithAdmission(.{
+        .prefix_hash = p_hash2,
+        .tokens = &toks,
+        .num_kv_layers = 1,
+        .kv_format = .retired_q8,
+        .quant_profile_tag = 0x0840,
+        .kv_bytes_per_layer = kv_len,
+        .kv_bytes = &kv_src,
+    }, .{ .hit_count = 2, .prefix_tokens = DEFAULT_BLOCK_TOKENS, .evict_first = false })));
+    try std.testing.expectEqual(@as(u32, 1), try disk.countModelArtifacts());
+
+    const st = disk.stats();
+    try std.testing.expectEqual(@as(u64, 1), st.spills_rejected_low_hits);
+    try std.testing.expectEqual(@as(u64, 1), st.spills_rejected_short);
+    try std.testing.expectEqual(@as(u64, 1), st.spills_rejected_evict_first);
+    try std.testing.expectEqual(@as(u64, 1), st.spills_rejected_daily_budget);
+    try std.testing.expectEqual(one_art_bytes, st.daily_bytes_written);
+
+    // Rolling 24h expiry frees budget again.
+    disk.advanceDailyBudgetHoursForTest(24);
+    try std.testing.expectEqual(@as(u64, 0), disk.stats().daily_bytes_written);
+    try std.testing.expectEqual(
+        AdmissionDecision.admit,
+        disk.shouldAdmitSpill(.{ .hit_count = 1, .prefix_tokens = DEFAULT_BLOCK_TOKENS, .evict_first = false }),
+    );
+}
+
+test "R10 DiskKvFormat.fp16_tile lossless round-trip parity and R5 q8 vs fp16_tile exact sizing" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/fp16_tile", .{tmp.sub_path});
+
+    // Verify exact sizing helpers match RetiredKvQ8Pool (68 B / 64 dims) and fp16 KvTilePair.
+    const n_kv_heads: u32 = 8;
+    const head_dim: u32 = 128;
+    const chunk_tokens: u32 = 512;
+    const q8_layer_bytes = try DiskPrefixCache.kvBytesPerLayer(.retired_q8, n_kv_heads, head_dim, chunk_tokens);
+    const expected_q8_bytes = try attention.RetiredKvQ8Pool.chunkStrideBytes(.{
+        .num_kv_heads = n_kv_heads,
+        .head_dim = head_dim,
+        .chunk_tokens = chunk_tokens,
+        .max_chunks = 1,
+    });
+    try std.testing.expectEqual(expected_q8_bytes, q8_layer_bytes);
+    try std.testing.expectEqual(@as(u32, 2 * 557_056), q8_layer_bytes);
+
+    const fp16_layer_bytes = try DiskPrefixCache.kvBytesPerLayer(.fp16_tile, n_kv_heads, head_dim, chunk_tokens);
+    try std.testing.expectEqual(@as(u32, 2 * chunk_tokens * n_kv_heads * head_dim * 2), fp16_layer_bytes);
+    try std.testing.expectEqual(
+        @as(usize, 4) * fp16_layer_bytes,
+        try DiskPrefixCache.kvBytesPerArtifact(.fp16_tile, 4, n_kv_heads, head_dim, chunk_tokens),
+    );
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(DiskKvFormat.retired_q8));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(DiskKvFormat.mla_fp4));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(DiskKvFormat.fp16_tile));
+
+    // Bit-exact fp16_tile round-trip across 2 layers.
+    const test_layers: u32 = 2;
+    const test_layer_bytes = try DiskPrefixCache.kvBytesPerLayer(.fp16_tile, 2, 64, 16);
+    const total_kv_bytes: usize = test_layers * test_layer_bytes;
+    const tokens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const p_hash = hashPrefix(&tokens, 16);
+
+    const kv_src = try gpa.alloc(u8, total_kv_bytes);
+    defer gpa.free(kv_src);
+    for (kv_src, 0..) |*b, i| b.* = @truncate((i * 53 + 29) & 0xFF);
+    const kv_dst = try gpa.alloc(u8, total_kv_bytes);
+    defer gpa.free(kv_dst);
+    @memset(kv_dst, 0);
+
+    var disk = try DiskPrefixCache.init(gpa, .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = 0x9988_7766,
+        .amf_dir_crc32 = 0x5544_3322,
+        .max_tokens_per_artifact = 16,
+        .max_kv_bytes_per_artifact = total_kv_bytes,
+        .enable_async_worker = false,
+    });
+    defer disk.deinit(gpa);
+
+    try disk.spillSync(.{
+        .prefix_hash = p_hash,
+        .tokens = &tokens,
+        .num_kv_layers = test_layers,
+        .kv_format = .fp16_tile,
+        .quant_profile_tag = 0x0010,
+        .kv_bytes_per_layer = test_layer_bytes,
+        .kv_bytes = kv_src,
+    });
+
+    const hit = (try disk.reload(p_hash, &tokens, .fp16_tile, 0x0010, kv_dst, null)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(total_kv_bytes, hit.kv_bytes_loaded);
+    try std.testing.expectEqual(DiskKvFormat.fp16_tile, hit.header.kvFormat().?);
+    try std.testing.expectEqualSlices(u8, kv_src, kv_dst);
 }
