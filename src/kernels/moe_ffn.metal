@@ -161,6 +161,27 @@ static inline float qdot8_q4(uint32_t w, float4 px0, float4 px1) {
                float(hi & 0xF000u) * px1.w)))))));
 }
 
+// Aligned 24-byte-group (6 x uint32_t) Q3 weight load across an 8-lane octant
+// of a simdgroup (`lane_in_grp = lane & 7u`).
+// Lanes 0..5 load the 6 aligned uint32_t words; lanes 6..7 clamp to word 5 so
+// all loads stay strictly in-bounds with zero branch divergence. Two constant-
+// delta convergent `simd_shuffle_up`s (`delta = 1, 2`, zero lane-index GPRs
+// and zero cross-octant dependencies) + 64-bit funnel extract place each lane's
+// exact 3 packed bytes `[3*l, 3*l+1, 3*l+2]` into bits 0..23 (upper bits 24..31
+// are ignored by `qdot8_q3_word` and `dequant8_q3_word`).
+static inline uint q3_group_lane_off(uint g, uint lane_in_grp) {
+    return g * 24u + min(lane_in_grp, 5u) * 4u;
+}
+
+static inline uint unpack_q3_word_sg(uint32_t raw, uint lane_in_grp) {
+    const uint u1 = simd_shuffle_up(raw, 1u);
+    const uint u2 = simd_shuffle_up(raw, 2u);
+    const uint lo = ((lane_in_grp - 1u) >= 6u) ? raw : ((lane_in_grp >= 5u) ? u2 : u1);
+    const uint hi = (lane_in_grp == 5u) ? u1 : raw;
+    const uint sh = ((lane_in_grp * 3u) & 3u) << 3;
+    return uint(as_type<ulong>(uint2(lo, hi)) >> sh);
+}
+
 static inline float qdot8_q3(uchar b0, uchar b1, uchar b2,
                              float4 px0, float4 px1,
                              float x2_hi, float x5_hi) {
@@ -176,6 +197,15 @@ static inline float qdot8_q3(uchar b0, uchar b1, uchar b2,
     acc = fma(float(b2 & 0x1Cu), px1.z, acc);
     acc = fma(float(b2 & 0xE0u), px1.w, acc);
     return acc;
+}
+
+static inline float qdot8_q3_word(uint word,
+                                  float4 px0, float4 px1,
+                                  float x2_hi, float x5_hi) {
+    return qdot8_q3(uchar(word & 0xFFu),
+                    uchar((word >> 8u) & 0xFFu),
+                    uchar((word >> 16u) & 0xFFu),
+                    px0, px1, x2_hi, x5_hi);
 }
 
 static inline float qdot8_q2(uint16_t w, float4 px0, float4 px1) {
@@ -205,10 +235,9 @@ static inline void dequant8_q4(uint32_t w, float scale, float bias,
                 fma(float((w >> 28u) & 0xFu), scale, bias));
 }
 
-static inline void dequant8_q3(uchar b0, uchar b1, uchar b2,
-                               float scale, float bias,
-                               thread float4 &w0, thread float4 &w1) {
-    const uint word = uint(b0) | (uint(b1) << 8) | (uint(b2) << 16);
+static inline void dequant8_q3_word(uint word,
+                                    float scale, float bias,
+                                    thread float4 &w0, thread float4 &w1) {
     w0 = float4(fma(float((word >>  0u) & 0x7u), scale, bias),
                 fma(float((word >>  3u) & 0x7u), scale, bias),
                 fma(float((word >>  6u) & 0x7u), scale, bias),
@@ -682,19 +711,19 @@ kernel void ami_moe_gate_up_swiglu(const device half *x [[buffer(0)]],
                 dequant8_q4(uw_raw1, float(usb1.x), float(usb1.y), w0, w1);
                 u1 += dot(fx0, w0) + dot(fx1, w1);
             } else if (Q_BITS == 3u) {
-                const uint w_off = g * 24u + lane_in_grp * 3u;
-                const device uchar *gp0 = gate_qw + r0_w_base + w_off;
-                const device uchar *up0 = up_qw + r0_w_base + w_off;
-                const device uchar *gp1 = gate_qw + r1_w_base + w_off;
-                const device uchar *up1 = up_qw + r1_w_base + w_off;
+                const uint w_off = q3_group_lane_off(g, lane_in_grp);
+                const uint32_t gw_raw0 = *(const device uint32_t *)(gate_qw + r0_w_base + w_off);
+                const uint32_t uw_raw0 = *(const device uint32_t *)(up_qw + r0_w_base + w_off);
+                const uint32_t gw_raw1 = *(const device uint32_t *)(gate_qw + r1_w_base + w_off);
+                const uint32_t uw_raw1 = *(const device uint32_t *)(up_qw + r1_w_base + w_off);
                 float4 w0, w1;
-                dequant8_q3(gp0[0], gp0[1], gp0[2], float(gsb0.x), float(gsb0.y), w0, w1);
+                dequant8_q3_word(unpack_q3_word_sg(gw_raw0, lane_in_grp), float(gsb0.x), float(gsb0.y), w0, w1);
                 g0 += dot(fx0, w0) + dot(fx1, w1);
-                dequant8_q3(up0[0], up0[1], up0[2], float(usb0.x), float(usb0.y), w0, w1);
+                dequant8_q3_word(unpack_q3_word_sg(uw_raw0, lane_in_grp), float(usb0.x), float(usb0.y), w0, w1);
                 u0 += dot(fx0, w0) + dot(fx1, w1);
-                dequant8_q3(gp1[0], gp1[1], gp1[2], float(gsb1.x), float(gsb1.y), w0, w1);
+                dequant8_q3_word(unpack_q3_word_sg(gw_raw1, lane_in_grp), float(gsb1.x), float(gsb1.y), w0, w1);
                 g1 += dot(fx0, w0) + dot(fx1, w1);
-                dequant8_q3(up1[0], up1[1], up1[2], float(usb1.x), float(usb1.y), w0, w1);
+                dequant8_q3_word(unpack_q3_word_sg(uw_raw1, lane_in_grp), float(usb1.x), float(usb1.y), w0, w1);
                 u1 += dot(fx0, w0) + dot(fx1, w1);
             } else {
                 const uint w_off = g * 16u + lane_in_grp * 2u;
@@ -762,11 +791,11 @@ kernel void ami_moe_gate_up_swiglu(const device half *x [[buffer(0)]],
                     dequant8_q4(*(const device uint32_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
                     dequant8_q4(*(const device uint32_t *)(up_qw + row_w_base + w_off), float(usb.x), float(usb.y), uw0, uw1);
                 } else if (Q_BITS == 3u) {
-                    const uint w_off = g * 24u + lane_in_grp * 3u;
-                    const device uchar *gwp = gate_qw + row_w_base + w_off;
-                    const device uchar *uwp = up_qw + row_w_base + w_off;
-                    dequant8_q3(gwp[0], gwp[1], gwp[2], float(gsb.x), float(gsb.y), gw0, gw1);
-                    dequant8_q3(uwp[0], uwp[1], uwp[2], float(usb.x), float(usb.y), uw0, uw1);
+                    const uint w_off = q3_group_lane_off(g, lane_in_grp);
+                    const uint32_t gw_raw = *(const device uint32_t *)(gate_qw + row_w_base + w_off);
+                    const uint32_t uw_raw = *(const device uint32_t *)(up_qw + row_w_base + w_off);
+                    dequant8_q3_word(unpack_q3_word_sg(gw_raw, lane_in_grp), float(gsb.x), float(gsb.y), gw0, gw1);
+                    dequant8_q3_word(unpack_q3_word_sg(uw_raw, lane_in_grp), float(usb.x), float(usb.y), uw0, uw1);
                 } else {
                     const uint w_off = g * 16u + lane_in_grp * 2u;
                     dequant8_q2(*(const device uint16_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
@@ -897,19 +926,19 @@ kernel void ami_moe_down_proj(const device half *inter [[buffer(0)]],
                 dequant8_q4(raw3, float(sb3.x), float(sb3.y), dw0, dw1);
                 acc3 += dot(fx0, dw0) + dot(fx1, dw1);
             } else if (Q_BITS == 3u) {
-                const uint w_off = g * 24u + lane_in_grp * 3u;
-                const device uchar *wp0 = down_qw + w0_base + w_off;
-                const device uchar *wp1 = down_qw + w1_base + w_off;
-                const device uchar *wp2 = down_qw + w2_base + w_off;
-                const device uchar *wp3 = down_qw + w3_base + w_off;
+                const uint w_off = q3_group_lane_off(g, lane_in_grp);
+                const uint32_t raw0 = *(const device uint32_t *)(down_qw + w0_base + w_off);
+                const uint32_t raw1 = *(const device uint32_t *)(down_qw + w1_base + w_off);
+                const uint32_t raw2 = *(const device uint32_t *)(down_qw + w2_base + w_off);
+                const uint32_t raw3 = *(const device uint32_t *)(down_qw + w3_base + w_off);
                 float4 dw0, dw1;
-                dequant8_q3(wp0[0], wp0[1], wp0[2], float(sb0.x), float(sb0.y), dw0, dw1);
+                dequant8_q3_word(unpack_q3_word_sg(raw0, lane_in_grp), float(sb0.x), float(sb0.y), dw0, dw1);
                 acc0 += dot(fx0, dw0) + dot(fx1, dw1);
-                dequant8_q3(wp1[0], wp1[1], wp1[2], float(sb1.x), float(sb1.y), dw0, dw1);
+                dequant8_q3_word(unpack_q3_word_sg(raw1, lane_in_grp), float(sb1.x), float(sb1.y), dw0, dw1);
                 acc1 += dot(fx0, dw0) + dot(fx1, dw1);
-                dequant8_q3(wp2[0], wp2[1], wp2[2], float(sb2.x), float(sb2.y), dw0, dw1);
+                dequant8_q3_word(unpack_q3_word_sg(raw2, lane_in_grp), float(sb2.x), float(sb2.y), dw0, dw1);
                 acc2 += dot(fx0, dw0) + dot(fx1, dw1);
-                dequant8_q3(wp3[0], wp3[1], wp3[2], float(sb3.x), float(sb3.y), dw0, dw1);
+                dequant8_q3_word(unpack_q3_word_sg(raw3, lane_in_grp), float(sb3.x), float(sb3.y), dw0, dw1);
                 acc3 += dot(fx0, dw0) + dot(fx1, dw1);
             } else {
                 const uint w_off = g * 16u + lane_in_grp * 2u;
@@ -986,9 +1015,9 @@ kernel void ami_moe_down_proj(const device half *inter [[buffer(0)]],
                     const uint w_off = g * 32u + lane_in_grp * 4u;
                     dequant8_q4(*(const device uint32_t *)(down_qw + row_w_base + w_off), float(sb.x), float(sb.y), dw0, dw1);
                 } else if (Q_BITS == 3u) {
-                    const uint w_off = g * 24u + lane_in_grp * 3u;
-                    const device uchar *wp = down_qw + row_w_base + w_off;
-                    dequant8_q3(wp[0], wp[1], wp[2], float(sb.x), float(sb.y), dw0, dw1);
+                    const uint w_off = q3_group_lane_off(g, lane_in_grp);
+                    const uint32_t raw = *(const device uint32_t *)(down_qw + row_w_base + w_off);
+                    dequant8_q3_word(unpack_q3_word_sg(raw, lane_in_grp), float(sb.x), float(sb.y), dw0, dw1);
                 } else {
                     const uint w_off = g * 16u + lane_in_grp * 2u;
                     dequant8_q2(*(const device uint16_t *)(down_qw + row_w_base + w_off), float(sb.x), float(sb.y), dw0, dw1);
@@ -1277,13 +1306,18 @@ kernel void ami_moe_router_proj_q(const device half *x [[buffer(0)]],
             const float4 px1 = float4(fx1.x * (1.0f / 16.0f), fx1.y * (1.0f / 128.0f), fx1.z * (1.0f / 4.0f), fx1.w * (1.0f / 32.0f));
             const float x2_hi = fx0.z * 4.0f;
             const float x5_hi = fx1.y * 2.0f;
-            const uint w_off = g * 24u + lane_in_grp * 3u;
+            const uint w_off = q3_group_lane_off(g, lane_in_grp);
+            uint32_t raw[ROWS_PER_SG];
+            half2 sbs[ROWS_PER_SG];
             for (uint r = 0u; r < ROWS_PER_SG; r++) {
                 const uint row = min(row0 + r, p.num_experts - 1u);
-                const device uchar *wp = qweight + ulong(row) * p.row_bytes + w_off;
-                const half2 sb = scale_bias[ulong(row) * p.num_groups + g];
-                acc[r] = fma(qdot8_q3(wp[0], wp[1], wp[2], px0, px1, x2_hi, x5_hi),
-                             float(sb.x), fma(x_sum, float(sb.y), acc[r]));
+                raw[r] = *(const device uint32_t *)(qweight + ulong(row) * p.row_bytes + w_off);
+                sbs[r] = scale_bias[ulong(row) * p.num_groups + g];
+            }
+            for (uint r = 0u; r < ROWS_PER_SG; r++) {
+                const uint word = unpack_q3_word_sg(raw[r], lane_in_grp);
+                acc[r] = fma(qdot8_q3_word(word, px0, px1, x2_hi, x5_hi),
+                             float(sbs[r].x), fma(x_sum, float(sbs[r].y), acc[r]));
             }
         } else {
             const float4 px0 = float4(fx0.x, fx0.y * (1.0f / 4.0f), fx0.z * (1.0f / 16.0f), fx0.w * (1.0f / 64.0f));
@@ -1555,8 +1589,8 @@ kernel void ami_embed_lookup(const device uchar *weight [[buffer(0)]],
                 dst[j] = half(fma(float((w >> (j * 4u)) & 0xFu), scale, bias));
             }
         } else if (EMBED_KIND == 3u) {
-            const device uchar *wp = row_w + g * 24u + lane_in_grp * 3u;
-            const uint word = uint(wp[0]) | (uint(wp[1]) << 8) | (uint(wp[2]) << 16);
+            const uint32_t raw = *(const device uint32_t *)(row_w + q3_group_lane_off(g, lane_in_grp));
+            const uint word = unpack_q3_word_sg(raw, lane_in_grp);
             for (uint j = 0u; j < 8u; j++) {
                 dst[j] = half(fma(float((word >> (j * 3u)) & 0x7u), scale, bias));
             }
@@ -2015,23 +2049,25 @@ kernel void ami_moe_gate_up_swiglu_perslot(const device half *x [[buffer(0)]],
                                       fx1.w * (1.0f / 32.0f));
             const float x2_hi = fx0.z * 4.0f;
             const float x5_hi = fx1.y * 2.0f;
-            const uint w_off = g * 24u + lane_in_grp * 3u;
-
+            const uint w_off = q3_group_lane_off(g, lane_in_grp);
+            uint32_t gw_raw[ROWS_PER_SG], uw_raw[ROWS_PER_SG];
+            half2 gsbs[ROWS_PER_SG], usbs[ROWS_PER_SG];
             for (uint r = 0u; r < ROWS_PER_SG; r++) {
-                const uint row = row0 + r;
-                if (full_rows || row < p.intermediate_size) {
-                    const ulong row_w_off = ulong(row) * p.row_bytes + w_off;
-                    const ulong row_sb_off = ulong(row) * p.num_groups + g;
-                    const device uchar *gwp = gate_qw + row_w_off;
-                    const half2 gsb = gate_sb[row_sb_off];
-                    g_acc[r] = fma(qdot8_q3(gwp[0], gwp[1], gwp[2], px0, px1, x2_hi, x5_hi),
-                                   float(gsb.x), fma(x_sum, float(gsb.y), g_acc[r]));
-
-                    const device uchar *uwp = up_qw + row_w_off;
-                    const half2 usb = up_sb[row_sb_off];
-                    u_acc[r] = fma(qdot8_q3(uwp[0], uwp[1], uwp[2], px0, px1, x2_hi, x5_hi),
-                                   float(usb.x), fma(x_sum, float(usb.y), u_acc[r]));
-                }
+                const uint row = min(row0 + r, p.intermediate_size - 1u);
+                const ulong row_w_off = ulong(row) * p.row_bytes + w_off;
+                const ulong row_sb_off = ulong(row) * p.num_groups + g;
+                gw_raw[r] = *(const device uint32_t *)(gate_qw + row_w_off);
+                gsbs[r] = gate_sb[row_sb_off];
+                uw_raw[r] = *(const device uint32_t *)(up_qw + row_w_off);
+                usbs[r] = up_sb[row_sb_off];
+            }
+            for (uint r = 0u; r < ROWS_PER_SG; r++) {
+                const uint gw_word = unpack_q3_word_sg(gw_raw[r], lane_in_grp);
+                g_acc[r] = fma(qdot8_q3_word(gw_word, px0, px1, x2_hi, x5_hi),
+                               float(gsbs[r].x), fma(x_sum, float(gsbs[r].y), g_acc[r]));
+                const uint uw_word = unpack_q3_word_sg(uw_raw[r], lane_in_grp);
+                u_acc[r] = fma(qdot8_q3_word(uw_word, px0, px1, x2_hi, x5_hi),
+                               float(usbs[r].x), fma(x_sum, float(usbs[r].y), u_acc[r]));
             }
         } else {
             const float4 px0 = float4(fx0.x,
@@ -2152,16 +2188,18 @@ kernel void ami_moe_down_proj_perslot(const device half *inter [[buffer(0)]],
                                       fx1.w * (1.0f / 32.0f));
             const float x2_hi = fx0.z * 4.0f;
             const float x5_hi = fx1.y * 2.0f;
-            const uint w_off = g * 24u + lane_in_grp * 3u;
-
+            const uint w_off = q3_group_lane_off(g, lane_in_grp);
+            uint32_t raw[ROWS_PER_SG];
+            half2 sbs[ROWS_PER_SG];
             for (uint r = 0u; r < ROWS_PER_SG; r++) {
-                const uint row = row0 + r;
-                if (full_rows || row < p.hidden_size) {
-                    const device uchar *wp = down_qw + ulong(row) * p.row_bytes + w_off;
-                    const half2 sb = down_sb[ulong(row) * p.num_groups + g];
-                    acc[r] = fma(qdot8_q3(wp[0], wp[1], wp[2], px0, px1, x2_hi, x5_hi),
-                                 float(sb.x), fma(x_sum, float(sb.y), acc[r]));
-                }
+                const uint row = min(row0 + r, p.hidden_size - 1u);
+                raw[r] = *(const device uint32_t *)(down_qw + ulong(row) * p.row_bytes + w_off);
+                sbs[r] = down_sb[ulong(row) * p.num_groups + g];
+            }
+            for (uint r = 0u; r < ROWS_PER_SG; r++) {
+                const uint word = unpack_q3_word_sg(raw[r], lane_in_grp);
+                acc[r] = fma(qdot8_q3_word(word, px0, px1, x2_hi, x5_hi),
+                             float(sbs[r].x), fma(x_sum, float(sbs[r].y), acc[r]));
             }
         } else {
             const float4 px0 = float4(fx0.x,
@@ -2768,11 +2806,11 @@ kernel void ami_moe_shared_gate_up_swiglu(const device half *x [[buffer(0)]],
                 dequant8_q4(*(const device uint32_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
                 dequant8_q4(*(const device uint32_t *)(up_qw + row_w_base + w_off), float(usb.x), float(usb.y), uw0, uw1);
             } else if (Q_BITS == 3u) {
-                const uint w_off = g * 24u + lane_in_grp * 3u;
-                const device uchar *gwp = gate_qw + row_w_base + w_off;
-                const device uchar *uwp = up_qw + row_w_base + w_off;
-                dequant8_q3(gwp[0], gwp[1], gwp[2], float(gsb.x), float(gsb.y), gw0, gw1);
-                dequant8_q3(uwp[0], uwp[1], uwp[2], float(usb.x), float(usb.y), uw0, uw1);
+                const uint w_off = q3_group_lane_off(g, lane_in_grp);
+                const uint32_t gw_raw = *(const device uint32_t *)(gate_qw + row_w_base + w_off);
+                const uint32_t uw_raw = *(const device uint32_t *)(up_qw + row_w_base + w_off);
+                dequant8_q3_word(unpack_q3_word_sg(gw_raw, lane_in_grp), float(gsb.x), float(gsb.y), gw0, gw1);
+                dequant8_q3_word(unpack_q3_word_sg(uw_raw, lane_in_grp), float(usb.x), float(usb.y), uw0, uw1);
             } else {
                 const uint w_off = g * 16u + lane_in_grp * 2u;
                 dequant8_q2(*(const device uint16_t *)(gate_qw + row_w_base + w_off), float(gsb.x), float(gsb.y), gw0, gw1);
@@ -2902,9 +2940,9 @@ kernel void ami_moe_shared_down_accum(const device half *shared_inter [[buffer(0
                 const uint w_off = g * 32u + lane_in_grp * 4u;
                 dequant8_q4(*(const device uint32_t *)(down_qw + row_w_base + w_off), float(dsb.x), float(dsb.y), dw0, dw1);
             } else if (Q_BITS == 3u) {
-                const uint w_off = g * 24u + lane_in_grp * 3u;
-                const device uchar *dwp = down_qw + row_w_base + w_off;
-                dequant8_q3(dwp[0], dwp[1], dwp[2], float(dsb.x), float(dsb.y), dw0, dw1);
+                const uint w_off = q3_group_lane_off(g, lane_in_grp);
+                const uint32_t dw_raw = *(const device uint32_t *)(down_qw + row_w_base + w_off);
+                dequant8_q3_word(unpack_q3_word_sg(dw_raw, lane_in_grp), float(dsb.x), float(dsb.y), dw0, dw1);
             } else {
                 const uint w_off = g * 16u + lane_in_grp * 2u;
                 dequant8_q2(*(const device uint16_t *)(down_qw + row_w_base + w_off), float(dsb.x), float(dsb.y), dw0, dw1);
@@ -3189,10 +3227,10 @@ static inline void ss_load_affine_row8(const device uchar *qw_base,
         const ulong off = row_idx * row_bytes + ulong(g) * 32ul + ulong(w_col8) * 4ul;
         out_qw = *(const device uint32_t *)(qw_base + off);
     } else if (SHORT_SUFFIX_FMT == 1u) {
-        // q3_affine: 24 bytes / group, 3 bytes / 8 elems.
-        const ulong off = row_idx * row_bytes + ulong(g) * 24ul + ulong(w_col8) * 3ul;
-        const device uchar *p3 = qw_base + off;
-        out_qw = uint(p3[0]) | (uint(p3[1]) << 8) | (uint(p3[2]) << 16);
+        // q3_affine: 24 bytes / group (6 x uint32_t, 4B aligned); unpacked via
+        // `simd_shuffle_up` in `ss_dequant_affine_row8`.
+        const ulong off = row_idx * row_bytes + ulong(q3_group_lane_off(g, w_col8));
+        out_qw = *(const device uint32_t *)(qw_base + off);
     } else {
         // q2_affine: 16 bytes / group, 2 bytes / 8 elems.
         const ulong off = row_idx * row_bytes + ulong(g) * 16ul + ulong(w_col8) * 2ul;
@@ -3216,7 +3254,7 @@ static inline void ss_dequant_affine_row8(uint qw,
     if (SHORT_SUFFIX_FMT == 0u) {
         dequant8_q4(qw, sc, bi, w0, w1);
     } else if (SHORT_SUFFIX_FMT == 1u) {
-        dequant8_q3(uchar(qw & 0xFFu), uchar((qw >> 8) & 0xFFu), uchar((qw >> 16) & 0xFFu), sc, bi, w0, w1);
+        dequant8_q3_word(unpack_q3_word_sg(qw, w_col8), sc, bi, w0, w1);
     } else {
         dequant8_q2(uint16_t(qw & 0xFFFFu), sc, bi, w0, w1);
     }
@@ -3245,9 +3283,9 @@ static inline void ss_load_affine_tile_row(const device uchar *qw_tile,
         // q4_affine: 32 bytes / group, 4 bytes / 8 elems.
         out_qw = *(const device uint32_t *)(qw_tile + off);
     } else if (SHORT_SUFFIX_FMT == 1u) {
-        // q3_affine: 24 bytes / group, 3 bytes / 8 elems.
-        const device uchar *p3 = qw_tile + off;
-        out_qw = uint(p3[0]) | (uint(p3[1]) << 8) | (uint(p3[2]) << 16);
+        // q3_affine: 24 bytes / group (6 x uint32_t, 4B aligned); unpacked via
+        // `simd_shuffle_up` in `ss_dequant_affine_row8`.
+        out_qw = *(const device uint32_t *)(qw_tile + off);
     } else {
         // q2_affine: 16 bytes / group, 2 bytes / 8 elems.
         out_qw = uint(*(const device uint16_t *)(qw_tile + off));
@@ -3265,8 +3303,9 @@ static inline void ss_load_dequant_affine_tile4(const device uchar *qw_tile,
                                                 threadgroup half *W_smem) {
     constexpr uint W_PAD = 72u;
     const uint grp_bytes = (SHORT_SUFFIX_FMT == 0u) ? 32u : ((SHORT_SUFFIX_FMT == 1u) ? 24u : 16u);
-    const uint elem_bytes = (SHORT_SUFFIX_FMT == 0u) ? 4u : ((SHORT_SUFFIX_FMT == 1u) ? 3u : 2u);
-    const uint qw_col_off = g * grp_bytes + w_col8 * elem_bytes;
+    const uint qw_col_off = (SHORT_SUFFIX_FMT == 1u)
+        ? q3_group_lane_off(g, w_col8)
+        : (g * grp_bytes + w_col8 * ((SHORT_SUFFIX_FMT == 0u) ? 4u : 2u));
     uint q0, q1, q2, q3;
     half2 s0, s1, s2, s3;
     ss_load_affine_tile_row(qw_tile, sb_tile, w_row0 +  0u, valid_rows, g, qw_row_stride, sb_row_stride, qw_col_off, q0, s0);

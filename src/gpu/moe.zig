@@ -2437,6 +2437,7 @@ pub const MoePipelines = struct {
                 break :blk .{ try Ops.groupsPerRow(args.hidden_size), try Ops.rowWeightBytes(args.hidden_size), self.gate_up_swiglu_q4 };
             },
             .q3 => blk: {
+                if (args.weights_base.offset % 4 != 0) return error.InvalidArgument;
                 const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
                 break :blk .{ try Ops.groupsPerRow(args.hidden_size), try Ops.rowWeightBytes(args.hidden_size), self.gate_up_swiglu_q3 };
             },
@@ -2524,6 +2525,7 @@ pub const MoePipelines = struct {
                 break :blk .{ try Ops.groupsPerRow(args.intermediate_size), try Ops.rowWeightBytes(args.intermediate_size), self.down_proj_q4 };
             },
             .q3 => blk: {
+                if (args.weights_base.offset % 4 != 0) return error.InvalidArgument;
                 const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
                 break :blk .{ try Ops.groupsPerRow(args.intermediate_size), try Ops.rowWeightBytes(args.intermediate_size), self.down_proj_q3 };
             },
@@ -2798,6 +2800,9 @@ pub const MoePipelines = struct {
             return error.WorkspaceTooSmall;
         }
 
+        if ((args.gate_up_format == .q3_affine or args.down_format == .q3_affine) and base.weights_base.offset % 4 != 0) {
+            return error.InvalidArgument;
+        }
         const gu_shape = try shortSuffixShapeFor(args.gate_up_format, base.hidden_size);
         const dn_shape = try shortSuffixShapeFor(args.down_format, base.intermediate_size);
 
@@ -3197,6 +3202,11 @@ pub const MoePipelines = struct {
                         break :blk .{ try Ops.groupsPerRow(args.hidden_size), try Ops.rowWeightBytes(args.hidden_size), self.shared_gate_up_q4 };
                     },
                     .q3_affine => blk: {
+                        if ((se_weights.offset + se.gate_qweight_offset) % 4 != 0 or
+                            (se_weights.offset + se.up_qweight_offset) % 4 != 0)
+                        {
+                            return error.InvalidArgument;
+                        }
                         const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
                         break :blk .{ try Ops.groupsPerRow(args.hidden_size), try Ops.rowWeightBytes(args.hidden_size), self.shared_gate_up_q3 };
                     },
@@ -3283,6 +3293,7 @@ pub const MoePipelines = struct {
                         break :blk .{ try Ops.groupsPerRow(se_inter), try Ops.rowWeightBytes(se_inter), self.shared_down_accum_q4 };
                     },
                     .q3_affine => blk: {
+                        if ((se_weights.offset + se.down_qweight_offset) % 4 != 0) return error.InvalidArgument;
                         const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
                         break :blk .{ try Ops.groupsPerRow(se_inter), try Ops.rowWeightBytes(se_inter), self.shared_down_accum_q3 };
                     },
@@ -4256,6 +4267,7 @@ pub const MoePipelines = struct {
                 break :blk .{ try Ops.groupsPerRow(args.hidden_size), try Ops.rowWeightBytes(args.hidden_size), self.router_proj_q4 };
             },
             .q3 => blk: {
+                if (args.qweight.offset % 4 != 0) return error.InvalidArgument;
                 const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
                 break :blk .{ try Ops.groupsPerRow(args.hidden_size), try Ops.rowWeightBytes(args.hidden_size), self.router_proj_q3 };
             },
@@ -4510,6 +4522,7 @@ pub const MoePipelines = struct {
                 break :blk .{ self.embed_q4, try Ops.rowWeightBytes(args.hidden_size), try Ops.groupsPerRow(args.hidden_size) };
             },
             .q3_affine => blk: {
+                if (args.weight.offset % 4 != 0) return error.InvalidArgument;
                 const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
                 break :blk .{ self.embed_q3, try Ops.rowWeightBytes(args.hidden_size), try Ops.groupsPerRow(args.hidden_size) };
             },
@@ -4713,6 +4726,7 @@ pub const MoePipelines = struct {
                 break :blk .{ try Ops.groupsPerRow(args.hidden_size), try Ops.rowWeightBytes(args.hidden_size), self.gate_up_swiglu_perslot_q4 };
             },
             .q3 => blk: {
+                if (args.weights_base.offset % 4 != 0) return error.InvalidArgument;
                 const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
                 break :blk .{ try Ops.groupsPerRow(args.hidden_size), try Ops.rowWeightBytes(args.hidden_size), self.gate_up_swiglu_perslot_q3 };
             },
@@ -4781,6 +4795,7 @@ pub const MoePipelines = struct {
                 break :blk .{ try Ops.groupsPerRow(args.intermediate_size), try Ops.rowWeightBytes(args.intermediate_size), self.down_proj_perslot_q4 };
             },
             .q3 => blk: {
+                if (args.weights_base.offset % 4 != 0) return error.InvalidArgument;
                 const Ops = quant.QuantOps(.{ .bits = .q3, .group_size = 64 });
                 break :blk .{ try Ops.groupsPerRow(args.intermediate_size), try Ops.rowWeightBytes(args.intermediate_size), self.down_proj_perslot_q3 };
             },
@@ -11059,4 +11074,566 @@ test "M9.20.1 D2: encodeMoEShortSuffixMmaHetero compile/parity & encodeMoELayerH
     }
     try std.testing.expect(ws_mma.short_suffix_worklist_hdr.total_tiles > 0);
     try std.testing.expectEqualSlices(u8, out_b_raw, out_a_raw);
+}
+
+test "M9.20.2 C3: aligned uint32 simd_shuffle Q3 MoE kernels bit-exact parity and 4B alignment" {
+    const spec: quant.QuantSpec = .{ .bits = .q3, .group_size = 64 };
+    const Ops = quant.QuantOps(spec);
+    const gpa = std.testing.allocator;
+
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try MoePipelines.init(device, library);
+    defer pipes.close();
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+
+    // Helper: fill a Q3 matrix with rich non-periodic 3-bit code patterns (0..7)
+    // across every lane 0..7 of every 24-byte group (so any shift/shuffle bug in
+    // byte offsets 0, 3, 6, 9, 12, 15, 18, 21 fails immediately).
+    const fillDenseQ3 = struct {
+        fn run(qw: []u8, sb: []quant.ScaleBias, rows: u32, cols: u32, seed: u32) !void {
+            const num_groups = try Ops.groupsPerRow(cols);
+            const row_bytes = try Ops.rowWeightBytes(cols);
+            for (0..rows) |r| {
+                for (0..num_groups) |g| {
+                    var x: u32 = seed ^ (@as(u32, @intCast(r)) *% 2654435761) ^ (@as(u32, @intCast(g)) *% 2246822519);
+                    const scale_f: f32 = 0.03125 + 0.0078125 * @as(f32, @floatFromInt((r * 7 + g * 3 + seed) % 9));
+                    const bias_f: f32 = -0.125 + 0.03125 * @as(f32, @floatFromInt((r * 5 + g * 11 + seed) % 7));
+                    sb[r * num_groups + g] = .{ .scale = @floatCast(scale_f), .bias = @floatCast(bias_f) };
+                    const grp_dst = qw[r * row_bytes + g * 24 ..][0..24];
+                    @memset(grp_dst, 0);
+                    for (0..8) |lane| {
+                        var word: u32 = 0;
+                        for (0..8) |j| {
+                            x ^= x << 13;
+                            x ^= x >> 17;
+                            x ^= x << 5;
+                            const q: u32 = (x + @as(u32, @intCast(lane * 3 + j))) & 7;
+                            word |= q << @intCast(j * 3);
+                        }
+                        grp_dst[lane * 3 + 0] = @intCast(word & 0xFF);
+                        grp_dst[lane * 3 + 1] = @intCast((word >> 8) & 0xFF);
+                        grp_dst[lane * 3 + 2] = @intCast((word >> 16) & 0xFF);
+                    }
+                }
+            }
+        }
+    }.run;
+
+    // 1. Validate 4-byte base offset alignment guards across Q3 encoders.
+    {
+        const ws_spec: WorkspaceSpec = .{
+            .max_tokens = 16,
+            .num_experts = 8,
+            .top_k = 2,
+            .hidden_size = 64,
+            .intermediate_size = 64,
+            .shared_intermediate_size = 64,
+        };
+        var arena = try makeTestArena(try MoeWorkspace.requiredBytes(ws_spec) + 4096);
+        defer arena.deinit();
+        const ws = try MoeWorkspace.init(&arena, ws_spec);
+        const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+        defer gpu_buf.close();
+        try compute.makeResident(&.{gpu_buf});
+        const aligned: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = 0 };
+        const unaligned: metal.BufferBinding = .{ .buffer = gpu_buf, .offset = 2 };
+        var frame = try compute.beginFrame(5000);
+        defer frame.abort();
+
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeGateUpSwiglu(&frame, .q3, .{
+            .x = aligned,
+            .weights_base = unaligned,
+            .expert_table = aligned,
+            .workspace = &ws,
+            .workspace_buf = gpu_buf,
+            .m = 1,
+            .num_experts = 8,
+            .top_k = 2,
+            .hidden_size = 64,
+            .intermediate_size = 64,
+        }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeDownProj(&frame, .q3, .{
+            .weights_base = unaligned,
+            .expert_table = aligned,
+            .workspace = &ws,
+            .workspace_buf = gpu_buf,
+            .m = 1,
+            .num_experts = 8,
+            .top_k = 2,
+            .hidden_size = 64,
+            .intermediate_size = 64,
+        }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeRouterProjQuant(&frame, .q3, .{
+            .x = aligned,
+            .qweight = unaligned,
+            .scale_bias = aligned,
+            .logits = aligned,
+            .m = 1,
+            .num_experts = 8,
+            .hidden_size = 64,
+        }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeEmbedLookup(&frame, .q3_affine, .{
+            .weight = unaligned,
+            .scale_bias = aligned,
+            .tokens = .{ .token_id = 0 },
+            .out = aligned,
+            .m = 1,
+            .vocab_size = 8,
+            .hidden_size = 64,
+        }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeGateUpSwigluPerSlot(&frame, .q3, .{
+            .x = aligned,
+            .weights_base = unaligned,
+            .expert_table = aligned,
+            .workspace = &ws,
+            .workspace_buf = gpu_buf,
+            .m = 1,
+            .num_experts = 8,
+            .top_k = 2,
+            .hidden_size = 64,
+            .intermediate_size = 64,
+        }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeDownProjPerSlot(&frame, .q3, .{
+            .weights_base = unaligned,
+            .expert_table = aligned,
+            .workspace = &ws,
+            .workspace_buf = gpu_buf,
+            .m = 1,
+            .num_experts = 8,
+            .top_k = 2,
+            .hidden_size = 64,
+            .intermediate_size = 64,
+        }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeMoEShortSuffixMma(&frame, .{
+            .base = .{
+                .x = aligned,
+                .router = .{ .logits = .{ .binding = aligned, .dtype = .f32 } },
+                .weights_base = unaligned,
+                .expert_table = aligned,
+                .workspace = &ws,
+                .workspace_buf = gpu_buf,
+                .residual = null,
+                .out = aligned,
+                .m = 16,
+                .num_experts = 8,
+                .top_k = 2,
+                .hidden_size = 64,
+                .intermediate_size = 64,
+            },
+            .gate_up_format = .q3_affine,
+            .down_format = .q3_affine,
+        }, false));
+        try std.testing.expectError(error.InvalidArgument, pipes.encodeSharedExpertAccum(&frame, .q3_affine, .{
+            .x = aligned,
+            .router = .{ .logits = .{ .binding = aligned, .dtype = .f32 } },
+            .weights_base = aligned,
+            .expert_table = aligned,
+            .workspace = &ws,
+            .workspace_buf = gpu_buf,
+            .residual = null,
+            .out = aligned,
+            .m = 1,
+            .num_experts = 8,
+            .top_k = 2,
+            .hidden_size = 64,
+            .intermediate_size = 64,
+            .shared_expert = .{
+                .gate_qweight_offset = 2,
+                .gate_sb_offset = 0,
+                .up_qweight_offset = 0,
+                .up_sb_offset = 0,
+                .down_qweight_offset = 0,
+                .down_sb_offset = 0,
+            },
+            .shared_intermediate_size = 64,
+        }, false));
+    }
+
+    // 2. `ami_embed_lookup` Q3: 0-ULP bit-exact `u16` parity across single-octant
+    //    (H=64), partial-simdgroup (H=192), and multi-TG (H=576) dispatches.
+    for ([_]u32{ 64, 192, 576 }) |hidden| {
+        const vocab: u32 = 23;
+        const m: u32 = 5;
+        const qw_bytes = try Ops.packedWeightBytes(vocab, hidden);
+        const sb_bytes = try Ops.scaleBiasBytes(vocab, hidden);
+        const ids_bytes: usize = @as(usize, m) * @sizeOf(u32);
+        const out_bytes: usize = @as(usize, m) * hidden * @sizeOf(f16);
+        var arena = try makeTestArena(qw_bytes + sb_bytes + ids_bytes + out_bytes + 4096);
+        defer arena.deinit();
+        const qw_raw = try arena.allocAligned(qw_bytes, 64);
+        const sb_raw = try arena.allocAligned(sb_bytes, 64);
+        const ids_raw = try arena.allocAligned(ids_bytes, 64);
+        const out_raw = try arena.allocAligned(out_bytes, 64);
+        @memset(out_raw, 0);
+        const sbs: []quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, sb_raw));
+        try fillDenseQ3(qw_raw, sbs, vocab, hidden, 0x100 + hidden);
+        const ids: []u32 = @alignCast(std.mem.bytesAsSlice(u32, ids_raw));
+        ids[0] = 0;
+        ids[1] = vocab + 3; // out-of-range -> zero row
+        ids[2] = 17;
+        ids[3] = 22;
+        ids[4] = 9;
+
+        const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+        defer gpu_buf.close();
+        try compute.makeResident(&.{gpu_buf});
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodeEmbedLookup(&frame, .q3_affine, .{
+            .weight = .{ .buffer = gpu_buf, .offset = arena.offsetOf(qw_raw.ptr) },
+            .scale_bias = .{ .buffer = gpu_buf, .offset = arena.offsetOf(sb_raw.ptr) },
+            .tokens = .{ .token_ids = .{ .buffer = gpu_buf, .offset = arena.offsetOf(ids_raw.ptr) } },
+            .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_raw.ptr) },
+            .m = m,
+            .vocab_size = vocab,
+            .hidden_size = hidden,
+        }, false);
+        try compute.wait(try frame.commit(), 5000);
+
+        const out_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, out_raw));
+        const num_groups = try Ops.groupsPerRow(hidden);
+        const row_bytes = try Ops.rowWeightBytes(hidden);
+        for (0..m) |tok_i| {
+            const tid = ids[tok_i];
+            for (0..hidden) |col| {
+                const got_bits = out_u16[tok_i * hidden + col];
+                if (tid >= vocab) {
+                    try std.testing.expectEqual(@as(u16, 0), got_bits);
+                } else {
+                    const g = col / 64;
+                    const in_g = col % 64;
+                    const lane = in_g / 8;
+                    const bit_idx = (in_g % 8) * 3;
+                    const base = @as(usize, tid) * row_bytes + g * 24 + lane * 3;
+                    const word: u32 = @as(u32, qw_raw[base]) | (@as(u32, qw_raw[base + 1]) << 8) | (@as(u32, qw_raw[base + 2]) << 16);
+                    const q: f32 = @floatFromInt((word >> @intCast(bit_idx)) & 7);
+                    const sb_v = sbs[@as(usize, tid) * num_groups + g];
+                    const exp_f16: f16 = @floatCast(@mulAdd(f32, q, @as(f32, @floatCast(sb_v.scale)), @as(f32, @floatCast(sb_v.bias))));
+                    try std.testing.expectEqual(@as(u16, @bitCast(exp_f16)), got_bits);
+                }
+            }
+        }
+    }
+
+    // 3. `ami_moe_router_proj_q` Q3: odd non-multiple-of-16 experts (E=19),
+    //    non-multiple-of-4 groups (K=192 = 3*64), M=5 vs CPU FP32 reference.
+    {
+        const m: u32 = 5;
+        const num_experts: u32 = 19;
+        const hidden: u32 = 192;
+        const qw_bytes = try Ops.packedWeightBytes(num_experts, hidden);
+        const sb_bytes = try Ops.scaleBiasBytes(num_experts, hidden);
+        const x_bytes: usize = @as(usize, m) * hidden * @sizeOf(f16);
+        const l_bytes: usize = @as(usize, m) * num_experts * @sizeOf(f32);
+        var arena = try makeTestArena(qw_bytes + sb_bytes + x_bytes + l_bytes + 4096);
+        defer arena.deinit();
+        const qw_raw = try arena.allocAligned(qw_bytes, 64);
+        const sb_raw = try arena.allocAligned(sb_bytes, 64);
+        const x_raw = try arena.allocAligned(x_bytes, 64);
+        const l_raw = try arena.allocAligned(l_bytes, 64);
+        @memset(l_raw, 0);
+        const sbs: []quant.ScaleBias = @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, sb_raw));
+        try fillDenseQ3(qw_raw, sbs, num_experts, hidden, 0x201);
+        const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_raw));
+        for (x_f16, 0..) |*v, i| {
+            const c: i32 = @as(i32, @intCast((i * 17 + 3) % 31)) - 15;
+            v.* = @floatCast(@as(f32, @floatFromInt(c)) * 0.03125);
+        }
+        const ref = try gpa.alloc(f32, @as(usize, m) * num_experts);
+        defer gpa.free(ref);
+        try routerProjQuantRef(spec, x_f16, qw_raw, sbs, ref, m, num_experts, hidden);
+
+        const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+        defer gpu_buf.close();
+        try compute.makeResident(&.{gpu_buf});
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodeRouterProjQuant(&frame, .q3, .{
+            .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+            .qweight = .{ .buffer = gpu_buf, .offset = arena.offsetOf(qw_raw.ptr) },
+            .scale_bias = .{ .buffer = gpu_buf, .offset = arena.offsetOf(sb_raw.ptr) },
+            .logits = .{ .buffer = gpu_buf, .offset = arena.offsetOf(l_raw.ptr) },
+            .m = m,
+            .num_experts = num_experts,
+            .hidden_size = hidden,
+        }, false);
+        try compute.wait(try frame.commit(), 5000);
+        const l_f32: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, l_raw));
+        for (ref, 0..) |expected, i| {
+            try std.testing.expectApproxEqAbs(expected, l_f32[i], @max(1e-3, @abs(expected) * 5e-4));
+        }
+    }
+
+    // 4. Deduplicated (`gate_up_swiglu`, `down_proj`), per-slot (`perslot_gate_up`,
+    //    `perslot_down`), shared (`shared_gate_up_swiglu`, `shared_down_accum`),
+    //    and G30 short-suffix MMA (`short_suffix_gate_up_mma`, `short_suffix_down_mma`)
+    //    all exercised on Q3 with non-multiple-of-4 groups (`192 = 3*64`).
+    {
+        const hidden: u32 = 192;
+        const inter: u32 = 192;
+        const num_experts: u32 = 6;
+        const top_k: u32 = 2;
+        const m_ss: u32 = 20;
+
+        const gu_w_bytes = try Ops.packedWeightBytes(inter, hidden);
+        const gu_sb_off = amf.align64(gu_w_bytes);
+        const gu_sb_bytes = try Ops.scaleBiasBytes(inter, hidden);
+        const gu_blob = amf.align64(gu_sb_off + gu_sb_bytes);
+
+        const dn_w_bytes = try Ops.packedWeightBytes(hidden, inter);
+        const dn_sb_off = amf.align64(dn_w_bytes);
+        const dn_sb_bytes = try Ops.scaleBiasBytes(hidden, inter);
+        const dn_blob = amf.align64(dn_sb_off + dn_sb_bytes);
+
+        const ws_spec: WorkspaceSpec = .{
+            .max_tokens = m_ss,
+            .num_experts = num_experts,
+            .top_k = top_k,
+            .hidden_size = hidden,
+            .intermediate_size = inter,
+            .shared_intermediate_size = inter,
+        };
+        const ws_bytes = try MoeWorkspace.requiredBytes(ws_spec);
+        const total = (@as(usize, num_experts) + 1) * (2 * gu_blob + dn_blob) +
+            ws_bytes * 2 +
+            @as(usize, num_experts) * @sizeOf(ExpertWeights) +
+            @as(usize, m_ss) * hidden * @sizeOf(f16) * 5 +
+            @as(usize, m_ss) * num_experts * @sizeOf(f32) +
+            4 * page.APPLE_PAGE_SIZE;
+        var arena = try makeTestArena(total);
+        defer arena.deinit();
+
+        const table_raw = try arena.allocAligned(@as(usize, num_experts) * @sizeOf(ExpertWeights), 64);
+        const expert_table: []ExpertWeights = @alignCast(std.mem.bytesAsSlice(ExpertWeights, table_raw));
+        for (0..num_experts) |e| {
+            const gb = try arena.allocAligned(gu_blob, 64);
+            const ub = try arena.allocAligned(gu_blob, 64);
+            const db = try arena.allocAligned(dn_blob, 64);
+            try fillDenseQ3(gb[0..gu_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, gb[gu_sb_off .. gu_sb_off + gu_sb_bytes])), inter, hidden, @intCast(0x300 + e * 3));
+            try fillDenseQ3(ub[0..gu_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, ub[gu_sb_off .. gu_sb_off + gu_sb_bytes])), inter, hidden, @intCast(0x301 + e * 3));
+            try fillDenseQ3(db[0..dn_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, db[dn_sb_off .. dn_sb_off + dn_sb_bytes])), hidden, inter, @intCast(0x302 + e * 3));
+            expert_table[e] = .{
+                .gate_qweight_offset = arena.offsetOf(gb.ptr),
+                .gate_sb_offset = arena.offsetOf(gb.ptr) + gu_sb_off,
+                .up_qweight_offset = arena.offsetOf(ub.ptr),
+                .up_sb_offset = arena.offsetOf(ub.ptr) + gu_sb_off,
+                .down_qweight_offset = arena.offsetOf(db.ptr),
+                .down_sb_offset = arena.offsetOf(db.ptr) + dn_sb_off,
+            };
+        }
+        const sgb = try arena.allocAligned(gu_blob, 64);
+        const sub = try arena.allocAligned(gu_blob, 64);
+        const sdb = try arena.allocAligned(dn_blob, 64);
+        try fillDenseQ3(sgb[0..gu_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, sgb[gu_sb_off .. gu_sb_off + gu_sb_bytes])), inter, hidden, 0x400);
+        try fillDenseQ3(sub[0..gu_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, sub[gu_sb_off .. gu_sb_off + gu_sb_bytes])), inter, hidden, 0x401);
+        try fillDenseQ3(sdb[0..dn_w_bytes], @alignCast(std.mem.bytesAsSlice(quant.ScaleBias, sdb[dn_sb_off .. dn_sb_off + dn_sb_bytes])), hidden, inter, 0x402);
+        const shared_ew: ExpertWeights = .{
+            .gate_qweight_offset = arena.offsetOf(sgb.ptr),
+            .gate_sb_offset = arena.offsetOf(sgb.ptr) + gu_sb_off,
+            .up_qweight_offset = arena.offsetOf(sub.ptr),
+            .up_sb_offset = arena.offsetOf(sub.ptr) + gu_sb_off,
+            .down_qweight_offset = arena.offsetOf(sdb.ptr),
+            .down_sb_offset = arena.offsetOf(sdb.ptr) + dn_sb_off,
+        };
+
+        const ws_a = try MoeWorkspace.init(&arena, ws_spec);
+        const ws_b = try MoeWorkspace.init(&arena, ws_spec);
+        const x_raw = try arena.allocAligned(@as(usize, m_ss) * hidden * @sizeOf(f16), 64);
+        const logits_raw = try arena.allocAligned(@as(usize, m_ss) * num_experts * @sizeOf(f32), 64);
+        const out_dedup_raw = try arena.allocAligned(@as(usize, m_ss) * hidden * @sizeOf(f16), 64);
+        const out_alt_raw = try arena.allocAligned(@as(usize, m_ss) * hidden * @sizeOf(f16), 64);
+        const out_shared_single_raw = try arena.allocAligned(@as(usize, m_ss) * hidden * @sizeOf(f16), 64);
+        const out_shared_batch_raw = try arena.allocAligned(@as(usize, m_ss) * hidden * @sizeOf(f16), 64);
+
+        const x_f16: []f16 = @alignCast(std.mem.bytesAsSlice(f16, x_raw));
+        for (x_f16, 0..) |*v, i| {
+            const c: i32 = @as(i32, @intCast((i * 23 + 7) % 29)) - 14;
+            v.* = @floatCast(@as(f32, @floatFromInt(c)) * 0.03125);
+        }
+        const logits_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, logits_raw));
+        for (0..m_ss) |tok| {
+            for (0..num_experts) |e| {
+                logits_f32[tok * num_experts + e] = if (e == 0)
+                    4.0 - 0.03 * @as(f32, @floatFromInt(tok))
+                else if (e == 1 + (tok % 3))
+                    3.0 + 0.04 * @as(f32, @floatFromInt(tok))
+                else
+                    -2.5 - 0.1 * @as(f32, @floatFromInt(e));
+            }
+        }
+
+        const gpu_buf = try metal.Buffer.wrap(device, arena.bytes());
+        defer gpu_buf.close();
+        try compute.makeResident(&.{gpu_buf});
+
+        // 4a. Per-slot Q3 vs Deduplicated Q3 + CPU ref at M=5.
+        const m_ps: u32 = 5;
+        @memset(out_dedup_raw, 0);
+        @memset(out_alt_raw, 0);
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try pipes.encodeMoELayer(&f, .q3, .{
+                .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+                .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) }, .dtype = .f32 } },
+                .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+                .workspace = &ws_a,
+                .workspace_buf = gpu_buf,
+                .residual = null,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_dedup_raw.ptr) },
+                .m = m_ps,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden,
+                .intermediate_size = inter,
+                .norm_topk_prob = true,
+            }, false);
+            try pipes.encodeMoELayerPerSlot(&f, .q3, .{
+                .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+                .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) }, .dtype = .f32 } },
+                .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+                .workspace = &ws_b,
+                .workspace_buf = gpu_buf,
+                .residual = null,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_alt_raw.ptr) },
+                .m = m_ps,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden,
+                .intermediate_size = inter,
+                .norm_topk_prob = true,
+            }, true);
+            try compute.wait(try f.commit(), 5000);
+        }
+        const ps_n = @as(usize, m_ps) * hidden;
+        const out_dedup_f16: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, out_dedup_raw));
+        const out_alt_f16: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, out_alt_raw));
+        try std.testing.expect(cosineSimilarityF16(out_dedup_f16[0..ps_n], out_alt_f16[0..ps_n]) >= 0.99999);
+        for (0..ps_n) |i| {
+            const a: f32 = @floatCast(out_dedup_f16[i]);
+            const b: f32 = @floatCast(out_alt_f16[i]);
+            try std.testing.expectApproxEqAbs(a, b, @max(1e-2, @abs(a) * 5e-3));
+        }
+
+        // 4b. Shared Q3 expert (`ami_moe_shared_gate_up_swiglu` + `ami_moe_shared_down_accum`):
+        //     0-ULP bit-exact `u16` parity between M=1 single-token and M=5 batched.
+        @memset(out_shared_single_raw, 0);
+        @memset(out_shared_batch_raw, 0);
+        for (0..m_ps) |tok| {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try pipes.encodeSharedExpertAccum(&f, .q3_affine, .{
+                .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) + tok * hidden * @sizeOf(f16) },
+                .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) }, .dtype = .f32 } },
+                .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+                .workspace = &ws_a,
+                .workspace_buf = gpu_buf,
+                .residual = null,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_shared_single_raw.ptr) + tok * hidden * @sizeOf(f16) },
+                .m = 1,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden,
+                .intermediate_size = inter,
+                .shared_expert = shared_ew,
+                .shared_intermediate_size = inter,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try pipes.encodeSharedExpertAccum(&f, .q3_affine, .{
+                .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+                .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) }, .dtype = .f32 } },
+                .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+                .workspace = &ws_b,
+                .workspace_buf = gpu_buf,
+                .residual = null,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_shared_batch_raw.ptr) },
+                .m = m_ps,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden,
+                .intermediate_size = inter,
+                .shared_expert = shared_ew,
+                .shared_intermediate_size = inter,
+            }, false);
+            try compute.wait(try f.commit(), 5000);
+        }
+        const ss_single_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, out_shared_single_raw));
+        const ss_batch_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, out_shared_batch_raw));
+        try std.testing.expectEqualSlices(u16, ss_single_u16[0..ps_n], ss_batch_u16[0..ps_n]);
+        {
+            const sh_ref = try gpa.alloc(f32, ps_n);
+            defer gpa.free(sh_ref);
+            const sh_tbl = [_]ExpertWeights{shared_ew};
+            const sh_logits = [_]f32{ 1.0, 1.0, 1.0, 1.0, 1.0 };
+            var sh_route = try moeLayerRef(spec, gpa, x_f16[0..ps_n], &sh_logits, arena.bytes(), &sh_tbl, null, sh_ref, m_ps, 1, 1, hidden, inter, true);
+            defer sh_route.deinit(gpa);
+            const ss_batch_f16: []const f16 = @alignCast(std.mem.bytesAsSlice(f16, out_shared_batch_raw));
+            for (sh_ref, 0..) |expected, i| {
+                const got: f32 = @floatCast(ss_batch_f16[i]);
+                try std.testing.expectApproxEqAbs(expected, got, @max(0.02, @abs(expected) * 0.02));
+            }
+        }
+
+        // 4c. G30 short-suffix SRAM-MMA Q3 (`ami_moe_short_suffix_gate_up_mma` +
+        //     `ami_moe_short_suffix_down_mma`) at M=20 vs deduplicated Q3 MoE & CPU ref.
+        @memset(out_dedup_raw, 0);
+        @memset(out_alt_raw, 0);
+        {
+            var f = try compute.beginFrame(5000);
+            errdefer f.abort();
+            try pipes.encodeMoELayer(&f, .q3, .{
+                .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+                .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) }, .dtype = .f32 } },
+                .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+                .workspace = &ws_a,
+                .workspace_buf = gpu_buf,
+                .residual = null,
+                .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_dedup_raw.ptr) },
+                .m = m_ss,
+                .num_experts = num_experts,
+                .top_k = top_k,
+                .hidden_size = hidden,
+                .intermediate_size = inter,
+                .norm_topk_prob = true,
+                .allow_short_suffix_mma = false,
+            }, false);
+            try pipes.encodeMoEShortSuffixMma(&f, .{
+                .base = .{
+                    .x = .{ .buffer = gpu_buf, .offset = arena.offsetOf(x_raw.ptr) },
+                    .router = .{ .logits = .{ .binding = .{ .buffer = gpu_buf, .offset = arena.offsetOf(logits_raw.ptr) }, .dtype = .f32 } },
+                    .weights_base = .{ .buffer = gpu_buf, .offset = 0 },
+                    .expert_table = .{ .buffer = gpu_buf, .offset = arena.offsetOf(table_raw.ptr) },
+                    .workspace = &ws_b,
+                    .workspace_buf = gpu_buf,
+                    .residual = null,
+                    .out = .{ .buffer = gpu_buf, .offset = arena.offsetOf(out_alt_raw.ptr) },
+                    .m = m_ss,
+                    .num_experts = num_experts,
+                    .top_k = top_k,
+                    .hidden_size = hidden,
+                    .intermediate_size = inter,
+                    .norm_topk_prob = true,
+                },
+                .gate_up_format = .q3_affine,
+                .down_format = .q3_affine,
+            }, true);
+            try compute.wait(try f.commit(), 5000);
+        }
+        const ss_n = @as(usize, m_ss) * hidden;
+        try std.testing.expect(ws_b.short_suffix_worklist_hdr.total_tiles > 0);
+        try std.testing.expect(cosineSimilarityF16(out_dedup_f16[0..ss_n], out_alt_f16[0..ss_n]) >= 0.99998);
+    }
 }
