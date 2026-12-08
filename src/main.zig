@@ -67,6 +67,7 @@ const usage =
     \\                    [--max-seq-len N] [--prefix-cache-chunks N] [-D|--disk-prefix-cache <dir>]
     \\                    [--cold-slots N] [--cold-media <sidecar.cold.amf>] [--cold-expert-min-weight <float>] [--io-backend auto|aio|pread]
     \\                    [--no-two-stage-moe] [--no-g18-fusion]
+    \\                    [--top-k N] [--no-prune] [--no-spec-gate] [-t|--temperature T]
     \\                    [-W|--wired-cap-mib N] [-S|--strict-live-ram] [-V|--no-verify-crc]
     \\  verify-amf <path> validate an .amf v0 file's alignment, CRCs and wired budget fit
     \\  quality-gate      run W24 f64 KL divergence, top-1 agreement and greedy rollout parity gate vs BF16/FP16 reference
@@ -180,7 +181,7 @@ const usage =
     \\                    [--sme-router auto|sme2|gpu] [--pearl auto|on|off] [--pearl-min-target-ms F]
     \\                    [--ngram-nvme <path>] [--ngram-cache-pages N]
     \\                    [--max-tree-nodes N] [--max-draft-depth N] [--branch-width N]
-    \\                    [--top-k N] [-P|--no-prune] [-t|--temperature T] [--seed N]
+    \\                    [--top-k N] [-P|--no-prune] [--no-spec-gate] [-t|--temperature T] [--seed N]
     \\                    [--cold-experts-per-layer N] [--heat-profile <path>] [--cold-slots N]
     \\                    [--cold-expert-min-weight <float>] [-W|--wired-cap-mib N] [--io-backend auto|aio|pread]
     \\                    [--prefill-mode auto|gpu|hybrid] [--gpu-prefill-mode wide|tree64]
@@ -214,7 +215,7 @@ const usage =
     \\                    [--sme-router auto|sme2|gpu] [--pearl auto|on|off] [--pearl-min-target-ms F]
     \\                    [--ngram-nvme <path>] [--ngram-cache-pages N]
     \\                    [--max-tree-nodes N] [--max-draft-depth N] [--branch-width N]
-    \\                    [--top-k N] [-P|--no-prune]
+    \\                    [--top-k N] [-P|--no-prune] [--no-spec-gate]
     \\                    [--cold-experts-per-layer N] [--heat-profile <path>] [--cold-slots N]
     \\                    [--cold-expert-min-weight <float>] [-W|--wired-cap-mib N] [--io-backend auto|aio|pread]
     \\                    [--prefill-mode auto|gpu|hybrid] [--gpu-prefill-mode wide|tree64]
@@ -3281,6 +3282,7 @@ const DecodeCliArgs = struct {
     draft_config_path: ?[:0]const u8 = null,
     dmtp_amf_path: ?[:0]const u8 = null,
     dmtp_config_path: ?[:0]const u8 = null,
+    enable_spec_gate: bool = true,
     m6: M6GraphCliFlags = .{},
     m69: M69CliFlags = .{},
     m7: M7ClusterCliFlags = .{},
@@ -3323,6 +3325,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
     var use_sme2_controllers = false;
     var draft_mode: ?aminfer.draft.DraftMode = null;
     var draft_amf_path: ?[:0]const u8 = null;
+    var enable_spec_gate = true;
     var draft_config_path: ?[:0]const u8 = null;
     var dmtp_amf_path: ?[:0]const u8 = null;
     var dmtp_config_path: ?[:0]const u8 = null;
@@ -3465,6 +3468,8 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
             dump_router_trace_path = val;
         } else if (std.mem.eql(u8, flag, "--sme2-controllers")) {
             use_sme2_controllers = true;
+        } else if (std.mem.eql(u8, flag, "--no-spec-gate")) {
+            enable_spec_gate = false;
         } else if (flag.len >= 2 and flag[0] == '-' and flag[1] != '-') {
             for (flag[1..]) |ch| {
                 switch (ch) {
@@ -3525,6 +3530,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         .draft_config_path = draft_config_path,
         .dmtp_amf_path = dmtp_amf_path,
         .dmtp_config_path = dmtp_config_path,
+        .enable_spec_gate = enable_spec_gate,
         .m6 = m6,
         .m69 = m69,
         .m7 = m7,
@@ -4493,6 +4499,7 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
             .draft_config_path = cli.draft_config_path,
             .dmtp_amf_path = cli.dmtp_amf_path,
             .dmtp_config_path = cli.dmtp_config_path,
+            .enable_spec_gate = cli.enable_spec_gate,
             .temperature = cli.temperature,
             .seed = cli.seed,
             .ignore_eos = cli.ignore_eos,
@@ -5769,6 +5776,7 @@ const SpecDecodeCliArgs = struct {
     branch_width: u16 = 2,
     top_k: u32 = 3,
     enable_pruning: bool = true,
+    enable_spec_gate: bool = true,
     temperature: f32 = 0.0,
     seed: ?u64 = null,
     max_tokens: u32 = 64,
@@ -5821,6 +5829,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
     var branch_width: u16 = 2;
     var top_k: u32 = 3;
     var enable_pruning = true;
+    var enable_spec_gate = true;
     var temperature: f32 = 0.0;
     var seed: ?u64 = null;
     var max_tokens: u32 = 64;
@@ -5933,6 +5942,8 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
             top_k = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, flag, "--no-prune")) {
             enable_pruning = false;
+        } else if (std.mem.eql(u8, flag, "--no-spec-gate")) {
+            enable_spec_gate = false;
         } else if (std.mem.eql(u8, flag, "--temperature") or std.mem.eql(u8, flag, "-t")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -6006,6 +6017,8 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
             kv_retire_q8_after_chunks = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, flag, "--sme2-controllers")) {
             use_sme2_controllers = true;
+        } else if (std.mem.eql(u8, flag, "--no-spec-gate")) {
+            enable_spec_gate = false;
         } else if (flag.len >= 2 and flag[0] == '-' and flag[1] != '-') {
             for (flag[1..]) |ch| {
                 switch (ch) {
@@ -6050,6 +6063,7 @@ fn parseSpecDecodeArgs(args: []const [:0]const u8) !SpecDecodeCliArgs {
         .branch_width = branch_width,
         .top_k = top_k,
         .enable_pruning = enable_pruning,
+        .enable_spec_gate = enable_spec_gate,
         .temperature = temperature,
         .seed = seed,
         .max_tokens = max_tokens,
@@ -6413,6 +6427,7 @@ fn runSpecDecodeGraph(
         .top_k_per_node = cli.top_k,
         .temperature = cli.temperature,
         .enable_pruning = cli.enable_pruning,
+        .enable_spec_gate = cli.enable_spec_gate,
         .pearl_mode = cli.pearl_mode,
         .pearl_min_target_us = cli.pearl_min_target_ms * 1000.0,
         .ngram_table = ngram_tbl_ptr,
@@ -6552,6 +6567,11 @@ fn runSpecDecodeGraph(
         \\spec.rounds                      {d}
         \\spec.mean_accept_len             {d:.3}
         \\spec.self_recurrent_draft_steps  {d}
+        \\spec.spec_gate                   {s}
+        \\spec.spec_gate_bypasses          {d}
+        \\spec.spec_gate_bypassed_tokens   {d}
+        \\spec.spec_gate_reprobes          {d}
+        \\spec.spec_gate_bypass_active     {s}
         \\spec.prefill_ms                  {d:.3}
         \\spec.decode_ms_per_tok           {d:.3}
         \\spec.decode_tok_per_s            {d:.2}
@@ -6570,6 +6590,11 @@ fn runSpecDecodeGraph(
         eng.stats.rounds,
         eng.stats.meanAcceptanceLength(),
         eng.stats.self_recurrent_draft_steps,
+        if (cli.enable_spec_gate) "on" else "off",
+        eng.stats.spec_gate_bypasses,
+        eng.stats.spec_gate_bypassed_tokens,
+        eng.stats.spec_gate_reprobes,
+        if (eng.stats.spec_gate_bypass_active) "yes" else "no",
         prefill_ms,
         decode_ms_per_tok,
         decode_tok_per_s,
@@ -6864,6 +6889,7 @@ fn runSpecDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, o
         .top_k_per_node = cli.top_k,
         .temperature = cli.temperature,
         .enable_pruning = cli.enable_pruning,
+        .enable_spec_gate = cli.enable_spec_gate,
         .pearl_mode = cli.pearl_mode,
         .pearl_min_target_us = cli.pearl_min_target_ms * 1000.0,
         .ngram_table = ngram_tbl_ptr,
@@ -7051,6 +7077,11 @@ fn runSpecDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, o
         \\spec.drafted_nodes_per_round     {d:.2}
         \\spec.verified_nodes_per_round    {d:.2}
         \\spec.l1_seed_rounds              {d}
+        \\spec.spec_gate                   {s}
+        \\spec.spec_gate_bypasses          {d}
+        \\spec.spec_gate_bypassed_tokens   {d}
+        \\spec.spec_gate_reprobes          {d}
+        \\spec.spec_gate_bypass_active     {s}
         \\spec.unique_experts_per_layer    {d:.2}
         \\spec.prefill_ms                  {d:.3}
         \\spec.decode_ms_per_tok           {d:.3}
@@ -7070,6 +7101,11 @@ fn runSpecDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, o
         eng.stats.meanDraftedNodes(),
         eng.stats.meanVerifiedNodes(),
         eng.stats.l1_seed_rounds,
+        if (cli.enable_spec_gate) "on" else "off",
+        eng.stats.spec_gate_bypasses,
+        eng.stats.spec_gate_bypassed_tokens,
+        eng.stats.spec_gate_reprobes,
+        if (eng.stats.spec_gate_bypass_active) "yes" else "no",
         eng.stats.meanUniqueExpertsPerLayer(),
         prefill_ms,
         decode_ms_per_tok,
@@ -7215,6 +7251,7 @@ const ServeCliArgs = struct {
     branch_width: u16 = 2,
     top_k: u32 = 3,
     enable_pruning: bool = true,
+    enable_spec_gate: bool = true,
     verify_crcs: bool = true,
     cold_experts_per_layer: u32 = 0,
     heat_profile_path: ?[:0]const u8 = null,
@@ -7287,6 +7324,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     var branch_width: u16 = 2;
     var top_k: u32 = 3;
     var enable_pruning = true;
+    var enable_spec_gate = true;
     var verify_crcs = true;
     var cold_experts_per_layer: u32 = 0;
     var heat_profile_path: ?[:0]const u8 = null;
@@ -7445,6 +7483,8 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
             top_k = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, flag, "--no-prune")) {
             enable_pruning = false;
+        } else if (std.mem.eql(u8, flag, "--no-spec-gate")) {
+            enable_spec_gate = false;
         } else if (std.mem.eql(u8, flag, "--no-verify-crc")) {
             verify_crcs = false;
         } else if (std.mem.eql(u8, flag, "--cold-experts-per-layer")) {
@@ -7629,6 +7669,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
         .branch_width = branch_width,
         .top_k = top_k,
         .enable_pruning = enable_pruning,
+        .enable_spec_gate = enable_spec_gate,
         .verify_crcs = verify_crcs,
         .cold_experts_per_layer = cold_experts_per_layer,
         .heat_profile_path = heat_profile_path,
@@ -10585,6 +10626,7 @@ fn runServeGraph(
             .top_k_per_node = cli.top_k,
             .temperature = 0.0,
             .enable_pruning = cli.enable_pruning,
+            .enable_spec_gate = cli.enable_spec_gate,
             .pearl_mode = cli.pearl_mode,
             .pearl_min_target_us = cli.pearl_min_target_ms * 1000.0,
             .ngram_table = ngram_tbl_ptr,
@@ -10758,6 +10800,7 @@ fn runServeGraph(
         \\serve.kv_retire_q8_after_chunks  {d}
         \\serve.ngram_packs                {d}
         \\serve.spec_mode                  {s}
+        \\serve.spec_gate                  {s}
         \\serve.wired_mib                  {d}
         \\serve.max_conns                  {d}
         \\serve.max_active_requests        {d}
@@ -10786,6 +10829,7 @@ fn runServeGraph(
         cli.kv_retire_q8_after_chunks,
         cli.ngram_pack_count,
         if (use_spec) mode.label() else "none",
+        if (use_spec and cli.enable_spec_gate) "on" else "off",
         total_wired_mib,
         cli.max_conns,
         cli.max_active_requests,
@@ -10842,6 +10886,20 @@ fn runServeGraph(
         steady_hd.size_in_use,
         aminfer.vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
     });
+    if (spec_eng_ptr) |se| {
+        try out.print(
+            \\serve.spec_gate_bypasses         {d}
+            \\serve.spec_gate_bypassed_tokens  {d}
+            \\serve.spec_gate_reprobes         {d}
+            \\serve.spec_gate_bypass_active    {s}
+            \\
+        , .{
+            se.stats.spec_gate_bypasses,
+            se.stats.spec_gate_bypassed_tokens,
+            se.stats.spec_gate_reprobes,
+            if (se.stats.spec_gate_bypass_active) "yes" else "no",
+        });
+    }
     try out.flush();
     try aminfer.vmstat.checkNoSwap(vm_before, vm_after);
 }
@@ -11085,6 +11143,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
             .top_k_per_node = cli.top_k,
             .temperature = 0.0,
             .enable_pruning = cli.enable_pruning,
+            .enable_spec_gate = cli.enable_spec_gate,
             .pearl_mode = cli.pearl_mode,
             .pearl_min_target_us = cli.pearl_min_target_ms * 1000.0,
             .ngram_table = ngram_tbl_ptr,
@@ -11287,6 +11346,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         \\serve.kv_retire_q8_after_chunks  {d}
         \\serve.ngram_packs                {d}
         \\serve.spec_mode                  {s}
+        \\serve.spec_gate                  {s}
         \\serve.pearl_mode                 {s} (enabled={s})
         \\serve.ngram_nvme                 {s}
         \\serve.wired_mib                  {d}
@@ -11315,6 +11375,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         cli.kv_retire_q8_after_chunks,
         cli.ngram_pack_count,
         if (use_spec) mode.label() else "none",
+        if (use_spec and cli.enable_spec_gate) "on" else "off",
         cli.pearl_mode.label(),
         if (spec_eng_ptr) |se| (if (se.stats.pearl_enabled) "yes" else "no") else "no",
         if (ngram_tbl_ptr != null or ngram_reg_ptr != null) "on" else "off",
@@ -11377,6 +11438,20 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         steady_hd.size_in_use,
         aminfer.vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
     });
+    if (spec_eng_ptr) |se| {
+        try out.print(
+            \\serve.spec_gate_bypasses         {d}
+            \\serve.spec_gate_bypassed_tokens  {d}
+            \\serve.spec_gate_reprobes         {d}
+            \\serve.spec_gate_bypass_active    {s}
+            \\
+        , .{
+            se.stats.spec_gate_bypasses,
+            se.stats.spec_gate_bypassed_tokens,
+            se.stats.spec_gate_reprobes,
+            if (se.stats.spec_gate_bypass_active) "yes" else "no",
+        });
+    }
     try out.flush();
     try aminfer.vmstat.checkNoSwap(vm_before, vm_after);
 }
@@ -11749,6 +11824,7 @@ const ChatCliArgs = struct {
     draft_config_path: ?[:0]const u8 = null,
     dmtp_amf_path: ?[:0]const u8 = null,
     dmtp_config_path: ?[:0]const u8 = null,
+    enable_spec_gate: bool = true,
     cold_slots: u32 = 0,
     cold_media_path: ?[:0]const u8 = null,
     cold_expert_min_weight: f32 = 0.0,
@@ -11848,6 +11924,8 @@ fn parseChatCliArgs(args: []const [:0]const u8) !ChatCliArgs {
             out.strict_live_ram = true;
         } else if (std.mem.eql(u8, flag, "--no-verify-crc") or std.mem.eql(u8, flag, "-V")) {
             out.verify_crcs = false;
+        } else if (std.mem.eql(u8, flag, "--no-spec-gate")) {
+            out.enable_spec_gate = false;
         } else if (flag.len >= 2 and flag[0] == '-' and flag[1] != '-' and
             !std.mem.eql(u8, flag, "-s") and !std.mem.eql(u8, flag, "-n") and !std.mem.eql(u8, flag, "-t"))
         {
@@ -13030,6 +13108,7 @@ fn runChatGraph(
             .mode = d.mode,
             .max_tree_nodes = 16,
             .enable_pruning = false,
+            .enable_spec_gate = cli.enable_spec_gate,
         };
         if (d.mode == .dflare) {
             dflare_loaded = try aminfer.engine.LoadedDFlareProposer.loadFromFile(allocator, &model, d_path, d.config_bytes, null, budget_override);
@@ -13070,6 +13149,7 @@ fn runChatGraph(
                 .mode = .dmtp,
                 .max_tree_nodes = 16,
                 .enable_pruning = false,
+                .enable_spec_gate = cli.enable_spec_gate,
             },
         );
         spec_eng_ptr = &spec_eng_storage;
@@ -13090,6 +13170,7 @@ fn runChatGraph(
             .mode = .dspark,
             .max_tree_nodes = 16,
             .enable_pruning = true,
+            .enable_spec_gate = cli.enable_spec_gate,
         });
         spec_eng_ptr = &spec_eng_storage;
     } else if (std_draft) |sd| {
@@ -13109,6 +13190,7 @@ fn runChatGraph(
             .mode = sd.mode,
             .max_tree_nodes = 16,
             .enable_pruning = false,
+            .enable_spec_gate = cli.enable_spec_gate,
         });
         spec_eng_ptr = &spec_eng_storage;
     } else if (chat_spec_mode) |cm| {
@@ -13117,6 +13199,7 @@ fn runChatGraph(
                 .mode = cm,
                 .max_tree_nodes = 16,
                 .enable_pruning = false,
+                .enable_spec_gate = cli.enable_spec_gate,
             });
             spec_eng_ptr = &spec_eng_storage;
         }
@@ -18530,4 +18613,26 @@ test "M9.20.1 B5 GraphModel -V/--no-verify-crc plumbing, load phase timings, and
     const spec_v_out = spec_v_aw.written();
     try std.testing.expect(std.mem.indexOf(u8, spec_v_out, "spec.load.verify_crcs             off\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, spec_v_out, "spec.load.crc_ms                  0.000\n") != null);
+}
+
+test "M9.20.2 B3 CLI parsers enable spec gate by default and support --no-spec-gate across spec-decode, chat, serve, and decode" {
+    const spec_def = try parseSpecDecodeArgs(&.{ "-m", "m.amf", "-p", "hi" });
+    try std.testing.expect(spec_def.enable_spec_gate);
+    const spec_off = try parseSpecDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--no-spec-gate" });
+    try std.testing.expect(!spec_off.enable_spec_gate);
+
+    const srv_def = try parseServeArgs(&.{ "-m", "m.amf" });
+    try std.testing.expect(srv_def.enable_spec_gate);
+    const srv_off = try parseServeArgs(&.{ "-m", "m.amf", "--no-spec-gate" });
+    try std.testing.expect(!srv_off.enable_spec_gate);
+
+    const chat_def = try parseChatCliArgs(&.{ "-m", "m.amf" });
+    try std.testing.expect(chat_def.enable_spec_gate);
+    const chat_off = try parseChatCliArgs(&.{ "-m", "m.amf", "--no-spec-gate" });
+    try std.testing.expect(!chat_off.enable_spec_gate);
+
+    const dec_def = try parseDecodeArgs(&.{ "-m", "m.amf", "-M", "dmtp" });
+    try std.testing.expect(dec_def.enable_spec_gate);
+    const dec_off = try parseDecodeArgs(&.{ "-m", "m.amf", "-M", "dmtp", "--no-spec-gate" });
+    try std.testing.expect(!dec_off.enable_spec_gate);
 }

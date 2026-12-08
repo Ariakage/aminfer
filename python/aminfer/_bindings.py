@@ -158,7 +158,7 @@ class SpecOptionsC(ctypes.Structure):
         ("max_tree_nodes", ctypes.c_uint32),
         ("enable_pruning", ctypes.c_uint32),
         ("confidence_threshold", ctypes.c_float),
-        ("reserved", ctypes.c_uint32),
+        ("disable_spec_gate", ctypes.c_uint32),
     ]
 
 
@@ -174,6 +174,11 @@ class SpecStatsC(ctypes.Structure):
         ("dfly2_rounds", ctypes.c_uint64),
         ("dfly2_early_stops", ctypes.c_uint64),
         ("mean_accept_len", ctypes.c_double),
+        ("spec_gate_bypasses", ctypes.c_uint64),
+        ("spec_gate_bypassed_tokens", ctypes.c_uint64),
+        ("spec_gate_reprobes", ctypes.c_uint64),
+        ("spec_gate_bypass_active", ctypes.c_uint32),
+        ("reserved_gate", ctypes.c_uint32),
     ]
 
 

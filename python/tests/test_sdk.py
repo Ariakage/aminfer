@@ -1581,9 +1581,9 @@ print("APPENDIX_A1_SAFE_OK")
         self.assertIs(_coerce_draft_mode("dmtp"), DraftMode.DMTP)
         self.assertIs(_coerce_draft_mode(" DMTP "), DraftMode.DMTP)
 
-        # M9.20 D20 preserves C-ABI struct sizes for SpecOptions and SpecStats.
+        # M9.20 D20 + M9.20.2 B3 C-ABI struct sizes for SpecOptions and SpecStats.
         self.assertEqual(ctypes.sizeof(SpecOptionsC), 40)
-        self.assertEqual(ctypes.sizeof(SpecStatsC), 72)
+        self.assertEqual(ctypes.sizeof(SpecStatsC), 104)
 
         with Engine(self.amf_path, max_seq_len=64, startup_canary=False) as engine:
             # Verify DraftMode.DMTP (5) is recognized by the native C ABI (not rejected
@@ -1595,6 +1595,51 @@ print("APPENDIX_A1_SAFE_OK")
             with self.assertRaises(AminferError) as cm_enum:
                 engine.configure_speculative(DraftMode.DMTP)
             self.assertEqual(cm_enum.exception.status, AMI_SDK_ERR_UNSUPPORTED)
+
+    def test_16_b3_spec_gate_sdk_parity_and_defaults(self) -> None:
+        lib = load_lib()
+        sopts = SpecOptionsC()
+        lib.ami_sdk_spec_options_init(ctypes.byref(sopts))
+        self.assertEqual(sopts.disable_spec_gate, 0)
+
+        with Engine(self.amf_path, max_seq_len=64, startup_canary=False) as engine:
+            base = engine.generate(
+                [1, 2, 3, 1, 2, 3],
+                GenerationConfig(max_tokens=8, temperature=0.0, ignore_eos=True),
+            )
+            with self.assertRaises(InvalidArgumentError):
+                engine.configure_speculative("l1", spec_gate=True, disable_spec_gate=True)
+            with self.assertRaises(InvalidArgumentError):
+                engine.configure_speculative("l1", spec_gate=False, disable_spec_gate=False)
+            with self.assertRaises(InvalidArgumentError):
+                engine.configure_speculative("l1", spec_gate="yes")  # type: ignore[arg-type]
+
+            # Default gate ON parity + telemetry initialization.
+            engine.configure_speculative(DraftMode.L1)
+            on_out = engine.generate(
+                [1, 2, 3, 1, 2, 3],
+                GenerationConfig(max_tokens=8, temperature=0.0, ignore_eos=True),
+            )
+            self.assertEqual(on_out.token_ids, base.token_ids)
+            st_on = engine.spec_stats
+            self.assertEqual(st_on.spec_gate_bypasses, 0)
+            self.assertEqual(st_on.spec_gate_bypassed_tokens, 0)
+            self.assertEqual(st_on.spec_gate_reprobes, 0)
+            self.assertFalse(st_on.spec_gate_bypass_active)
+
+            # Explicit opt-out (`disable_spec_gate=True` / `spec_gate=False`) parity.
+            engine.configure_speculative(DraftMode.L1, disable_spec_gate=True)
+            off_out = engine.generate(
+                [1, 2, 3, 1, 2, 3],
+                GenerationConfig(max_tokens=8, temperature=0.0, ignore_eos=True),
+            )
+            self.assertEqual(off_out.token_ids, base.token_ids)
+            engine.configure_speculative(DraftMode.L1, spec_gate=False)
+            off_out2 = engine.generate(
+                [1, 2, 3, 1, 2, 3],
+                GenerationConfig(max_tokens=8, temperature=0.0, ignore_eos=True),
+            )
+            self.assertEqual(off_out2.token_ids, base.token_ids)
 
 
 if __name__ == "__main__":

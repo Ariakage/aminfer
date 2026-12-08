@@ -764,6 +764,47 @@ pub const DFlareConfig = struct {
         return mx;
     }
 
+    pub inline fn baseCtxCap(self: DFlareConfig) usize {
+        const max_sw: usize = self.maxSlidingWindow();
+        return if (max_sw > 0) @min(max_sw, 2048) else if (self.hidden_size >= 1024) 1024 else 64;
+    }
+
+    /// Per-layer context KV cache ring capacity. On hybrid-SWA DMTP drafts, keep
+    /// sliding layers at 2048 and lift full-attention layers (Layer 4) to 4096 (+4 MiB).
+    pub inline fn layerCtxCap(self: DFlareConfig, layer_idx: usize) usize {
+        if (self.is_dmtp and self.has_layer_sliding_windows and self.effectiveLayerSlidingWindow(layer_idx) == 0 and self.hidden_size >= 1024) {
+            return 4096;
+        }
+        return self.baseCtxCap();
+    }
+
+    pub inline fn maxLayerCtxCap(self: DFlareConfig) usize {
+        var mx: usize = self.baseCtxCap();
+        const nl: usize = @min(@as(usize, self.num_layers), MAX_LAYERS);
+        for (0..nl) |li| {
+            const c = self.layerCtxCap(li);
+            if (c > mx) mx = c;
+        }
+        return mx;
+    }
+
+    pub inline fn totalCtxKvElems(self: DFlareConfig, kv_dim: usize) usize {
+        var total: usize = 0;
+        const nl: usize = @as(usize, self.num_layers);
+        for (0..nl) |li| {
+            total += self.layerCtxCap(li) * kv_dim;
+        }
+        return total;
+    }
+
+    pub inline fn layerCtxElemOff(self: DFlareConfig, layer_idx: usize, kv_dim: usize) usize {
+        var off: usize = 0;
+        for (0..layer_idx) |li| {
+            off += self.layerCtxCap(li) * kv_dim;
+        }
+        return off;
+    }
+
     pub inline fn effectiveScoredQueryStart(self: DFlareConfig) usize {
         if (self.scored_query_count > 0) return self.scored_query_start;
         return if (self.block_size > 1) 1 else 0;
@@ -1411,10 +1452,9 @@ pub const DFlareWorkspace = struct {
         const q_dim: usize = cfg.qDim();
         const kv_dim: usize = cfg.kvDim();
         const max_nodes: usize = cfg.max_tree_nodes;
-        const max_sw: usize = cfg.maxSlidingWindow();
-        const max_ctx: usize = if (max_sw > 0) @min(max_sw, 2048) else if (cfg.hidden_size >= 1024) 1024 else 64;
+        const max_ctx: usize = cfg.maxLayerCtxCap();
         const ctx_batch_cap: usize = @min(max_ctx, 64);
-        const ctx_kv_elems: usize = @as(usize, cfg.num_layers) * max_ctx * kv_dim;
+        const ctx_kv_elems: usize = cfg.totalCtxKvElems(kv_dim);
         const mask_words: usize = (v + 31) / 32;
         const mask_tmp_elems: usize = if (cfg.mask_mode == .consecutive) w * h else h;
         const conv_tmp_elems: usize = if (cfg.hasGroupedConv()) w * h else 1;
@@ -1565,10 +1605,9 @@ pub const DFlareWorkspace = struct {
         const q_dim: usize = cfg.qDim();
         const kv_dim: usize = cfg.kvDim();
         const max_nodes: usize = cfg.max_tree_nodes;
-        const max_sw: usize = cfg.maxSlidingWindow();
-        const max_ctx: usize = if (max_sw > 0) @min(max_sw, 2048) else if (cfg.hidden_size >= 1024) 1024 else 64;
+        const max_ctx: usize = cfg.maxLayerCtxCap();
         const ctx_batch_cap: usize = @min(max_ctx, 64);
-        const ctx_kv_elems: usize = @as(usize, cfg.num_layers) * max_ctx * kv_dim;
+        const ctx_kv_elems: usize = cfg.totalCtxKvElems(kv_dim);
         const mask_words: usize = (v + 31) / 32;
         const mask_tmp_elems: usize = if (cfg.mask_mode == .consecutive) w * h else h;
         const conv_tmp_elems: usize = if (cfg.hasGroupedConv()) w * h else 1;
@@ -2627,6 +2666,7 @@ pub const DFlareProposer = struct {
     backbone_runs: u64 = 0,
     markov_steps: u64 = 0,
     ctx_cache_len: u32 = 0,
+    ctx_cache_start: u32 = 0,
     ctx_cache_epoch: u64 = 0,
     base_logits_ready: bool = false,
 
@@ -3545,9 +3585,13 @@ pub const DFlareProposer = struct {
                 if (prov_fn(cb_ctx.?, &hist_len, &hist_epoch, 0, 0, &.{}) and hist_len > 0) {
                     if (hist_epoch != self.ctx_cache_epoch or hist_len < self.ctx_cache_len) {
                         self.ctx_cache_len = 0;
+                        self.ctx_cache_start = 0;
                         self.ctx_cache_epoch = hist_epoch;
                     }
                     const win_start: u32 = if (hist_len > self.workspace.max_ctx_len) hist_len - self.workspace.max_ctx_len else 0;
+                    if (self.ctx_cache_len == 0) {
+                        self.ctx_cache_start = win_start;
+                    }
                     var p: u32 = @max(self.ctx_cache_len, win_start);
                     while (p < hist_len) : (p += 1) {
                         var ok_all = true;
@@ -3581,10 +3625,11 @@ pub const DFlareProposer = struct {
                                 applyRmsNormInPlaceEx(self.workspace.ctx_hidden[0..h], fnw, self.config.rms_eps, self.config.rmsnorm_unit_offset);
                             }
                         }
-                        const slot: usize = @intCast(p % self.workspace.max_ctx_len);
                         for (self.weights.layers, 0..) |layer, li| {
                             self.projectCtxKvOnePos(layer, li, self.workspace.taps_flat, p, self.workspace.k_buf[0..kv_dim], self.workspace.v_buf[0..kv_dim]);
-                            const base_off = (li * max_ctx + slot) * kv_dim;
+                            const layer_cap = self.config.layerCtxCap(li);
+                            const slot: usize = @intCast(p % layer_cap);
+                            const base_off = self.config.layerCtxElemOff(li, kv_dim) + slot * kv_dim;
                             const dst_k = self.workspace.ctx_k_cache[base_off .. base_off + kv_dim];
                             const dst_v = self.workspace.ctx_v_cache[base_off .. base_off + kv_dim];
                             for (0..kv_dim) |d| {
@@ -3594,7 +3639,7 @@ pub const DFlareProposer = struct {
                         }
                     }
                     self.ctx_cache_len = hist_len;
-                    active_ctx_len = @min(@as(usize, hist_len), max_ctx);
+                    active_ctx_len = @min(@as(usize, hist_len -| self.ctx_cache_start), max_ctx);
                     anchor_pos = hist_len;
                     use_cached_ctx = active_ctx_len > 0;
                 }
@@ -3699,11 +3744,12 @@ pub const DFlareProposer = struct {
         // 4. Execute `3L`/`5L` block-parallel transformer layers (standard or `DFlash2-HC`) with cached context KV
         //    (or single-token fallback) + Partial NeoX RoPE + per-layer SWA + sink_bias + v_scale + output_gate + dual conv.
         for (self.weights.layers, 0..) |layer, li| {
+            const layer_cap = self.config.layerCtxCap(li);
             const block_extras: BlockAttnExtras = .{
                 .rope_dim = self.config.effectiveRopeDim(),
                 .sliding_window = self.config.effectiveLayerSlidingWindow(li),
                 .attention_causal = self.config.attention_causal,
-                .max_ctx = max_ctx,
+                .max_ctx = @intCast(layer_cap),
                 .v_scale = self.config.attention_value_scale,
                 .block_size = self.config.block_size,
                 .rmsnorm_unit_offset = self.config.rmsnorm_unit_offset,
@@ -3723,7 +3769,8 @@ pub const DFlareProposer = struct {
                 .hc_sub_out = if (self.config.use_hc) self.workspace.hc_sub_out else null,
             };
             if (use_cached_ctx) {
-                const layer_off = li * max_ctx * kv_dim;
+                const layer_off = self.config.layerCtxElemOff(li, kv_dim);
+                const layer_ctx_len = @min(active_ctx_len, layer_cap);
                 try runTransformerBlock(
                     layer,
                     self.workspace.slot_hiddens[0 .. w * h],
@@ -3736,7 +3783,7 @@ pub const DFlareProposer = struct {
                     self.config.rms_eps,
                     &.{},
                     &.{},
-                    active_ctx_len,
+                    layer_ctx_len,
                     self.workspace.norm_buf,
                     self.workspace.q_buf,
                     self.workspace.k_buf[kv_dim..],
@@ -3748,8 +3795,8 @@ pub const DFlareProposer = struct {
                     self.workspace.mlp_down,
                     self.config.rope_theta,
                     anchor_pos,
-                    self.workspace.ctx_k_cache[layer_off .. layer_off + max_ctx * kv_dim],
-                    self.workspace.ctx_v_cache[layer_off .. layer_off + max_ctx * kv_dim],
+                    self.workspace.ctx_k_cache[layer_off .. layer_off + layer_cap * kv_dim],
+                    self.workspace.ctx_v_cache[layer_off .. layer_off + layer_cap * kv_dim],
                     self.workspace.cpu_quant_row_scratch,
                     block_extras,
                 );
@@ -5185,7 +5232,6 @@ pub const DFlareProposer = struct {
         const h: u32 = self.config.hidden_size;
         const taps: u32 = self.config.num_target_taps;
         const kv_dim: u32 = self.config.kvDim();
-        const max_ctx: u32 = ws.max_ctx_len;
         const ctx_taps_f16_b = ws.sliceBinding(wb, ws.gpu_ctx_taps_f16);
         const ctx_in_b = ws.sliceBinding(wb, ws.gpu_ctx_in_f16);
         const k_tmp_b = ws.sliceBinding(wb, ws.gpu_ctx_k_tmp_f16);
@@ -5345,8 +5391,8 @@ pub const DFlareProposer = struct {
                 .num_kv_heads = self.config.num_key_value_heads,
                 .head_dim = self.config.head_dim,
                 .start_pos = kv_start_pos,
-                .max_ctx = max_ctx,
-                .layer_elem_off = @intCast(li * max_ctx * kv_dim),
+                .max_ctx = @intCast(self.config.layerCtxCap(li)),
+                .layer_elem_off = @intCast(self.config.layerCtxElemOff(li, kv_dim)),
                 .has_k_norm = if (kn_w != null) 1 else 0,
                 .rope_zero_pos = if (rope_zero_pos) 1 else 0,
                 .rms_eps = self.config.rms_eps,
@@ -5852,7 +5898,6 @@ pub const DFlareProposer = struct {
         }
 
         // Execute all `num_layers` (`3L` / `5L`) block-parallel transformer layers.
-        const max_ctx: u32 = ws.max_ctx_len;
         const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.config.head_dim)));
         const conv_tmp_b = ws.sliceBinding(wb, ws.gpu_conv_tmp_f16);
         const conv_delta_b = ws.sliceBinding(wb, ws.gpu_conv_delta_f16);
@@ -5941,14 +5986,14 @@ pub const DFlareProposer = struct {
 
             const gqa_p: DFlareBlockGqaParams = .{
                 .seq_len = w,
-                .active_ctx_len = active_ctx_len,
+                .active_ctx_len = @min(active_ctx_len, @as(u32, @intCast(self.config.layerCtxCap(li)))),
                 .num_q_heads = self.config.num_attention_heads,
                 .num_kv_heads = self.config.num_key_value_heads,
                 .head_dim = self.config.head_dim,
-                .layer_elem_off = @intCast(li * max_ctx * kv_dim),
+                .layer_elem_off = @intCast(self.config.layerCtxElemOff(li, kv_dim)),
                 .scale = attn_scale,
                 .v_scale = self.config.attention_value_scale,
-                .max_ctx = max_ctx,
+                .max_ctx = @intCast(self.config.layerCtxCap(li)),
                 .anchor_pos = anchor_pos,
                 .sliding_window = self.config.effectiveLayerSlidingWindow(li),
                 .has_sink_bias = if (gl.sink_bias_w != null) 1 else 0,
@@ -6688,10 +6733,16 @@ pub const DFlareProposer = struct {
                 if (gch.len > 0 and gch.cap > 0) {
                     if (gch.epoch != self.ctx_cache_epoch or gch.len < self.ctx_cache_len) {
                         self.ctx_cache_len = 0;
+                        self.ctx_cache_start = 0;
                         self.ctx_cache_epoch = gch.epoch;
                     }
-                    const win_start: u32 = if (gch.len > max_ctx) gch.len - max_ctx else 0;
-                    var p: u32 = @max(self.ctx_cache_len, win_start);
+                    const gch_cap: u32 = if (gch.cap > 0) @min(max_ctx, gch.cap) else max_ctx;
+                    const win_start: u32 = if (self.ctx_cache_len == 0) (gch.len -| gch_cap) else (gch.len -| max_ctx);
+                    if (self.ctx_cache_len == 0) {
+                        self.ctx_cache_start = win_start;
+                    }
+                    const ring_floor: u32 = if (gch.cap > 0) (gch.len -| gch.cap) else 0;
+                    var p: u32 = @max(self.ctx_cache_len, @max(win_start, ring_floor));
                     const gch_dtype: u32 = @backingInt(gch.dtype);
                     while (p < gch.len) {
                         const rem = gch.len - p;
@@ -6726,7 +6777,7 @@ pub const DFlareProposer = struct {
                         }
                     }
                     self.ctx_cache_len = gch.len;
-                    active_ctx_len = @min(gch.len, max_ctx);
+                    active_ctx_len = @min(gch.len -| self.ctx_cache_start, max_ctx);
                     anchor_pos = gch.len;
                     use_cached_ctx = active_ctx_len > 0;
                 }
@@ -6741,9 +6792,13 @@ pub const DFlareProposer = struct {
                     if (prov_fn(cb_ctx.?, &hist_len, &hist_epoch, 0, 0, &.{}) and hist_len > 0) {
                         if (hist_epoch != self.ctx_cache_epoch or hist_len < self.ctx_cache_len) {
                             self.ctx_cache_len = 0;
+                            self.ctx_cache_start = 0;
                             self.ctx_cache_epoch = hist_epoch;
                         }
                         const win_start: u32 = if (hist_len > max_ctx) hist_len - max_ctx else 0;
+                        if (self.ctx_cache_len == 0) {
+                            self.ctx_cache_start = win_start;
+                        }
                         var p: u32 = @max(self.ctx_cache_len, win_start);
                         const wb = gpu.ws_buf;
                         const ctx_taps_b = ws.sliceBinding(wb, ws.gpu_ctx_taps_f32);
@@ -6782,7 +6837,7 @@ pub const DFlareProposer = struct {
                             }
                         }
                         self.ctx_cache_len = hist_len;
-                        active_ctx_len = @min(hist_len, max_ctx);
+                        active_ctx_len = @min(hist_len -| self.ctx_cache_start, max_ctx);
                         anchor_pos = hist_len;
                         use_cached_ctx = active_ctx_len > 0;
                     }
@@ -17645,4 +17700,40 @@ test "M9.20 DMTP unfused HC fallback (F32) and conv_base_kernel_identity_folded=
     for (0..8) |ni| {
         try std.testing.expectEqual(t_cpu.nodes[ni].token_id, t_gpu.nodes[ni].token_id);
     }
+}
+
+test "M9.20.2 B3 DFlareConfig layerCtxCap lifts DMTP full_attention L4 to 4096" {
+    var dmtp_cfg = DFlareConfig{
+        .num_layers = 5,
+        .hidden_size = 2048,
+        .intermediate_size = 512,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .vocab_size = 248320,
+        .block_size = 8,
+        .has_layer_sliding_windows = true,
+        .is_dmtp = true,
+    };
+    dmtp_cfg.layer_sliding_windows[0..5].* = .{ 2049, 2049, 2049, 2049, 0 };
+    const kv_dim = dmtp_cfg.kvDim();
+    try std.testing.expectEqual(@as(usize, 512), kv_dim);
+    for (0..4) |li| {
+        try std.testing.expectEqual(@as(usize, 2048), dmtp_cfg.layerCtxCap(li));
+    }
+    try std.testing.expectEqual(@as(usize, 4096), dmtp_cfg.layerCtxCap(4));
+    try std.testing.expectEqual(@as(usize, 4096), dmtp_cfg.maxLayerCtxCap());
+    try std.testing.expectEqual((4 * 2048 + 4096) * kv_dim, dmtp_cfg.totalCtxKvElems(kv_dim));
+    try std.testing.expectEqual(4 * 2048 * kv_dim, dmtp_cfg.layerCtxElemOff(4, kv_dim));
+
+    // Non-DMTP and small synthetic configs keep unchanged baseline caps.
+    dmtp_cfg.is_dmtp = false;
+    try std.testing.expectEqual(@as(usize, 2048), dmtp_cfg.layerCtxCap(4));
+    try std.testing.expectEqual(@as(usize, 2048), dmtp_cfg.maxLayerCtxCap());
+    try std.testing.expectEqual(5 * 2048 * kv_dim, dmtp_cfg.totalCtxKvElems(kv_dim));
+
+    var tiny_cfg = dmtp_cfg;
+    tiny_cfg.is_dmtp = true;
+    tiny_cfg.hidden_size = 128;
+    try std.testing.expectEqual(@as(usize, 2048), tiny_cfg.layerCtxCap(4));
 }

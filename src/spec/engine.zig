@@ -125,6 +125,20 @@ pub const SpecConfig = struct {
     enable_gpu_sampler: bool = true,
     /// `D17` training-free `LoopCD` contrastive decoding configuration (`ADR-0027`).
     loop_cd: loop_cd_mod.LoopCdConfig = .{},
+    /// `B3` closed-loop speculative net-gain gate (`ADR-0032`, ON by default).
+    enable_spec_gate: bool = true,
+    /// Minimum active speculative rounds before probing baseline or bypassing L2 drafting.
+    spec_gate_warmup_rounds: u16 = 10,
+    /// EMA smoothing factor (`0.0 < alpha <= 1.0`) for speculative and plain-decode throughput.
+    spec_gate_ema_alpha: f32 = 0.25,
+    /// Cooldown window (rounds) emitting direct `verifySingleAndCommit` steps before re-probing.
+    spec_gate_cooldown_rounds: u16 = 16,
+    /// Periodic plain-decode baseline re-probe interval (active speculative rounds; `0` disables).
+    spec_gate_probe_interval: u16 = 32,
+    /// Net-gain threshold (`ema_spec_tps < ema_plain_tps * margin` counts toward bypass).
+    spec_gate_net_gain_margin: f32 = 0.98,
+    /// Consecutive low-gain speculative rounds required to enter cooldown bypass.
+    spec_gate_hysteresis_rounds: u16 = 2,
 };
 
 pub const SpecConstraints = struct {
@@ -199,6 +213,11 @@ pub const SpecStats = struct {
     loop_cd_skipped_thinking_rows: u64 = 0,
     // P5.4 single-node verify-and-commit fast path count
     single_commit_rounds: u64 = 0,
+    // B3 closed-loop speculative net-gain gate telemetry (`ADR-0032`)
+    spec_gate_bypasses: u64 = 0,
+    spec_gate_bypassed_tokens: u64 = 0,
+    spec_gate_reprobes: u64 = 0,
+    spec_gate_bypass_active: bool = false,
 
     pub fn meanAcceptanceLength(self: *const SpecStats) f64 {
         if (self.rounds == 0) return 0.0;
@@ -239,6 +258,11 @@ pub const RoundSummary = struct {
     actual_bytes_moved: u64,
     ngram_match_len: u32 = 0,
     pearl_hit: bool = false,
+};
+
+pub const TestTimingSample = struct {
+    round_ns: u64,
+    plain_step_ns: u64,
 };
 
 pub const InitError = error{
@@ -1918,6 +1942,19 @@ pub const SpecEngine = struct {
     loop_cd_pending_seed: ?loop_cd_mod.LoopCdThinkTracker.State = null,
     node_think_states: [MAX_TREE_NODES]loop_cd_mod.LoopCdThinkTracker.State = @splat(.{}),
 
+    // B3 closed-loop speculative net-gain gate state (`ADR-0032`, zero hot-path heap allocs).
+    spec_gate_ema_spec_tps: f64 = 0.0,
+    spec_gate_ema_plain_tps: f64 = 0.0,
+    spec_gate_has_spec_ema: bool = false,
+    spec_gate_has_plain_ema: bool = false,
+    spec_gate_active_rounds: u64 = 0,
+    spec_gate_rounds_since_probe: u32 = 0,
+    spec_gate_low_streak: u16 = 0,
+    spec_gate_cooldown_remaining: u16 = 0,
+    spec_gate_reprobe_eval_remaining: u16 = 0,
+    spec_gate_test_timing_ctx: ?*anyopaque = null,
+    spec_gate_test_timing_fn: ?*const fn (ctx: ?*anyopaque, is_plain_step: bool, round_index: u64) TestTimingSample = null,
+
     next_pos: u32,
     last_token: u32,
     dspark_last_tap_row: u32 = 0,
@@ -2036,6 +2073,9 @@ pub const SpecEngine = struct {
         if (config.l1_max_draft >= MAX_TREE_NODES) return error.InvalidConfig;
         if (!std.math.isFinite(config.temperature) or config.temperature < 0.0) return error.InvalidConfig;
         if (!std.math.isFinite(config.pearl_min_target_us) or config.pearl_min_target_us < 0.0) return error.InvalidConfig;
+        if (!std.math.isFinite(config.spec_gate_ema_alpha) or config.spec_gate_ema_alpha <= 0.0 or config.spec_gate_ema_alpha > 1.0) return error.InvalidConfig;
+        if (!std.math.isFinite(config.spec_gate_net_gain_margin) or config.spec_gate_net_gain_margin <= 0.0) return error.InvalidConfig;
+        if (config.spec_gate_hysteresis_rounds == 0) return error.InvalidConfig;
         config.loop_cd.validate() catch return error.InvalidConfig;
         if (target == .graph and (config.loop_cd.enabled or config.loop_cd.max_loops_override > 0)) {
             target.graph.setLoopCdConfig(config.loop_cd) catch return error.InvalidConfig;
@@ -2411,6 +2451,15 @@ pub const SpecEngine = struct {
         self.pearl_probe_verify_us = @splat(0.0);
         self.pearl_probe_hits = 0;
         self.verify_us_ema = 0.0;
+        self.spec_gate_ema_spec_tps = 0.0;
+        self.spec_gate_ema_plain_tps = 0.0;
+        self.spec_gate_has_spec_ema = false;
+        self.spec_gate_has_plain_ema = false;
+        self.spec_gate_active_rounds = 0;
+        self.spec_gate_rounds_since_probe = 0;
+        self.spec_gate_low_streak = 0;
+        self.spec_gate_cooldown_remaining = 0;
+        self.spec_gate_reprobe_eval_remaining = 0;
         self.pearl_enabled = computeInitialPearlEnabled(self.config, self.small_draft, self.cost_model);
         self.next_pos = 0;
         self.last_token = 0;
@@ -3341,11 +3390,21 @@ pub const SpecEngine = struct {
         );
         const candidate_cap: u16 = self.prePruneCandidateCap(hard_cap);
 
+        const gate_eligible: bool = self.config.enable_spec_gate and
+            (self.config.mode != .l1_only or self.ngram_table != null or self.ngram_registry != null);
+        const is_bypass_round: bool = gate_eligible and (self.spec_gate_cooldown_remaining > 0);
+        const is_probe_round: bool = gate_eligible and !is_bypass_round and
+            ((!self.spec_gate_has_plain_ema and self.spec_gate_active_rounds >= self.config.spec_gate_warmup_rounds) or
+                (self.config.spec_gate_probe_interval > 0 and
+                    self.spec_gate_rounds_since_probe >= self.config.spec_gate_probe_interval and
+                    self.spec_gate_reprobe_eval_remaining == 0));
+        const skip_drafting: bool = is_bypass_round or is_probe_round;
+
         const t_draft_start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
 
-        // Adopt pre-drafted D8 PEARL tree when unconstrained, otherwise reset tree to root `0`.
+        // Adopt pre-drafted D8 PEARL tree when unconstrained and not gated/probing, otherwise reset tree to root `0`.
         var used_pearl_tree = false;
-        if (!constrained and self.has_pearl_ready_tree and self.pearl_ready_tree.nodes[0].token_id == self.last_token) {
+        if (!skip_drafting and !constrained and self.has_pearl_ready_tree and self.pearl_ready_tree.nodes[0].token_id == self.last_token) {
             self.draft_tree.copyTruncatedFrom(&self.pearl_ready_tree, max_allowed_depth, candidate_cap);
             self.has_pearl_ready_tree = false;
             used_pearl_tree = true;
@@ -3360,31 +3419,7 @@ pub const SpecEngine = struct {
         self.slot_expanded[0] = true;
         self.syncTreeGrammarStates();
 
-        // 1. L1 Suffix Automaton (`D1`, `D6`, ADR-0005) + C6 NVMe N-gram fallback when SAM `< 4`.
-        const l1_cap: usize = @min(
-            @as(usize, self.config.l1_max_draft),
-            @min(@as(usize, max_allowed_depth), @as(usize, candidate_cap - 1)),
-        );
-        var sam_q = if (l1_cap > 0)
-            self.sam.queryActive(l1_cap, self.l1_buf[0..l1_cap])
-        else
-            sam_mod.QueryResult{ .match_len = 0, .draft_len = 0, .is_seed = false };
-        if (grammar_active and sam_q.draft_len > 0) {
-            const valid_sam = self.validL1PrefixLen(self.l1_buf[0..sam_q.draft_len]);
-            sam_q.draft_len = @intCast(valid_sam);
-            if (valid_sam < sam_mod.SEED_MIN_MATCH_LEN) sam_q.is_seed = false;
-            if (valid_sam == 0) sam_q.match_len = 0;
-        }
-
-        // P5.2: On cold-expert NVMe MoE targets in `.l1_only` mode, suppress short
-        // `< SEED_MIN_MATCH_LEN` (`< 4`) SAM and N-gram continuation branches so prose
-        // and `<think>` stay at `verified_nodes == 1` (0% cold-I/O downside) while
-        // `>= 4`-token code/boilerplate seed repeats still expand at full burst length.
-        const cold_l1_seed_only = (self.config.mode == .l1_only and self.target.hasColdExperts());
-        const allow_sam_insert = sam_q.draft_len > 0 and
-            (!cold_l1_seed_only or (sam_q.is_seed and sam_q.match_len >= sam_mod.SEED_MIN_MATCH_LEN));
-
-        var effective_l1_match_len: u32 = sam_q.match_len;
+        var effective_l1_match_len: u32 = 0;
         var ngram_match_len: u32 = 0;
         var l1_res: tree_mod.InsertL1Result = .{
             .inserted_count = 0,
@@ -3392,68 +3427,105 @@ pub const SpecEngine = struct {
             .seed_tail_node = 0,
             .is_seed = false,
         };
+        var dmtp_t1_proposed = false;
+        var dmtp_t1_token: u32 = 0;
 
-        if (l1_cap > 0 and sam_q.match_len < sam_mod.SEED_MIN_MATCH_LEN and (self.ngram_registry != null or self.ngram_table != null)) {
-            var nq: ngram_nvme.QueryResult = if (self.ngram_registry) |nr|
-                try nr.queryDomain(self.active_ngram_domain, self.sam.historySlice(), self.ngram_buf[0..l1_cap])
-            else blk: {
-                const nt = self.ngram_table.?;
-                const reads_before = nt.stats.nvme_reads;
-                const res = try nt.query(self.sam.historySlice(), self.ngram_buf[0..l1_cap]);
-                self.stats.ngram_nvme_reads += nt.stats.nvme_reads -| reads_before;
-                break :blk res;
-            };
-            self.stats.ngram_queries += 1;
-            if (nq.cache_hit) self.stats.ngram_cache_hits += 1;
-            if (grammar_active and nq.draft_len > 0) {
-                const valid_ng = self.validL1PrefixLen(self.ngram_buf[0..nq.draft_len]);
-                nq.draft_len = @intCast(valid_ng);
-                if (valid_ng < sam_mod.SEED_MIN_MATCH_LEN) nq.is_seed = false;
-                if (valid_ng == 0) nq.match_len = 0;
+        if (!skip_drafting) {
+            // 1. L1 Suffix Automaton (`D1`, `D6`, ADR-0005) + C6 NVMe N-gram fallback when SAM `< 4`.
+            const l1_cap: usize = @min(
+                @as(usize, self.config.l1_max_draft),
+                @min(@as(usize, max_allowed_depth), @as(usize, candidate_cap - 1)),
+            );
+            var sam_q = if (l1_cap > 0)
+                self.sam.queryActive(l1_cap, self.l1_buf[0..l1_cap])
+            else
+                sam_mod.QueryResult{ .match_len = 0, .draft_len = 0, .is_seed = false };
+            if (grammar_active and sam_q.draft_len > 0) {
+                const valid_sam = self.validL1PrefixLen(self.l1_buf[0..sam_q.draft_len]);
+                sam_q.draft_len = @intCast(valid_sam);
+                if (valid_sam < sam_mod.SEED_MIN_MATCH_LEN) sam_q.is_seed = false;
+                if (valid_sam == 0) sam_q.match_len = 0;
             }
 
-            const allow_ngram_insert = nq.draft_len > 0 and
-                (!cold_l1_seed_only or (nq.is_seed and nq.match_len >= sam_mod.SEED_MIN_MATCH_LEN));
+            // P5.2: On cold-expert NVMe MoE targets in `.l1_only` mode, suppress short
+            // `< SEED_MIN_MATCH_LEN` (`< 4`) SAM and N-gram continuation branches so prose
+            // and `<think>` stay at `verified_nodes == 1` (0% cold-I/O downside) while
+            // `>= 4`-token code/boilerplate seed repeats still expand at full burst length.
+            const cold_l1_seed_only = (self.config.mode == .l1_only and self.target.hasColdExperts());
+            const allow_sam_insert = sam_q.draft_len > 0 and
+                (!cold_l1_seed_only or (sam_q.is_seed and sam_q.match_len >= sam_mod.SEED_MIN_MATCH_LEN));
 
-            if (allow_ngram_insert) {
-                ngram_match_len = nq.match_len;
-                self.stats.ngram_hits += 1;
-                if (nq.is_seed) self.stats.ngram_seed_hits += 1;
+            effective_l1_match_len = sam_q.match_len;
 
-                const ngram_seed_prob: f32 = @max(
-                    self.config.l1_branch_step_prob,
-                    self.config.l1_seed_step_prob * @max(@as(f32, 0.75), nq.step_prob),
-                );
-                const ngram_branch_prob: f32 = self.config.l1_branch_step_prob * @max(@as(f32, 0.5), nq.step_prob);
+            if (l1_cap > 0 and sam_q.match_len < sam_mod.SEED_MIN_MATCH_LEN and (self.ngram_registry != null or self.ngram_table != null)) {
+                var nq: ngram_nvme.QueryResult = if (self.ngram_registry) |nr|
+                    try nr.queryDomain(self.active_ngram_domain, self.sam.historySlice(), self.ngram_buf[0..l1_cap])
+                else blk: {
+                    const nt = self.ngram_table.?;
+                    const reads_before = nt.stats.nvme_reads;
+                    const res = try nt.query(self.sam.historySlice(), self.ngram_buf[0..l1_cap]);
+                    self.stats.ngram_nvme_reads += nt.stats.nvme_reads -| reads_before;
+                    break :blk res;
+                };
+                self.stats.ngram_queries += 1;
+                if (nq.cache_hit) self.stats.ngram_cache_hits += 1;
+                if (grammar_active and nq.draft_len > 0) {
+                    const valid_ng = self.validL1PrefixLen(self.ngram_buf[0..nq.draft_len]);
+                    nq.draft_len = @intCast(valid_ng);
+                    if (valid_ng < sam_mod.SEED_MIN_MATCH_LEN) nq.is_seed = false;
+                    if (valid_ng == 0) nq.match_len = 0;
+                }
 
-                if (!allow_sam_insert or nq.match_len > sam_q.match_len) {
-                    l1_res = self.draft_tree.insertL1Continuation(
-                        nq.match_len,
-                        self.ngram_buf[0..nq.draft_len],
-                        ngram_seed_prob,
-                        ngram_branch_prob,
+                const allow_ngram_insert = nq.draft_len > 0 and
+                    (!cold_l1_seed_only or (nq.is_seed and nq.match_len >= sam_mod.SEED_MIN_MATCH_LEN));
+
+                if (allow_ngram_insert) {
+                    ngram_match_len = nq.match_len;
+                    self.stats.ngram_hits += 1;
+                    if (nq.is_seed) self.stats.ngram_seed_hits += 1;
+
+                    const ngram_seed_prob: f32 = @max(
+                        self.config.l1_branch_step_prob,
+                        self.config.l1_seed_step_prob * @max(@as(f32, 0.75), nq.step_prob),
                     );
-                    effective_l1_match_len = nq.match_len;
-                    if (allow_sam_insert) {
-                        _ = self.draft_tree.insertL1Continuation(
+                    const ngram_branch_prob: f32 = self.config.l1_branch_step_prob * @max(@as(f32, 0.5), nq.step_prob);
+
+                    if (!allow_sam_insert or nq.match_len > sam_q.match_len) {
+                        l1_res = self.draft_tree.insertL1Continuation(
+                            nq.match_len,
+                            self.ngram_buf[0..nq.draft_len],
+                            ngram_seed_prob,
+                            ngram_branch_prob,
+                        );
+                        effective_l1_match_len = nq.match_len;
+                        if (allow_sam_insert) {
+                            _ = self.draft_tree.insertL1Continuation(
+                                sam_q.match_len,
+                                self.l1_buf[0..sam_q.draft_len],
+                                self.config.l1_seed_step_prob,
+                                self.config.l1_branch_step_prob,
+                            );
+                        }
+                    } else {
+                        l1_res = self.draft_tree.insertL1Continuation(
                             sam_q.match_len,
                             self.l1_buf[0..sam_q.draft_len],
                             self.config.l1_seed_step_prob,
                             self.config.l1_branch_step_prob,
                         );
+                        _ = self.draft_tree.insertL1Continuation(
+                            nq.match_len,
+                            self.ngram_buf[0..nq.draft_len],
+                            ngram_seed_prob,
+                            ngram_branch_prob,
+                        );
                     }
-                } else {
+                } else if (allow_sam_insert) {
                     l1_res = self.draft_tree.insertL1Continuation(
                         sam_q.match_len,
                         self.l1_buf[0..sam_q.draft_len],
                         self.config.l1_seed_step_prob,
                         self.config.l1_branch_step_prob,
-                    );
-                    _ = self.draft_tree.insertL1Continuation(
-                        nq.match_len,
-                        self.ngram_buf[0..nq.draft_len],
-                        ngram_seed_prob,
-                        ngram_branch_prob,
                     );
                 }
             } else if (allow_sam_insert) {
@@ -3464,358 +3536,351 @@ pub const SpecEngine = struct {
                     self.config.l1_branch_step_prob,
                 );
             }
-        } else if (allow_sam_insert) {
-            l1_res = self.draft_tree.insertL1Continuation(
-                sam_q.match_len,
-                self.l1_buf[0..sam_q.draft_len],
-                self.config.l1_seed_step_prob,
-                self.config.l1_branch_step_prob,
-            );
-        }
-        if (grammar_active) self.syncTreeGrammarStates();
+            if (grammar_active) self.syncTreeGrammarStates();
 
-        if (l1_res.is_seed) {
-            self.stats.l1_seed_rounds += 1;
-        } else if (l1_res.chain_len > 0) {
-            self.stats.l1_branch_rounds += 1;
-        }
+            if (l1_res.is_seed) {
+                self.stats.l1_seed_rounds += 1;
+            } else if (l1_res.chain_len > 0) {
+                self.stats.l1_branch_rounds += 1;
+            }
 
-        // 2. L2 Draft Head or D4 Small Draft Model dynamic tree expansion (`D2`-`D7`).
-        //    When D8 PEARL already pre-drafted `draft_tree` during the prior round's
-        //    `verifyTree`, skip synchronous small-draft expansion completely!
-        var dmtp_t1_proposed = false;
-        var dmtp_t1_token: u32 = 0;
-        if (!used_pearl_tree) {
-            if (self.config.mode == .dmtp) {
-                if (self.draft_head) |dh| {
+            // 2. L2 Draft Head or D4 Small Draft Model dynamic tree expansion (`D2`-`D7`).
+            //    When D8 PEARL already pre-drafted `draft_tree` during the prior round's
+            //    `verifyTree`, skip synchronous small-draft expansion completely!
+            if (!used_pearl_tree) {
+                if (self.config.mode == .dmtp) {
+                    if (self.draft_head) |dh| {
+                        if (self.dflare_proposer) |dfp| {
+                            if (max_allowed_depth >= 1 and candidate_cap > 1) {
+                                // Stage 1 (`qwen4_exp_mtp`) already ran during the previous
+                                // `syncDraftHead` (`0` extra MTP passes per round): read `(T1, prob_T1)`
+                                // from `dh.rootCandidates()` and `h_MTP` from `hidden_pool[0]`.
+                                const cands = dh.rootCandidates();
+                                var t1_tok_opt: ?u32 = null;
+                                var t1_prob: f32 = 1.0;
+                                if (grammar_active) {
+                                    for (cands) |cand| {
+                                        var probe = self.grammar_state.snapshot();
+                                        if (self.advanceGrammarOnState(&probe, cand.token_id)) {
+                                            t1_tok_opt = cand.token_id;
+                                            t1_prob = cand.prob;
+                                            break;
+                                        }
+                                    }
+                                    if (t1_tok_opt == null) {
+                                        if (self.pickFirstAllowedTokenForState(&self.grammar_state, self.target.vocabSize())) |fallback_tok| {
+                                            t1_tok_opt = fallback_tok;
+                                            t1_prob = 1.0e-4;
+                                        }
+                                    }
+                                } else if (cands.len > 0) {
+                                    t1_tok_opt = cands[0].token_id;
+                                    t1_prob = cands[0].prob;
+                                }
+
+                                if (t1_tok_opt) |t1_tok| {
+                                    const saved_max_nodes = dfp.config.max_tree_nodes;
+                                    const saved_l1_max = dfp.config.l1_max_draft_len;
+                                    const eff_node_limit: u16 = @min(@as(u16, saved_max_nodes), candidate_cap);
+                                    dfp.config.max_tree_nodes = @intCast(eff_node_limit);
+                                    defer {
+                                        dfp.config.max_tree_nodes = saved_max_nodes;
+                                        dfp.config.l1_max_draft_len = saved_l1_max;
+                                    }
+
+                                    // Reserve full `block_size` (`8`) slots for `[A, T1, T2..T7]`
+                                    // so optional L1 SAM branches never evict DMTP Stage 1/2 nodes.
+                                    const block_reserve: u16 = dfp.config.block_size;
+                                    const sam_opt: ?*const sam_mod.SuffixAutomaton = if (self.config.l1_max_draft > 0 and eff_node_limit > block_reserve) blk: {
+                                        const l1_room: u16 = @min(@as(u16, self.config.l1_max_draft), eff_node_limit - block_reserve);
+                                        const eff_l1: u8 = @intCast(@min(@as(u16, saved_l1_max), l1_room));
+                                        if (eff_l1 == 0) break :blk null;
+                                        dfp.config.l1_max_draft_len = eff_l1;
+                                        break :blk &self.sam;
+                                    } else null;
+
+                                    const g = self.target.graph;
+                                    const need_taps: usize = dfp.config.num_target_taps;
+                                    var tap_buf: [dflare_dfly.MAX_TARGET_TAPS][]const f32 = undefined;
+                                    const gpu_taps_opt: ?dflare_dfly.GpuTargetTaps = if (dfp.hasGpu()) blk: {
+                                        if (g.dflareGpuTargetTaps()) |gt| {
+                                            if (gt.taps.len == need_taps) break :blk gt;
+                                        }
+                                        break :blk null;
+                                    } else null;
+                                    if (gpu_taps_opt == null) {
+                                        const raw_taps: []const []const f32 = g.dflareTargetTaps();
+                                        const fallback_h = g.lastDecoderHiddenF32();
+                                        for (0..need_taps) |ti| {
+                                            tap_buf[ti] = if (ti < raw_taps.len and raw_taps[ti].len == dfp.config.hidden_size)
+                                                raw_taps[ti]
+                                            else
+                                                fallback_h;
+                                        }
+                                    }
+
+                                    var dmtp_gram_state = self.grammar_state.snapshot();
+                                    const gram_opt: ?accept_mod.GrammarTreeAdapter = if (grammar_active)
+                                        self.makeGrammarAdapter(&dmtp_gram_state)
+                                    else
+                                        null;
+
+                                    const dmtp_inputs: dflare_dfly.DmtpStage2Inputs = .{
+                                        .anchor_token_id = self.last_token,
+                                        .t1_token_id = t1_tok,
+                                        .t1_prob = t1_prob,
+                                        .h_mtp_gpu = if (dfp.hasGpu()) dh.hiddenPoolRowBinding(0) else null,
+                                        .h_mtp_f16_cpu = if (!dfp.hasGpu()) dh.hiddenPoolRowHost(0) else null,
+                                        .target_taps_cpu = if (gpu_taps_opt == null) tap_buf[0..need_taps] else null,
+                                        .target_taps_gpu = gpu_taps_opt,
+                                        .target_ctx_hist_gpu = if (dfp.hasGpu()) g.dflareGpuContextHistory() else null,
+                                    };
+
+                                    const pr = try dfp.proposeIntoDmtp(
+                                        MAX_TREE_NODES,
+                                        dmtp_inputs,
+                                        sam_opt,
+                                        gram_opt,
+                                        &self.draft_tree,
+                                    );
+                                    dmtp_t1_proposed = true;
+                                    dmtp_t1_token = t1_tok;
+                                    self.stats.dmtp_rounds += 1;
+                                    self.stats.dmtp_inserted_nodes += self.draft_tree.count -| 1;
+                                    if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
+                                        self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
+                                        self.draft_tree = self.eval_tree;
+                                    }
+                                    if (grammar_active) self.syncTreeGrammarStates();
+                                }
+                            }
+                        }
+                    }
+                } else if (self.draft_head) |dh| {
+                    if (max_allowed_depth >= 1 and candidate_cap > 1) {
+                        try self.expandWithDraftHead(
+                            dh,
+                            base_pos,
+                            max_allowed_depth,
+                            candidate_cap,
+                            hard_cap,
+                            l1_res,
+                            t_draft_start,
+                        );
+                    }
+                } else if (self.small_draft) |sd| {
+                    if (max_allowed_depth >= 1 and candidate_cap > 1) {
+                        try self.expandWithSmallDraft(
+                            sd,
+                            base_pos,
+                            max_allowed_depth,
+                            candidate_cap,
+                            hard_cap,
+                            l1_res,
+                            t_draft_start,
+                        );
+                    }
+                } else if (self.config.mode == .self_recurrent) {
+                    if (max_allowed_depth >= 1 and candidate_cap > 1) {
+                        try self.expandWithSelfRecurrent(
+                            self.target.graph,
+                            base_pos,
+                            max_allowed_depth,
+                            candidate_cap,
+                        );
+                    }
+                } else if (self.config.mode == .dspark) {
+                    if (self.dspark_proposer) |dp| {
+                        if (max_allowed_depth >= 1 and candidate_cap > 1) {
+                            const g = self.target.graph;
+                            if (dp.is3L()) {
+                                var taps_buf: [dspark_mod.MAX_DSPARK_TARGET_TAPS][]const f32 = undefined;
+                                const n_taps = self.fillDSpark3LTapsForRow(g, self.dspark_last_tap_row, &taps_buf);
+                                if (n_taps > 0) {
+                                    dp.set3LTargetTaps(taps_buf[0..n_taps], base_pos);
+                                }
+                            }
+                            var dp_state = self.grammar_state.snapshot();
+                            const pr = if (grammar_active)
+                                try dp.proposeIntoConstrained(
+                                    MAX_TREE_NODES,
+                                    self.last_token,
+                                    g.encoderSummaryF32(),
+                                    g.lastDecoderHiddenF32(),
+                                    &self.sam,
+                                    self.makeGrammarAdapter(&dp_state),
+                                    &self.draft_tree,
+                                )
+                            else
+                                try dp.proposeInto(
+                                    MAX_TREE_NODES,
+                                    self.last_token,
+                                    g.encoderSummaryF32(),
+                                    g.lastDecoderHiddenF32(),
+                                    &self.sam,
+                                    &self.draft_tree,
+                                );
+                            self.stats.dspark_rounds += 1;
+                            self.stats.dspark_inserted_nodes += pr.dspark_inserted;
+                            // Respect remaining sequence/output budget depth & node cap cleanly.
+                            if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
+                                self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
+                                self.draft_tree = self.eval_tree;
+                            }
+                            if (grammar_active) self.syncTreeGrammarStates();
+                        }
+                    }
+                } else if (self.config.mode == .dflare) {
                     if (self.dflare_proposer) |dfp| {
                         if (max_allowed_depth >= 1 and candidate_cap > 1) {
-                            // Stage 1 (`qwen4_exp_mtp`) already ran during the previous
-                            // `syncDraftHead` (`0` extra MTP passes per round): read `(T1, prob_T1)`
-                            // from `dh.rootCandidates()` and `h_MTP` from `hidden_pool[0]`.
-                            const cands = dh.rootCandidates();
-                            var t1_tok_opt: ?u32 = null;
-                            var t1_prob: f32 = 1.0;
-                            if (grammar_active) {
-                                for (cands) |cand| {
-                                    var probe = self.grammar_state.snapshot();
-                                    if (self.advanceGrammarOnState(&probe, cand.token_id)) {
-                                        t1_tok_opt = cand.token_id;
-                                        t1_prob = cand.prob;
-                                        break;
-                                    }
+                            const saved_max_nodes = dfp.config.max_tree_nodes;
+                            dfp.config.max_tree_nodes = @min(saved_max_nodes, candidate_cap);
+                            defer dfp.config.max_tree_nodes = saved_max_nodes;
+                            const g = self.target.graph;
+                            const need_taps: usize = dfp.config.num_target_taps;
+                            var df_state = self.grammar_state.snapshot();
+                            const gpu_taps_opt: ?dflare_dfly.GpuTargetTaps = if (dfp.hasGpu()) blk: {
+                                if (g.dflareGpuTargetTaps()) |gt| {
+                                    if (gt.taps.len == need_taps) break :blk gt;
                                 }
-                                if (t1_tok_opt == null) {
-                                    if (self.pickFirstAllowedTokenForState(&self.grammar_state, self.target.vocabSize())) |fallback_tok| {
-                                        t1_tok_opt = fallback_tok;
-                                        t1_prob = 1.0e-4;
-                                    }
-                                }
-                            } else if (cands.len > 0) {
-                                t1_tok_opt = cands[0].token_id;
-                                t1_prob = cands[0].prob;
-                            }
-
-                            if (t1_tok_opt) |t1_tok| {
-                                const saved_max_nodes = dfp.config.max_tree_nodes;
-                                const saved_l1_max = dfp.config.l1_max_draft_len;
-                                const eff_node_limit: u16 = @min(@as(u16, saved_max_nodes), candidate_cap);
-                                dfp.config.max_tree_nodes = @intCast(eff_node_limit);
-                                defer {
-                                    dfp.config.max_tree_nodes = saved_max_nodes;
-                                    dfp.config.l1_max_draft_len = saved_l1_max;
-                                }
-
-                                // Reserve full `block_size` (`8`) slots for `[A, T1, T2..T7]`
-                                // so optional L1 SAM branches never evict DMTP Stage 1/2 nodes.
-                                const block_reserve: u16 = dfp.config.block_size;
-                                const sam_opt: ?*const sam_mod.SuffixAutomaton = if (self.config.l1_max_draft > 0 and eff_node_limit > block_reserve) blk: {
-                                    const l1_room: u16 = @min(@as(u16, self.config.l1_max_draft), eff_node_limit - block_reserve);
-                                    const eff_l1: u8 = @intCast(@min(@as(u16, saved_l1_max), l1_room));
-                                    if (eff_l1 == 0) break :blk null;
-                                    dfp.config.l1_max_draft_len = eff_l1;
-                                    break :blk &self.sam;
-                                } else null;
-
-                                const g = self.target.graph;
-                                const need_taps: usize = dfp.config.num_target_taps;
+                                break :blk null;
+                            } else null;
+                            const pr = if (gpu_taps_opt) |gt| blk: {
+                                const gch = g.dflareGpuContextHistory();
+                                break :blk if (grammar_active)
+                                    try dfp.proposeIntoConstrainedGpu(
+                                        MAX_TREE_NODES,
+                                        self.last_token,
+                                        gt,
+                                        gch,
+                                        &self.sam,
+                                        self.makeGrammarAdapter(&df_state),
+                                        &self.draft_tree,
+                                    )
+                                else
+                                    try dfp.proposeIntoWithGpuTaps(
+                                        MAX_TREE_NODES,
+                                        self.last_token,
+                                        gt,
+                                        gch,
+                                        &self.sam,
+                                        &self.draft_tree,
+                                    );
+                            } else blk: {
                                 var tap_buf: [dflare_dfly.MAX_TARGET_TAPS][]const f32 = undefined;
-                                const gpu_taps_opt: ?dflare_dfly.GpuTargetTaps = if (dfp.hasGpu()) blk: {
-                                    if (g.dflareGpuTargetTaps()) |gt| {
-                                        if (gt.taps.len == need_taps) break :blk gt;
-                                    }
-                                    break :blk null;
-                                } else null;
-                                if (gpu_taps_opt == null) {
-                                    const raw_taps: []const []const f32 = g.dflareTargetTaps();
-                                    const fallback_h = g.lastDecoderHiddenF32();
-                                    for (0..need_taps) |ti| {
-                                        tap_buf[ti] = if (ti < raw_taps.len and raw_taps[ti].len == dfp.config.hidden_size)
-                                            raw_taps[ti]
-                                        else
-                                            fallback_h;
-                                    }
+                                const raw_taps: []const []const f32 = g.dflareTargetTaps();
+                                const fallback_h = g.lastDecoderHiddenF32();
+                                for (0..need_taps) |ti| {
+                                    tap_buf[ti] = if (ti < raw_taps.len and raw_taps[ti].len == dfp.config.hidden_size)
+                                        raw_taps[ti]
+                                    else
+                                        fallback_h;
                                 }
-
-                                var dmtp_gram_state = self.grammar_state.snapshot();
-                                const gram_opt: ?accept_mod.GrammarTreeAdapter = if (grammar_active)
-                                    self.makeGrammarAdapter(&dmtp_gram_state)
+                                break :blk if (grammar_active)
+                                    try dfp.proposeIntoConstrained(
+                                        MAX_TREE_NODES,
+                                        self.last_token,
+                                        tap_buf[0..need_taps],
+                                        &self.sam,
+                                        self.makeGrammarAdapter(&df_state),
+                                        &self.draft_tree,
+                                    )
                                 else
-                                    null;
-
-                                const dmtp_inputs: dflare_dfly.DmtpStage2Inputs = .{
-                                    .anchor_token_id = self.last_token,
-                                    .t1_token_id = t1_tok,
-                                    .t1_prob = t1_prob,
-                                    .h_mtp_gpu = if (dfp.hasGpu()) dh.hiddenPoolRowBinding(0) else null,
-                                    .h_mtp_f16_cpu = if (!dfp.hasGpu()) dh.hiddenPoolRowHost(0) else null,
-                                    .target_taps_cpu = if (gpu_taps_opt == null) tap_buf[0..need_taps] else null,
-                                    .target_taps_gpu = gpu_taps_opt,
-                                    .target_ctx_hist_gpu = if (dfp.hasGpu()) g.dflareGpuContextHistory() else null,
-                                };
-
-                                const pr = try dfp.proposeIntoDmtp(
-                                    MAX_TREE_NODES,
-                                    dmtp_inputs,
-                                    sam_opt,
-                                    gram_opt,
-                                    &self.draft_tree,
-                                );
-                                dmtp_t1_proposed = true;
-                                dmtp_t1_token = t1_tok;
-                                self.stats.dmtp_rounds += 1;
-                                self.stats.dmtp_inserted_nodes += self.draft_tree.count -| 1;
-                                if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
-                                    self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
-                                    self.draft_tree = self.eval_tree;
-                                }
-                                if (grammar_active) self.syncTreeGrammarStates();
+                                    try dfp.proposeInto(
+                                        MAX_TREE_NODES,
+                                        self.last_token,
+                                        tap_buf[0..need_taps],
+                                        &self.sam,
+                                        &self.draft_tree,
+                                    );
+                            };
+                            self.stats.dflare_rounds += 1;
+                            self.stats.dflare_inserted_nodes += self.draft_tree.count -| 1;
+                            if (g.config.m82_family == .inkling2_loop) {
+                                self.stats.dflare_core3_batches += 1;
                             }
+                            if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
+                                self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
+                                self.draft_tree = self.eval_tree;
+                            }
+                            if (grammar_active) self.syncTreeGrammarStates();
                         }
                     }
-                }
-            } else if (self.draft_head) |dh| {
-                if (max_allowed_depth >= 1 and candidate_cap > 1) {
-                    try self.expandWithDraftHead(
-                        dh,
-                        base_pos,
-                        max_allowed_depth,
-                        candidate_cap,
-                        hard_cap,
-                        l1_res,
-                        t_draft_start,
-                    );
-                }
-            } else if (self.small_draft) |sd| {
-                if (max_allowed_depth >= 1 and candidate_cap > 1) {
-                    try self.expandWithSmallDraft(
-                        sd,
-                        base_pos,
-                        max_allowed_depth,
-                        candidate_cap,
-                        hard_cap,
-                        l1_res,
-                        t_draft_start,
-                    );
-                }
-            } else if (self.config.mode == .self_recurrent) {
-                if (max_allowed_depth >= 1 and candidate_cap > 1) {
-                    try self.expandWithSelfRecurrent(
-                        self.target.graph,
-                        base_pos,
-                        max_allowed_depth,
-                        candidate_cap,
-                    );
-                }
-            } else if (self.config.mode == .dspark) {
-                if (self.dspark_proposer) |dp| {
-                    if (max_allowed_depth >= 1 and candidate_cap > 1) {
-                        const g = self.target.graph;
-                        if (dp.is3L()) {
-                            var taps_buf: [dspark_mod.MAX_DSPARK_TARGET_TAPS][]const f32 = undefined;
-                            const n_taps = self.fillDSpark3LTapsForRow(g, self.dspark_last_tap_row, &taps_buf);
-                            if (n_taps > 0) {
-                                dp.set3LTargetTaps(taps_buf[0..n_taps], base_pos);
-                            }
-                        }
-                        var dp_state = self.grammar_state.snapshot();
-                        const pr = if (grammar_active)
-                            try dp.proposeIntoConstrained(
-                                MAX_TREE_NODES,
-                                self.last_token,
-                                g.encoderSummaryF32(),
-                                g.lastDecoderHiddenF32(),
-                                &self.sam,
-                                self.makeGrammarAdapter(&dp_state),
-                                &self.draft_tree,
-                            )
-                        else
-                            try dp.proposeInto(
-                                MAX_TREE_NODES,
-                                self.last_token,
-                                g.encoderSummaryF32(),
-                                g.lastDecoderHiddenF32(),
-                                &self.sam,
-                                &self.draft_tree,
-                            );
-                        self.stats.dspark_rounds += 1;
-                        self.stats.dspark_inserted_nodes += pr.dspark_inserted;
-                        // Respect remaining sequence/output budget depth & node cap cleanly.
-                        if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
-                            self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
-                            self.draft_tree = self.eval_tree;
-                        }
-                        if (grammar_active) self.syncTreeGrammarStates();
-                    }
-                }
-            } else if (self.config.mode == .dflare) {
-                if (self.dflare_proposer) |dfp| {
-                    if (max_allowed_depth >= 1 and candidate_cap > 1) {
-                        const saved_max_nodes = dfp.config.max_tree_nodes;
-                        dfp.config.max_tree_nodes = @min(saved_max_nodes, candidate_cap);
-                        defer dfp.config.max_tree_nodes = saved_max_nodes;
-                        const g = self.target.graph;
-                        const need_taps: usize = dfp.config.num_target_taps;
-                        var df_state = self.grammar_state.snapshot();
-                        const gpu_taps_opt: ?dflare_dfly.GpuTargetTaps = if (dfp.hasGpu()) blk: {
-                            if (g.dflareGpuTargetTaps()) |gt| {
-                                if (gt.taps.len == need_taps) break :blk gt;
-                            }
-                            break :blk null;
-                        } else null;
-                        const pr = if (gpu_taps_opt) |gt| blk: {
-                            const gch = g.dflareGpuContextHistory();
-                            break :blk if (grammar_active)
-                                try dfp.proposeIntoConstrainedGpu(
+                } else if (self.config.mode == .dfly2) {
+                    if (self.dfly2_proposer) |df2| {
+                        if (max_allowed_depth >= 1 and candidate_cap > 1) {
+                            const g = self.target.graph;
+                            const kv_views: []const dflare_dfly.TargetKvLayerView = if (g.m82) |rt| rt.dflyTargetKvViews() else &.{};
+                            var df2_state = self.grammar_state.snapshot();
+                            const pr = if (grammar_active)
+                                try df2.proposeIntoConstrained(
                                     MAX_TREE_NODES,
                                     self.last_token,
-                                    gt,
-                                    gch,
+                                    g.lastDecoderHiddenF32(),
+                                    kv_views,
                                     &self.sam,
-                                    self.makeGrammarAdapter(&df_state),
+                                    self.makeGrammarAdapter(&df2_state),
                                     &self.draft_tree,
                                 )
                             else
-                                try dfp.proposeIntoWithGpuTaps(
+                                try df2.proposeInto(
                                     MAX_TREE_NODES,
                                     self.last_token,
-                                    gt,
-                                    gch,
+                                    g.lastDecoderHiddenF32(),
+                                    kv_views,
                                     &self.sam,
                                     &self.draft_tree,
                                 );
-                        } else blk: {
-                            var tap_buf: [dflare_dfly.MAX_TARGET_TAPS][]const f32 = undefined;
-                            const raw_taps: []const []const f32 = g.dflareTargetTaps();
-                            const fallback_h = g.lastDecoderHiddenF32();
-                            for (0..need_taps) |ti| {
-                                tap_buf[ti] = if (ti < raw_taps.len and raw_taps[ti].len == dfp.config.hidden_size)
-                                    raw_taps[ti]
-                                else
-                                    fallback_h;
+                            self.stats.dfly2_rounds += 1;
+                            self.stats.dfly2_inserted_nodes += self.draft_tree.count -| 1;
+                            self.stats.dfly2_total_drafted_steps += pr.active_steps;
+                            if (pr.truncated_tail_steps > 0) {
+                                self.stats.dfly2_early_stops += 1;
                             }
-                            break :blk if (grammar_active)
-                                try dfp.proposeIntoConstrained(
-                                    MAX_TREE_NODES,
-                                    self.last_token,
-                                    tap_buf[0..need_taps],
-                                    &self.sam,
-                                    self.makeGrammarAdapter(&df_state),
-                                    &self.draft_tree,
-                                )
-                            else
-                                try dfp.proposeInto(
-                                    MAX_TREE_NODES,
-                                    self.last_token,
-                                    tap_buf[0..need_taps],
-                                    &self.sam,
-                                    &self.draft_tree,
-                                );
-                        };
-                        self.stats.dflare_rounds += 1;
-                        self.stats.dflare_inserted_nodes += self.draft_tree.count -| 1;
-                        if (g.config.m82_family == .inkling2_loop) {
-                            self.stats.dflare_core3_batches += 1;
+                            if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
+                                self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
+                                self.draft_tree = self.eval_tree;
+                            }
+                            if (grammar_active) self.syncTreeGrammarStates();
                         }
-                        if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
-                            self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
-                            self.draft_tree = self.eval_tree;
-                        }
-                        if (grammar_active) self.syncTreeGrammarStates();
-                    }
-                }
-            } else if (self.config.mode == .dfly2) {
-                if (self.dfly2_proposer) |df2| {
-                    if (max_allowed_depth >= 1 and candidate_cap > 1) {
-                        const g = self.target.graph;
-                        const kv_views: []const dflare_dfly.TargetKvLayerView = if (g.m82) |rt| rt.dflyTargetKvViews() else &.{};
-                        var df2_state = self.grammar_state.snapshot();
-                        const pr = if (grammar_active)
-                            try df2.proposeIntoConstrained(
-                                MAX_TREE_NODES,
-                                self.last_token,
-                                g.lastDecoderHiddenF32(),
-                                kv_views,
-                                &self.sam,
-                                self.makeGrammarAdapter(&df2_state),
-                                &self.draft_tree,
-                            )
-                        else
-                            try df2.proposeInto(
-                                MAX_TREE_NODES,
-                                self.last_token,
-                                g.lastDecoderHiddenF32(),
-                                kv_views,
-                                &self.sam,
-                                &self.draft_tree,
-                            );
-                        self.stats.dfly2_rounds += 1;
-                        self.stats.dfly2_inserted_nodes += self.draft_tree.count -| 1;
-                        self.stats.dfly2_total_drafted_steps += pr.active_steps;
-                        if (pr.truncated_tail_steps > 0) {
-                            self.stats.dfly2_early_stops += 1;
-                        }
-                        if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
-                            self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
-                            self.draft_tree = self.eval_tree;
-                        }
-                        if (grammar_active) self.syncTreeGrammarStates();
                     }
                 }
             }
         }
 
         const t_draft_end = std.Io.Timestamp.now(std.Options.debug_io, .awake);
-        const draft_ns: u64 = @intCast(@max(@as(i96, 0), t_draft_start.durationTo(t_draft_end).toNanoseconds()));
+        const draft_ns: u64 = if (skip_drafting) 0 else @intCast(@max(@as(i96, 0), t_draft_start.durationTo(t_draft_end).toNanoseconds()));
         const drafted_nodes: u16 = self.draft_tree.count;
 
         // 3. Final D7 expert-byte-budget submodular pruning (`ADR-0009`, `ADR-0017`).
         const t_prune_start = std.Io.Timestamp.now(std.Options.debug_io, .awake);
-        if (self.config.enable_pruning and self.draft_tree.count > 1) {
+        if (!skip_drafting and self.config.enable_pruning and self.draft_tree.count > 1) {
             const draft_us: f32 = @floatCast(@as(f64, @floatFromInt(draft_ns)) / 1000.0);
             _ = try self.pruneTreeInPlace(&self.draft_tree, draft_us, hard_cap);
             if (grammar_active) self.syncTreeGrammarStates();
-        } else if (self.draft_tree.count > hard_cap) {
+        } else if (!skip_drafting and self.draft_tree.count > hard_cap) {
             self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, hard_cap);
             self.draft_tree = self.eval_tree;
             if (grammar_active) self.syncTreeGrammarStates();
         }
         const t_prune_end = std.Io.Timestamp.now(std.Options.debug_io, .awake);
-        const prune_ns: u64 = @intCast(@max(@as(i96, 0), t_prune_start.durationTo(t_prune_end).toNanoseconds()));
+        const prune_ns: u64 = if (skip_drafting) 0 else @intCast(@max(@as(i96, 0), t_prune_start.durationTo(t_prune_end).toNanoseconds()));
 
         // Extract highest-probability lead path of pruned `T_r` for C6 prefetch and D8 PEARL.
-        const lead_len: u16 = self.draft_tree.highestProbPath(null, &self.pearl_lead_tokens);
+        const lead_len: u16 = if (skip_drafting) 0 else self.draft_tree.highestProbPath(null, &self.pearl_lead_tokens);
 
         // C6/C14: Overlapped background NVMe prefetch of the predicted next-round context page.
-        if (self.ngram_registry) |nr| {
-            const pred_tail = self.buildPrefetchTail(self.pearl_lead_tokens[0..lead_len]);
-            if (pred_tail.len >= 2) {
-                _ = try nr.prefetchDomain(self.active_ngram_domain, pred_tail);
-            }
-        } else if (self.ngram_table) |nt| {
-            const pred_tail = self.buildPrefetchTail(self.pearl_lead_tokens[0..lead_len]);
-            if (pred_tail.len >= nt.header.min_ngram) {
-                _ = try nt.prefetch(pred_tail);
+        if (!skip_drafting) {
+            if (self.ngram_registry) |nr| {
+                const pred_tail = self.buildPrefetchTail(self.pearl_lead_tokens[0..lead_len]);
+                if (pred_tail.len >= 2) {
+                    _ = try nr.prefetchDomain(self.active_ngram_domain, pred_tail);
+                }
+            } else if (self.ngram_table) |nt| {
+                const pred_tail = self.buildPrefetchTail(self.pearl_lead_tokens[0..lead_len]);
+                if (pred_tail.len >= nt.header.min_ngram) {
+                    _ = try nt.prefetch(pred_tail);
+                }
             }
         }
 
@@ -3830,7 +3895,7 @@ pub const SpecEngine = struct {
         };
         const off_gpu_draft = if (self.small_draft) |sd| sd.model.hasPureCpuSme2Draft() else false;
         const skip_for_base_probe = (self.config.pearl_mode == .auto and !off_gpu_draft and self.stats.rounds == 0);
-        if (!constrained and self.pearl_enabled and !skip_for_base_probe) {
+        if (!skip_drafting and !constrained and self.pearl_enabled and !skip_for_base_probe) {
             if (self.pearl_rt) |prt| {
                 if (self.small_draft) |sd| {
                     const committed_before = sd.seqLen();
@@ -4036,48 +4101,46 @@ pub const SpecEngine = struct {
             _ = try nt.prefetch(self.sam.historySlice());
         }
 
+        const t_target_commit_end = std.Io.Timestamp.now(std.Options.debug_io, .awake);
+        const target_commit_ns: u64 = @intCast(@max(@as(i96, 0), t_commit_start.durationTo(t_target_commit_end).toNanoseconds()));
+
         var round_pearl_hit = false;
-        if (self.draft_head) |dh| {
-            const top_k: u32 = if (base_pos + acc.emitted_token_count < max_seq)
-                self.queryDraftTopK(dh.config.draft_vocab_size)
-            else
-                0;
-            if (emitted.len <= dh.max_tree_slots) {
-                try self.target.syncDraftHead(
-                    dh,
-                    emitted,
-                    self.targetFeatureBinding(dh),
-                    base_pos,
-                    top_k,
-                );
-            } else {
-                const feat_base = self.targetFeatureBinding(dh);
-                const feat_mult: u64 = if (dh.config.format == .eagle3)
-                    3
-                else if (dh.config.isQwen4ExpMtp() and self.target.acceptedTopHcBind() != null)
-                    @as(u64, dh.config.hc_count)
-                else
-                    1;
-                const feat_row_bytes: u64 = @as(u64, self.target.hiddenSize()) * feat_mult * @sizeOf(f16);
-                const dh_cap: usize = @min(@as(usize, dh.max_tree_slots), MAX_TREE_NODES);
-                var sub: usize = 0;
-                while (sub < emitted.len) {
-                    const sub_take: usize = @min(dh_cap, emitted.len - sub);
-                    const sub_top_k: u32 = if (sub + sub_take == emitted.len) top_k else 0;
-                    const sub_feat: metal.BufferBinding = .{
-                        .buffer = feat_base.buffer,
-                        .offset = feat_base.offset + @as(u64, sub) * feat_row_bytes,
-                    };
-                    try self.target.syncDraftHead(
-                        dh,
-                        emitted[sub .. sub + sub_take],
-                        sub_feat,
-                        base_pos + @as(u32, @intCast(sub)),
-                        sub_top_k,
-                    );
-                    sub += sub_take;
+        if (is_bypass_round) {
+            self.stats.spec_gate_bypassed_tokens += acc.emitted_token_count;
+            self.spec_gate_cooldown_remaining -= 1;
+            self.has_pearl_ready_tree = false;
+            if (self.spec_gate_cooldown_remaining == 0) {
+                // Exiting cooldown: mark re-probe and prime drafter for the next round.
+                self.stats.spec_gate_reprobes += 1;
+                self.stats.spec_gate_bypass_active = false;
+                self.spec_gate_has_spec_ema = false;
+                self.spec_gate_low_streak = 0;
+                self.spec_gate_rounds_since_probe = 0;
+                self.spec_gate_reprobe_eval_remaining = 2;
+
+                if (self.draft_head) |dh| {
+                    try self.syncDraftHeadTokens(dh, emitted, base_pos, max_seq);
+                } else if (self.small_draft) |sd| {
+                    if (base_pos + acc.emitted_token_count < max_seq) {
+                        const sd_sync_k = self.queryDraftTopK(sd.model.config.vocab_size);
+                        const hist = self.sam.historySlice();
+                        const target_sd_len: u32 = base_pos + acc.emitted_token_count + 1;
+                        if (sd.seqLen() < target_sd_len) {
+                            const missed: usize = target_sd_len - sd.seqLen();
+                            if (missed <= hist.len) {
+                                try sd.syncAcceptedChunked(hist[hist.len - missed ..], sd.seqLen(), sd_sync_k);
+                            }
+                        }
+                    }
+                    self.pearl_pending_sync_len = 0;
+                } else if (self.dspark_proposer) |dp| {
+                    dp.reset3LWindow();
                 }
+            } else {
+                self.pearl_pending_sync_len = 0;
             }
+        } else if (self.draft_head) |dh| {
+            try self.syncDraftHeadTokens(dh, emitted, base_pos, max_seq);
         } else if (pearl_launched) {
             const prt = self.pearl_rt.?;
             const pres = prt.collectResult();
@@ -4160,6 +4223,19 @@ pub const SpecEngine = struct {
         const t_commit_end = std.Io.Timestamp.now(std.Options.debug_io, .awake);
         const commit_sync_ns: u64 = @intCast(@max(@as(i96, 0), t_commit_start.durationTo(t_commit_end).toNanoseconds()));
 
+        // Update B3 closed-loop speculative net-gain gate (`ADR-0032`).
+        const plain_step_ns: u64 = if (single_committed) verify_ns else (verify_ns + target_commit_ns);
+        const spec_round_ns: u64 = draft_ns + prune_ns + verify_ns + commit_sync_ns;
+        self.updateSpecGate(
+            gate_eligible,
+            is_bypass_round,
+            is_probe_round,
+            single_committed,
+            acc.emitted_token_count,
+            spec_round_ns,
+            plain_step_ns,
+        );
+
         // 7. Advance sequence state, update D8 `.auto` target-latency + contention gate (`ADR-0008`).
         const verify_us: f64 = @as(f64, @floatFromInt(verify_ns)) / 1000.0;
         const draft_sync_us: f64 = @as(f64, @floatFromInt(draft_ns + commit_sync_ns)) / 1000.0;
@@ -4228,6 +4304,128 @@ pub const SpecEngine = struct {
             .ngram_match_len = ngram_match_len,
             .pearl_hit = used_pearl_tree or round_pearl_hit,
         };
+    }
+
+    fn syncDraftHeadTokens(
+        self: *SpecEngine,
+        dh: *draft_mod.DraftHead,
+        emitted: []const u32,
+        base_pos: u32,
+        max_seq: u32,
+    ) RunError!void {
+        const top_k: u32 = if (base_pos + emitted.len < max_seq)
+            self.queryDraftTopK(dh.config.draft_vocab_size)
+        else
+            0;
+        if (emitted.len <= dh.max_tree_slots) {
+            try self.target.syncDraftHead(
+                dh,
+                emitted,
+                self.targetFeatureBinding(dh),
+                base_pos,
+                top_k,
+            );
+            return;
+        }
+        const feat_base = self.targetFeatureBinding(dh);
+        const feat_mult: u64 = if (dh.config.format == .eagle3)
+            3
+        else if (dh.config.isQwen4ExpMtp() and self.target.acceptedTopHcBind() != null)
+            @as(u64, dh.config.hc_count)
+        else
+            1;
+        const feat_row_bytes: u64 = @as(u64, self.target.hiddenSize()) * feat_mult * @sizeOf(f16);
+        const dh_cap: usize = @min(@as(usize, dh.max_tree_slots), MAX_TREE_NODES);
+        var sub: usize = 0;
+        while (sub < emitted.len) {
+            const sub_take: usize = @min(dh_cap, emitted.len - sub);
+            const sub_top_k: u32 = if (sub + sub_take == emitted.len) top_k else 0;
+            const sub_feat: metal.BufferBinding = .{
+                .buffer = feat_base.buffer,
+                .offset = feat_base.offset + @as(u64, sub) * feat_row_bytes,
+            };
+            try self.target.syncDraftHead(
+                dh,
+                emitted[sub .. sub + sub_take],
+                sub_feat,
+                base_pos + @as(u32, @intCast(sub)),
+                sub_top_k,
+            );
+            sub += sub_take;
+        }
+    }
+
+    fn updateSpecGate(
+        self: *SpecEngine,
+        gate_eligible: bool,
+        is_bypass_round: bool,
+        is_probe_round: bool,
+        single_committed: bool,
+        emitted_count: u16,
+        spec_round_ns: u64,
+        plain_step_ns: u64,
+    ) void {
+        if (!gate_eligible) return;
+        const alpha: f64 = @floatCast(self.config.spec_gate_ema_alpha);
+        var eff_round_ns = spec_round_ns;
+        var eff_plain_ns = plain_step_ns;
+        if (self.spec_gate_test_timing_fn) |hook| {
+            const sample = hook(self.spec_gate_test_timing_ctx, is_bypass_round or is_probe_round, self.stats.rounds);
+            eff_round_ns = sample.round_ns;
+            eff_plain_ns = sample.plain_step_ns;
+        }
+
+        if (is_bypass_round or is_probe_round) {
+            const plain_tps: f64 = 1_000_000_000.0 / @as(f64, @floatFromInt(@max(@as(u64, 1), eff_plain_ns)));
+            self.spec_gate_ema_plain_tps = if (!self.spec_gate_has_plain_ema)
+                plain_tps
+            else
+                ((1.0 - alpha) * self.spec_gate_ema_plain_tps + alpha * plain_tps);
+            self.spec_gate_has_plain_ema = true;
+            if (is_probe_round) {
+                self.spec_gate_rounds_since_probe = 0;
+            }
+            return;
+        }
+
+        if (single_committed) {
+            const plain_tps: f64 = 1_000_000_000.0 / @as(f64, @floatFromInt(@max(@as(u64, 1), eff_plain_ns)));
+            self.spec_gate_ema_plain_tps = if (!self.spec_gate_has_plain_ema)
+                plain_tps
+            else
+                ((1.0 - alpha) * self.spec_gate_ema_plain_tps + alpha * plain_tps);
+            self.spec_gate_has_plain_ema = true;
+            self.spec_gate_rounds_since_probe = 0;
+        }
+
+        const spec_tps: f64 = (@as(f64, @floatFromInt(@max(@as(u16, 1), emitted_count))) * 1_000_000_000.0) /
+            @as(f64, @floatFromInt(@max(@as(u64, 1), eff_round_ns)));
+        self.spec_gate_ema_spec_tps = if (!self.spec_gate_has_spec_ema)
+            spec_tps
+        else
+            ((1.0 - alpha) * self.spec_gate_ema_spec_tps + alpha * spec_tps);
+        self.spec_gate_has_spec_ema = true;
+        self.spec_gate_active_rounds += 1;
+        self.spec_gate_rounds_since_probe += 1;
+
+        if (self.spec_gate_reprobe_eval_remaining > 0) {
+            self.spec_gate_reprobe_eval_remaining -= 1;
+            return;
+        }
+        if (self.spec_gate_has_plain_ema and self.spec_gate_active_rounds >= self.config.spec_gate_warmup_rounds) {
+            const threshold = self.spec_gate_ema_plain_tps * @as(f64, self.config.spec_gate_net_gain_margin);
+            if (self.spec_gate_ema_spec_tps < threshold) {
+                self.spec_gate_low_streak += 1;
+                if (self.spec_gate_low_streak >= self.config.spec_gate_hysteresis_rounds and self.config.spec_gate_cooldown_rounds > 0) {
+                    self.spec_gate_cooldown_remaining = self.config.spec_gate_cooldown_rounds;
+                    self.spec_gate_low_streak = 0;
+                    self.stats.spec_gate_bypasses += 1;
+                    self.stats.spec_gate_bypass_active = true;
+                }
+            } else {
+                self.spec_gate_low_streak = 0;
+            }
+        }
     }
 
     fn expandWithDraftHead(
@@ -10724,4 +10922,220 @@ test "M9.20: DMTP Q4-all (q4_affine linears + blk_inj + Q4 codebooks) E2E lossle
         try std.testing.expectEqual(eng_sme.next_pos, dh_sme.seq_len);
     }
     try std.testing.expectEqualSlices(u32, &ref_out, &sme_out);
+}
+
+test "M9.20.2 B3: SpecEngine closed-loop net-gain gate bypass, cooldown re-probe recovery, no-spec-gate, reset, and T=0 parity" {
+    const synth_fixtures = @import("../model/graph/synth_fixtures.zig");
+    const gpa = std.testing.allocator;
+    const tmp_dir = try graph.makeTestTempDir(gpa, "m9202_b3_spec_gate");
+    defer {
+        graph.removeTestDir(gpa, tmp_dir);
+        gpa.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthDmtpBundle(gpa, .{
+        .use_q4_dmtp = false,
+        .use_q4_codebooks = false,
+        .use_q4_target_experts = false,
+        .seed = 0x9202_B301,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(gpa);
+
+    const prompt = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31 };
+    const n_gen: usize = 24;
+
+    var ref_model = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = false,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = false,
+        .enable_g18_fusion = false,
+        .startup_canary = false,
+    });
+    defer ref_model.deinit(gpa);
+
+    var ref_out: [n_gen]u32 = undefined;
+    ref_out[0] = try ref_model.prefillChunk(&prompt, 0, true);
+    var pos: u32 = @intCast(prompt.len);
+    for (1..n_gen) |i| {
+        ref_out[i] = try ref_model.stepDecode(ref_out[i - 1], pos);
+        pos += 1;
+    }
+
+    var hot_counter: HotPathCountingAllocator = .{ .child = gpa };
+    const tracked_alloc = hot_counter.allocator();
+
+    var target = try graph.GraphModel.loadFromBytes(tracked_alloc, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = true,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &bundle.target_layer_ids,
+        .startup_canary = false,
+    });
+    defer target.deinit(tracked_alloc);
+
+    const mtp_cfg = try draft_mod.DraftConfig.fromJson(gpa, bundle.mtp_config_json);
+    var dh = try draft_mod.DraftHead.loadFromFileForGraph(tracked_alloc, &target, bundle.mtp_amf_path.?, mtp_cfg, .{
+        .placement = .gpu,
+        .max_seq_len = 64,
+        .max_tree_slots = 16,
+    });
+    defer dh.deinitForGraph(tracked_alloc, &target);
+
+    const dmtp_loaded = try LoadedDFlareProposer.loadFromFile(
+        tracked_alloc,
+        &target,
+        bundle.dmtp_amf_path.?,
+        bundle.dmtp_config_json,
+        null,
+        null,
+    );
+    defer dmtp_loaded.deinit(tracked_alloc);
+    const dfp = dmtp_loaded.proposer();
+
+    // Verify invalid B3 config bounds fail closed.
+    try std.testing.expectError(error.InvalidConfig, SpecEngine.initWithDmtp(gpa, &target, &dh, dfp, .{
+        .mode = .dmtp,
+        .spec_gate_ema_alpha = 0.0,
+    }));
+    try std.testing.expectError(error.InvalidConfig, SpecEngine.initWithDmtp(gpa, &target, &dh, dfp, .{
+        .mode = .dmtp,
+        .spec_gate_hysteresis_rounds = 0,
+    }));
+    try std.testing.expectError(error.InvalidConfig, SpecEngine.initWithDmtp(gpa, &target, &dh, dfp, .{
+        .mode = .dmtp,
+        .spec_gate_net_gain_margin = -0.5,
+    }));
+
+    const TimingPhaseCtx = struct {
+        phase: enum { slow_draft, fast_draft } = .slow_draft,
+
+        fn sample(ctx: ?*anyopaque, _: bool, _: u64) TestTimingSample {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return switch (self.phase) {
+                // Slow draft (120 ms round vs 50 ms plain step): sustained net loss -> bypass!
+                .slow_draft => .{ .round_ns = 120_000_000, .plain_step_ns = 50_000_000 },
+                // Fast draft (12 ms round vs 50 ms plain step): clear net gain -> stay active!
+                .fast_draft => .{ .round_ns = 12_000_000, .plain_step_ns = 50_000_000 },
+            };
+        }
+    };
+
+    // 1. Default-ON gate: slow draft triggers bypass (`verifySingleAndCommit`), cooldown expires -> re-probe,
+    //    and once draft becomes fast it recovers and stays out of bypass (`0` hot-path allocs, `T=0` bit-exact).
+    var timing_ctx: TimingPhaseCtx = .{ .phase = .slow_draft };
+    var eng_gate = try SpecEngine.initWithDmtp(tracked_alloc, &target, &dh, dfp, .{
+        .mode = .dmtp,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 7,
+        .top_k_per_node = 1,
+        .temperature = 0.0,
+        .enable_pruning = false,
+        .spec_gate_warmup_rounds = 2,
+        .spec_gate_ema_alpha = 0.5,
+        .spec_gate_cooldown_rounds = 4,
+        .spec_gate_probe_interval = 0,
+        .spec_gate_net_gain_margin = 0.98,
+        .spec_gate_hysteresis_rounds = 2,
+    });
+    defer eng_gate.deinit(tracked_alloc);
+    try std.testing.expect(eng_gate.config.enable_spec_gate);
+
+    eng_gate.spec_gate_test_timing_ctx = &timing_ctx;
+    eng_gate.spec_gate_test_timing_fn = TimingPhaseCtx.sample;
+
+    var gate_out: [n_gen]u32 = undefined;
+    gate_out[0] = try eng_gate.prefill(&prompt, null);
+    const allocs_before = hot_counter.totalOps();
+    var prod: usize = 1;
+    var saw_bypass_round = false;
+    var saw_reprobe_resume = false;
+    while (prod < n_gen) {
+        const prev_bypasses = eng_gate.stats.spec_gate_bypasses;
+        const prev_reprobes = eng_gate.stats.spec_gate_reprobes;
+        const prev_bypass_active = eng_gate.stats.spec_gate_bypass_active;
+        const rs = try eng_gate.stepRound(null, gate_out[prod..n_gen]);
+        if (prev_bypass_active) {
+            saw_bypass_round = true;
+            try std.testing.expectEqual(@as(u16, 1), rs.drafted_nodes);
+            try std.testing.expectEqual(@as(u16, 1), rs.verified_nodes);
+        }
+        // Switch simulated draft speed to fast as soon as bypass is entered so re-probe recovers.
+        if (eng_gate.stats.spec_gate_bypasses > prev_bypasses) {
+            timing_ctx.phase = .fast_draft;
+        }
+        if (eng_gate.stats.spec_gate_reprobes > prev_reprobes) {
+            try std.testing.expect(!eng_gate.stats.spec_gate_bypass_active);
+        }
+        if (prev_reprobes > 0 and !eng_gate.stats.spec_gate_bypass_active and rs.drafted_nodes > 1) {
+            saw_reprobe_resume = true;
+        }
+        prod += rs.emitted_count;
+    }
+    try std.testing.expectEqual(allocs_before, hot_counter.totalOps());
+    try std.testing.expectEqual(n_gen, prod);
+    try std.testing.expectEqualSlices(u32, &ref_out, &gate_out);
+    try std.testing.expect(saw_bypass_round);
+    try std.testing.expect(saw_reprobe_resume);
+    try std.testing.expectEqual(@as(u64, 1), eng_gate.stats.spec_gate_bypasses);
+    try std.testing.expectEqual(@as(u64, 4), eng_gate.stats.spec_gate_bypassed_tokens);
+    try std.testing.expectEqual(@as(u64, 1), eng_gate.stats.spec_gate_reprobes);
+    try std.testing.expect(!eng_gate.stats.spec_gate_bypass_active);
+    try std.testing.expect(eng_gate.stats.single_commit_rounds >= 5);
+
+    // Verify `reset()` clears all B3 telemetry and state cleanly.
+    eng_gate.reset();
+    try std.testing.expectEqual(@as(u64, 0), eng_gate.stats.spec_gate_bypasses);
+    try std.testing.expectEqual(@as(u64, 0), eng_gate.stats.spec_gate_bypassed_tokens);
+    try std.testing.expectEqual(@as(u64, 0), eng_gate.stats.spec_gate_reprobes);
+    try std.testing.expect(!eng_gate.stats.spec_gate_bypass_active);
+    try std.testing.expect(!eng_gate.spec_gate_has_spec_ema);
+    try std.testing.expect(!eng_gate.spec_gate_has_plain_ema);
+    try std.testing.expectEqual(@as(u16, 0), eng_gate.spec_gate_cooldown_remaining);
+
+    // 2. `--no-spec-gate` (`enable_spec_gate = false`): never bypasses even under sustained slow draft,
+    //    and matches `gate ON` and `ref_out` bit-for-bit at `T = 0`.
+    timing_ctx.phase = .slow_draft;
+    var eng_off = try SpecEngine.initWithDmtp(tracked_alloc, &target, &dh, dfp, .{
+        .mode = .dmtp,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 7,
+        .top_k_per_node = 1,
+        .temperature = 0.0,
+        .enable_pruning = false,
+        .enable_spec_gate = false,
+        .spec_gate_warmup_rounds = 2,
+        .spec_gate_cooldown_rounds = 4,
+        .spec_gate_hysteresis_rounds = 2,
+    });
+    defer eng_off.deinit(tracked_alloc);
+    eng_off.spec_gate_test_timing_ctx = &timing_ctx;
+    eng_off.spec_gate_test_timing_fn = TimingPhaseCtx.sample;
+
+    var off_out: [n_gen]u32 = undefined;
+    off_out[0] = try eng_off.prefill(&prompt, null);
+    var off_prod: usize = 1;
+    while (off_prod < n_gen) {
+        const rem = n_gen - off_prod;
+        const rs = try eng_off.stepRound(null, off_out[off_prod..n_gen]);
+        if (rem >= 8) {
+            try std.testing.expectEqual(@as(u16, 8), rs.drafted_nodes);
+        } else {
+            try std.testing.expect(rs.drafted_nodes <= rem);
+        }
+        off_prod += rs.emitted_count;
+    }
+    try std.testing.expectEqualSlices(u32, &ref_out, &off_out);
+    try std.testing.expectEqualSlices(u32, &gate_out, &off_out);
+    try std.testing.expectEqual(@as(u64, 0), eng_off.stats.spec_gate_bypasses);
+    try std.testing.expectEqual(@as(u64, 0), eng_off.stats.spec_gate_bypassed_tokens);
+    try std.testing.expectEqual(@as(u64, 0), eng_off.stats.spec_gate_reprobes);
+    try std.testing.expect(!eng_off.stats.spec_gate_bypass_active);
+    try std.testing.expect(eng_off.stats.single_commit_rounds <= 1);
 }

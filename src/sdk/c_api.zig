@@ -526,7 +526,7 @@ pub const SpecOptions = extern struct {
     max_tree_nodes: u32,
     enable_pruning: u32,
     confidence_threshold: f32,
-    reserved: u32,
+    disable_spec_gate: u32,
 };
 
 pub const SpecStats = extern struct {
@@ -540,6 +540,11 @@ pub const SpecStats = extern struct {
     dfly2_rounds: u64,
     dfly2_early_stops: u64,
     mean_accept_len: f64,
+    spec_gate_bypasses: u64,
+    spec_gate_bypassed_tokens: u64,
+    spec_gate_reprobes: u64,
+    spec_gate_bypass_active: u32,
+    reserved_gate: u32,
 };
 
 pub const LoraInfo = extern struct {
@@ -611,10 +616,15 @@ comptime {
     std.debug.assert(@offsetOf(LoraInfo, "pool_capacity_bytes") == @offsetOf(sdk_c.ami_sdk_lora_info, "pool_capacity_bytes"));
     std.debug.assert(@offsetOf(LoraInfo, "pool_used_bytes") == @offsetOf(sdk_c.ami_sdk_lora_info, "pool_used_bytes"));
     std.debug.assert(@offsetOf(SpecOptions, "confidence_threshold") == @offsetOf(sdk_c.ami_sdk_spec_options, "confidence_threshold"));
+    std.debug.assert(@offsetOf(SpecOptions, "disable_spec_gate") == @offsetOf(sdk_c.ami_sdk_spec_options, "disable_spec_gate"));
     std.debug.assert(@sizeOf(SpecStats) == @sizeOf(sdk_c.ami_sdk_spec_stats));
     std.debug.assert(@offsetOf(SpecStats, "active_draft_mode") == @offsetOf(sdk_c.ami_sdk_spec_stats, "active_draft_mode"));
     std.debug.assert(@offsetOf(SpecStats, "dflare_core3_batches") == @offsetOf(sdk_c.ami_sdk_spec_stats, "dflare_core3_batches"));
     std.debug.assert(@offsetOf(SpecStats, "mean_accept_len") == @offsetOf(sdk_c.ami_sdk_spec_stats, "mean_accept_len"));
+    std.debug.assert(@offsetOf(SpecStats, "spec_gate_bypasses") == @offsetOf(sdk_c.ami_sdk_spec_stats, "spec_gate_bypasses"));
+    std.debug.assert(@offsetOf(SpecStats, "spec_gate_bypassed_tokens") == @offsetOf(sdk_c.ami_sdk_spec_stats, "spec_gate_bypassed_tokens"));
+    std.debug.assert(@offsetOf(SpecStats, "spec_gate_reprobes") == @offsetOf(sdk_c.ami_sdk_spec_stats, "spec_gate_reprobes"));
+    std.debug.assert(@offsetOf(SpecStats, "spec_gate_bypass_active") == @offsetOf(sdk_c.ami_sdk_spec_stats, "spec_gate_bypass_active"));
     std.debug.assert(@backingInt(DraftMode.none) == sdk_c.AMI_SDK_DRAFT_NONE);
     std.debug.assert(@backingInt(DraftMode.dflare) == sdk_c.AMI_SDK_DRAFT_DFLARE);
     std.debug.assert(@backingInt(DraftMode.dfly2) == sdk_c.AMI_SDK_DRAFT_DFLY2);
@@ -2592,7 +2602,7 @@ pub export fn ami_sdk_spec_options_init(opts_ptr: ?*SpecOptions) callconv(.c) vo
         .max_tree_nodes = 16,
         .enable_pruning = 0,
         .confidence_threshold = 0.0,
-        .reserved = 0,
+        .disable_spec_gate = 0,
     };
 }
 
@@ -3730,6 +3740,7 @@ pub export fn ami_sdk_engine_configure_speculative(
     const max_nodes_u32: u32 = if (opts.max_tree_nodes == 0) 16 else opts.max_tree_nodes;
     const max_nodes: u16 = @intCast(@min(max_nodes_u32, @as(u32, spec_engine.MAX_TREE_NODES)));
     const enable_pruning = (opts.enable_pruning != 0);
+    const enable_spec_gate = (opts.disable_spec_gate == 0);
 
     var committed = false;
     var new_mtp_dh: ?*draft_mod.DraftHead = null;
@@ -3757,6 +3768,7 @@ pub export fn ami_sdk_engine_configure_speculative(
                 .mode = .l1_only,
                 .max_tree_nodes = max_nodes,
                 .enable_pruning = enable_pruning,
+                .enable_spec_gate = enable_spec_gate,
             };
             new_se.* = switch (eng.backend) {
                 .qwen3 => |*m| spec_engine.SpecEngine.init(gpa, m, null, scfg) catch |err| return mapRuntimeError(err),
@@ -3803,6 +3815,7 @@ pub export fn ami_sdk_engine_configure_speculative(
                 .mode = .dflare,
                 .max_tree_nodes = max_nodes,
                 .enable_pruning = enable_pruning,
+                .enable_spec_gate = enable_spec_gate,
             }) catch |err| return mapRuntimeError(err);
         },
         .dfly2 => {
@@ -3843,6 +3856,7 @@ pub export fn ami_sdk_engine_configure_speculative(
                 .mode = .dfly2,
                 .max_tree_nodes = max_nodes,
                 .enable_pruning = enable_pruning,
+                .enable_spec_gate = enable_spec_gate,
             }) catch |err| return mapRuntimeError(err);
         },
         .dmtp => {
@@ -3957,6 +3971,7 @@ pub export fn ami_sdk_engine_configure_speculative(
                 .mode = .dmtp,
                 .max_tree_nodes = max_nodes,
                 .enable_pruning = enable_pruning,
+                .enable_spec_gate = enable_spec_gate,
             }) catch |err| return mapRuntimeError(err);
         },
         .none, .auto => unreachable,
@@ -3995,6 +4010,11 @@ pub export fn ami_sdk_engine_query_spec_stats(
             .dfly2_rounds = s.dfly2_rounds,
             .dfly2_early_stops = s.dfly2_early_stops,
             .mean_accept_len = s.meanAcceptanceLength(),
+            .spec_gate_bypasses = s.spec_gate_bypasses,
+            .spec_gate_bypassed_tokens = s.spec_gate_bypassed_tokens,
+            .spec_gate_reprobes = s.spec_gate_reprobes,
+            .spec_gate_bypass_active = if (s.spec_gate_bypass_active) 1 else 0,
+            .reserved_gate = 0,
         };
     } else {
         stats.* = .{
@@ -4008,6 +4028,11 @@ pub export fn ami_sdk_engine_query_spec_stats(
             .dfly2_rounds = 0,
             .dfly2_early_stops = 0,
             .mean_accept_len = 0.0,
+            .spec_gate_bypasses = 0,
+            .spec_gate_bypassed_tokens = 0,
+            .spec_gate_reprobes = 0,
+            .spec_gate_bypass_active = 0,
+            .reserved_gate = 0,
         };
     }
     return AMI_SDK_OK;
@@ -7994,6 +8019,7 @@ test "sdk: SpecOptions and SpecStats ABI defaults and validation" {
     try std.testing.expectEqual(@backingInt(DraftMode.auto), sopts.draft_mode);
     try std.testing.expectEqual(@as(u32, 16), sopts.max_tree_nodes);
     try std.testing.expectEqual(@as(f32, 0.0), sopts.confidence_threshold);
+    try std.testing.expectEqual(@as(u32, 0), sopts.disable_spec_gate);
 
     // Null argument guards.
     try std.testing.expectEqual(AMI_SDK_ERR_INVALID_ARGUMENT, ami_sdk_engine_configure_speculative(null, &sopts));
@@ -8008,6 +8034,11 @@ test "sdk: SpecOptions and SpecStats ABI defaults and validation" {
         .dfly2_rounds = 0,
         .dfly2_early_stops = 0,
         .mean_accept_len = 0.0,
+        .spec_gate_bypasses = 0,
+        .spec_gate_bypassed_tokens = 0,
+        .spec_gate_reprobes = 0,
+        .spec_gate_bypass_active = 0,
+        .reserved_gate = 0,
     };
     try std.testing.expectEqual(AMI_SDK_ERR_INVALID_ARGUMENT, ami_sdk_engine_query_spec_stats(null, &sstats));
 }
@@ -10333,4 +10364,70 @@ test "sdk.c_api: M9.20 regression: DMTP vs DFlash2 auto-detection, companion_amf
         defer ta.free(found_dmtp);
         try std.testing.expectEqualStrings(sib_dmtp, found_dmtp);
     }
+}
+
+test "sdk.c_api: M9.20.2 B3 disable_spec_gate defaults ON, propagates opt-out, and populates spec_gate stats" {
+    const ta = std.testing.allocator;
+    const tmp = try graph.makeTestTempDir(ta, "sdk_m9202_b3_gate");
+    defer {
+        graph.removeTestDir(ta, tmp);
+        ta.free(tmp);
+    }
+    const q3_p = try std.fs.path.joinZ(ta, &.{ tmp, "q3.amf" });
+    defer ta.free(q3_p);
+    const q3_cfg_p = try std.fs.path.joinZ(ta, &.{ tmp, "config.json" });
+    defer ta.free(q3_cfg_p);
+    const qcfg: qwen3.ModelConfig = .{
+        .arch = .qwen3_dense,
+        .quant_bits = .q4,
+        .vocab_size = 320,
+        .hidden_size = 128,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .intermediate_size = 256,
+        .tie_word_embeddings = false,
+    };
+    const sf_bytes = try qwen3.buildSyntheticAmfImageWithSpec(ta, qcfg, .{
+        .linear_dtype = .q4_affine,
+        .embed_dtype = .f16,
+        .norm_dtype = .f16,
+    }, 91);
+    defer ta.free(sf_bytes);
+    const q3_cfg_json =
+        \\{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"vocab_size":320,"hidden_size":128,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"intermediate_size":256,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"max_position_embeddings":2048,"tie_word_embeddings":false,"quantization":{"bits":4,"group_size":64}}
+    ;
+    try writeSdkTestBytes(q3_p, sf_bytes);
+    try writeSdkTestBytes(q3_cfg_p, q3_cfg_json);
+
+    var eopts: EngineOptions = undefined;
+    ami_sdk_engine_options_init(&eopts);
+    eopts.amf_path = q3_p;
+    eopts.config_json_path = q3_cfg_p;
+    eopts.max_seq_len = 64;
+    eopts.startup_canary = 0;
+
+    var eng: ?*SdkEngine = null;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_create(&eopts, &eng));
+    defer ami_sdk_engine_destroy(eng);
+
+    var sopts: SpecOptions = undefined;
+    ami_sdk_spec_options_init(&sopts);
+    try std.testing.expectEqual(@as(u32, 0), sopts.disable_spec_gate);
+    sopts.draft_mode = @backingInt(DraftMode.l1);
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_configure_speculative(eng, &sopts));
+    try std.testing.expect(eng.?.spec_eng != null);
+    try std.testing.expect(eng.?.spec_eng.?.config.enable_spec_gate);
+
+    var st: SpecStats = undefined;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_query_spec_stats(eng, &st));
+    try std.testing.expectEqual(@as(u64, 0), st.spec_gate_bypasses);
+    try std.testing.expectEqual(@as(u64, 0), st.spec_gate_bypassed_tokens);
+    try std.testing.expectEqual(@as(u64, 0), st.spec_gate_reprobes);
+    try std.testing.expectEqual(@as(u32, 0), st.spec_gate_bypass_active);
+
+    sopts.disable_spec_gate = 1;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_configure_speculative(eng, &sopts));
+    try std.testing.expect(!eng.?.spec_eng.?.config.enable_spec_gate);
 }

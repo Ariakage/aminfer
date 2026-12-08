@@ -139,7 +139,7 @@ typedef struct ami_sdk_spec_options {
     uint32_t max_tree_nodes;          /* 0 => 16 default */
     uint32_t enable_pruning;          /* 0 => disabled, 1 => D7 expert-budget pruning */
     float confidence_threshold;       /* <= 0.0f => config default (0.5f for DFly2) */
-    uint32_t reserved;
+    uint32_t disable_spec_gate;       /* 0 => B3 closed-loop net-gain gate ON (default), 1 => opt-out */
 } ami_sdk_spec_options;
 
 /* Speculative decoding telemetry snapshot from an engine handle (M8.2). */
@@ -154,6 +154,11 @@ typedef struct ami_sdk_spec_stats {
     uint64_t dfly2_rounds;
     uint64_t dfly2_early_stops;
     double mean_accept_len;
+    uint64_t spec_gate_bypasses;
+    uint64_t spec_gate_bypassed_tokens;
+    uint64_t spec_gate_reprobes;
+    uint32_t spec_gate_bypass_active; /* 0 => inactive, 1 => cooldown bypass currently active */
+    uint32_t reserved_gate;
 } ami_sdk_spec_stats;
 
 /* Opaque SDK handles. */

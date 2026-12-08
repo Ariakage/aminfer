@@ -254,6 +254,10 @@ class SpecStats:
     dfly2_rounds: int
     dfly2_early_stops: int
     mean_accept_len: float
+    spec_gate_bypasses: int = 0
+    spec_gate_bypassed_tokens: int = 0
+    spec_gate_reprobes: int = 0
+    spec_gate_bypass_active: bool = False
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -1390,12 +1394,21 @@ class Engine:
         max_tree_nodes: int = 16,
         enable_pruning: bool = False,
         confidence_threshold: float = 0.0,
+        spec_gate: bool | None = None,
+        disable_spec_gate: bool | None = None,
     ) -> None:
         mode = _coerce_draft_mode(draft_mode)
         max_nodes_u32 = _validate_u32(max_tree_nodes, "max_tree_nodes")
         conf_f = _validate_finite_float(confidence_threshold, "confidence_threshold")
         if conf_f < 0.0 or conf_f > 1.0:
             raise _invalid_arg(f"confidence_threshold must be in [0.0, 1.0], got {conf_f}")
+        if spec_gate is not None and not isinstance(spec_gate, bool):
+            raise _invalid_arg("spec_gate must be a bool")
+        if disable_spec_gate is not None and not isinstance(disable_spec_gate, bool):
+            raise _invalid_arg("disable_spec_gate must be a bool")
+        if spec_gate is not None and disable_spec_gate is not None and (not spec_gate) != disable_spec_gate:
+            raise _invalid_arg("conflicting spec_gate and disable_spec_gate arguments")
+        eff_disable_gate = disable_spec_gate if disable_spec_gate is not None else (not spec_gate if spec_gate is not None else False)
 
         opts = SpecOptionsC()
         self._lib.ami_sdk_spec_options_init(ctypes.byref(opts))
@@ -1408,6 +1421,7 @@ class Engine:
         opts.max_tree_nodes = max_nodes_u32
         opts.enable_pruning = 1 if enable_pruning else 0
         opts.confidence_threshold = float(conf_f)
+        opts.disable_spec_gate = 1 if eff_disable_gate else 0
         with self._use_handle() as handle:
             check_status(
                 self._lib,
@@ -1432,6 +1446,10 @@ class Engine:
             dfly2_rounds=int(raw.dfly2_rounds),
             dfly2_early_stops=int(raw.dfly2_early_stops),
             mean_accept_len=float(raw.mean_accept_len),
+            spec_gate_bypasses=int(raw.spec_gate_bypasses),
+            spec_gate_bypassed_tokens=int(raw.spec_gate_bypassed_tokens),
+            spec_gate_reprobes=int(raw.spec_gate_reprobes),
+            spec_gate_bypass_active=bool(raw.spec_gate_bypass_active),
         )
 
     def init_lora_pool(self, pool_bytes: int = 0) -> None:
