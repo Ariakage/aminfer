@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 import pathlib
 import struct
 import subprocess
@@ -56,11 +57,31 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
 
 
-def _run_verify_amf(amf_path: pathlib.Path) -> subprocess.CompletedProcess[str]:
-    if not AMINFER_BIN.exists():
-        raise AssertionError(f"missing {AMINFER_BIN}; run `zig build` first")
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+
+def _run_verify_amf(test: unittest.TestCase, amf_path: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    aminfer_bin = _require_or_skip_aminfer_bin(test)
     return subprocess.run(
-        [str(AMINFER_BIN), "verify-amf", str(amf_path)],
+        [str(aminfer_bin), "verify-amf", str(amf_path)],
         check=False,
         capture_output=True,
         text=True,
@@ -520,7 +541,7 @@ class Sme2Panel64Tests(unittest.TestCase):
 
             # Cross-language Zig `verify-amf` must accept EVERY single generated .amf file!
             for amf_file in (amf_none, amf_routers, amf_all, repack_routers, repack_all, retagged):
-                proc = _run_verify_amf(amf_file)
+                proc = _run_verify_amf(self, amf_file)
                 self.assertEqual(
                     proc.returncode,
                     0,
@@ -564,7 +585,7 @@ class Sme2Panel64Tests(unittest.TestCase):
                     )
                 ],
             )
-            proc = _run_verify_amf(lut_amf)
+            proc = _run_verify_amf(self, lut_amf)
             self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
             self.assertIn("amf.status       ok", proc.stdout)
 
@@ -580,7 +601,7 @@ class Sme2Panel64Tests(unittest.TestCase):
                 struct.pack_into("<I", mut, 52, hdr_crc)
                 bad_path = tmp / f"{label}.amf"
                 bad_path.write_bytes(mut)
-                bad_proc = _run_verify_amf(bad_path)
+                bad_proc = _run_verify_amf(self, bad_path)
                 self.assertNotEqual(bad_proc.returncode, 0, msg=f"expected Zig to reject {label}")
 
     def test_repack_sme2_rejects_corrupted_source_blob_and_cli_help(self) -> None:
@@ -690,7 +711,7 @@ class Sme2Panel64Tests(unittest.TestCase):
             self.assertEqual(m.data_bytes, 5 * 4 * SME2_F16_GROUP_BYTES)
             self.assertEqual(m.blob_bytes, 3 * APPLE_PAGE_SIZE)
 
-            proc = _run_verify_amf(amf_f16_sme)
+            proc = _run_verify_amf(self, amf_f16_sme)
             self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
             self.assertIn("amf.status       ok", proc.stdout)
 
@@ -701,8 +722,7 @@ class Sme2Panel64Tests(unittest.TestCase):
 
     def test_python_repack_sme2_zig_numerical_decode_spec_and_trng_parity(self) -> None:
         """End-to-end cross-language Python repack-sme2 -> Zig SME2 decode/spec-decode numerical parity & D11 TRNG."""
-        if not AMINFER_BIN.exists():
-            raise AssertionError(f"missing {AMINFER_BIN}; run `zig build` first")
+        aminfer_bin = _require_or_skip_aminfer_bin(self)
 
         def parse_field(stdout: str, key: str) -> str:
             for line in stdout.splitlines():
@@ -722,7 +742,7 @@ class Sme2Panel64Tests(unittest.TestCase):
 
                 base_dec = subprocess.run(
                     [
-                        str(AMINFER_BIN),
+                        str(aminfer_bin),
                         "decode",
                         "--amf",
                         str(amf_row),
@@ -763,7 +783,7 @@ class Sme2Panel64Tests(unittest.TestCase):
 
                     sme_dec = subprocess.run(
                         [
-                            str(AMINFER_BIN),
+                            str(aminfer_bin),
                             "decode",
                             "--amf",
                             str(amf_sme),
@@ -790,7 +810,7 @@ class Sme2Panel64Tests(unittest.TestCase):
 
                     sme_spec = subprocess.run(
                         [
-                            str(AMINFER_BIN),
+                            str(aminfer_bin),
                             "spec-decode",
                             "--amf",
                             str(amf_sme),
@@ -822,7 +842,7 @@ class Sme2Panel64Tests(unittest.TestCase):
             for _ in range(2):
                 p = subprocess.run(
                     [
-                        str(AMINFER_BIN),
+                        str(aminfer_bin),
                         "decode",
                         "--amf",
                         str(dense_dir / "model.amf"),
@@ -851,7 +871,7 @@ class Sme2Panel64Tests(unittest.TestCase):
 
             replay = subprocess.run(
                 [
-                    str(AMINFER_BIN),
+                    str(aminfer_bin),
                     "decode",
                     "--amf",
                     str(dense_dir / "model.amf"),

@@ -42,27 +42,43 @@ from aminfer_tools.dmtp import (
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-REAL_DMTP_DIR = pathlib.Path("/Volumes/AriDisk/models/Qwen4-35B-A3B-dmtp")
 
 
-def _find_aminfer_bin() -> pathlib.Path | None:
-    candidates = [
-        REPO_ROOT / "zig-out" / "bin" / "aminfer",
-    ]
-    env_bin = os.environ.get("AMINFER_BIN", "").strip()
-    if env_bin:
-        candidates.append(pathlib.Path(env_bin))
-    candidates.append(pathlib.Path("/Volumes/Akari/workflow/aminfer/zig-out/bin/aminfer"))
-    for cand in candidates:
-        if cand.is_file():
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_real_dmtp_dir() -> pathlib.Path | None:
+    env_dir = os.environ.get("AMINFER_DMTP_DIR", "").strip()
+    if env_dir:
+        return pathlib.Path(env_dir)
+    models_dir = os.environ.get("AMINFER_MODELS_DIR", "").strip()
+    if models_dir:
+        cand = pathlib.Path(models_dir) / "Qwen4-35B-A3B-dmtp"
+        if cand.is_dir():
             return cand
     return None
 
 
+def _resolve_aminfer_bin() -> pathlib.Path:
+    env_bin = os.environ.get("AMINFER_BIN", "").strip()
+    if env_bin:
+        return pathlib.Path(env_bin)
+    return REPO_ROOT / "zig-out" / "bin" / "aminfer"
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+
 def _verify_amf_with_zig(test: unittest.TestCase, amf_path: pathlib.Path, expected_tensors: int) -> None:
-    aminfer_bin = _find_aminfer_bin()
-    if aminfer_bin is None:
-        test.skipTest("aminfer binary not available for verify-amf round-trip")
+    aminfer_bin = _require_or_skip_aminfer_bin(test)
     proc = subprocess.run(
         [str(aminfer_bin), "verify-amf", str(amf_path)],
         capture_output=True,
@@ -633,10 +649,11 @@ class DmtpTests(unittest.TestCase):
                 self.assertEqual(row["stack_spill_bytes"], 0, msg=row["label"])
 
     def test_real_hf_dmtp_metadata_and_header_validation(self) -> None:
-        if not REAL_DMTP_DIR.is_dir():
-            self.skipTest(f"real DMTP staging dir not present: {REAL_DMTP_DIR}")
-        self.assertTrue(is_dmtp_checkpoint(REAL_DMTP_DIR))
-        rep = validate_dmtp_metadata_dir(REAL_DMTP_DIR)
+        dmtp_dir = _resolve_real_dmtp_dir()
+        if dmtp_dir is None or not dmtp_dir.is_dir():
+            self.skipTest("real DMTP staging dir not present (set AMINFER_DMTP_DIR or AMINFER_MODELS_DIR)")
+        self.assertTrue(is_dmtp_checkpoint(dmtp_dir))
+        rep = validate_dmtp_metadata_dir(dmtp_dir)
         self.assertEqual(rep.errors, ())
         self.assertEqual(rep.tensor_count, 121)
         self.assertEqual(rep.long_names, 0)
@@ -649,7 +666,7 @@ class DmtpTests(unittest.TestCase):
         self.assertEqual(rep.selector_rank, 256)
         self.assertEqual(rep.target_layer_ids, (0, 10, 20, 30, 39))
 
-        raw_cfg = json.loads((REAL_DMTP_DIR / "config.json").read_text(encoding="utf-8"))
+        raw_cfg = json.loads((dmtp_dir / "config.json").read_text(encoding="utf-8"))
         built = build_dmtp_config_dict(raw_cfg)
         self.assertEqual(built["sliding_window"], 2049)
         self.assertEqual(built["swa_window_size"], 2048)

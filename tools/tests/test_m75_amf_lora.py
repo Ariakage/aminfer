@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -51,6 +52,31 @@ def _write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, list[in
         fh.write(hdr_bytes)
         for ch in chunks:
             fh.write(ch)
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
+
+
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
 
 
 class TestW18EmbeddedMetadata(unittest.TestCase):
@@ -129,19 +155,6 @@ class TestW18EmbeddedMetadata(unittest.TestCase):
             self.assertEqual(read_amf_metadata(sf_out, META_CONFIG_JSON), override_cfg)
             self.assertEqual(read_amf_metadata(sf_out, META_TOKENIZER_JSON), tok_bytes)
 
-            # Cross-verify single-file `.amf` directly with native Zig `aminfer verify-amf` if built.
-            repo_root = pathlib.Path(__file__).resolve().parents[2]
-            aminfer_bin = repo_root / "zig-out" / "bin" / "aminfer"
-            if aminfer_bin.is_file():
-                proc = subprocess.run(
-                    [str(aminfer_bin), "verify-amf", str(sf_out)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(proc.returncode, 0, msg=f"aminfer verify-amf failed:\n{proc.stdout}\n{proc.stderr}")
-                self.assertIn("amf.status       ok", proc.stdout)
-
             # 4. Corrupting metadata payload byte triggers CRC-32 failure.
             bad_out = root / "corrupt.amf"
             raw = bytearray(sf_out.read_bytes())
@@ -150,6 +163,17 @@ class TestW18EmbeddedMetadata(unittest.TestCase):
             bad_out.write_bytes(raw)
             with self.assertRaisesRegex(ValueError, "CRC mismatch"):
                 read_amf_metadata(bad_out, META_CONFIG_JSON)
+
+            # 5. Cross-verify single-file `.amf` directly with native Zig `aminfer verify-amf`.
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
+            proc = subprocess.run(
+                [str(aminfer_bin), "verify-amf", str(sf_out)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"aminfer verify-amf failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("amf.status       ok", proc.stdout)
 
     def test_synth_qwen3_embed_metadata_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -344,18 +368,16 @@ class TestW19PackLora(unittest.TestCase):
             raw_z = zero_path.read_bytes()
             self.assertTrue(all(b == 0 for b in raw_z[b_meta.blob_offset : b_meta.blob_offset + b_meta.data_bytes]))
 
-            # If `zig-out/bin/aminfer` is built in the repo, cross-validate the Python `.amlora` directly in Zig!
-            repo_root = pathlib.Path(__file__).resolve().parents[2]
-            aminfer_bin = repo_root / "zig-out" / "bin" / "aminfer"
-            if aminfer_bin.is_file():
-                proc = subprocess.run(
-                    [str(aminfer_bin), "verify-amf", str(out_path)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                self.assertEqual(proc.returncode, 0, msg=f"aminfer verify-amf failed:\n{proc.stdout}\n{proc.stderr}")
-                self.assertIn("amf.status       ok", proc.stdout)
+            # Cross-validate the Python `.amlora` directly in Zig.
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
+            proc = subprocess.run(
+                [str(aminfer_bin), "verify-amf", str(out_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"aminfer verify-amf failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertIn("amf.status       ok", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -39,11 +39,52 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
 
 
-def _verify_amf_with_zig(path: pathlib.Path) -> subprocess.CompletedProcess[str]:
-    if not AMINFER_BIN.is_file():
-        raise AssertionError(f"missing {AMINFER_BIN}; run `zig build` first")
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+
+def _has_coremlcompiler() -> bool:
+    if shutil.which("xcrun") is None:
+        return False
+    proc = subprocess.run(
+        ["xcrun", "--find", "coremlcompiler"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def _require_or_skip_coreml(test: unittest.TestCase) -> None:
+    if _has_coremlcompiler():
+        return
+    msg = "xcrun coremlcompiler not available"
+    if _require_bin_enabled():
+        test.fail(f"{msg} (AMINFER_REQUIRE_BIN=1)")
+    raise unittest.SkipTest(f"{msg} (macOS Xcode toolchain required)")
+
+
+def _verify_amf_with_zig(test: unittest.TestCase, path: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    aminfer_bin = _require_or_skip_aminfer_bin(test)
     return subprocess.run(
-        [str(AMINFER_BIN), "verify-amf", str(path)],
+        [str(aminfer_bin), "verify-amf", str(path)],
         check=False,
         capture_output=True,
         text=True,
@@ -194,7 +235,7 @@ class M78VisionTowerTests(unittest.TestCase):
                 "--config-output", str(out_cfg),
             ])
             self.assertEqual(rc, 0)
-            proc = _verify_amf_with_zig(out_default)
+            proc = _verify_amf_with_zig(self, out_default)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("amf.status       ok", proc.stdout)
 
@@ -251,8 +292,8 @@ class M78VisionTowerTests(unittest.TestCase):
             ])
             self.assertEqual(rc3, 0)
             self.assertTrue(out_vis.is_file())
-            self.assertEqual(_verify_amf_with_zig(out_bb).returncode, 0)
-            self.assertEqual(_verify_amf_with_zig(out_vis).returncode, 0)
+            self.assertEqual(_verify_amf_with_zig(self, out_bb).returncode, 0)
+            self.assertEqual(_verify_amf_with_zig(self, out_vis).returncode, 0)
             with AmfReader(out_bb, verify_header_crc=True, verify_dir_crc=True) as r_bb:
                 self.assertFalse(any(is_vision_tensor(m.name) for m in r_bb.entries))
             with AmfReader(out_vis, verify_header_crc=True, verify_dir_crc=True) as r_vis:
@@ -295,7 +336,7 @@ class M78VisionTowerTests(unittest.TestCase):
             )
             self.assertEqual(rep.stripped_vision_tensors, 0)
             self.assertGreater(rep.included_vision_tensors, 250)
-            self.assertEqual(_verify_amf_with_zig(out_q3).returncode, 0)
+            self.assertEqual(_verify_amf_with_zig(self, out_q3).returncode, 0)
             with AmfReader(out_q3, verify_header_crc=True, verify_dir_crc=True) as rdr:
                 # Pinned vision tensors stay BF16.
                 self.assertEqual(rdr.by_name["vision.patch_embed.proj.weight"].dtype, DType.BF16)
@@ -326,8 +367,8 @@ class M78VisionTowerTests(unittest.TestCase):
                 "--config-output", str(out_cfg),
             ])
             self.assertEqual(rc, 0)
-            self.assertEqual(_verify_amf_with_zig(out_bb).returncode, 0)
-            self.assertEqual(_verify_amf_with_zig(out_vis).returncode, 0)
+            self.assertEqual(_verify_amf_with_zig(self, out_bb).returncode, 0)
+            self.assertEqual(_verify_amf_with_zig(self, out_vis).returncode, 0)
             with AmfReader(out_vis, verify_header_crc=True, verify_dir_crc=True) as rv:
                 self.assertIn("vision.blocks.31.attn.wo", rv.by_name)
                 self.assertEqual(rv.by_name["vision.blocks.31.attn.wo"].dtype, DType.Q4_AFFINE)
@@ -372,7 +413,7 @@ class M78VisionTowerTests(unittest.TestCase):
                 "--manifest", str(manifest),
             ])
             self.assertEqual(rc, 0)
-            self.assertEqual(_verify_amf_with_zig(out_gsq).returncode, 0)
+            self.assertEqual(_verify_amf_with_zig(self, out_gsq).returncode, 0)
             self.assertTrue(manifest.is_file())
             m_json = json.loads(manifest.read_text(encoding="utf-8"))
             self.assertIn("vision_tower", m_json)
@@ -408,12 +449,13 @@ class M78VisionTowerTests(unittest.TestCase):
                 "--vision-block-dtype", "f16",
             ])
             self.assertEqual(rc2, 0)
-            self.assertEqual(_verify_amf_with_zig(out_gsq_f16).returncode, 0)
+            self.assertEqual(_verify_amf_with_zig(self, out_gsq_f16).returncode, 0)
             with AmfReader(out_gsq_f16, verify_header_crc=True, verify_dir_crc=True) as rdr:
                 self.assertEqual(rdr.by_name["visual.blocks.0.attn.qkv.weight"].dtype, DType.F16)
                 self.assertEqual(rdr.by_name["visual.merger.linear_fc1.weight"].dtype, DType.F16)
 
     def test_coreml_vision_tower_static_buckets_and_real_compiler_verification(self) -> None:
+        _require_or_skip_coreml(self)
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = pathlib.Path(tmpdir)
 
@@ -468,7 +510,7 @@ class M78VisionTowerTests(unittest.TestCase):
                 quant_profile="gsq-rco",
                 embed_metadata=True,
             )
-            self.assertEqual(_verify_amf_with_zig(qwen_vis_amf).returncode, 0)
+            self.assertEqual(_verify_amf_with_zig(self, qwen_vis_amf).returncode, 0)
             pkg_qwen = tmp / "qwen_vision_t64.mlpackage"
             res_qwen = export_vision_tower(
                 pkg_qwen,

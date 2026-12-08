@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import pathlib
 import random
 import struct
@@ -63,6 +64,27 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
 
 
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+
 def _write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, tuple[int, ...], bytes]]) -> None:
     header: dict[str, object] = {}
     cursor = 0
@@ -86,9 +108,10 @@ def _write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, tuple[i
             fh.write(ch)
 
 
-def _run_verify_amf(amf_path: pathlib.Path) -> subprocess.CompletedProcess[str]:
+def _run_verify_amf(test: unittest.TestCase, amf_path: pathlib.Path) -> subprocess.CompletedProcess[str]:
+    aminfer_bin = _require_or_skip_aminfer_bin(test)
     return subprocess.run(
-        [str(AMINFER_BIN), "verify-amf", str(amf_path)],
+        [str(aminfer_bin), "verify-amf", str(amf_path)],
         capture_output=True,
         text=True,
         check=False,
@@ -203,8 +226,7 @@ class M6ToolsTests(unittest.TestCase):
                 raw = amf_path.read_bytes()
                 res0 = struct.unpack_from("<H", raw, APPLE_PAGE_SIZE + 58)[0]
                 self.assertEqual(res0, 0x0101)
-                self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
-                proc = _run_verify_amf(amf_path)
+                proc = _run_verify_amf(self, amf_path)
                 self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
                 self.assertIn("amf.status       ok", proc.stdout)
 
@@ -295,7 +317,7 @@ class M6ToolsTests(unittest.TestCase):
 
             # Verify Zig accepts both files and LUT16 has reserved0 == 0x0101 on all linear layers.
             for p in (aff_amf, lut_amf):
-                proc = _run_verify_amf(p)
+                proc = _run_verify_amf(self, p)
                 self.assertEqual(proc.returncode, 0, msg=proc.stderr)
                 self.assertIn("amf.status       ok", proc.stdout)
 
@@ -342,7 +364,7 @@ class M6ToolsTests(unittest.TestCase):
             ])
             self.assertEqual(rc, 0)
             self.assertEqual(_sha256_file(repacked_lut), _sha256_file(repacked_lut_twice))
-            proc = _run_verify_amf(repacked_lut)
+            proc = _run_verify_amf(self, repacked_lut)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
     def test_q3_switch_mlp_heat_guided_gsq_rco_lossless_hot_and_negative_scales(self) -> None:
@@ -473,7 +495,7 @@ class M6ToolsTests(unittest.TestCase):
             self.assertLessEqual(rep.effective_bits, 3.00)
             self.assertLess(gsq_amf.stat().st_size, ref_amf.stat().st_size)
 
-            proc = _run_verify_amf(gsq_amf)
+            proc = _run_verify_amf(self, gsq_amf)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("amf.status       ok", proc.stdout)
 
@@ -635,7 +657,7 @@ class M6ToolsTests(unittest.TestCase):
                         pr.read_blob(m, verify_crc=True)
 
             # Verify extracted MTP .amf passes Zig `aminfer verify-amf`!
-            proc = _run_verify_amf(out_dir / "mtp.amf")
+            proc = _run_verify_amf(self, out_dir / "mtp.amf")
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("amf.status       ok", proc.stdout)
 
@@ -670,7 +692,7 @@ class M6ToolsTests(unittest.TestCase):
             self.assertEqual(_sha256_file(d1 / "mtp.amf"), _sha256_file(d2 / "mtp.amf"))
 
             # Verify MTP draft head passes Zig `aminfer verify-amf`!
-            proc = _run_verify_amf(d1 / "mtp.amf")
+            proc = _run_verify_amf(self, d1 / "mtp.amf")
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
 
             # Verify tiny-qwen4 with E=64 override
@@ -730,7 +752,7 @@ class M6ToolsTests(unittest.TestCase):
             d_lm = tmp / "looplm"
             rc = cli_main(["synth-loop", "--preset", "tiny-looplm", "--output-dir", str(d_lm)])
             self.assertEqual(rc, 0)
-            proc = _run_verify_amf(d_lm / "model.amf")
+            proc = _run_verify_amf(self, d_lm / "model.amf")
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("amf.status       ok", proc.stdout)
             cfg_lm = json.loads((d_lm / "config.json").read_text(encoding="utf-8"))
@@ -829,7 +851,7 @@ class M6ToolsTests(unittest.TestCase):
                 "--config-output", str(out_cfg),
             ])
             self.assertEqual(rc, 0)
-            proc = _run_verify_amf(out_amf)
+            proc = _run_verify_amf(self, out_amf)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             cfg = json.loads(out_cfg.read_text(encoding="utf-8"))
             self.assertEqual(cfg["stripped_vision_tensors"], 1)
@@ -865,7 +887,7 @@ class M6ToolsTests(unittest.TestCase):
                 "--lut16-sme2",
             ])
             self.assertEqual(rc3, 0)
-            proc3 = _run_verify_amf(out_lut)
+            proc3 = _run_verify_amf(self, out_lut)
             self.assertEqual(proc3.returncode, 0, msg=proc3.stderr)
             _, lut_metas = load_amf_metadata(out_lut)
             self.assertGreater(

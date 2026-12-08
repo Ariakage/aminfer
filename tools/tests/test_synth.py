@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -27,6 +28,27 @@ from aminfer_tools.synth import (
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
+
+
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
 
 
 def _sha256(path: pathlib.Path) -> str:
@@ -171,9 +193,9 @@ class SynthTests(unittest.TestCase):
             self.assertEqual(vocab_ids | added_ids, set(range(cfg.vocab_size)))
 
             # Cross-language verification with Zig aminfer verify-amf.
-            self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
             proc = subprocess.run(
-                [str(AMINFER_BIN), "verify-amf", str(b1.amf_path)],
+                [str(aminfer_bin), "verify-amf", str(b1.amf_path)],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -202,9 +224,10 @@ class SynthTests(unittest.TestCase):
             self.assertEqual(by_name["embed_tokens"].dtype, DType.F16)
             self.assertEqual(by_name["lm_head"].dtype, DType.Q4_AFFINE)
 
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
             for bundle in (b_tied, b_f16):
                 proc = subprocess.run(
-                    [str(AMINFER_BIN), "verify-amf", str(bundle.amf_path)],
+                    [str(aminfer_bin), "verify-amf", str(bundle.amf_path)],
                     check=False,
                     capture_output=True,
                     text=True,
@@ -235,9 +258,10 @@ class SynthTests(unittest.TestCase):
             self.assertEqual(d_names["layers.0.mlp.gate_proj"].shape, (17408, 5120))
             self.assertEqual(d_names["layers.0.mlp.down_proj"].shape, (5120, 17408))
 
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
             for bundle in (bm, bd):
                 proc = subprocess.run(
-                    [str(AMINFER_BIN), "verify-amf", str(bundle.amf_path)],
+                    [str(aminfer_bin), "verify-amf", str(bundle.amf_path)],
                     check=False,
                     capture_output=True,
                     text=True,
@@ -297,7 +321,6 @@ class SynthTests(unittest.TestCase):
             ).validate()
 
     def test_synth_draft_eagle3_eagle2_mtp_and_zig_verify(self) -> None:
-        self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = pathlib.Path(tmpdir)
 
@@ -412,9 +435,10 @@ class SynthTests(unittest.TestCase):
             self.assertFalse(mtp_cli_json["share_lm_head"])
 
             # Cross-language verification of every generated draft .amf by Zig verify-amf.
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
             for amf_path in (b1.amf_path, b_e2.amf_path, b_mtp.amf_path, mtp_cli_dir / "model.amf"):
                 proc = subprocess.run(
-                    [str(AMINFER_BIN), "verify-amf", str(amf_path)],
+                    [str(aminfer_bin), "verify-amf", str(amf_path)],
                     check=False,
                     capture_output=True,
                     text=True,

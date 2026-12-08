@@ -69,6 +69,37 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
 
 
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+
+def _require_or_skip_native_rco_lib(test: unittest.TestCase):
+    lib = _load_native_rco_lib()
+    if lib is not None:
+        return lib
+    msg = "libaminfer.dylib with ami_sdk_quantize_rows_affine_raw not found; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+
 def _write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, tuple[int, ...], bytes]]) -> None:
     """Write a minimal valid `.safetensors` file using Python stdlib only."""
     header: dict[str, object] = {}
@@ -529,11 +560,11 @@ class M5GsqRcoTests(unittest.TestCase):
                     for a, b in zip(ref_f32[r], mat_sme[r]):
                         self.assertAlmostEqual(a, b, places=5)
 
-            if AMINFER_BIN.exists():
-                for p in (raw_amf, sme_amf):
-                    proc = subprocess.run([str(AMINFER_BIN), "verify-amf", str(p)], capture_output=True, text=True)
-                    self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
-                    self.assertIn("amf.status       ok", proc.stdout)
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
+            for p in (raw_amf, sme_amf):
+                proc = subprocess.run([str(aminfer_bin), "verify-amf", str(p)], capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+                self.assertIn("amf.status       ok", proc.stdout)
 
     def test_rco_provably_reduces_mse_vs_minmax_across_q2_q3_q4(self) -> None:
         rng = random.Random(4242)
@@ -720,7 +751,7 @@ class M5GsqRcoTests(unittest.TestCase):
             self.assertIn("gsq-converted", buf2.getvalue())
 
     def test_end_to_end_python_gsq_rco_amf_matches_zig_qwen3_decode_cpu_fp32_ref(self) -> None:
-        self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
+        aminfer_bin = _require_or_skip_aminfer_bin(self)
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             for is_moe, label in ((True, "hetero_moe"), (False, "mixed_dense")):
@@ -776,7 +807,7 @@ class M5GsqRcoTests(unittest.TestCase):
 
                 # 1. Zig verify-amf checks 16 KiB alignment, CRC-32, DType.q2_affine wire value 6.
                 v_proc = subprocess.run(
-                    [str(AMINFER_BIN), "verify-amf", str(out_amf)],
+                    [str(aminfer_bin), "verify-amf", str(out_amf)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -787,7 +818,7 @@ class M5GsqRcoTests(unittest.TestCase):
                 # 2. Zig Qwen3Model Metal 4 decode matches pure-Python CPU FP32 reference token-for-token!
                 d_proc = subprocess.run(
                     [
-                        str(AMINFER_BIN),
+                        str(aminfer_bin),
                         "decode",
                         "--amf",
                         str(out_amf),
@@ -1227,7 +1258,7 @@ class M5GsqRcoTests(unittest.TestCase):
             self.assertLessEqual(mm["dtype_weight_share"].get("q2_affine", 0.0), 0.55 + 1e-6)
 
     def test_fine_rungs_dense_and_moe_verify_and_decode_parity(self) -> None:
-        self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
+        aminfer_bin = _require_or_skip_aminfer_bin(self)
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             for is_moe, label, t_bits in ((False, "dense_fine", "4.60"), (True, "moe_fine", "3.60")):
@@ -1270,13 +1301,13 @@ class M5GsqRcoTests(unittest.TestCase):
                         }
                         self.assertLessEqual(len(layer_schemes), 5, msg=f"layer {l} exceeded NUM_SCHEME_BUCKETS=5")
 
-                v_proc = subprocess.run([str(AMINFER_BIN), "verify-amf", str(out_amf)], capture_output=True, text=True)
+                v_proc = subprocess.run([str(aminfer_bin), "verify-amf", str(out_amf)], capture_output=True, text=True)
                 self.assertEqual(v_proc.returncode, 0, msg=v_proc.stdout + v_proc.stderr)
                 self.assertIn("amf.status       ok", v_proc.stdout)
 
                 d_proc = subprocess.run(
                     [
-                        str(AMINFER_BIN),
+                        str(aminfer_bin),
                         "decode",
                         "--amf", str(out_amf),
                         "--config", str(cfg_path),
@@ -1302,7 +1333,7 @@ class M5GsqRcoTests(unittest.TestCase):
                 self.assertEqual(zig_tokens, ref_tokens, msg=f"{label} tokens {zig_tokens} != {ref_tokens}")
 
     def test_w8_router_trace_from_decode_consumed_by_expert_heat_no_warning(self) -> None:
-        self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
+        aminfer_bin = _require_or_skip_aminfer_bin(self)
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             sf_dir = tmp / "moe_src"
@@ -1330,7 +1361,7 @@ class M5GsqRcoTests(unittest.TestCase):
             trace_jsonl = tmp / "router_trace.jsonl"
             d_proc = subprocess.run(
                 [
-                    str(AMINFER_BIN),
+                    str(aminfer_bin),
                     "decode",
                     "--amf", str(amf_path),
                     "--config", str(cfg_path),
@@ -1568,7 +1599,7 @@ class M5GsqRcoTests(unittest.TestCase):
             self.assertTrue(_is_moe_checkpoint_input(hf_3d_dir))
 
     def test_fine_rungs_with_lut16_sme2_strict_gating_and_moe_uniform_layout_decode_parity(self) -> None:
-        self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
+        aminfer_bin = _require_or_skip_aminfer_bin(self)
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             cases = (
@@ -1625,13 +1656,13 @@ class M5GsqRcoTests(unittest.TestCase):
                     if expect_mixed_non_sme2_moe:
                         self.assertTrue(saw_non_sme2_exp, msg=f"{label} did not mix non-SME2 fine rungs into MoE layers")
 
-                v_proc = subprocess.run([str(AMINFER_BIN), "verify-amf", str(out_amf)], capture_output=True, text=True)
+                v_proc = subprocess.run([str(aminfer_bin), "verify-amf", str(out_amf)], capture_output=True, text=True)
                 self.assertEqual(v_proc.returncode, 0, msg=v_proc.stdout + v_proc.stderr)
                 self.assertIn("amf.status       ok", v_proc.stdout)
 
                 d_proc = subprocess.run(
                     [
-                        str(AMINFER_BIN),
+                        str(aminfer_bin),
                         "decode",
                         "--amf", str(out_amf),
                         "--config", str(cfg_path),
@@ -1762,10 +1793,7 @@ class M5GsqRcoTests(unittest.TestCase):
         if _is_native_rco_disabled():
             self.skipTest("AMINFER_DISABLE_NATIVE_RCO is set")
         _reset_native_rco_lib_cache()
-        self.assertIsNotNone(
-            _load_native_rco_lib(),
-            "libaminfer.dylib with ami_sdk_quantize_rows_affine_raw not found; run `zig build` first",
-        )
+        _require_or_skip_native_rco_lib(self)
 
         dequant_by_bits = {
             2: dequantize_q2_row_f32,
@@ -1879,7 +1907,7 @@ class M5GsqRcoTests(unittest.TestCase):
         if _is_native_rco_disabled():
             self.skipTest("AMINFER_DISABLE_NATIVE_RCO is set")
         _reset_native_rco_lib_cache()
-        self.assertIsNotNone(_load_native_rco_lib())
+        _require_or_skip_native_rco_lib(self)
 
         rng = random.Random(90909)
         with tempfile.TemporaryDirectory() as td:

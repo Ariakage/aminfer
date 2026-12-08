@@ -49,6 +49,27 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
 
 
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+
 def _write_safetensors(
     path: pathlib.Path, tensors: dict[str, tuple[str, tuple[int, ...], bytes]]
 ) -> None:
@@ -73,10 +94,9 @@ def _write_safetensors(
 
 
 def _verify_amf_cli(tc: unittest.TestCase, amf_path: pathlib.Path) -> None:
-    if not AMINFER_BIN.exists():
-        tc.skipTest(f"missing {AMINFER_BIN}; run `zig build` first")
+    aminfer_bin = _require_or_skip_aminfer_bin(tc)
     res = subprocess.run(
-        [str(AMINFER_BIN), "verify-amf", str(amf_path)],
+        [str(aminfer_bin), "verify-amf", str(amf_path)],
         capture_output=True,
         text=True,
         check=False,

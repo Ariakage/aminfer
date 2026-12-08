@@ -22,7 +22,6 @@ from aminfer_tools.amf import (
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
 
 
 def _q4_blob_pair(rows: int, cols: int, seed: int) -> tuple[bytes, bytes]:

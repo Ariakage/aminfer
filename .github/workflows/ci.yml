@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-ci:
+    name: Zig fmt, cross-typecheck & self-contained Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Check Zig formatting
+        run: zig fmt --check build.zig build.zig.zon src ci/typecheck/build.zig
+
+      - name: Cross-target Zig semantic check (aarch64-macos, -fno-emit-bin)
+        run: zig build --build-file ci/typecheck/build.zig --summary all
+
+      - name: Verify tools/refcheck lockfile
+        working-directory: tools/refcheck
+        run: uv lock --check
+
+      - name: Run self-contained Python tools unit tests
+        working-directory: tools
+        env:
+          AMINFER_REQUIRE_BIN: "0"
+        run: uv run --frozen python -m unittest discover -s tests -v
+
+      - name: Verify Python SDK tests skip cleanly without macOS dylib
+        working-directory: python
+        env:
+          AMINFER_REQUIRE_BIN: "0"
+        run: uv run python -m unittest discover -s tests -v

@@ -26,9 +26,13 @@ test:
 test-safe:
     zig build test -Doptimize=ReleaseSafe --summary all -j1
 
-# Verify Zig formatting across build.zig and src/.
+# Verify Zig formatting across build.zig, build.zig.zon, src/, and ci/typecheck/.
 fmt-check:
-    zig fmt --check build.zig src
+    zig fmt --check build.zig build.zig.zon src ci/typecheck/build.zig
+
+# Cross-target Zig semantic check (aarch64-macos, -fno-emit-bin) matching Linux CI.
+ci-typecheck:
+    zig build --build-file ci/typecheck/build.zig
 
 # Run all Zig, Python SDK, and offline tools test suites plus formatting check.
 check:
@@ -84,11 +88,11 @@ tools-sync:
 
 # Run unit tests for the Python ctypes SDK (builds shared library first).
 python-sdk-test: build
-    cd python && uv run python -m unittest discover -s tests -v
+    cd python && AMINFER_REQUIRE_BIN=1 uv run python -m unittest discover -s tests -v
 
 # Run unit tests for the offline Python toolchain.
 tools-test:
-    cd tools && uv run python -m unittest discover -s tests -v
+    cd tools && AMINFER_REQUIRE_BIN=1 uv run python -m unittest discover -s tests -v
 
 # Run deterministic fixed-slot cold-expert regression guard (`--record` or `--verify`; uses AMINFER_* env vars or CLI flags).
 [positional-arguments]

@@ -22,6 +22,7 @@ from __future__ import annotations
 import ctypes
 import json
 import math
+import os
 import pathlib
 import shutil
 import signal
@@ -133,6 +134,25 @@ def _make_deepseek_tokenizer_json() -> str:
     return json.dumps(payload)
 
 
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _require_or_skip_libaminfer() -> str:
+    try:
+        lib_path = find_libaminfer()
+        load_lib(lib_path)
+        return lib_path
+    except (FileNotFoundError, OSError) as exc:
+        if _require_bin_enabled():
+            raise RuntimeError(
+                f"libaminfer.dylib is required when AMINFER_REQUIRE_BIN=1: {exc}"
+            ) from exc
+        raise unittest.SkipTest(
+            f"libaminfer.dylib not available: {exc} (set AMINFER_REQUIRE_BIN=1 to require)"
+        ) from exc
+
+
 class TestAminferPythonSdk(unittest.TestCase):
     tmp_dir: pathlib.Path
     amf_path: pathlib.Path
@@ -141,6 +161,7 @@ class TestAminferPythonSdk(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
+        _require_or_skip_libaminfer()
         cls.tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="aminfer_py_sdk_test_"))
         cfg = Qwen3SynthConfig(
             model_id="sdk-tiny-qwen3",
@@ -176,17 +197,18 @@ class TestAminferPythonSdk(unittest.TestCase):
         ver = lib.ami_sdk_version_string().decode("utf-8")
         self.assertTrue(ver.startswith("0.7."))
 
-        otool = subprocess.run(
-            ["otool", "-L", lib_path],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        self.assertNotIn("Python", otool)
-        self.assertNotIn("libpython", otool)
-        self.assertIn("Metal.framework", otool)
-        self.assertIn("IOKit.framework", otool)
-        self.assertIn("IOSurface.framework", otool)
+        if sys.platform == "darwin":
+            otool = subprocess.run(
+                ["otool", "-L", lib_path],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertNotIn("Python", otool)
+            self.assertNotIn("libpython", otool)
+            self.assertIn("Metal.framework", otool)
+            self.assertIn("IOKit.framework", otool)
+            self.assertIn("IOSurface.framework", otool)
 
     def test_02_native_bpe_tokenizer_qwen_and_deepseek(self) -> None:
         with Tokenizer.from_file(self.tokenizer_path) as qtok:

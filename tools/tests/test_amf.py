@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -22,6 +23,27 @@ from aminfer_tools.cli import main
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
+
+
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
 
 
 def write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, list[int], bytes]]) -> None:
@@ -141,9 +163,9 @@ class AmfTests(unittest.TestCase):
             self.assertEqual(by_name["layers.0.input_layernorm.weight"].kind, TensorKind.NORM)
 
             # Cross-language round-trip: Zig validates header, directory, 16 KiB alignment, CRCs and wired budget.
-            self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
             proc = subprocess.run(
-                [str(AMINFER_BIN), "verify-amf", str(amf_path)],
+                [str(aminfer_bin), "verify-amf", str(amf_path)],
                 check=False,
                 capture_output=True,
                 text=True,

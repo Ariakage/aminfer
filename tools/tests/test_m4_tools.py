@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -35,6 +37,48 @@ from aminfer_tools.synth import DRAFT_PRESETS, PRESETS, generate_draft_bundle, g
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 AMINFER_BIN = REPO_ROOT / "zig-out" / "bin" / "aminfer"
+
+
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _resolve_aminfer_bin() -> pathlib.Path:
+    override = os.environ.get("AMINFER_BIN", "").strip()
+    if override:
+        return pathlib.Path(override)
+    return AMINFER_BIN
+
+
+def _require_or_skip_aminfer_bin(test: unittest.TestCase) -> pathlib.Path:
+    bin_path = _resolve_aminfer_bin()
+    if bin_path.is_file():
+        return bin_path
+    msg = f"missing compiled binary {bin_path}; run `zig build` first"
+    if _require_bin_enabled():
+        test.fail(msg)
+    raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+
+def _has_coremlcompiler() -> bool:
+    if shutil.which("xcrun") is None:
+        return False
+    proc = subprocess.run(
+        ["xcrun", "--find", "coremlcompiler"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return proc.returncode == 0
+
+
+def _require_or_skip_coreml(test: unittest.TestCase) -> None:
+    if _has_coremlcompiler():
+        return
+    msg = "xcrun coremlcompiler not available"
+    if _require_bin_enabled():
+        test.fail(f"{msg} (AMINFER_REQUIRE_BIN=1)")
+    raise unittest.SkipTest(f"{msg} (macOS Xcode toolchain required)")
 
 
 def _write_safetensors(path: pathlib.Path, tensors: dict[str, tuple[str, list[int], bytes]]) -> None:
@@ -193,7 +237,7 @@ class AmfReaderAndRetagTests(unittest.TestCase):
                     self.assertAlmostEqual(unpacked[idx], code * q3_scale + q3_bias, places=3)
 
     def test_retag_amf_cold_experts_inplace_and_copy_verified_by_zig(self) -> None:
-        self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
+        aminfer_bin = _require_or_skip_aminfer_bin(self)
         cfg = PRESETS["tiny-moe"]
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
@@ -208,7 +252,7 @@ class AmfReaderAndRetagTests(unittest.TestCase):
             self.assertEqual(cold_n, len(cold_set) * 3)
             self.assertEqual(hot_n, (total_experts - len(cold_set)) * 3)
 
-            proc = subprocess.run([str(AMINFER_BIN), "verify-amf", str(copied)], check=False, capture_output=True, text=True)
+            proc = subprocess.run([str(aminfer_bin), "verify-amf", str(copied)], check=False, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
             self.assertIn("amf.status       ok", proc.stdout)
             self.assertNotIn("amf.cold_bytes   0", proc.stdout)
@@ -230,7 +274,7 @@ class AmfReaderAndRetagTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(rc, 0)
-            proc2 = subprocess.run([str(AMINFER_BIN), "verify-amf", str(amf_path)], check=False, capture_output=True, text=True)
+            proc2 = subprocess.run([str(aminfer_bin), "verify-amf", str(amf_path)], check=False, capture_output=True, text=True)
             self.assertEqual(proc2.returncode, 0, msg=proc2.stderr + proc2.stdout)
             self.assertIn("amf.status       ok", proc2.stdout)
 
@@ -244,7 +288,6 @@ class AmfReaderAndRetagTests(unittest.TestCase):
                         self.assertEqual(entry.kind, expected_kind)
 
     def test_pack_amf_with_heat_profile_and_cold_experts_per_layer(self) -> None:
-        self.assertTrue(AMINFER_BIN.exists(), f"missing {AMINFER_BIN}; run `zig build` first")
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             st_path = tmp / "model.safetensors"
@@ -277,7 +320,8 @@ class AmfReaderAndRetagTests(unittest.TestCase):
                 cold_pairs = {(e.layer, e.expert) for e in reader.entries if e.kind == TensorKind.COLD_EXPERT}
                 self.assertEqual(cold_pairs, expected_cold)
 
-            proc = subprocess.run([str(AMINFER_BIN), "verify-amf", str(amf_out)], check=False, capture_output=True, text=True)
+            aminfer_bin = _require_or_skip_aminfer_bin(self)
+            proc = subprocess.run([str(aminfer_bin), "verify-amf", str(amf_out)], check=False, capture_output=True, text=True)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr + proc.stdout)
             self.assertIn("amf.status       ok", proc.stdout)
 
@@ -441,6 +485,7 @@ class CoreMlExportTests(unittest.TestCase):
             self.assertEqual(res1.inputs[0].shape, (32, cfg.hidden_size))
             self.assertEqual(res1.outputs[0].shape, (32, 32))
 
+            _require_or_skip_coreml(self)
             compiled1 = compile_mlpackage(pkg1, tmp / "c1")
             self.assertTrue((compiled1 / "model.espresso.net").is_file())
             meta1 = _coreml_metadata(pkg1)
@@ -497,6 +542,7 @@ class CoreMlExportTests(unittest.TestCase):
             self.assertEqual(res.outputs[1].shape[0], 512)
             self.assertEqual(res.outputs[1].shape[1] % 32, 0)
 
+            _require_or_skip_coreml(self)
             compiled = compile_mlpackage(pkg_qkv, tmp / "c_qkv")
             self.assertTrue((compiled / "model.espresso.net").is_file())
             meta = _coreml_metadata(pkg_qkv)
@@ -526,6 +572,7 @@ class CoreMlExportTests(unittest.TestCase):
             pkg_ffn = tmp / "draft_ffn.mlpackage"
             res_ffn = export_draft_head(pkg_ffn, amf_path=draft_bundle.amf_path, layer=0, stage="ffn", batch_size=32)
             self.assertEqual(res_ffn.layer_count, 6)
+            _require_or_skip_coreml(self)
             compiled_ffn = compile_mlpackage(pkg_ffn, tmp / "c_ffn")
             net = json.loads((compiled_ffn / "model.espresso.net").read_text(encoding="utf-8"))
             elem_ops = [l.get("operation") for l in net["layers"] if l.get("type") == "elementwise"]
@@ -550,6 +597,7 @@ class CoreMlExportTests(unittest.TestCase):
                 export_attention_qkv(tmp / "bad.mlpackage", seq_len=512, hidden_size=48, q_dim=64, kv_dim=64)
 
     def test_cli_export_coreml_all_three_kinds_verified(self) -> None:
+        _require_or_skip_coreml(self)
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             verify_dir = tmp / "compiled"

@@ -12,7 +12,6 @@ python/*.egg-info/
 python/build/
 python/dist/
 python/uv.lock
-tools/refcheck/uv.lock
 
 # Model artifacts are never committed
 *.amf
