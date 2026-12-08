@@ -1913,7 +1913,8 @@ pub fn loadInternal(
                 total_wired_bytes + cand_new;
             const budget_ok = if (wired_budget.checkPlan(plan_bytes)) |_| true else |_| false;
             const live_budget: u64 = live_reclaimable_bytes -| options.live_safety_margin_bytes;
-            const live_ok = (extra == 0) or
+            const live_ok = (!options.strict_live_ram and options.live_reclaimable_override == null) or
+                (extra == 0) or
                 (total_wired_bytes + cand_new + optional_cold_bytes + optional_ple_bytes <= live_budget);
             if (budget_ok and live_ok) {
                 serial_snap_slots = cand;
@@ -5310,7 +5311,7 @@ pub fn loadInternal(
             .cache_bytes = req_cache_bytes,
             .max_entry_bytes = max_entry_bytes,
             .reserved_wired_bytes = options.external_wired_reserve_bytes,
-            .live_reclaimable_bytes = vis_live_reclaimable,
+            .live_reclaimable_bytes = if (options.strict_live_ram or options.live_reclaimable_override != null) vis_live_reclaimable else null,
             .live_ram_config = .{
                 .live_safety_margin_bytes = options.live_safety_margin_bytes,
                 .strict_live_ram = options.strict_live_ram,

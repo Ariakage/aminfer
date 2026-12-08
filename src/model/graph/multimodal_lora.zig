@@ -1060,16 +1060,28 @@ fn executeMultimodalPrefillWithEmbeddings(
     var pre_last_pos_opt: ?u32 = null;
     var save_post_prefill_slot: ?u8 = null;
     if (opts.enable_serial_prefix_reuse and opts.save_serial_prefix_snapshots and self.serial_prefix_snapshot_slots > 0) {
+        const slot0_snap = self.serial_prefix_snapshots[0];
         if (opts.boundary_in_prefix_tokens) |bp| {
-            if (bp > start_offset and bp < total_tokens) bndry_pos_opt = bp;
+            if (bp > start_offset and bp < total_tokens and (!slot0_snap.valid or bp <= slot0_snap.seq_len)) {
+                bndry_pos_opt = bp;
+            }
         } else if (opts.boundary_in_suffix_tokens) |bs| {
             const b = std.math.add(u32, prefix_u32 + total_vis_tokens, bs) catch total_tokens;
-            if (b > start_offset and b < total_tokens) bndry_pos_opt = b;
+            if (b > start_offset and b < total_tokens and (!slot0_snap.valid or b <= slot0_snap.seq_len)) {
+                bndry_pos_opt = b;
+            }
         }
         if (opts.save_pre_last_snapshot and total_tokens >= 2) {
             const pl = total_tokens - 1;
             if (pl > start_offset and (bndry_pos_opt == null or pl != bndry_pos_opt.?)) {
                 pre_last_pos_opt = pl;
+            }
+        } else if (opts.pre_turn_end_in_suffix_tokens) |ts| {
+            const tp = std.math.add(u32, prefix_u32 + total_vis_tokens, ts) catch total_tokens;
+            if (tp > start_offset and tp < total_tokens and (bndry_pos_opt == null or tp != bndry_pos_opt.?)) {
+                pre_last_pos_opt = tp;
+            } else if (start_offset < total_tokens and self.serial_prefix_snapshot_slots >= 2) {
+                save_post_prefill_slot = 1;
             }
         } else if (start_offset < total_tokens) {
             if (self.serial_prefix_snapshot_slots >= 2) {

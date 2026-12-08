@@ -7807,6 +7807,14 @@ fn serveTokenBytesForSpec(ctx: ?*const anyopaque, token_id: u32) ?[]const u8 {
 /// `Tokenizer` into `server.Server`'s `EngineHandler` (`C7`, `C8`, `C18`, `C22`, `D11`, `W9`, `W19`, `G21`).
 const MAX_SERVE_VISION_FRAMES: usize = 32;
 
+fn resolvePreThinkBoundaryByte(prompt: []const u8, starts_in_think: bool) ?usize {
+    if (!starts_in_think or prompt.len < 7) return null;
+    const tail_start: usize = prompt.len -| 24;
+    const rel = std.mem.lastIndexOf(u8, prompt[tail_start..], "<think>") orelse return null;
+    const abs = tail_start + rel;
+    return if (abs > 0) abs else null;
+}
+
 fn resolveVerifiedBoundaryToken(
     tok: *const aminfer.tokenizer.Tokenizer,
     encode_scratch: *aminfer.tokenizer.EncodeScratch,
@@ -8584,6 +8592,18 @@ const ServeRunner = struct {
             suffix_ids,
             self.boundary_verify_buf,
         );
+        const mm_pre_think = resolveMultimodalBoundaryOffset(
+            self.tok,
+            &self.encode_scratch,
+            job.prompt,
+            job.prompt_spans,
+            resolvePreThinkBoundaryByte(job.prompt, job.starts_in_think),
+            split.prefix.len,
+            suffix_start,
+            prefix_ids,
+            suffix_ids,
+            self.boundary_verify_buf,
+        );
 
         var gstate: aminfer.grammar.GrammarState = if (job.grammar_program) |gp| gp.initialState() else undefined;
         self.penalty_tracker.reset();
@@ -8628,6 +8648,7 @@ const ServeRunner = struct {
                 .compute_logits = true,
                 .boundary_in_prefix_tokens = mm_bndry.in_prefix,
                 .boundary_in_suffix_tokens = mm_bndry.in_suffix,
+                .pre_turn_end_in_suffix_tokens = mm_pre_think.in_suffix,
             },
         ) catch {
             stream.fail("multimodal cached vision prefill failed");
@@ -8691,6 +8712,7 @@ const ServeRunner = struct {
                     .skip_vision_cache_lookup = true,
                     .boundary_in_prefix_tokens = mm_bndry.in_prefix,
                     .boundary_in_suffix_tokens = mm_bndry.in_suffix,
+                    .pre_turn_end_in_suffix_tokens = mm_pre_think.in_suffix,
                 },
             ) catch {
                 stream.fail("multimodal vision prefill failed");
@@ -9080,7 +9102,8 @@ const ServeRunner = struct {
                 var cur_pos: usize = prep.start_pos;
                 if (boundary_tok) |b_tok| {
                     const b_usize: usize = b_tok;
-                    if (b_usize > cur_pos and b_usize < prompt_ids.len) {
+                    const slot0_snap = g.serial_prefix_snapshots[0];
+                    if (b_usize > cur_pos and b_usize < prompt_ids.len and (!slot0_snap.valid or b_usize <= slot0_snap.seq_len)) {
                         _ = g.prefillChunk(prompt_ids[cur_pos..b_usize], @intCast(cur_pos), false) catch {
                             stream.fail("graph prefill failed");
                             return;
@@ -9092,14 +9115,41 @@ const ServeRunner = struct {
                         cur_pos = b_usize;
                     }
                 }
+                const pre_think_tok = resolveVerifiedBoundaryToken(
+                    self.tok,
+                    &self.encode_scratch,
+                    job.prompt,
+                    job.prompt_spans,
+                    resolvePreThinkBoundaryByte(job.prompt, job.starts_in_think),
+                    prompt_ids,
+                    self.boundary_verify_buf,
+                );
+                var saved_pre_think_slot1 = false;
+                if (pre_think_tok) |t_tok| {
+                    const t_usize: usize = t_tok;
+                    if (t_usize > cur_pos and t_usize < prompt_ids.len) {
+                        _ = g.prefillChunk(prompt_ids[cur_pos..t_usize], @intCast(cur_pos), false) catch {
+                            stream.fail("graph prefill failed");
+                            return;
+                        };
+                        _ = g.saveSerialPrefixSnapshot(1) catch {
+                            stream.fail("graph snapshot save failed");
+                            return;
+                        };
+                        cur_pos = t_usize;
+                        saved_pre_think_slot1 = true;
+                    }
+                }
                 const tok0 = g.prefillChunk(prompt_ids[cur_pos..], @intCast(cur_pos), true) catch {
                     stream.fail("graph prefill failed");
                     return;
                 };
-                _ = g.saveSerialPrefixSnapshot(1) catch {
-                    stream.fail("graph snapshot save failed");
-                    return;
-                };
+                if (!saved_pre_think_slot1) {
+                    _ = g.saveSerialPrefixSnapshot(1) catch {
+                        stream.fail("graph snapshot save failed");
+                        return;
+                    };
+                }
                 break :blk tok0;
             },
         };
@@ -11202,6 +11252,34 @@ fn runServeGraph(
             se.stats.spec_gate_reprobes,
             if (se.stats.spec_gate_bypass_active) "yes" else "no",
         });
+    }
+    if (!use_continuous) {
+        const sps = model.serial_prefix_stats;
+        try out.print(
+            \\serve.serial_prefix_hits         {d} (misses={d}, reused_tokens={d})
+            \\serve.serial_prefix_snapshots    slots={d} (saves={d}, restores={d})
+            \\
+        , .{
+            sps.hits,
+            sps.misses,
+            sps.reused_tokens,
+            model.serial_prefix_snapshot_slots,
+            sps.snapshot_saves,
+            sps.snapshot_restores,
+        });
+        if (model.visionEmbedCacheStats()) |vcs| {
+            try out.print(
+                \\serve.vision_cache               {d}/{d} slots ({d} MiB, hits={d}, misses={d}, inserts={d})
+                \\
+            , .{
+                vcs.used_slots,
+                vcs.capacity_slots,
+                vcs.wired_bytes / (1024 * 1024),
+                vcs.hits,
+                vcs.misses,
+                vcs.inserts,
+            });
+        }
     }
     try out.flush();
     try aminfer.vmstat.checkNoSwap(vm_before, vm_after);

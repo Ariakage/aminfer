@@ -1616,6 +1616,8 @@ pub const GraphModel = struct {
         save_serial_prefix_snapshots: bool = true,
         /// When `true`, splits and checkpoints `slot 1` at `total_tokens - 1` so `/retry` on Turn 1 restores `total_tokens - 1`.
         save_pre_last_snapshot: bool = false,
+        /// Optional token boundary inside `suffix_tokens` right before a trailing `<think>` open tag so thinking-model Turn 2 restores Turn 1 cleanly.
+        pre_turn_end_in_suffix_tokens: ?u32 = null,
         /// Internal toggle when caller already called `tryPrefillMultimodalCached` and missed (avoids double-counting misses).
         skip_vision_cache_lookup: bool = false,
     };
