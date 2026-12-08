@@ -46,6 +46,7 @@ pub const DraftMode = enum {
     dspark,
     dflare,
     dfly2,
+    dmtp,
 
     pub fn label(self: DraftMode) []const u8 {
         return switch (self) {
@@ -58,6 +59,7 @@ pub const DraftMode = enum {
             .dspark => "dspark",
             .dflare => "dflare",
             .dfly2 => "dfly2",
+            .dmtp => "dmtp",
         };
     }
 
@@ -71,6 +73,7 @@ pub const DraftMode = enum {
         if (std.mem.eql(u8, str, "dspark")) return .dspark;
         if (std.mem.eql(u8, str, "dflare") or std.mem.eql(u8, str, "dflash") or std.mem.eql(u8, str, "dflash2")) return .dflare;
         if (std.mem.eql(u8, str, "dfly2") or std.mem.eql(u8, str, "dfly")) return .dfly2;
+        if (std.mem.eql(u8, str, "dmtp")) return .dmtp;
         return error.InvalidDraftMode;
     }
 };
@@ -293,7 +296,7 @@ pub const DraftConfig = struct {
     }
 
     pub fn validate(self: DraftConfig) ConfigError!void {
-        if (self.format == .l1_only or self.format == .small_draft or self.format == .self_recurrent or self.format == .dspark or self.format == .dflare or self.format == .dfly2) return error.UnsupportedFormat;
+        if (self.format == .l1_only or self.format == .small_draft or self.format == .self_recurrent or self.format == .dspark or self.format == .dflare or self.format == .dfly2 or self.format == .dmtp) return error.UnsupportedFormat;
         if (self.vocab_size == 0 or self.draft_vocab_size == 0 or self.draft_vocab_size > self.vocab_size) {
             return error.InvalidConfig;
         }
@@ -1582,6 +1585,21 @@ pub const DraftHead = struct {
         };
     }
 
+    /// Returns the unified-memory `f16` host slice for `hidden_pool[hidden_pool_row]`
+    /// (`[hidden_size]`), synchronized after `syncAccepted` / `syncAcceptedForGraph`
+    /// across both GPU and `D13` `SME2` placements (used by `M9.20` DMTP CPU fallback).
+    pub fn hiddenPoolRowHost(self: *const DraftHead, hidden_pool_row: u32) []const f16 {
+        const h: usize = self.config.hidden_size;
+        return self.hidden_pool_host[@as(usize, hidden_pool_row) * h ..][0..h];
+    }
+
+    /// Returns the wired `MTLBuffer` backing `DraftHead`'s scratch / `hidden_pool` arena
+    /// so external GPU consumers (e.g. `DFlareProposer.attachMtpBuffer`) can register
+    /// residency once at startup with zero hot-path allocations.
+    pub fn scratchBuffer(self: *const DraftHead) metal.Buffer {
+        return self.scratch_buf;
+    }
+
     /// Returns the cached top-K candidate tokens (already mapped to target vocab IDs)
     /// predicted for the root node by the most recent `syncAccepted`.
     pub fn rootCandidates(self: *const DraftHead) []const moe.TopKCandidate {
@@ -2831,7 +2849,7 @@ pub const DraftHead = struct {
                     try self.encodeMtpStageFusion(target, &frame, sme_stage, h_in_active, m, true);
                     self.gpu_eh_proj_dispatches += 1;
                 },
-                .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2 => unreachable,
+                .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2, .dmtp => unreachable,
             }
         }
 
@@ -5429,7 +5447,7 @@ fn loadInternal(
             break :blk e;
         },
         .mtp => null,
-        .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2 => unreachable,
+        .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2, .dmtp => unreachable,
     };
 
     const enorm_entry: ?*const amf.TensorEntry = if (config.format == .mtp and !chained_mtp and !is_qwen4_mtp) blk: {
@@ -6526,7 +6544,7 @@ fn loadInternal(
                     sme_gpu_out_bind = .{ .buffer = scratch_buf, .offset = scratch_arena.offsetOf(x_raw.ptr) };
                 }
             },
-            .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2 => {},
+            .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2, .dmtp => {},
         }
     }
     if (eh_is_sme_packed and sme_proj == null) {
@@ -6914,7 +6932,7 @@ pub fn buildSyntheticDraftAmfImage(allocator: std.mem.Allocator, cfg: DraftConfi
                 tidx += 1;
             }
         },
-        .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2 => unreachable,
+        .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2, .dmtp => unreachable,
     }
 
     var nbuf: [64]u8 = undefined;

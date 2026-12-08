@@ -190,6 +190,10 @@ pub const SpecStats = struct {
     dfly2_inserted_nodes: u64 = 0,
     dfly2_early_stops: u64 = 0,
     dfly2_total_drafted_steps: u64 = 0,
+    // D20 DMTP 2-stage (`MTP -> DFlash2-HC`) speculative telemetry (`M9.20`)
+    dmtp_rounds: u64 = 0,
+    dmtp_inserted_nodes: u64 = 0,
+    dmtp_t1_accepts: u64 = 0,
     // D17 LoopCD speculative verification telemetry (`M9.8`)
     loop_cd_active_rows: u64 = 0,
     loop_cd_skipped_thinking_rows: u64 = 0,
@@ -246,7 +250,7 @@ pub const InitError = error{
     BudgetExceeded,
     OutOfMemory,
 } || sam_mod.InitError || arena_mod.WiredArena.InitError || arena_mod.WiredArena.AllocError ||
-    budget_mod.PlanError || std.Thread.SpawnError || qos.Error || gpu_sampler_mod.Error;
+    budget_mod.PlanError || std.Thread.SpawnError || qos.Error || gpu_sampler_mod.Error || dflare_dfly.Error;
 
 pub const RunError = error{
     EmptyPrompt,
@@ -730,6 +734,7 @@ pub const LoadedDFlareProposer = struct {
             .compute = &target.compute,
             .dequant_pipes = &target.dequant_pipes,
             .qf_pipes = if (target.qf_pipes) |*qfp| qfp else null,
+            .hybrid_pipes = &target.hybrid_pipes,
             .target_lm_head = target_lm_head_gpu,
             .target_embed_tokens = target_embed_gpu,
             .target_embed_norm_f32 = if (target.m82) |rt| rt.ink_embed_norm_f32 else null,
@@ -743,6 +748,10 @@ pub const LoadedDFlareProposer = struct {
 
     pub fn proposer(self: *LoadedDFlareProposer) *dflare_dfly.DFlareProposer {
         return &self.bundle.proposer;
+    }
+
+    pub fn totalWiredBytes(self: *const LoadedDFlareProposer) u64 {
+        return self.bundle.totalWiredBytes();
     }
 
     pub fn deinit(self: *LoadedDFlareProposer, allocator: std.mem.Allocator) void {
@@ -1969,6 +1978,19 @@ pub const SpecEngine = struct {
         return initInternal(allocator, .{ .graph = target }, null, null, null, null, proposer, config);
     }
 
+    /// Initializes `SpecEngine` backed by a `GraphModel` paired with BOTH a Stage 1
+    /// native MTP `DraftHead` (`qwen4_exp_mtp`) and a Stage 2 `DFlash2-HC`
+    /// `DFlareProposer` (`M9.20`, `D20` lockstep 2-stage `MTP -> DFlash2-HC` orchestrator).
+    pub fn initWithDmtp(
+        allocator: std.mem.Allocator,
+        target: *graph.GraphModel,
+        draft_head: *draft_mod.DraftHead,
+        proposer: *dflare_dfly.DFlareProposer,
+        config: SpecConfig,
+    ) InitError!SpecEngine {
+        return initInternal(allocator, .{ .graph = target }, draft_head, null, null, proposer, null, config);
+    }
+
     /// Initializes `SpecEngine` paired with a standalone same-family small draft
     /// model (`D4`, e.g. `Qwen3-0.6B` with `Qwen3-14B-4bit`) and optional `D8`
     /// PEARL async pipelining worker thread.
@@ -2051,6 +2073,20 @@ pub const SpecEngine = struct {
                 if (dh.config.format != config.mode) return error.DraftModeMismatch;
                 if (!target.enableFeatureTaps()) return error.FeatureTapsRequired;
             },
+            .dmtp => {
+                if (target != .graph) return error.DraftModeMismatch;
+                const dh = draft_head orelse return error.DraftHeadRequired;
+                const dfp = dflare_proposer orelse return error.DraftHeadRequired;
+                if (small_draft != null or dspark_proposer != null or dfly2_proposer != null) return error.DraftModeMismatch;
+                if (dh.config.format != .mtp) return error.DraftModeMismatch;
+                if (dh.config.hidden_size != dfp.config.hidden_size or dh.config.vocab_size != dfp.config.vocab_size) {
+                    return error.DraftModeMismatch;
+                }
+                if (!target.enableFeatureTaps()) return error.FeatureTapsRequired;
+                if (dfp.hasGpu()) {
+                    try dfp.attachMtpBuffer(dh.scratchBuffer());
+                }
+            },
         }
 
         const sam_cap: u32 = if (config.sam_capacity > 0)
@@ -2059,18 +2095,11 @@ pub const SpecEngine = struct {
             target.maxSeqLen() + MAX_TREE_NODES;
         const sam_bytes = try sam_mod.SuffixAutomaton.requiredBytes(sam_cap);
         const arena_bytes = try page.alignUp(sam_bytes);
-        const draft_wired: u64 = if (draft_head) |dh|
-            dh.totalWiredBytes()
-        else if (small_draft) |sd|
-            sd.totalWiredBytes()
-        else if (dspark_proposer) |dp|
-            dp.totalWiredBytes()
-        else if (dflare_proposer) |dfp|
-            dfp.workspace.totalWiredBytes()
-        else if (dfly2_proposer) |df2|
-            df2.workspace.totalWiredBytes()
-        else
-            0;
+        const draft_wired: u64 = (if (draft_head) |dh| dh.totalWiredBytes() else 0) +
+            (if (small_draft) |sd| sd.totalWiredBytes() else 0) +
+            (if (dspark_proposer) |dp| dp.totalWiredBytes() else 0) +
+            (if (dflare_proposer) |dfp| dflareWiredBytes(dfp) else 0) +
+            (if (dfly2_proposer) |df2| df2.workspace.totalWiredBytes() else 0);
         const existing_wired: u64 = target.totalWiredBytes() + draft_wired;
         if (existing_wired + arena_bytes > target.wiredBudgetBytes()) {
             return error.BudgetExceeded;
@@ -2366,6 +2395,11 @@ pub const SpecEngine = struct {
         if (self.draft_head) |dh| dh.reset();
         if (self.small_draft) |sd| sd.reset();
         if (self.dspark_proposer) |dp| dp.reset3LWindow();
+        if (self.dflare_proposer) |dfp| {
+            dfp.ctx_cache_len = 0;
+            dfp.ctx_cache_epoch = 0;
+            dfp.base_logits_ready = false;
+        }
         self.sam.reset();
         self.has_pearl_ready_tree = false;
         self.pearl_pending_sync_len = 0;
@@ -2398,19 +2432,25 @@ pub const SpecEngine = struct {
         }
     }
 
+    fn dflareWiredBytes(dfp: *const dflare_dfly.DFlareProposer) u64 {
+        var total: u64 = dfp.workspace.totalWiredBytes();
+        if (dfp.weights.wired_arena_bytes) |wab| {
+            total += wab.len;
+        }
+        if (dfp.gpu_ctx) |gctx| {
+            if (gctx.staging_arena) |sa| {
+                total += sa.bytes().len;
+            }
+        }
+        return total;
+    }
+
     pub fn totalWiredBytes(self: *const SpecEngine) u64 {
-        const draft_bytes: u64 = if (self.draft_head) |dh|
-            dh.totalWiredBytes()
-        else if (self.small_draft) |sd|
-            sd.totalWiredBytes()
-        else if (self.dspark_proposer) |dp|
-            dp.totalWiredBytes()
-        else if (self.dflare_proposer) |dfp|
-            dfp.workspace.totalWiredBytes()
-        else if (self.dfly2_proposer) |df2|
-            df2.workspace.totalWiredBytes()
-        else
-            0;
+        const draft_bytes: u64 = (if (self.draft_head) |dh| dh.totalWiredBytes() else 0) +
+            (if (self.small_draft) |sd| sd.totalWiredBytes() else 0) +
+            (if (self.dspark_proposer) |dp| dp.totalWiredBytes() else 0) +
+            (if (self.dflare_proposer) |dfp| dflareWiredBytes(dfp) else 0) +
+            (if (self.dfly2_proposer) |df2| df2.workspace.totalWiredBytes() else 0);
         const ngram_bytes: u64 = (if (self.ngram_table) |nt| nt.totalWiredBytes() else 0) +
             (if (self.ngram_registry) |nr| nr.totalWiredBytes() else 0);
         return self.target.totalWiredBytes() + draft_bytes + self.sam_arena.bytes().len + ngram_bytes + self.gpu_sampler_wired_bytes;
@@ -2450,12 +2490,17 @@ pub const SpecEngine = struct {
                 (self.target.acceptedTopHcBind() orelse self.target.acceptedTopBind())
             else
                 self.target.acceptedTopBind(),
-            .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2 => unreachable,
+            .l1_only, .small_draft, .self_recurrent, .dspark, .dflare, .dfly2, .dmtp => unreachable,
         };
     }
 
     fn queryDraftTopK(self: *const SpecEngine, vocab_limit: u32) u32 {
-        const k: u32 = if (self.grammar_program != null) draft_mod.MAX_DRAFT_TOP_K else self.config.top_k_per_node;
+        const k: u32 = if (self.grammar_program != null)
+            draft_mod.MAX_DRAFT_TOP_K
+        else if (self.config.mode == .dmtp)
+            1
+        else
+            self.config.top_k_per_node;
         return @min(k, @min(vocab_limit, draft_mod.MAX_DRAFT_TOP_K));
     }
 
@@ -3241,7 +3286,9 @@ pub const SpecEngine = struct {
     /// enforces `hard_cap <= target.maxTreeNodes()` before `target.verifyTree`).
     fn prePruneCandidateCap(self: *const SpecEngine, hard_cap: u16) u16 {
         if (!self.config.enable_pruning) return hard_cap;
-        const draft_slot_cap: u16 = if (self.draft_head) |dh|
+        const draft_slot_cap: u16 = if (self.config.mode == .dmtp)
+            @intCast(@min(self.dflare_proposer.?.config.max_tree_nodes, MAX_TREE_NODES))
+        else if (self.draft_head) |dh|
             @intCast(@min(dh.max_tree_slots, MAX_TREE_NODES))
         else if (self.small_draft) |sd|
             @intCast(@min(sd.maxTreeSlots(), MAX_TREE_NODES))
@@ -3436,8 +3483,118 @@ pub const SpecEngine = struct {
         // 2. L2 Draft Head or D4 Small Draft Model dynamic tree expansion (`D2`-`D7`).
         //    When D8 PEARL already pre-drafted `draft_tree` during the prior round's
         //    `verifyTree`, skip synchronous small-draft expansion completely!
+        var dmtp_t1_proposed = false;
+        var dmtp_t1_token: u32 = 0;
         if (!used_pearl_tree) {
-            if (self.draft_head) |dh| {
+            if (self.config.mode == .dmtp) {
+                if (self.draft_head) |dh| {
+                    if (self.dflare_proposer) |dfp| {
+                        if (max_allowed_depth >= 1 and candidate_cap > 1) {
+                            // Stage 1 (`qwen4_exp_mtp`) already ran during the previous
+                            // `syncDraftHead` (`0` extra MTP passes per round): read `(T1, prob_T1)`
+                            // from `dh.rootCandidates()` and `h_MTP` from `hidden_pool[0]`.
+                            const cands = dh.rootCandidates();
+                            var t1_tok_opt: ?u32 = null;
+                            var t1_prob: f32 = 1.0;
+                            if (grammar_active) {
+                                for (cands) |cand| {
+                                    var probe = self.grammar_state.snapshot();
+                                    if (self.advanceGrammarOnState(&probe, cand.token_id)) {
+                                        t1_tok_opt = cand.token_id;
+                                        t1_prob = cand.prob;
+                                        break;
+                                    }
+                                }
+                                if (t1_tok_opt == null) {
+                                    if (self.pickFirstAllowedTokenForState(&self.grammar_state, self.target.vocabSize())) |fallback_tok| {
+                                        t1_tok_opt = fallback_tok;
+                                        t1_prob = 1.0e-4;
+                                    }
+                                }
+                            } else if (cands.len > 0) {
+                                t1_tok_opt = cands[0].token_id;
+                                t1_prob = cands[0].prob;
+                            }
+
+                            if (t1_tok_opt) |t1_tok| {
+                                const saved_max_nodes = dfp.config.max_tree_nodes;
+                                const saved_l1_max = dfp.config.l1_max_draft_len;
+                                const eff_node_limit: u16 = @min(@as(u16, saved_max_nodes), candidate_cap);
+                                dfp.config.max_tree_nodes = @intCast(eff_node_limit);
+                                defer {
+                                    dfp.config.max_tree_nodes = saved_max_nodes;
+                                    dfp.config.l1_max_draft_len = saved_l1_max;
+                                }
+
+                                // Reserve full `block_size` (`8`) slots for `[A, T1, T2..T7]`
+                                // so optional L1 SAM branches never evict DMTP Stage 1/2 nodes.
+                                const block_reserve: u16 = dfp.config.block_size;
+                                const sam_opt: ?*const sam_mod.SuffixAutomaton = if (self.config.l1_max_draft > 0 and eff_node_limit > block_reserve) blk: {
+                                    const l1_room: u16 = @min(@as(u16, self.config.l1_max_draft), eff_node_limit - block_reserve);
+                                    const eff_l1: u8 = @intCast(@min(@as(u16, saved_l1_max), l1_room));
+                                    if (eff_l1 == 0) break :blk null;
+                                    dfp.config.l1_max_draft_len = eff_l1;
+                                    break :blk &self.sam;
+                                } else null;
+
+                                const g = self.target.graph;
+                                const need_taps: usize = dfp.config.num_target_taps;
+                                var tap_buf: [dflare_dfly.MAX_TARGET_TAPS][]const f32 = undefined;
+                                const gpu_taps_opt: ?dflare_dfly.GpuTargetTaps = if (dfp.hasGpu()) blk: {
+                                    if (g.dflareGpuTargetTaps()) |gt| {
+                                        if (gt.taps.len == need_taps) break :blk gt;
+                                    }
+                                    break :blk null;
+                                } else null;
+                                if (gpu_taps_opt == null) {
+                                    const raw_taps: []const []const f32 = g.dflareTargetTaps();
+                                    const fallback_h = g.lastDecoderHiddenF32();
+                                    for (0..need_taps) |ti| {
+                                        tap_buf[ti] = if (ti < raw_taps.len and raw_taps[ti].len == dfp.config.hidden_size)
+                                            raw_taps[ti]
+                                        else
+                                            fallback_h;
+                                    }
+                                }
+
+                                var dmtp_gram_state = self.grammar_state.snapshot();
+                                const gram_opt: ?accept_mod.GrammarTreeAdapter = if (grammar_active)
+                                    self.makeGrammarAdapter(&dmtp_gram_state)
+                                else
+                                    null;
+
+                                const dmtp_inputs: dflare_dfly.DmtpStage2Inputs = .{
+                                    .anchor_token_id = self.last_token,
+                                    .t1_token_id = t1_tok,
+                                    .t1_prob = t1_prob,
+                                    .h_mtp_gpu = if (dfp.hasGpu()) dh.hiddenPoolRowBinding(0) else null,
+                                    .h_mtp_f16_cpu = if (!dfp.hasGpu()) dh.hiddenPoolRowHost(0) else null,
+                                    .target_taps_cpu = if (gpu_taps_opt == null) tap_buf[0..need_taps] else null,
+                                    .target_taps_gpu = gpu_taps_opt,
+                                    .target_ctx_hist_gpu = if (dfp.hasGpu()) g.dflareGpuContextHistory() else null,
+                                };
+
+                                const pr = try dfp.proposeIntoDmtp(
+                                    MAX_TREE_NODES,
+                                    dmtp_inputs,
+                                    sam_opt,
+                                    gram_opt,
+                                    &self.draft_tree,
+                                );
+                                dmtp_t1_proposed = true;
+                                dmtp_t1_token = t1_tok;
+                                self.stats.dmtp_rounds += 1;
+                                self.stats.dmtp_inserted_nodes += self.draft_tree.count -| 1;
+                                if (self.draft_tree.count > candidate_cap or pr.max_depth > max_allowed_depth) {
+                                    self.eval_tree.copyTruncatedFrom(&self.draft_tree, max_allowed_depth, candidate_cap);
+                                    self.draft_tree = self.eval_tree;
+                                }
+                                if (grammar_active) self.syncTreeGrammarStates();
+                            }
+                        }
+                    }
+                }
+            } else if (self.draft_head) |dh| {
                 if (max_allowed_depth >= 1 and candidate_cap > 1) {
                     try self.expandWithDraftHead(
                         dh,
@@ -3885,13 +4042,42 @@ pub const SpecEngine = struct {
                 self.queryDraftTopK(dh.config.draft_vocab_size)
             else
                 0;
-            try self.target.syncDraftHead(
-                dh,
-                emitted,
-                self.targetFeatureBinding(dh),
-                base_pos,
-                top_k,
-            );
+            if (emitted.len <= dh.max_tree_slots) {
+                try self.target.syncDraftHead(
+                    dh,
+                    emitted,
+                    self.targetFeatureBinding(dh),
+                    base_pos,
+                    top_k,
+                );
+            } else {
+                const feat_base = self.targetFeatureBinding(dh);
+                const feat_mult: u64 = if (dh.config.format == .eagle3)
+                    3
+                else if (dh.config.isQwen4ExpMtp() and self.target.acceptedTopHcBind() != null)
+                    @as(u64, dh.config.hc_count)
+                else
+                    1;
+                const feat_row_bytes: u64 = @as(u64, self.target.hiddenSize()) * feat_mult * @sizeOf(f16);
+                const dh_cap: usize = @min(@as(usize, dh.max_tree_slots), MAX_TREE_NODES);
+                var sub: usize = 0;
+                while (sub < emitted.len) {
+                    const sub_take: usize = @min(dh_cap, emitted.len - sub);
+                    const sub_top_k: u32 = if (sub + sub_take == emitted.len) top_k else 0;
+                    const sub_feat: metal.BufferBinding = .{
+                        .buffer = feat_base.buffer,
+                        .offset = feat_base.offset + @as(u64, sub) * feat_row_bytes,
+                    };
+                    try self.target.syncDraftHead(
+                        dh,
+                        emitted[sub .. sub + sub_take],
+                        sub_feat,
+                        base_pos + @as(u32, @intCast(sub)),
+                        sub_top_k,
+                    );
+                    sub += sub_take;
+                }
+            }
         } else if (pearl_launched) {
             const prt = self.pearl_rt.?;
             const pres = prt.collectResult();
@@ -4013,6 +4199,9 @@ pub const SpecEngine = struct {
         self.stats.rounds += 1;
         self.stats.emitted_tokens += acc.emitted_token_count;
         self.stats.draft_accepted += acc.draft_accepted;
+        if (dmtp_t1_proposed and acc.draft_accepted >= 1 and emitted[0] == dmtp_t1_token) {
+            self.stats.dmtp_t1_accepts += 1;
+        }
         self.stats.drafted_nodes += drafted_nodes;
         self.stats.verified_nodes += verified_nodes;
         self.stats.total_bytes_moved += vr.actual_bytes_moved;
@@ -5287,7 +5476,7 @@ pub const SpecEngine = struct {
             }
         }
 
-        if (self.config.mode == .dflare and t == &self.draft_tree) {
+        if ((self.config.mode == .dflare or self.config.mode == .dmtp) and t == &self.draft_tree) {
             if (self.dflare_proposer) |dfp| {
                 return try dfp.pruneWithD7(MAX_TREE_NODES, t, cost, bitset_opt, cold_opt, hard_cap);
             }
@@ -10040,4 +10229,499 @@ test "M9.17: SpecEngine qwen4_exp + qwen4_exp_mtp end-to-end 4-stream prefill sl
         pos += 1;
     }
     try std.testing.expectEqualSlices(u32, &ref_out, spec_out[0..n_gen]);
+}
+
+const HotPathCountingAllocator = struct {
+    child: std.mem.Allocator,
+    alloc_count: usize = 0,
+    resize_count: usize = 0,
+    remap_count: usize = 0,
+
+    fn allocator(self: *HotPathCountingAllocator) std.mem.Allocator {
+        return .{
+            .ptr = self,
+            .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            },
+        };
+    }
+
+    fn totalOps(self: *const HotPathCountingAllocator) usize {
+        return self.alloc_count + self.resize_count + self.remap_count;
+    }
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *HotPathCountingAllocator = @ptrCast(@alignCast(ctx));
+        self.alloc_count += 1;
+        return self.child.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *HotPathCountingAllocator = @ptrCast(@alignCast(ctx));
+        self.resize_count += 1;
+        return self.child.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *HotPathCountingAllocator = @ptrCast(@alignCast(ctx));
+        self.remap_count += 1;
+        return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *HotPathCountingAllocator = @ptrCast(@alignCast(ctx));
+        self.child.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "M9.20: DMTP BF16 2-stage MTP->DFlash2-HC E2E lossless parity, G18 ON/OFF, D7 pruning, reset, stochastic, and zero hot-path allocs" {
+    const synth_fixtures = @import("../model/graph/synth_fixtures.zig");
+    const gpa = std.testing.allocator;
+
+    // Verify `DraftMode.dmtp` parse & label round-trip.
+    try std.testing.expectEqual(draft_mod.DraftMode.dmtp, try draft_mod.DraftMode.parse("dmtp"));
+    try std.testing.expectEqualStrings("dmtp", draft_mod.DraftMode.dmtp.label());
+
+    const tmp_dir = try graph.makeTestTempDir(gpa, "m920-dmtp-bf16-e2e");
+    defer {
+        graph.removeTestDir(gpa, tmp_dir);
+        gpa.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthDmtpBundle(gpa, .{
+        .use_q4_dmtp = false,
+        .use_q4_codebooks = false,
+        .use_q4_target_experts = false,
+        .seed = 0x9200_1101,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(gpa);
+
+    // Plain `GraphModel` reference decode for two distinct turns.
+    const prompt1 = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39 };
+    const prompt2 = [_]u32{ 5, 12, 18, 25, 42, 61 };
+    const n_gen1: usize = 13; // intentionally not a multiple of 8 to hit `remaining_tokens < 8`
+    const n_gen2: usize = 11;
+
+    var ref_model = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = false,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = false,
+        .enable_g18_fusion = false,
+        .startup_canary = false,
+    });
+    defer ref_model.deinit(gpa);
+
+    var ref_out1: [n_gen1]u32 = undefined;
+    ref_out1[0] = try ref_model.prefillChunk(&prompt1, 0, true);
+    var pos: u32 = @intCast(prompt1.len);
+    for (1..n_gen1) |i| {
+        ref_out1[i] = try ref_model.stepDecode(ref_out1[i - 1], pos);
+        pos += 1;
+    }
+
+    ref_model.resetKvCache();
+    var ref_out2: [n_gen2]u32 = undefined;
+    ref_out2[0] = try ref_model.prefillChunk(&prompt2, 0, true);
+    pos = @intCast(prompt2.len);
+    for (1..n_gen2) |i| {
+        ref_out2[i] = try ref_model.stepDecode(ref_out2[i - 1], pos);
+        pos += 1;
+    }
+
+    // Wrap allocator to assert ZERO dynamic heap allocations on `stepRound`.
+    var hot_counter: HotPathCountingAllocator = .{ .child = gpa };
+    const tracked_alloc = hot_counter.allocator();
+
+    // Test both G18 ON and G18 OFF, plus D7 OFF (`--no-prune`) and D7 ON.
+    for ([_]bool{ true, false }) |g18_on| {
+        var target = try graph.GraphModel.loadFromBytes(tracked_alloc, bundle.target.amf_bytes, bundle.target.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .wide,
+            .enable_feature_taps = true,
+            .enable_aux_taps = false,
+            .enable_dflare_taps = true,
+            .dflare_target_layers = &bundle.target_layer_ids,
+            .enable_g18_fusion = g18_on,
+            .startup_canary = false,
+        });
+        defer target.deinit(tracked_alloc);
+
+        const mtp_cfg = try draft_mod.DraftConfig.fromJson(gpa, bundle.mtp_config_json);
+        var dh = try draft_mod.DraftHead.loadFromFileForGraph(tracked_alloc, &target, bundle.mtp_amf_path.?, mtp_cfg, .{
+            .placement = .gpu,
+            .max_seq_len = 64,
+            .max_tree_slots = 16,
+        });
+        defer dh.deinitForGraph(tracked_alloc, &target);
+
+        const dmtp_loaded = try LoadedDFlareProposer.loadFromFile(
+            tracked_alloc,
+            &target,
+            bundle.dmtp_amf_path.?,
+            bundle.dmtp_config_json,
+            null,
+            null,
+        );
+        defer dmtp_loaded.deinit(tracked_alloc);
+        const dfp = dmtp_loaded.proposer();
+        try std.testing.expect(dfp.hasGpu());
+
+        for ([_]bool{ false, true }) |enable_prune| {
+            var eng = try SpecEngine.initWithDmtp(tracked_alloc, &target, &dh, dfp, .{
+                .mode = .dmtp,
+                .max_tree_nodes = 8,
+                .max_draft_depth = 7,
+                .top_k_per_node = 1,
+                .l1_max_draft = 8,
+                .temperature = 0.0,
+                .enable_pruning = enable_prune,
+            });
+            defer eng.deinit(tracked_alloc);
+
+            // Wired bytes must account for target + BOTH Stage 1 MTP and Stage 2 DFlash2-HC.
+            try std.testing.expect(eng.totalWiredBytes() >= target.totalWiredBytes() + dh.totalWiredBytes() + dmtp_loaded.totalWiredBytes());
+
+            // Turn 1: prefill + multi-round `stepRound` with zero hot-path allocations.
+            var spec_out1: [n_gen1]u32 = undefined;
+            spec_out1[0] = try eng.prefill(&prompt1, null);
+            try std.testing.expectEqual(@as(u32, prompt1.len), dh.seq_len);
+            try std.testing.expectEqual(@as(u32, prompt1.len), target.dflare_ctx_hist_len);
+            try std.testing.expectEqual(@as(usize, 1), dh.rootCandidates().len);
+
+            const allocs_before = hot_counter.totalOps();
+            var produced: usize = 1;
+            var first_round = true;
+            while (produced < n_gen1) {
+                const rs = try eng.stepRound(null, spec_out1[produced..n_gen1]);
+                try std.testing.expect(rs.emitted_count >= 1);
+                try std.testing.expect(rs.emitted_count <= n_gen1 - produced);
+                if (first_round) {
+                    if (!enable_prune) {
+                        // Under `--no-prune`, full 8-node DMTP chain `[A, T1, T2..T7]` is verified unpruned.
+                        try std.testing.expectEqual(@as(u16, 8), rs.drafted_nodes);
+                        try std.testing.expectEqual(@as(u16, 8), rs.verified_nodes);
+                    } else {
+                        try std.testing.expect(rs.verified_nodes >= 1 and rs.verified_nodes <= 8);
+                    }
+                    first_round = false;
+                }
+                produced += rs.emitted_count;
+                // Strict lockstep: zero MTP KV rollback & zero DFlash2 context rollback.
+                try std.testing.expectEqual(eng.next_pos, dh.seq_len);
+                try std.testing.expectEqual(eng.next_pos, target.dflare_ctx_hist_len);
+            }
+            try std.testing.expectEqual(allocs_before, hot_counter.totalOps());
+            try std.testing.expectEqual(n_gen1, produced);
+            try std.testing.expect(eng.stats.dmtp_rounds >= 1);
+            try std.testing.expectEqualSlices(u32, &ref_out1, &spec_out1);
+
+            // Multi-turn `reset()` clears BOTH Stage 1 MTP and Stage 2 DFlash2-HC caches cleanly.
+            eng.reset();
+            try std.testing.expectEqual(@as(u32, 0), dh.seq_len);
+            try std.testing.expectEqual(@as(u32, 0), dfp.ctx_cache_len);
+            try std.testing.expectEqual(@as(u32, 0), target.dflare_ctx_hist_len);
+            try std.testing.expectEqual(@as(u64, 0), eng.stats.dmtp_rounds);
+
+            var spec_out2: [n_gen2]u32 = undefined;
+            spec_out2[0] = try eng.prefill(&prompt2, null);
+            const allocs_before2 = hot_counter.totalOps();
+            produced = 1;
+            while (produced < n_gen2) {
+                const rs = try eng.stepRound(null, spec_out2[produced..n_gen2]);
+                try std.testing.expect(rs.emitted_count >= 1);
+                produced += rs.emitted_count;
+                try std.testing.expectEqual(eng.next_pos, dh.seq_len);
+                try std.testing.expectEqual(eng.next_pos, target.dflare_ctx_hist_len);
+            }
+            try std.testing.expectEqual(allocs_before2, hot_counter.totalOps());
+            try std.testing.expectEqualSlices(u32, &ref_out2, &spec_out2);
+
+            // Reset before next sub-case.
+            eng.reset();
+        }
+
+        // Exercise remaining_tokens boundary (`1, 2, 3, 5`), EOS early-stop, stochastic `T > 0`,
+        // and Stage 2 CPU fallback (`detachGpu` using `dh.hiddenPoolRowHost(0)`) on G18 ON.
+        if (g18_on) {
+            // 1. Tight `out_tokens` chunking (`1, 2, 3, 5, 1`) + EOS early stop parity.
+            var eng_edge = try SpecEngine.initWithDmtp(tracked_alloc, &target, &dh, dfp, .{
+                .mode = .dmtp,
+                .max_tree_nodes = 8,
+                .max_draft_depth = 7,
+                .top_k_per_node = 1,
+                .temperature = 0.0,
+                .enable_pruning = false,
+            });
+            defer eng_edge.deinit(tracked_alloc);
+
+            var edge_out: [n_gen1]u32 = undefined;
+            edge_out[0] = try eng_edge.prefill(&prompt1, null);
+            const chunk_caps = [_]usize{ 1, 2, 3, 5, 1 };
+            var produced: usize = 1;
+            for (chunk_caps) |cap| {
+                if (produced >= n_gen1) break;
+                const rem = @min(cap, n_gen1 - produced);
+                const rs = try eng_edge.stepRound(null, edge_out[produced .. produced + rem]);
+                try std.testing.expect(rs.emitted_count >= 1 and rs.emitted_count <= rem);
+                produced += rs.emitted_count;
+                try std.testing.expectEqual(eng_edge.next_pos, dh.seq_len);
+            }
+            while (produced < n_gen1) {
+                const rs = try eng_edge.stepRound(null, edge_out[produced..n_gen1]);
+                produced += rs.emitted_count;
+            }
+            try std.testing.expectEqualSlices(u32, &ref_out1, &edge_out);
+
+            // Simulate EOS early-stop mid-stream followed by `reset()` and clean second turn.
+            const eos_tok = ref_out1[3];
+            eng_edge.reset();
+            var eos_seen = false;
+            var eos_buf: [n_gen1]u32 = undefined;
+            eos_buf[0] = try eng_edge.prefill(&prompt1, null);
+            var eos_len: usize = 1;
+            if (eos_buf[0] == eos_tok) eos_seen = true;
+            while (!eos_seen and eos_len < n_gen1) {
+                const rs = try eng_edge.stepRound(null, eos_buf[eos_len..n_gen1]);
+                for (eos_buf[eos_len .. eos_len + rs.emitted_count]) |tok| {
+                    eos_len += 1;
+                    if (tok == eos_tok) {
+                        eos_seen = true;
+                        break;
+                    }
+                }
+            }
+            try std.testing.expect(eos_seen);
+            try std.testing.expectEqualSlices(u32, ref_out1[0..eos_len], eos_buf[0..eos_len]);
+
+            // 2. Stochastic `T > 0` lossless rejection sampling (zero errors, lockstep KV, 0 allocs).
+            eng_edge.reset();
+            var eng_stoch = try SpecEngine.initWithDmtp(tracked_alloc, &target, &dh, dfp, .{
+                .mode = .dmtp,
+                .max_tree_nodes = 8,
+                .max_draft_depth = 7,
+                .top_k_per_node = 1,
+                .temperature = 0.7,
+                .enable_pruning = false,
+            });
+            defer eng_stoch.deinit(tracked_alloc);
+
+            var prng = std.Random.DefaultPrng.init(0x9200_570C);
+            const rng = prng.random();
+            var stoch_out: [10]u32 = undefined;
+            stoch_out[0] = try eng_stoch.prefill(&prompt1, rng);
+            try std.testing.expect(stoch_out[0] < bundle.target.cfg.vocab_size);
+            const stoch_allocs = hot_counter.totalOps();
+            var stoch_prod: usize = 1;
+            while (stoch_prod < stoch_out.len) {
+                const rs = try eng_stoch.stepRound(rng, stoch_out[stoch_prod..]);
+                try std.testing.expect(rs.emitted_count >= 1);
+                for (stoch_out[stoch_prod .. stoch_prod + rs.emitted_count]) |tok| {
+                    try std.testing.expect(tok < bundle.target.cfg.vocab_size);
+                }
+                stoch_prod += rs.emitted_count;
+                try std.testing.expectEqual(eng_stoch.next_pos, dh.seq_len);
+                try std.testing.expectEqual(eng_stoch.next_pos, target.dflare_ctx_hist_len);
+            }
+            try std.testing.expectEqual(stoch_allocs, hot_counter.totalOps());
+            try std.testing.expect(eng_stoch.stats.dmtp_rounds >= 1);
+
+            // 3. Stage 2 CPU fallback (`detachGpu` -> `proposeIntoDmtpCpu` using `dh.hiddenPoolRowHost(0)`).
+            eng_stoch.reset();
+            dfp.detachGpu();
+            try std.testing.expect(!dfp.hasGpu());
+            var eng_cpu = try SpecEngine.initWithDmtp(tracked_alloc, &target, &dh, dfp, .{
+                .mode = .dmtp,
+                .max_tree_nodes = 8,
+                .max_draft_depth = 7,
+                .top_k_per_node = 1,
+                .temperature = 0.0,
+                .enable_pruning = false,
+            });
+            defer eng_cpu.deinit(tracked_alloc);
+
+            var cpu_out: [n_gen2]u32 = undefined;
+            cpu_out[0] = try eng_cpu.prefill(&prompt2, null);
+            var cpu_prod: usize = 1;
+            while (cpu_prod < n_gen2) {
+                const rs = try eng_cpu.stepRound(null, cpu_out[cpu_prod..n_gen2]);
+                try std.testing.expect(rs.emitted_count >= 1);
+                cpu_prod += rs.emitted_count;
+                try std.testing.expectEqual(eng_cpu.next_pos, dh.seq_len);
+            }
+            try std.testing.expectEqualSlices(u32, &ref_out2, &cpu_out);
+        }
+    }
+}
+
+test "M9.20: DMTP Q4-all (q4_affine linears + blk_inj + Q4 codebooks) E2E lossless greedy parity and D7 pruning" {
+    const synth_fixtures = @import("../model/graph/synth_fixtures.zig");
+    const gpa = std.testing.allocator;
+
+    const tmp_dir = try graph.makeTestTempDir(gpa, "m920-dmtp-q4all-e2e");
+    defer {
+        graph.removeTestDir(gpa, tmp_dir);
+        gpa.free(tmp_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthDmtpBundle(gpa, .{
+        .use_q4_dmtp = true,
+        .use_q4_codebooks = true,
+        .use_q4_target_experts = true,
+        .seed = 0x9200_2202,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(gpa);
+
+    const prompt = [_]u32{ 2, 6, 10, 14, 18, 22, 26, 30, 34 };
+    const n_gen: usize = 12;
+
+    // Plain `GraphModel` reference decode.
+    var ref_model = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = false,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = false,
+        .enable_g18_fusion = false,
+        .startup_canary = false,
+    });
+    defer ref_model.deinit(gpa);
+
+    var ref_out: [n_gen]u32 = undefined;
+    ref_out[0] = try ref_model.prefillChunk(&prompt, 0, true);
+    var pos: u32 = @intCast(prompt.len);
+    for (1..n_gen) |i| {
+        ref_out[i] = try ref_model.stepDecode(ref_out[i - 1], pos);
+        pos += 1;
+    }
+
+    var hot_counter: HotPathCountingAllocator = .{ .child = gpa };
+    const tracked_alloc = hot_counter.allocator();
+
+    var target = try graph.GraphModel.loadFromBytes(tracked_alloc, bundle.target.amf_bytes, bundle.target.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .wide,
+        .enable_feature_taps = true,
+        .enable_aux_taps = false,
+        .enable_dflare_taps = true,
+        .dflare_target_layers = &bundle.target_layer_ids,
+        .enable_g18_fusion = true,
+        .startup_canary = false,
+    });
+    defer target.deinit(tracked_alloc);
+
+    const mtp_cfg = try draft_mod.DraftConfig.fromJson(gpa, bundle.mtp_config_json);
+    var dh = try draft_mod.DraftHead.loadFromFileForGraph(tracked_alloc, &target, bundle.mtp_amf_path.?, mtp_cfg, .{
+        .placement = .gpu,
+        .max_seq_len = 64,
+        .max_tree_slots = 16,
+    });
+    defer dh.deinitForGraph(tracked_alloc, &target);
+
+    // Load `dmtp.amf` with `config_json_bytes = null` to verify embedded `__meta.config_json` auto-discovery.
+    const dmtp_loaded = try LoadedDFlareProposer.loadFromFile(
+        tracked_alloc,
+        &target,
+        bundle.dmtp_amf_path.?,
+        null,
+        null,
+        null,
+    );
+    defer dmtp_loaded.deinit(tracked_alloc);
+    const dfp = dmtp_loaded.proposer();
+    try std.testing.expect(dfp.hasGpu());
+
+    for ([_]bool{ false, true }) |enable_prune| {
+        var eng = try SpecEngine.initWithDmtp(tracked_alloc, &target, &dh, dfp, .{
+            .mode = .dmtp,
+            .max_tree_nodes = 8,
+            .max_draft_depth = 7,
+            .top_k_per_node = 1,
+            .temperature = 0.0,
+            .enable_pruning = enable_prune,
+        });
+        defer eng.deinit(tracked_alloc);
+
+        var spec_out: [n_gen]u32 = undefined;
+        spec_out[0] = try eng.prefill(&prompt, null);
+        const allocs_before = hot_counter.totalOps();
+        var produced: usize = 1;
+        while (produced < n_gen) {
+            const rs = try eng.stepRound(null, spec_out[produced..n_gen]);
+            try std.testing.expect(rs.emitted_count >= 1);
+            produced += rs.emitted_count;
+            try std.testing.expectEqual(eng.next_pos, dh.seq_len);
+            try std.testing.expectEqual(eng.next_pos, target.dflare_ctx_hist_len);
+        }
+        try std.testing.expectEqual(allocs_before, hot_counter.totalOps());
+        try std.testing.expect(eng.stats.dmtp_rounds >= 1);
+        try std.testing.expectEqualSlices(u32, &ref_out, &spec_out);
+
+        if (enable_prune) {
+            // Verify D7 pruning on `.dmtp` invokes `dfp.pruneWithD7` and trims low-prob tail slots
+            // from an 8-node DMTP chain while preserving root `0`.
+            eng.draft_tree.reset(prompt[0]);
+            var parent: u16 = 0;
+            for (1..8) |slot| {
+                const tok: u32 = @intCast((slot * 5) % bundle.target.cfg.vocab_size);
+                parent = eng.draft_tree.insertChild(parent, tok, 0.20, .l2) orelse break;
+            }
+            try std.testing.expectEqual(@as(u16, 8), eng.draft_tree.count);
+            const pr_sum = try eng.pruneTreeInPlace(&eng.draft_tree, 0.0, 8);
+            try std.testing.expect(eng.draft_tree.count >= 1 and eng.draft_tree.count < 8);
+            try std.testing.expectEqual(eng.draft_tree.count, pr_sum.kept_nodes);
+        }
+        eng.reset();
+    }
+
+    // Verify `initWithDmtp` guards reject wrong mode (`DraftModeMismatch`) and disabled feature taps (`FeatureTapsRequired`).
+    try std.testing.expectError(error.DraftModeMismatch, SpecEngine.initWithDmtp(gpa, &target, &dh, dfp, .{
+        .mode = .dflare,
+        .max_tree_nodes = 8,
+    }));
+    try std.testing.expectError(error.FeatureTapsRequired, SpecEngine.initWithDmtp(gpa, &ref_model, &dh, dfp, .{
+        .mode = .dmtp,
+        .max_tree_nodes = 8,
+    }));
+
+    // Verify Stage 1 `D13` `cpu_sme2` placement still populates `hidden_pool[0]` + `rootCandidates()[0]`
+    // cleanly for Stage 2 GPU with 100% bit-exact greedy parity vs plain `GraphModel` decode.
+    var dh_sme = try draft_mod.DraftHead.loadFromFileForGraph(gpa, &target, bundle.mtp_amf_path.?, mtp_cfg, .{
+        .placement = .cpu_sme2,
+        .max_seq_len = 64,
+        .max_tree_slots = 16,
+    });
+    defer dh_sme.deinitForGraph(gpa, &target);
+
+    var eng_sme = try SpecEngine.initWithDmtp(gpa, &target, &dh_sme, dfp, .{
+        .mode = .dmtp,
+        .placement = .cpu_sme2,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 7,
+        .top_k_per_node = 1,
+        .temperature = 0.0,
+        .enable_pruning = false,
+    });
+    defer eng_sme.deinit(gpa);
+
+    var sme_out: [n_gen]u32 = undefined;
+    sme_out[0] = try eng_sme.prefill(&prompt, null);
+    var sme_prod: usize = 1;
+    while (sme_prod < n_gen) {
+        const rs = try eng_sme.stepRound(null, sme_out[sme_prod..n_gen]);
+        try std.testing.expect(rs.emitted_count >= 1);
+        sme_prod += rs.emitted_count;
+        try std.testing.expectEqual(eng_sme.next_pos, dh_sme.seq_len);
+    }
+    try std.testing.expectEqualSlices(u32, &ref_out, &sme_out);
 }
