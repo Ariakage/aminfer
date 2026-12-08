@@ -9895,4 +9895,60 @@ Milestone `M9.23` (`fb8d035` `VisionEmbedCache`, `3808d4a` `G35` wide multimodal
   - AGX & Python suites: `uv run --project tools aminfer-tools check-agx-registers --suite all --arch applegpu_g16g,applegpu_g13g` (**`94/94` ALL PASS**, `0 B` spill); `tools/tests` OK; `python/tests` (**`16/16` OK**).
   - Stage B Metal Debug/Validation (`5d05522`): `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 ./zig-out/bin/aminfer decode` on live `MiMo-9B` + ViT (`512x512` PNG) passed with **`0` Metal API/GPU validation errors**, `vision_cache 1/8` (`32 MiB`), `swapouts_delta = 0`, exact `[271, 1919]`.
 
+## M9.21 (F11, C9): Linux GitHub Actions CI, A2 ABAB Reproducibility, Dual Bus Reporting, and Same-Machine M4 Baselines (2026-12-09)
+
+Milestone `M9.21` (`7c68be5` `A2` ABAB driver, dual `100 / 120 GB/s` bus reporting, warm-SLC disclosure & raw-script path hygiene; `5da70be` Linux GitHub Actions CI, `ci/typecheck/build.zig`, `AMINFER_REQUIRE_BIN=1` guards, and tracked `tools/refcheck/uv.lock`) shipped on Apple M4 (`24 GB`, macOS `26.x`, Zig `0.17.1`, `HEAD = 5da70be`, per [ADR-0032](../decisions/0032-m920-followup-perf-optimization-and-scheduling.md) and [ADR-0033](../decisions/0033-cross-report-audit-serial-prefix-reuse-and-eval-additions.md)).
+
+### 1. Same-Machine `24 GB` M4 Comparison vs `mlx-lm` & `llama-bench` (Identical Weights, `HEAD = 2a67555` `ReleaseFast`)
+
+| Model (Identical Checkpoint Weights) | `mlx-lm` Load / Cold Gen / Warm Median (`5` runs, `CV%`) | **`aminfer` Median (`5` runs, `CV%`, `swapouts_delta = 0`)** | **`aminfer` vs `mlx-lm` (Warm)** |
+| --- | --- | --- | --- |
+| `Qwen3-0.6B` (`BF16`, `-n 128`) | `1.78 s` / `44.49` / `48.63 tok/s` `[38.90, 51.58]` (`CV=13.32%`) | **`56.47 tok/s`** `[54.92, 56.65]` (`CV=1.29%`, `1213 MiB`, `prefill=44.98 ms`) | **`+16.1%` (`1.16x`)** |
+| `Qwen3-14B-4bit` (`q4_affine`, `-n 64`) | `11.43 s` / `6.27` / `7.23 tok/s` `[6.56, 7.86]` (`CV=7.18%`) | **`9.56 tok/s`** `[9.38, 9.92]` (`CV=2.14%`, `8084 MiB`, `prefill=539.55 ms`) | **`+32.2%` (`1.32x`)** |
+| `Qwen3-30B-A3B-3bit` (`q3_affine`, `-n 64`) | `18.67 s` / `40.14` / `37.84 tok/s` `[35.30, 42.27]` (`CV=6.86%`) | **`42.91 tok/s`** `[42.22, 45.45]` (`CV=2.98%`, `12845 MiB`, `prefill=323.62 ms`) | **`+13.4%` (`1.13x`)** |
+
+- **`llama-bench` (`ggml 0.27.0`, `-mmp 0 -dio 1 -fa 1`)**: verified local Metal backend capabilities (`MTLGPUFamilyApple9`, `MTLGPUFamilyMetal4`, `has tensor = false` confirming `Apple9` M4 has no NAX tensor API, `recommendedMaxWorkingSetSize = 19069.67 MB`); the only local GGUF checkpoint (`Inkling-2-Mini-UD-IQ3_XXS.gguf`) uses the custom `inkling2` architecture rejected by upstream `ggml 0.27.0` (`failed to load model`), while `aminfer` executes the exact same `IQ3_XXS` weights natively at `12.07 tok/s` (and `GSQ-RCO v2` at `18.68 tok/s`).
+
+### 2. Post-`G18` `Qwen3-0.6B` Re-Measurement & Post-`M9.20.2 C3` Same-Model Low-Bit M4 Decode Lookup Table (`ReleaseFast`, `max_swap = 0`)
+
+#### 2A. End-to-End Same-Model M4 Decode Lookup (`5` Runs Unless Noted)
+
+| Model & Quantization Profile | Wired (`MiB`) | Decode Median (`tok/s`) | `[Min, Max]` (`CV%`) | Prefill Median (`ms`) | Notes |
+| --- | ---: | ---: | --- | ---: | --- |
+| `Qwen3-0.6B` `BF16` (`-n 128`) | `1,213` | **`56.47`** | `[54.92, 56.65]` (`1.29%`) | `44.98` | Post-`G18` GPU baseline |
+| `Qwen3-0.6B` `GSQ-RCO` (`q4`/`q3`, `-n 128`) | `385` | **`165.46`** | `[156.55, 169.11]` (`3.04%`) | `49.10` | **`2.93x`** vs `BF16` (`bench-abab` paired `5/5` = **`2.8459x`**, `58.59 -> 167.25 tok/s`, `p = 0.0625`) |
+| `Qwen3-0.6B` `GSQ-RCO-SME2` (CPU, `-n 128`) | `411` | `12.68` | `[11.76, 14.83]` (`10.40%`) | `1,567.34` | CPU-only SME2 reference |
+| `Qwen3-14B-4bit` (`q4_affine`, `-n 64`) | `8,084` | **`9.56`** | `[9.38, 9.92]` (`2.14%`) | `539.55` | Dense `14B` `q4` (`+32.2%` vs `mlx-lm`) |
+| `Qwen3-30B-A3B-3bit` (`q3_affine`, `-n 64`) | `12,845` | **`42.91`** | `[42.22, 45.45]` (`2.98%`) | `323.62` | Post-`M9.20.2 C3` aligned `u32` Q3 MoE |
+| `Qwen3-30B-A3B` `GSQ-RCO v2` (`-n 64`, `n=3/5` clean) | `12,844` | **`37.97`** | `[36.05, 38.11]` (`3.08%`) | `335.11` | Mixed-precision `q4`/`q3` (`2/5` desktop swap retries excluded) |
+| `Inkling-2-Mini` `GSQ-RCO v2` (`-n 64`) | `11,030` | **`18.68`** | `[17.75, 19.29]` (`2.97%`) | `420.98` | **`+54.8%` (`1.55x`)** faster than same-model `UD-IQ3_XXS` |
+| `Inkling-2-Mini` `UD-IQ3_XXS` (`-n 64`, `n=4/5` clean) | `11,326` | `12.07` | `[11.30, 12.82]` (`5.17%`) | `459.17` | LUT codebook decode-bound (`1/5` desktop swap retry excluded) |
+
+#### 2B. Kernel-Level `bench-m81` `64 MiB` SLC-Busting `M = 1` GEMV (Dual `120 / 100 GB/s` Denominators) & Warm-SLC `prefill64` Disclosure (`swapouts_delta = 0`)
+
+| Format (`bench.m81.g23.gemv.*`, `64 MiB` ring) | Effective `GB/s` | `%` Spec (`120 GB/s`) | `%` Empirical STREAM (`100 GB/s`) | Latency (`us`) |
+| --- | ---: | ---: | ---: | ---: |
+| `gguf_q8_0` | `78.58` | `65.5%` | `78.6%` | `227.07` |
+| `q8_affine_g64` | `76.89` | `64.1%` | `76.9%` | `232.04` |
+| `q4_affine_g64` | `75.06` | `62.5%` | `75.1%` | `125.95` |
+| `gguf_q4_0` | `71.42` | `59.5%` | `71.4%` | `132.37` |
+| `nvfp4_g16` | `65.54` | `54.6%` | `65.5%` | `144.24` |
+| `q6_affine_g64` | `62.50` | `52.1%` | `62.5%` | `218.37` |
+| `fp8_e4m3_block` / `mxfp8_g32` | `57.23` / `55.08` | `47.7%` / `45.9%` | `57.2%` / `55.1%` | `293.50` / `314.39` |
+| `gguf_q4_k` | `53.16` | `44.3%` | `53.2%` | `177.82` |
+| `gguf_q2_0` / `gguf_iq2_xxs` / `gguf_tq1_0` | `29.51` / `25.36` / `16.44` | `24.6%` / `21.1%` / `13.7%` | `29.5%` / `25.4%` / `16.4%` | `160.44` / `171.21` / `216.27` |
+
+- **`prefill64` warm-SLC disclosure** (`bench.m81.g23.prefill64.note = warm_slc_single_tile`): `gguf_q4_k` `0.576 ms` (`0.93 TFLOPS`), `mxfp8_g32` `0.596 ms` (`0.90 TFLOPS`), `nvfp4_g16` `0.639 ms` (`0.84 TFLOPS`), `fp8_block` `1.191 ms` (`0.45 TFLOPS`) reuse a single `2–4 MiB` SLC-resident weight tile across iterations (distinct from the `64 MiB` SLC-busting `M = 1` GEMV ring above).
+
+### 3. Unified `M9.21` Verification Gate (`HEAD = 5da70be`)
+
+- **Linux CI & zero-SDK cross-typecheck**: `just fmt-check` PASS; `DEVELOPER_DIR=/nonexistent zig build --build-file ci/typecheck/build.zig --summary all` (**`10/10` steps succeeded** in `< 5 s`, zero `xcrun`/ObjC/macOS SDK); `cd tools/refcheck && uv lock --check` PASS (`63` packages); `.github/workflows/ci.yml` `YAML_OK`.
+- **Dual bus & `A2` ABAB driver**: `./zig-out/bin/aminfer probe` prints `chip.bus_denominators spec=120.0 GB/s, empirical_stream=100.0 GB/s`; `./zig-out/bin/aminfer bench-m81` prints dual `spec` + `empirical_stream` percentages and `bench.m81.g23.prefill64.note`; live `aminfer-tools bench-abab --pairs 5 --warmup 1` (`Qwen3-0.6B BF16` vs `GSQ-RCO`) reported `58.59 -> 167.25 tok/s` (`2.8459x`, `5/5`, `W = 0.0`, `p = 0.0625`).
+- **Full test suites (`HEAD = 5da70be`)**:
+  - `zig build` (Debug & `ReleaseFast`) PASS;
+  - Debug & `ReleaseSafe` `zig build test -j1 --summary all`: **`844/852` passed, `8` skipped, `0` failed** (`775 + 43 + 26` across `10/10` steps);
+  - `cd tools && AMINFER_REQUIRE_BIN=1 uv run --frozen python -m unittest discover -s tests`: **`263` tests OK** (incl. `5/5` `test_bench_abab.py` + `3/3` `test_repo_hygiene.py`; `AMINFER_REQUIRE_BIN=0` pre-build Linux skip mode and `=1` fail-loud mode verified);
+  - `cd python && AMINFER_REQUIRE_BIN=1 uv run python -m unittest discover -s tests`: **`16/16` OK** (`=0` skip / `=1` fail-loud verified).
+
+
 
