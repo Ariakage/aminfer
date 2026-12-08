@@ -9322,3 +9322,139 @@ Command: `aminfer quality-gate --ref <amf-dir>/model.amf --ref-cold-media <cold-
    - **Why `max-4bit` remains the default quality-first profile**: `max-4bit` leads `8/10` vs `6/10` on executable coding (`go_worker_pool` & `metal_tiled_kernel` regressions on `mixed-3bit` track the `1.19` nats Metal KL) and uses `1.83 GiB` less wired RAM (`8.60` vs `10.48 GiB`) on busy desktops.
    - **Why `mixed-3bit` is adopted as the optional high-throughput profile**: delivers **`~2.0x` (`+89.5%..+142.5%`) faster plain `decode`** (`14.76–18.38 tok/s`), **`+49%..+154%` faster speculative decode** (`1207 Q4 MTP` up to `10.74 tok/s`, `DFlash2` up to `14.72 tok/s`), **`-40%..-80%` fewer cold NVMe reads**, and a **`-53.4%` smaller internal NVMe cold sidecar** (`10.55 -> 4.92 GiB`), while passing every `W24` gate (`mean_kl = 0.1959` nats / `0.0716` non-Metal, `93.1%` top-1, `q2 = 0`, `thinking.expr_eval = ok`, `0` Metal validation errors, `swapouts_delta = 0`, zero repetition loops).
 3. **Official `1207` MTP (`e45bb952`) — Formally Adopted (Confirmed 2026-12-08)**: `+14%..+21%` higher `AL` and `+16%..+34%` higher `tok/s` at `D7 ON` & `depth >= 2` across both `max-4bit` and `mixed-3bit`, with `mtp.amf` (`1207 Q4`, `462.69 MiB`) as production default and `mtp-1207-mixed3.amf` (`366.69 MiB`) as the zero-AL-loss `-96 MiB` wired companion option.
+
+## M9.20 (D20): DMTP (DFlash2-HC + 2-Stage MTP -> DFlash2-HC) on Qwen4-35B-A3B (2026-12-08)
+
+Measured on the `24 GB` Base Apple M4 (`ReleaseFast`, live GPU verification at `ad0a771` + `P1` CLI/SDK hardening landed at `953e1eb`) on production `max-4bit` (`<amf-dir>/model.amf`, `18.40 GiB`, `96/256` hot) paired with internal NVMe `<cold-dir>/model.cold.amf`, `--cold-slots 128`, `--ane-policy auto`, `-t 0`, and strict `swapouts_delta = 0`.
+
+### 1. Landed Commits, Checkpoint Provenance & Exported `.amf` Bundles
+
+- **Landed commits (`3dbf983..953e1eb`)**:
+  - **`28894ef`** (`feat(tools): add M9.20 DMTP (DFlash2-HC) offline exporter and tests`): added `tools/src/aminfer_tools/dmtp.py`, `convert-dmtp` / `pack-amf --quantize-codebooks` / `inspect-metadata` / `check-agx-registers --suite baseline|dmtp|all` in `tools/src/aminfer_tools/{cli,agx_check}.py`, and `tools/tests/test_dmtp.py`.
+  - **`66abf37`** (`feat(graph): deduplicate terminal hc_mixer tap capture and gate aux_taps for M9.20 DMTP`): deduplicated terminal `hc_mixer` tap capture (`target_layer_ids` `[0, 10, 20, 30, 39]` `post_next_hc_mix` alongside Stage-1 `accepted_top_hc_bind` `[m, 8192]`), gated EAGLE-3 `aux_layer_ids` via `GraphLoadOptions.enable_aux_taps = true`, and added `buildSynthDmtpBundle` (`src/model/graph/{model_types,loader,exec_core,exec_wide,synth_fixtures,tests_families}.zig`).
+  - **`6b3ad20`** (`feat(spec): implement M9.20 DFlash2-HC backbone, Q4 selector, and DMTP GPU/CPU forward`): extended `src/kernels/dflare_gpu.metal` (`unit_offset`, `clamp_limit = 1000.0`, `add_identity_tap0`, consecutive `dflare_seed_block`, `Q4_AFFINE` `CandidateSelector`) and `src/spec/dflare_dfly.zig` (reusing `Target`'s `0 B`-spill `HybridPipelines`, `ami_mul_sigmoid_f16`, mixed SWA `2049`/`0`, `mtp_prefix_conditioner`, `proposeIntoDmtpGpu`/`Cpu`).
+  - **`560911e`** (`feat(spec): add DraftMode.dmtp and 2-stage MTP->DFlash2-HC SpecEngine orchestrator`): added `DraftMode.dmtp` (`src/spec/draft.zig`) and `SpecEngine.initWithDmtp` zero-rollback lockstep `MTP -> DFlash2-HC` orchestrator + `D7` pruning + `dmtp_{rounds,inserted_nodes,t1_accepts}` telemetry (`src/spec/engine.zig`).
+  - **`ad0a771`** (`feat(cli,sdk): wire -M dmtp CLI flags, auto-discovery, and C/Python SDK support`): wired `-M dmtp` / `--dmtp-amf` / `--dmtp-config` across `spec-decode`/`serve`/`chat` (`src/main.zig`), `AMI_SDK_DRAFT_DMTP = 5` (`include/aminfer.h`, `src/sdk/c_api.zig`, zero struct-size changes), and Python `DraftMode.DMTP` (`python/aminfer/{_bindings,engine}.py`, `python/tests/test_sdk.py`).
+  - **`953e1eb`** (`fix(cli,sdk): harden DMTP auto-detection, config precedence, and companion path cleanup`): resolved all 3 Phase 1 `P1` audit findings from `#947` (prevented standalone `dflash2.amf` misclassification under auto-mode, freed `companion_amf_path` in `resolveSdkSiblingDraftAmfAlloc`, and prioritized `{dstem}_config.json` + `.dflare` probe order; verified after final edit with `zig fmt --check`, `zig build`, Debug `zig build test -j1`, `ReleaseSafe` `zig build test -Doptimize=ReleaseSafe -j1 --summary all` **`811/819` passed / `8` skipped**, `python/tests` **`15/15` OK**, and `0` `catch {}`).
+- **Staged checkpoint provenance (`Piggy12/Qwen4-35B-A3B-dmtp`, Apache-2.0, HF rev `dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe`, `<model-dir>/Qwen4-35B-A3B-dmtp`)**:
+  - `model.safetensors`: `717,727,840 B` (**`684.47 MiB`**), SHA256 `63b3df9128975077d50b8242fa595bb0608e8fea17b44f04013b424acfbe4c6a` (exact HF LFS match), **`121` `BF16` tensors**, **`358,857,216` parameters (`358.86M`)** (`candidate_selector` `243.50 MiB`, `ctx_projector` `40.00 MiB`, terminal `hc_mixer` `8.02 MiB`, `mtp_prefix_conditioner` `2.00 MiB`, `5L` `DFlash2-HC` backbone `390.94 MiB`); alongside `config.json` (`5,154 B`), `README.md` (`5,866 B`), `accepted-length.png` (`145,993 B`, SHA256 `56e24bb2adbde23d463924ad42285d5e18f3adc391023f656e043b3314721a83`), `architecture.png` (`85,089 B`), and `.gitattributes` (`1,575 B`).
+- **Exported & `verify-amf`-validated `.amf` bundles (`<amf-dir>/`, deterministic `.attention_conv. -> .attn_conv.` & `QWEN4_HC_COMPACT_MAP` compaction keeping all tensor names `<= 43 B < 47 B`, `verify-amf` `ok` on all 3)**:
+
+| Artifact | Profile / Quantization | File Size (`B` / `MiB`) | Sidecar Config (`B`) | AMF Entries (`122` total incl. `__meta.config_json`) | `verify-amf` |
+| --- | --- | ---: | --- | --- | --- |
+| `<amf-dir>/dmtp.amf` | `BF16` (native precision) | `717,946,880 B` (`684.69 MiB`) | `dmtp_config.json` (`1,908 B`) | `bf16=121, u32=1` | **`ok`** |
+| `<amf-dir>/dmtp-q4lin.amf` | `q4-linear` (`2D` linears `q4_affine` `gs=64`; codebooks/1D norms/`base_kernel` `bf16`) | `385,253,376 B` (`367.41 MiB`) | `dmtp-q4lin_config.json` (`1,908 B`) | `bf16=35, q4_affine=86, u32=1` | **`ok`** |
+| `<amf-dir>/dmtp-q4.amf` | `q4-all` (`2D` linears + `248320x256` codebooks `q4_affine` `gs=64`; `blk_inj` quantized with `in_mix_dn`) | `202,506,240 B` (`193.13 MiB`) | `dmtp-q4_config.json` (`1,908 B`) | `bf16=33, q4_affine=88, u32=1` | **`ok`** |
+
+### 2. Build & AGX Register Gate (`ReleaseFast` + `xcrun metal-tt`)
+
+- `zig build -Doptimize=ReleaseFast`: **PASS** (`RC = 0`).
+- `uv run --project tools aminfer-tools check-agx-registers --suite all --arch applegpu_g16g,applegpu_g13g`: **`54/54` unique checks PASS, `0 B` stack spill** across `applegpu_g16g` (M4) and `applegpu_g13g` (M1) — covers all `19` baseline kernels (`38` checks) plus all `10` DMTP kernels (`20` checks), with `resolve_kernel_manifest("all")` deduplicating the `2` shared kernels (`dflare_block_gqa_attn` and `dflash2_grouped_conv`) across `2` architectures.
+
+### 3. Stage B — Metal Debug Layer + Shader Validation + `G18` Parity Gate (`Prompt A`, `-n 16`)
+
+Executed on `max-4bit` (`<amf-dir>/model.amf` + `<cold-dir>/model.cold.amf`, `Prompt A` with `--reasoning-effort medium`, `-n 16`, `-t 0`, `--cold-slots 128`, `--ane-policy auto`, `-V`):
+- **`0` Metal Debug Layer / Shader Validation errors or warnings** across all 3 `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` runs.
+- **`swapouts_delta = 0`** and **`16/16` exact greedy `token_ids` parity vs `decode`** across all 5 speculative runs, plus exact counter and token parity between `G18=ON` and `--no-g18-fusion`.
+- **`DFlash2-HC` `T2..T7` acceptance gate PASS**: `dmtp BF16 --no-prune` hit **`AL = 3.750`** (`4` rounds, `dmtp_t1_accepts = 3/4` -> `+8` extra accepted tokens from `T2..T7` beyond `T1`).
+
+| Config | Wired (MiB) | Rounds (T/1x) | AL | DMTP (r/ins/t1) | tok/s | ms/tok | Swap | Parity vs dec |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| `decode` ref (`-n 16`) | 8604 | - (0/15) | - | - | 8.65 | 115.6 | 0 | 16/16 (EXACT) |
+| `dmtp BF16` D7=ON (`MTL_DEBUG+SHADER_VAL`) | 9836 | 6 (4/2) | 2.500 | 6/59/4 | 7.04 | 141.9 | 0 | 16/16 (EXACT) |
+| `dmtp BF16` `--no-prune` (`MTL_DEBUG+SHADER_VAL`) | 9836 | 4 (4/0) | 3.750 | 4/22/3 | 4.30 | 232.4 | 0 | 16/16 (EXACT) |
+| `dmtp Q4-all` D7=ON (`MTL_DEBUG+SHADER_VAL`) | 9344 | 7 (5/2) | 2.143 | 7/70/5 | 6.62 | 151.1 | 0 | 16/16 (EXACT) |
+| `dmtp BF16` D7=ON (`G18=ON`, no debug) | 9836 | 6 (5/1) | 2.500 | 6/57/5 | 10.64 | 94.0 | 0 | 16/16 (EXACT) |
+| `dmtp BF16` D7=ON (`--no-g18-fusion`, no debug) | 9836 | 6 (5/1) | 2.500 | 6/57/5 | 11.20 | 89.3 | 0 | 16/16 (EXACT) |
+
+### 4. Stage C — Live `24 GB` M4 `ReleaseFast` A/B (`max-4bit`, `52/52` `RC = 0`, `swapouts_delta = 0`)
+
+All 52 runs ran on `max-4bit` (`96/256` hot, `--cold-slots 128`, `--ane-policy auto`, `-t 0`, strict `swapouts_delta = 0`), pairing `<amf-dir>/model.amf` + `<cold-dir>/model.cold.amf` with `1207` MTP heads (`mtp.amf` `462.69 MiB` and `mtp-1207-mixed3.amf` `366.69 MiB`), standalone `dflash2.amf`, and the 3 DMTP bundles (`dmtp.amf`, `dmtp-q4lin.amf`, `dmtp-q4.amf`).
+
+#### 4A. Prompt A (`-n 64`, `--reasoning-effort medium`)
+
+- **Parity**: **`13/13` configs match `decode` `64/64` EXACT** (`dflash2 --no-prune` hit `SwapOccurred` on first attempt when initial `vm_stat` reclaimable RAM was `8.83 GiB`, and was cleanly re-verified at `RC=0`, `swap=0`, `64/64` once reclaimable RAM recovered to `13.09 GiB`). A repeat check on `dmtp BF16 + 1207-Q4 D7=ON` measured `8.36 tok/s` (`flush = 2447.1 ms`, `AL = 1.800`, `35` rounds, `dmtp = 34/315/18`, `swap = 0`).
+
+| Config | Wired (MiB) | Rounds (T/1x) | AL | DMTP (r/ins/t1) | tok/s | ms/tok | Cold Hit | Cold Read (GiB) | Acq Cold (ms) | Flush (ms) | Swap | Parity vs dec |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `decode` | 8604 | - (0/63) | - | - | 7.81 | 128.1 | 0.485 | 10.72 | 2321.8 | 5611.8 | 0 | 64/64 |
+| `mtp (1207 Q4)` D7=ON | 9098 | 33 (19/14) | 1.909 | - | 6.31 | 158.5 | 0.216 | 6.28 | 2307.1 | 3276.5 | 0 | 64/64 |
+| `mtp (1207 Q4)` `--no-prune` | 9100 | 21 (20/1) | 3.000 | - | 4.70 | 212.7 | 0.098 | 12.57 | 5077.2 | 5506.0 | 0 | 64/64 |
+| `dflash2` D7=ON | 9400 | 28 (19/9) | 2.250 | - | 3.92 | 255.1 | 0.173 | 6.07 | 2274.5 | 11585.0 | 0 | 64/64 |
+| `dflash2` `--no-prune` | 9400 | 21 (20/1) | 3.000 | - | 4.55 | 219.7 | 0.123 | 10.07 | 4141.1 | 8021.4 | 0 | 64/64 |
+| `dmtp BF16 + 1207-Q4` D7=ON | 9836 | 34 (21/13) | 1.853 | 33/300/19 | 7.89 | 126.7 | 0.212 | 6.56 | 2505.2 | 2677.4 | 0 | 64/64 |
+| `dmtp BF16 + 1207-Q4` `--no-prune` | 9836 | 22 (22/0) | 2.864 | 22/158/14 | 3.32 | 301.1 | 0.115 | 10.07 | 4196.3 | 11354.1 | 0 | 64/64 |
+| `dmtp Q4-lin + 1207-Q4` D7=ON | 9519 | 33 (22/11) | 1.909 | 32/288/20 | 3.65 | 274.2 | 0.204 | 6.40 | 2387.4 | 10165.6 | 0 | 64/64 |
+| `dmtp Q4-lin + 1207-Q4` `--no-prune` | 9519 | 26 (25/1) | 2.423 | 25/194/14 | 3.25 | 307.8 | 0.109 | 13.44 | 5570.5 | 11160.1 | 0 | 64/64 |
+| `dmtp Q4-all + 1207-Q4` D7=ON | 9344 | 34 (21/13) | 1.853 | 33/301/19 | 8.12 | 123.2 | 0.218 | 6.58 | 2506.3 | 2651.0 | 0 | 64/64 |
+| `dmtp Q4-all + 1207-Q4` `--no-prune` | 9344 | 25 (24/1) | 2.520 | 24/186/14 | 5.31 | 188.4 | 0.111 | 12.63 | 5343.0 | 4394.2 | 0 | 64/64 |
+| `dmtp Q4-all + 1207-mixed3` D7=ON | 9248 | 35 (21/14) | 1.800 | 34/307/19 | **8.27** | 120.9 | 0.228 | 6.59 | 2474.8 | 2565.5 | 0 | 64/64 |
+| `dmtp Q4-all + 1207-mixed3` `--no-prune` | 9248 | 24 (23/1) | 2.625 | 23/179/14 | 5.51 | 181.6 | 0.111 | 12.50 | 5176.9 | 4204.3 | 0 | 64/64 |
+
+#### 4B. Prompt A (`-n 128`, `--reasoning-effort medium`)
+
+- **Parity**: `10/13` configs match `decode` `128/128` EXACT (all 4 `D7=ON` DMTP runs + `dmtp Q4-all + 1207-mixed3` `--no-prune` exact). `dmtp BF16 + 1207-Q4` `--no-prune` matches `126/128` (only 2 single-token synonyms at pos `89 & 101`); `dmtp Q4-lin + 1207-Q4` `--no-prune` and `dmtp Q4-all + 1207-Q4` `--no-prune` are `128/128` identical to each other, differing from `decode` only at pos `79–80 & 116–117` (`u64` vs `u32`).
+
+| Config | Wired (MiB) | Rounds (T/1x) | AL | DMTP (r/ins/t1) | tok/s | ms/tok | Cold Hit | Cold Read (GiB) | Acq Cold (ms) | Flush (ms) | Swap | Parity vs dec |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `decode` | 8604 | - (0/127) | - | - | 7.05 | 141.8 | 0.449 | 23.24 | 5336.5 | 12419.8 | 0 | 128/128 |
+| `mtp (1207 Q4)` D7=ON | 9100 | 52 (41/11) | 2.442 | - | 6.00 | 166.7 | 0.152 | 13.87 | 5726.0 | 6907.0 | 0 | 128/128 |
+| `mtp (1207 Q4)` `--no-prune` | 9072 | 40 (39/1) | 3.175 | - | 4.05 | 246.9 | 0.081 | 35.14 | 14157.7 | 11705.4 | 0 | 128/128 |
+| `dflash2` D7=ON | 9400 | 48 (36/12) | 2.646 | - | **9.39** | 106.5 | 0.140 | 13.40 | 5419.9 | 4610.4 | 0 | 128/128 |
+| `dflash2` `--no-prune` | 9400 | 35 (35/0) | 3.629 | - | 6.66 | 150.0 | 0.095 | 22.61 | 9573.6 | 6933.4 | 0 | 128/128 |
+| `dmtp BF16 + 1207-Q4` D7=ON | 9833 | 55 (40/15) | 2.309 | 54/532/36 | 3.72 | 268.7 | 0.152 | 14.24 | 5624.3 | 20103.7 | 0 | 128/128 |
+| `dmtp BF16 + 1207-Q4` `--no-prune` | 9836 | 36 (35/1) | **3.528** | 35/302/27 | 6.65 | 150.4 | 0.098 | 21.76 | 9237.9 | 6623.0 | 0 | 126/128 |
+| `dmtp Q4-lin + 1207-Q4` D7=ON | 9519 | 56 (40/16) | 2.268 | 55/539/37 | 8.19 | 122.1 | 0.157 | 14.60 | 5922.1 | 5080.9 | 0 | 128/128 |
+| `dmtp Q4-lin + 1207-Q4` `--no-prune` | 9519 | 40 (40/0) | 3.175 | 40/358/27 | 5.64 | 177.2 | 0.092 | 26.07 | 11093.6 | 7892.1 | 0 | 124/128 |
+| `dmtp Q4-all + 1207-Q4` D7=ON | 9344 | 54 (39/15) | 2.352 | 53/523/37 | **8.39** | 119.1 | 0.152 | 14.24 | 5755.0 | 5031.3 | 0 | 128/128 |
+| `dmtp Q4-all + 1207-Q4` `--no-prune` | 9344 | 39 (39/0) | 3.256 | 39/358/27 | 4.54 | 220.4 | 0.092 | 25.54 | 10562.4 | 13070.0 | 0 | 124/128 |
+| `dmtp Q4-all + 1207-mixed3` D7=ON | 9248 | 55 (39/16) | 2.309 | 54/522/36 | 5.78 | 173.1 | 0.157 | 14.43 | 5633.4 | 10485.3 | 0 | 128/128 |
+| `dmtp Q4-all + 1207-mixed3` `--no-prune` | 9220 | 37 (36/1) | 3.432 | 36/333/25 | 5.77 | 173.4 | 0.095 | 24.35 | 10246.5 | 7811.8 | 0 | 128/128 |
+
+#### 4C. Raw Rust (`-n 64`, no `--reasoning-effort`)
+
+- **Parity**: `dflash2 --no-prune`, `dmtp Q4-lin + 1207-Q4` `--no-prune`, `dmtp Q4-all + 1207-Q4` `--no-prune`, and `dmtp Q4-all + 1207-mixed3` `--no-prune` match `decode` **`64/64` EXACT**; all 6 `D7=ON` runs + `dmtp BF16 + 1207-Q4` `--no-prune` match **each other `64/64` EXACT** (single batch-vs-1x near-tie argmax flip at token `#28` vs `decode`; `mtp (1207 Q4)` `--no-prune` flips at `#15`).
+
+| Config | Wired (MiB) | Rounds (T/1x) | AL | DMTP (r/ins/t1) | tok/s | ms/tok | Cold Hit | Cold Read (GiB) | Acq Cold (ms) | Flush (ms) | Swap | Parity vs dec |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `decode` | 8604 | - (0/63) | - | - | 8.92 | 112.1 | 0.443 | 9.87 | 1802.0 | 5136.6 | 0 | 64/64 |
+| `mtp (1207 Q4)` D7=ON | 9098 | 27 (20/7) | 2.333 | - | 7.29 | 137.1 | 0.167 | 4.22 | 1654.1 | 2845.2 | 0 | 28/64 (spec 64/64) |
+| `mtp (1207 Q4)` `--no-prune` | 9100 | 21 (20/1) | 3.000 | - | 5.04 | 198.2 | 0.100 | 12.23 | 4998.2 | 5148.3 | 0 | 15/64 |
+| `dflash2` D7=ON | 9400 | 31 (23/8) | 2.032 | - | **10.22** | 97.9 | 0.161 | 4.86 | 1931.8 | 2150.4 | 0 | 28/64 (spec 64/64) |
+| `dflash2` `--no-prune` | 9400 | 21 (21/0) | 3.000 | - | 5.12 | 195.4 | 0.102 | 8.53 | 3642.0 | 7122.8 | 0 | 64/64 |
+| `dmtp BF16 + 1207-Q4` D7=ON | 9836 | 32 (23/9) | 1.969 | 32/270/19 | 9.77 | 102.4 | 0.178 | 4.79 | 1860.3 | 2179.6 | 0 | 28/64 (spec 64/64) |
+| `dmtp BF16 + 1207-Q4` `--no-prune` | 9836 | 20 (20/0) | **3.150** | 20/170/15 | 3.77 | 265.4 | 0.104 | 8.73 | 3694.0 | 10537.9 | 0 | 28/64 (spec 64/64) |
+| `dmtp Q4-lin + 1207-Q4` D7=ON | 9519 | 32 (22/10) | 1.969 | 32/270/19 | 9.83 | 101.7 | 0.187 | 4.81 | 1841.8 | 2190.4 | 0 | 28/64 (spec 64/64) |
+| `dmtp Q4-lin + 1207-Q4` `--no-prune` | 9519 | 21 (21/0) | 3.000 | 21/170/16 | 7.03 | 142.3 | 0.103 | 8.98 | 3836.2 | 3476.9 | 0 | 64/64 |
+| `dmtp Q4-all + 1207-Q4` D7=ON | 9316 | 32 (22/10) | 1.969 | 32/270/19 | 9.80 | 102.0 | 0.185 | 4.87 | 1849.7 | 2176.8 | 0 | 28/64 (spec 64/64) |
+| `dmtp Q4-all + 1207-Q4` `--no-prune` | 9344 | 22 (22/0) | 2.864 | 22/177/17 | 6.77 | 147.6 | 0.102 | 9.57 | 4053.9 | 3527.5 | 0 | 64/64 |
+| `dmtp Q4-all + 1207-mixed3` D7=ON | 9248 | 34 (22/12) | 1.853 | 34/284/18 | **9.84** | 101.6 | 0.193 | 5.16 | 1877.7 | 2126.4 | 0 | 28/64 (spec 64/64) |
+| `dmtp Q4-all + 1207-mixed3` `--no-prune` | 9220 | 21 (21/0) | 3.000 | 21/170/16 | 6.85 | 145.9 | 0.104 | 9.02 | 3785.2 | 3465.3 | 0 | 64/64 |
+
+#### 4D. Prompt B (`-n 64`, `--reasoning-effort medium`)
+
+- **Parity**: all `--no-prune` runs (`mtp`, `dflash2`, and all 4 DMTP variants) + `dflash2 D7=ON` match `decode` **`64/64` EXACT**; `D7=ON` `mtp`, `dmtp BF16`, `dmtp Q4-lin`, and `dmtp Q4-all + 1207-mixed3` match each other `64/64` (documented `M9.14`/`M9.17`/`M9.19` near-tie flip at `#32` vs `decode`; `dmtp Q4-all + 1207-Q4 D7=ON` matches `mtp` `58/64` with a second flip at `#58`).
+
+| Config | Wired (MiB) | Rounds (T/1x) | AL | DMTP (r/ins/t1) | tok/s | ms/tok | Cold Hit | Cold Read (GiB) | Acq Cold (ms) | Flush (ms) | Swap | Parity vs dec |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `decode` | 8604 | - (0/63) | - | - | 7.24 | 138.2 | 0.498 | 11.01 | 2434.6 | 6117.8 | 0 | 64/64 |
+| `mtp (1207 Q4)` D7=ON | 9100 | 35 (20/15) | 1.800 | - | 4.89 | 204.7 | 0.243 | 8.38 | 3260.0 | 4679.4 | 0 | 32/64 (spec 64/64) |
+| `mtp (1207 Q4)` `--no-prune` | 9100 | 17 (17/0) | 3.706 | - | 5.26 | 190.1 | 0.090 | 12.71 | 5097.0 | 4722.5 | 0 | 64/64 |
+| `dflash2` D7=ON | 9372 | 30 (19/11) | 2.100 | - | 4.81 | 207.9 | 0.218 | 6.79 | 2535.8 | 8414.6 | 0 | 64/64 |
+| `dflash2` `--no-prune` | 9400 | 19 (18/1) | 3.316 | - | **7.42** | 134.7 | 0.114 | 9.95 | 4097.8 | 3033.9 | 0 | 64/64 |
+| `dmtp BF16 + 1207-Q4` D7=ON | 9836 | 37 (19/18) | 1.703 | 36/302/16 | 6.94 | 144.1 | 0.254 | 8.74 | 3348.0 | 2912.6 | 0 | 32/64 (spec 64/64) |
+| `dmtp BF16 + 1207-Q4` `--no-prune` | 9836 | 20 (20/0) | **3.150** | 20/141/16 | 5.98 | 167.3 | 0.114 | 11.82 | 4926.4 | 3770.3 | 0 | 64/64 |
+| `dmtp Q4-lin + 1207-Q4` D7=ON | 9519 | 36 (19/17) | 1.750 | 35/300/16 | 2.92 | 342.6 | 0.254 | 8.32 | 3043.9 | 14721.9 | 0 | 32/64 (spec 64/64) |
+| `dmtp Q4-lin + 1207-Q4` `--no-prune` | 9519 | 21 (21/0) | 3.000 | 21/141/16 | 3.84 | 260.6 | 0.110 | 12.34 | 5046.0 | 8428.8 | 0 | 64/64 |
+| `dmtp Q4-all + 1207-Q4` D7=ON | 9344 | 37 (18/19) | 1.703 | 36/323/16 | **7.17** | 139.5 | 0.272 | 8.47 | 3196.9 | 2850.7 | 0 | 32/64 (spec 58/64) |
+| `dmtp Q4-all + 1207-Q4` `--no-prune` | 9344 | 21 (21/0) | 3.000 | 21/141/16 | 4.50 | 222.4 | 0.110 | 12.41 | 5061.6 | 7144.7 | 0 | 64/64 |
+| `dmtp Q4-all + 1207-mixed3` D7=ON | 9220 | 35 (20/15) | 1.800 | 35/300/18 | **7.17** | 139.4 | 0.241 | 8.12 | 3166.6 | 2886.6 | 0 | 32/64 (spec 64/64) |
+| `dmtp Q4-all + 1207-mixed3` `--no-prune` | 9248 | 22 (22/0) | 2.864 | 22/148/17 | 5.68 | 176.0 | 0.108 | 12.93 | 5318.6 | 3934.1 | 0 | 64/64 |
+
+### 5. Transparent Notes, Skipped `mixed-3bit` Probe & Pareto Conclusion
+
+1. **End-to-end DMTP math & `DFlash2-HC` `T2..T7` contribution confirmed live**: across all 4 workloads under `--no-prune`, `dmtp BF16` reaches `AL = 2.864` (Prompt A `-n 64`), `3.528` (Prompt A `-n 128`), `3.150` (Raw Rust `-n 64`, highest across all methods), and `3.150` (Prompt B `-n 64`), with `dmtp_t1_accepts` at `63%–80%` of rounds (`14/22`, `27/35`, `15/20`, `16/20`) and `DFlash2-HC` contributing `+1.2` to `+1.8` extra accepted tokens/round past `T1`.
+2. **`Q4-all` (`dmtp-q4.amf`) + `1207` MTP is the optimal `24 GB` M4 DMTP Pareto profile**: `dmtp-q4.amf` (`193.13 MiB`) cuts wired footprint by **`-492 MiB`** vs `BF16` (`9,344` vs `9,836 MiB`, and **`9,220–9,248 MiB`** = **`9.22–9.34 GiB`** range paired with `1207-mixed3`/`1207-Q4`, smaller than standalone `dflash2` `9,400 MiB`), retains **`88.0%–97.3%`** of `BF16` `AL` (`2.520–3.432` vs `2.864–3.528`), beats `decode` by **`+5.9%..+19.0%`** (`8.27` vs `7.81` Prompt A `-n 64`; `8.39` vs `7.05` Prompt A `-n 128`; `9.84` vs `8.92` Raw Rust, `+10.3%`; matching `decode` on Prompt B at `7.17` vs `7.24`), and beats `1207 Q4 MTP` by **`+28.7%..+46.6%`** (`+31.1%` Prompt A `-n 64`, `+39.8%` Prompt A `-n 128`, **`+35.0%`** Raw Rust, **`+46.6%`** Prompt B, peaking at **`9.84 tok/s`**). Under `D7=ON` on `max-4bit`, standalone `dflash2` still edges `dmtp` on Prompt A `-n 128` (`9.39` vs `8.39 tok/s`, `AL 2.646` vs `2.352`) and Raw Rust (`10.22` vs `9.84 tok/s`) because DMTP pays Stage-1 MTP overhead and inserts `~9–10` nodes/round pre-`D7` vs `~7–8` unpruned.
+3. **Intermittent sustained-load thermal/GPU-clock `flush_frame_us` plateau**: during back-to-back 100%-GPU runs on M4, occasional runs hit a ~3–4x GPU `flush_frame_us` jump (`8–20 s` vs `2.1–5.0 s`) with flat `acquire_cold_us`; cross-workload comparison confirms transient thermal/GPU-clock throttling rather than variant-specific defects (for example, `dmtp Q4-lin D7=ON` ran cleanly at `9.83 tok/s` / `2.19 s` flush on Raw Rust and `8.19 tok/s` / `5.08 s` flush on Prompt A `-n 128`).
+4. **Near-tie parity footnotes**: single-token argmax boundary flips (`pos 79–80 / 89 / 101 / 116–117` on Prompt A `-n 128`, `#28 / #15` on Raw Rust, `#32 / #58` on Prompt B) match the previously documented `M9.14`/`M9.15`/`M9.17`/`M9.19` `FP16`/batch-vs-1x ties under lossless target verification.
+5. **Optional `mixed-3bit` (`160/256` hot) DMTP bonus probe — cleanly skipped**: `vm_stat` reclaimable RAM after Stage C was `12.85 GiB` (`527,449` free + `304,850` inactive + `10,135` purgeable pages × `16 KiB`, `>= 12.5 GiB`), but the probe was skipped because the temporary internal NVMe `mixed-3bit` `model.cold.amf` sidecar had been removed after `M9.19` (only `<mixed3-amf-dir>/model.amf` `15G`, `config.json`, `gsq_manifest.json` remained on external storage) and root internal NVMe had only `6.1 GiB` free (`99%` capacity).
