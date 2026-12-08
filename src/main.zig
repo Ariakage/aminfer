@@ -905,6 +905,33 @@ fn writeDecodePhaseTimings(prefix: []const u8, pt: aminfer.graph.DecodePhaseTimi
     });
 }
 
+fn writeLoadPhaseTimings(prefix: []const u8, lt: aminfer.amf.LoadTimings, out: *Io.Writer) !void {
+    try out.print(
+        \\{s}.load.total_ms                {d:.3}
+        \\{s}.load.open_ms                 {d:.3}
+        \\{s}.load.mlock_ms                {d:.3}
+        \\{s}.load.pread_ms                {d:.3}
+        \\{s}.load.crc_ms                  {d:.3}
+        \\{s}.load.setup_ms                {d:.3}
+        \\{s}.load.bytes_read              {d}
+        \\{s}.load.coalesced_reads         {d}
+        \\{s}.load.workers                 {d}
+        \\{s}.load.verify_crcs             {s}
+        \\
+    , .{
+        prefix, lt.totalMs(),
+        prefix, lt.openMs(),
+        prefix, lt.mlockMs(),
+        prefix, lt.preadMs(),
+        prefix, lt.crcMs(),
+        prefix, lt.setupMs(),
+        prefix, lt.bytes_read,
+        prefix, lt.coalesced_reads,
+        prefix, lt.worker_threads,
+        prefix, if (lt.verify_crcs) "on" else "off",
+    });
+}
+
 fn parseColdExpertMinWeight(raw: []const u8) !f32 {
     const val = std.fmt.parseFloat(f32, raw) catch return error.InvalidFlagValue;
     if (!std.math.isFinite(val) or val < 0.0 or val >= 1.0) return error.InvalidFlagValue;
@@ -1721,6 +1748,7 @@ const ClusterCoordinatorCtx = struct {
         m7: M7ClusterCliFlags,
         max_tokens: u16,
         budget_override: ?aminfer.budget.Budget,
+        verify_crcs: bool,
     ) !*ClusterCoordinatorCtx {
         var ep_buf: [aminfer.expert_parallel.MAX_WORLD_SIZE - 1]aminfer.expert_parallel.PeerEndpoint = undefined;
         const peers = try m7.resolveEndpoints(&ep_buf);
@@ -1734,7 +1762,7 @@ const ClusterCoordinatorCtx = struct {
         );
         const ctx = try allocator.create(ClusterCoordinatorCtx);
         errdefer allocator.destroy(ctx);
-        ctx.store = try aminfer.graph.LoadedCpuMoeStore.loadFromFile(allocator, amf_path, gcfg, plan, budget_override);
+        ctx.store = try aminfer.graph.LoadedCpuMoeStore.loadFromFileWithVerifyCrc(allocator, amf_path, gcfg, plan, budget_override, verify_crcs);
         errdefer ctx.store.deinit(allocator);
         const eff_psk = try m7.effectivePsk();
         const top_k_cap: u32 = @max(gcfg.num_experts_per_tok, @max(gcfg.encoder_moe_top_k, gcfg.decoder_moe_top_k));
@@ -4047,6 +4075,7 @@ fn runDecodeGraph(
             cli.m7,
             @intCast(@min(@as(usize, 1024), @max(prompt_ids.len, @as(usize, 64)))),
             budget_override,
+            cli.verify_crcs,
         )
     else
         null;
@@ -4080,6 +4109,7 @@ fn runDecodeGraph(
         .ane_policy = cli.ane_policy,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
         .enable_g18_fusion = !cli.m6.no_g18_fusion,
+        .verify_crcs = cli.verify_crcs,
     });
     defer model.deinit(allocator);
     applyM6GraphRuntimeFlags(&model, cli.m6);
@@ -4397,6 +4427,7 @@ fn runDecodeGraph(
         try writeColdExpertStats("decode", cs, out);
     }
     try writeDecodePhaseTimings("decode", model.decodePhaseTimings(), out);
+    try writeLoadPhaseTimings("decode", model.loadTimings(), out);
     if (model.kvRetireEnabled()) {
         try writeRetiredKvStats(
             "decode",
@@ -4774,6 +4805,7 @@ fn runBenchDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, 
                 cli.m7,
                 @intCast(@min(@as(u32, 1024), @max(cli.prefill_tokens, @as(u32, 64)))),
                 budget_override,
+                cli.verify_crcs,
             )
         else
             null;
@@ -5606,12 +5638,13 @@ fn runPeerWorker(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, o
         @intCast(gcfg.num_experts),
         cli.partition,
     );
-    var store = try aminfer.graph.LoadedCpuMoeStore.loadFromFile(
+    var store = try aminfer.graph.LoadedCpuMoeStore.loadFromFileWithVerifyCrc(
         allocator,
         cli.amf_path,
         gcfg,
         plan,
         budget_override,
+        cli.verify_crcs,
     );
     defer store.deinit(allocator);
 
@@ -6204,6 +6237,7 @@ fn runSpecDecodeGraph(
             cli.m7,
             @intCast(@min(@as(usize, 1024), @max(prompt_ids.len, @as(usize, target_tree_cap)))),
             budget_override,
+            cli.verify_crcs,
         )
     else
         null;
@@ -6242,6 +6276,7 @@ fn runSpecDecodeGraph(
         .ane_policy = cli.ane_policy,
         .cluster_coordinator = if (cluster_ctx) |cc| &cc.coordinator else null,
         .enable_g18_fusion = !cli.m6.no_g18_fusion,
+        .verify_crcs = cli.verify_crcs,
     });
     defer model.deinit(allocator);
     applyM6GraphRuntimeFlags(&model, cli.m6);
@@ -6639,6 +6674,7 @@ fn runSpecDecodeGraph(
         try writeColdExpertStats("spec", cs, out);
     }
     try writeDecodePhaseTimings("spec", model.decodePhaseTimings(), out);
+    try writeLoadPhaseTimings("spec", model.loadTimings(), out);
     if (model.kvRetireEnabled()) {
         try writeRetiredKvStats(
             "spec",
@@ -10394,6 +10430,7 @@ fn runServeGraph(
         .ane_policy = cli.ane_policy,
         .continuous_batch_only = use_continuous,
         .enable_g18_fusion = !cli.m6.no_g18_fusion,
+        .verify_crcs = cli.verify_crcs,
     });
     defer model.deinit(allocator);
     applyM6GraphRuntimeFlags(&model, cli.m6);
@@ -10754,6 +10791,7 @@ fn runServeGraph(
         cli.max_active_requests,
         max_seq_len,
     });
+    try writeLoadPhaseTimings("serve", model.loadTimings(), out);
     try out.flush();
 
     if (batch_runner_ptr) |br| {
@@ -12930,6 +12968,7 @@ fn runChatGraph(
         .strict_live_ram = cli.strict_live_ram,
         .act_quant_policy = cli.act_quant_policy,
         .enable_g18_fusion = !cli.m6.no_g18_fusion,
+        .verify_crcs = cli.verify_crcs,
     });
     defer model.deinit(allocator);
     applyM6GraphRuntimeFlags(&model, cli.m6);
@@ -18283,4 +18322,212 @@ test "M9.20 regression: standalone DFlash2 auto-detection avoids DMTP hijack and
         try std.testing.expectEqualStrings(mtp_var_p, std_res.amf_path);
         try std.testing.expectEqual(@as(u32, 256), std_res.config.hidden_size);
     }
+}
+
+test "M9.20.1 B5 GraphModel -V/--no-verify-crc plumbing, load phase timings, and parallel coalesced F_NOCACHE parity" {
+    const alloc = std.testing.allocator;
+
+    // 1. CLI flag parsing defaults (`verify_crcs = true`) and `-V` / `--no-verify-crc` overrides.
+    {
+        const dec_def = try parseDecodeArgs(&.{ "-m", "m.amf", "-c", "c.json", "-k", "t.json" });
+        try std.testing.expect(dec_def.verify_crcs);
+        const dec_v = try parseDecodeArgs(&.{ "-m", "m.amf", "-c", "c.json", "-k", "t.json", "-V" });
+        try std.testing.expect(!dec_v.verify_crcs);
+        const dec_long = try parseDecodeArgs(&.{ "-m", "m.amf", "-c", "c.json", "-k", "t.json", "--no-verify-crc" });
+        try std.testing.expect(!dec_long.verify_crcs);
+
+        const spec_def = try parseSpecDecodeArgs(&.{ "-m", "m.amf", "-c", "c.json", "-k", "t.json" });
+        try std.testing.expect(spec_def.verify_crcs);
+        const spec_v = try parseSpecDecodeArgs(&.{ "-m", "m.amf", "-c", "c.json", "-k", "t.json", "-V" });
+        try std.testing.expect(!spec_v.verify_crcs);
+
+        const srv_def = try parseServeArgs(&.{ "-m", "m.amf" });
+        try std.testing.expect(srv_def.verify_crcs);
+        const srv_v = try parseServeArgs(&.{ "-m", "m.amf", "-V" });
+        try std.testing.expect(!srv_v.verify_crcs);
+
+        const chat_def = try parseChatCliArgs(&.{ "-m", "m.amf" });
+        try std.testing.expect(chat_def.verify_crcs);
+        const chat_v = try parseChatCliArgs(&.{ "-m", "m.amf", "-V" });
+        try std.testing.expect(!chat_v.verify_crcs);
+    }
+
+    // 2. `writeLoadPhaseTimings` formats all phase keys cleanly.
+    {
+        var aw: Io.Writer.Allocating = .init(alloc);
+        defer aw.deinit();
+        try writeLoadPhaseTimings("decode", .{
+            .open_ns = 1_500_000,
+            .mlock_ns = 12_250_000,
+            .pread_ns = 45_000_000,
+            .crc_ns = 3_750_000,
+            .setup_ns = 8_500_000,
+            .total_ns = 71_000_000,
+            .bytes_read = 16_777_216,
+            .blob_count = 64,
+            .coalesced_reads = 8,
+            .worker_threads = 4,
+            .verify_crcs = true,
+        }, &aw.writer);
+        const txt = aw.written();
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.total_ms                71.000\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.open_ms                 1.500\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.mlock_ms                12.250\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.pread_ms                45.000\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.crc_ms                  3.750\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.setup_ms                8.500\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.bytes_read              16777216\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.coalesced_reads         8\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.workers                 4\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "decode.load.verify_crcs             on\n") != null);
+    }
+
+    // 3. End-to-end GraphModel load: timings, parallel vs serial parity, CRC fail-closed, and CLI `-V`.
+    const tmp_dir = try aminfer.graph.makeTestTempDir(alloc, "m9201_b5_load");
+    defer {
+        aminfer.graph.removeTestDir(alloc, tmp_dir);
+        alloc.free(tmp_dir);
+    }
+
+    const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
+    defer alloc.free(tok_json);
+    const tok_p = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "tokenizer.json" });
+    defer alloc.free(tok_p);
+    try writeCliTestBytes(tok_p, tok_json);
+
+    var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+        .vocab_size = 264,
+        .mode = .native_recurrent,
+        .max_loops = 2,
+    });
+    defer bundle.deinit(alloc);
+
+    const cfg_json =
+        \\{"vocab_size":264,"hidden_size":64,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,"intermediate_size":128,"loop_schedule":{"mode":"native_recurrent","start_layer":1,"end_layer":3,"max_loops":2,"inject_x_init":true}}
+    ;
+    const graph_cfg = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "graph_config.json" });
+    defer alloc.free(graph_cfg);
+    try writeCliTestBytes(graph_cfg, cfg_json);
+
+    const good_amf = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "good.amf" });
+    defer alloc.free(good_amf);
+    try writeCliTestBytes(good_amf, bundle.amf_bytes);
+
+    // Corrupt a payload byte inside the last tensor blob (leaving header & directory CRCs valid).
+    const bad_blob_bytes = try alloc.dupe(u8, bundle.amf_bytes);
+    defer alloc.free(bad_blob_bytes);
+    bad_blob_bytes[bad_blob_bytes.len - 17] ^= 0x01;
+    const bad_blob_amf = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "bad_blob.amf" });
+    defer alloc.free(bad_blob_amf);
+    try writeCliTestBytes(bad_blob_amf, bad_blob_bytes);
+
+    // Corrupt a header byte -> MUST fail closed even with `.verify_crcs = false`.
+    const bad_hdr_bytes = try alloc.dupe(u8, bundle.amf_bytes);
+    defer alloc.free(bad_hdr_bytes);
+    bad_hdr_bytes[48] ^= 0x80;
+    const bad_hdr_amf = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "bad_hdr.amf" });
+    defer alloc.free(bad_hdr_amf);
+    try writeCliTestBytes(bad_hdr_amf, bad_hdr_bytes);
+
+    var gcfg = try aminfer.graph.GraphConfig.fromJson(alloc, cfg_json);
+    defer gcfg.deinit(alloc);
+
+    // Serial uncoalesced vs parallel coalesced verified loads must match bit-for-bit.
+    var m_serial = try aminfer.graph.GraphModel.loadFromFile(alloc, good_amf, gcfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .startup_canary = false,
+        .verify_crcs = true,
+        .load_workers = 1,
+        .load_coalesce_bytes = 1,
+    });
+    defer m_serial.deinit(alloc);
+
+    var m_parallel = try aminfer.graph.GraphModel.loadFromFile(alloc, good_amf, gcfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .startup_canary = false,
+        .verify_crcs = true,
+        .load_workers = 4,
+        .load_coalesce_bytes = 64 * 1024,
+    });
+    defer m_parallel.deinit(alloc);
+
+    const lt_ser = m_serial.loadTimings();
+    const lt_par = m_parallel.loadTimings();
+    try std.testing.expect(lt_ser.total_ns > 0);
+    try std.testing.expect(lt_ser.bytes_read > 0);
+    try std.testing.expect(lt_ser.blob_count > 1);
+    try std.testing.expectEqual(lt_ser.blob_count, lt_ser.coalesced_reads);
+    try std.testing.expectEqual(@as(u32, 1), lt_ser.worker_threads);
+    try std.testing.expect(lt_par.coalesced_reads < lt_par.blob_count);
+    try std.testing.expectEqual(lt_ser.bytes_read, lt_par.bytes_read);
+    try std.testing.expect(lt_par.verify_crcs);
+    try std.testing.expectEqual(m_serial.weight_shards.len, m_parallel.weight_shards.len);
+    for (m_serial.weight_shards, m_parallel.weight_shards) |s_a, s_b| {
+        try std.testing.expectEqualSlices(u8, s_a.arena.bytes(), s_b.arena.bytes());
+    }
+
+    // Corrupted blob fails closed by default (`verify_crcs = true`), succeeds with `verify_crcs = false`.
+    try std.testing.expectError(
+        error.BlobChecksumMismatch,
+        aminfer.graph.GraphModel.loadFromFile(alloc, bad_blob_amf, gcfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .startup_canary = false,
+            .load_workers = 4,
+            .load_coalesce_bytes = 64 * 1024,
+        }),
+    );
+    {
+        var m_nocrc = try aminfer.graph.GraphModel.loadFromFile(alloc, bad_blob_amf, gcfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .startup_canary = false,
+            .verify_crcs = false,
+            .load_workers = 4,
+            .load_coalesce_bytes = 64 * 1024,
+        });
+        defer m_nocrc.deinit(alloc);
+        const lt_nc = m_nocrc.loadTimings();
+        try std.testing.expect(!lt_nc.verify_crcs);
+        try std.testing.expectEqual(@as(u64, 0), lt_nc.crc_ns);
+    }
+
+    // Corrupted header fails closed even with `verify_crcs = false`.
+    try std.testing.expectError(
+        error.HeaderChecksumMismatch,
+        aminfer.graph.GraphModel.loadFromFile(alloc, bad_hdr_amf, gcfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .startup_canary = false,
+            .verify_crcs = false,
+        }),
+    );
+
+    // End-to-end CLI `runDecode` & `runSpecDecode` fail without `-V` on `bad_blob.amf`, succeed with `-V`.
+    var sink_aw: Io.Writer.Allocating = .init(alloc);
+    defer sink_aw.deinit();
+    try std.testing.expectError(
+        error.BlobChecksumMismatch,
+        runDecode(alloc, &.{ "-m", bad_blob_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "-n", "1" }, &sink_aw.writer),
+    );
+    try std.testing.expectError(
+        error.BlobChecksumMismatch,
+        runSpecDecode(alloc, &.{ "-m", bad_blob_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "-n", "1" }, &sink_aw.writer),
+    );
+
+    var dec_v_aw: Io.Writer.Allocating = .init(alloc);
+    defer dec_v_aw.deinit();
+    try runDecode(alloc, &.{ "-m", bad_blob_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "-n", "1", "-V" }, &dec_v_aw.writer);
+    const dec_v_out = dec_v_aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, dec_v_out, "decode.load.verify_crcs             off\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dec_v_out, "decode.load.crc_ms                  0.000\n") != null);
+
+    var spec_v_aw: Io.Writer.Allocating = .init(alloc);
+    defer spec_v_aw.deinit();
+    try runSpecDecode(alloc, &.{ "-m", bad_blob_amf, "-c", graph_cfg, "-k", tok_p, "-p", "hi", "-n", "1", "--no-verify-crc" }, &spec_v_aw.writer);
+    const spec_v_out = spec_v_aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, spec_v_out, "spec.load.verify_crcs             off\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, spec_v_out, "spec.load.crc_ms                  0.000\n") != null);
 }

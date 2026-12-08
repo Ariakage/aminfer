@@ -211,6 +211,16 @@ pub const GraphLoadOptions = struct {
     enable_dflare_taps: bool = false,
     /// Circular `GpuContextHistory` ring capacity in tokens (clamped to `max_seq_len`).
     dflare_ctx_hist_cap: u32 = 2048,
+
+    // M9.20.1 (`B5` / `C34`): `.amf` payload CRC-32 control & parallel `F_NOCACHE` load tuning
+    /// Verify per-blob `.amf` CRC-32 IEEE checksums during startup weight loading.
+    /// Defaults to `true` (fail-closed on payload corruption); `-V` / `--no-verify-crc`
+    /// sets `false` while keeping header/directory CRCs enforced in `AmfFile.open`.
+    verify_crcs: bool = true,
+    /// Optional reader thread count override for parallel `F_NOCACHE` blob loading (`0` = auto).
+    load_workers: u32 = 0,
+    /// Optional contiguous `F_NOCACHE` `pread` coalescing cap in bytes (`0` = default).
+    load_coalesce_bytes: usize = 0,
 };
 
 pub const M7Stats = struct {
@@ -1240,6 +1250,8 @@ pub const GraphModel = struct {
     active_ane_drain_allow_admit: bool = false,
     /// `M9.13`: zero-alloc microsecond per-phase decode timing counters.
     decode_phase_timings: DecodePhaseTimings = .{},
+    /// `M9.20.1` (`B5` / `C34`): zero-alloc per-phase startup load telemetry.
+    load_timings: amf.LoadTimings = .{},
     /// `M9.13`: signal of an asynchronously committed frame whose GPU completion
     /// has not yet been awaited (and whose `pending_frame_pins` remain held).
     pending_async_frame_sig: u64 = 0,
@@ -1488,9 +1500,18 @@ pub const GraphModel = struct {
         }
 
         pub fn loadIntoArena(self: AmfSource, entry: *const amf.TensorEntry, arena: *arena_mod.WiredArena) (amf.ParseError || amf.IoError || arena_mod.WiredArena.AllocError)![]align(page.APPLE_PAGE_SIZE) u8 {
+            return self.loadIntoArenaOpt(entry, arena, true);
+        }
+
+        pub fn loadIntoArenaOpt(
+            self: AmfSource,
+            entry: *const amf.TensorEntry,
+            arena: *arena_mod.WiredArena,
+            verify_crc: bool,
+        ) (amf.ParseError || amf.IoError || arena_mod.WiredArena.AllocError)![]align(page.APPLE_PAGE_SIZE) u8 {
             return switch (self) {
-                .bytes => |b| b.parsed.loadBlobFromBytes(b.raw, entry, arena),
-                .file => |f| f.file.loadBlob(entry, arena),
+                .bytes => |b| b.parsed.loadBlobFromBytesOpt(b.raw, entry, arena, verify_crc),
+                .file => |f| f.file.loadBlobOpt(entry, arena, verify_crc),
             };
         }
     };
@@ -1906,6 +1927,10 @@ pub const GraphModel = struct {
     pub const resetPleStats = exec_core_mod.resetPleStats;
     pub const decodePhaseTimings = exec_core_mod.decodePhaseTimings;
     pub const resetDecodePhaseTimings = exec_core_mod.resetDecodePhaseTimings;
+
+    pub fn loadTimings(self: *const GraphModel) amf.LoadTimings {
+        return self.load_timings;
+    }
     pub const aneAdmitRanks = exec_core_mod.aneAdmitRanks;
     pub const anePolicy = exec_core_mod.anePolicy;
     pub const aneAutoBypassed = exec_core_mod.aneAutoBypassed;
@@ -2126,9 +2151,20 @@ pub const LoadedCpuMoeStore = struct {
         plan: expert_parallel.ExpertPartitionPlan,
         budget_override: ?budget_mod.Budget,
     ) GraphLoadError!LoadedCpuMoeStore {
+        return loadFromFileWithVerifyCrc(allocator, amf_path, config, plan, budget_override, true);
+    }
+
+    pub fn loadFromFileWithVerifyCrc(
+        allocator: std.mem.Allocator,
+        amf_path: [:0]const u8,
+        config: GraphConfig,
+        plan: expert_parallel.ExpertPartitionPlan,
+        budget_override: ?budget_mod.Budget,
+        verify_crcs: bool,
+    ) GraphLoadError!LoadedCpuMoeStore {
         var amf_file = try amf.AmfFile.open(allocator, amf_path);
         defer amf_file.close(allocator);
-        return loadFromSource(allocator, .{ .file = .{ .file = &amf_file, .path = amf_path } }, config, plan, budget_override);
+        return loadFromSource(allocator, .{ .file = .{ .file = &amf_file, .path = amf_path } }, config, plan, budget_override, verify_crcs);
     }
 
     pub fn loadFromBytes(
@@ -2140,7 +2176,7 @@ pub const LoadedCpuMoeStore = struct {
     ) GraphLoadError!LoadedCpuMoeStore {
         var parsed = try amf.parse(allocator, amf_bytes);
         defer parsed.deinit(allocator);
-        return loadFromSource(allocator, .{ .bytes = .{ .parsed = &parsed, .raw = amf_bytes } }, config, plan, budget_override);
+        return loadFromSource(allocator, .{ .bytes = .{ .parsed = &parsed, .raw = amf_bytes } }, config, plan, budget_override, true);
     }
 
     fn loadFromSource(
@@ -2149,6 +2185,7 @@ pub const LoadedCpuMoeStore = struct {
         config: GraphConfig,
         plan: expert_parallel.ExpertPartitionPlan,
         budget_override: ?budget_mod.Budget,
+        verify_crcs: bool,
     ) GraphLoadError!LoadedCpuMoeStore {
         if (!config.hasMoeFfn()) return error.InvalidConfig;
         const num_layers: usize = config.num_hidden_layers;
@@ -2156,6 +2193,7 @@ pub const LoadedCpuMoeStore = struct {
         var name_buf: [160]u8 = undefined;
 
         var total_bytes: usize = 0;
+        var local_blob_count: usize = 0;
         for (0..num_layers) |l| {
             if (config.layerFfnKind(l) != .moe_swiglu) continue;
             for (0..num_experts) |e| {
@@ -2169,6 +2207,7 @@ pub const LoadedCpuMoeStore = struct {
                 total_bytes += try page.alignUp(@intCast(ge.blob_bytes));
                 total_bytes += try page.alignUp(@intCast(ue.blob_bytes));
                 total_bytes += try page.alignUp(@intCast(de.blob_bytes));
+                local_blob_count += 3;
             }
         }
         const arena_bytes = try page.alignUp(@max(total_bytes, page.APPLE_PAGE_SIZE));
@@ -2194,6 +2233,13 @@ pub const LoadedCpuMoeStore = struct {
             .weights = std.mem.zeroes(expert_parallel.CpuExpertWeights),
         });
 
+        const file_specs: ?[]amf.BlobLoadSpec = if (source == .file and local_blob_count > 0)
+            try allocator.alloc(amf.BlobLoadSpec, local_blob_count)
+        else
+            null;
+        defer if (file_specs) |fs| allocator.free(fs);
+        var spec_i: usize = 0;
+
         for (0..num_layers) |l| {
             if (config.layerFfnKind(l) != .moe_swiglu) continue;
             for (0..num_experts) |e| {
@@ -2205,9 +2251,24 @@ pub const LoadedCpuMoeStore = struct {
                 const dn = std.fmt.bufPrint(&name_buf, "layers.{d}.mlp.experts.{d}.down_proj", .{ l, e }) catch unreachable;
                 const de = source.findWithWeight(dn) orelse return error.MissingTensor;
                 const wdt = amfToWeightDType(try ge.dataType()) orelse return error.UnsupportedDType;
-                const g_raw = try source.loadIntoArena(ge, &w_arena);
-                const u_raw = try source.loadIntoArena(ue, &w_arena);
-                const d_raw = try source.loadIntoArena(de, &w_arena);
+                const g_raw = if (file_specs) |fs| blk: {
+                    const dst = try w_arena.allocPages(@intCast(ge.blob_bytes));
+                    fs[spec_i] = .{ .file_offset = ge.blob_offset, .dst = dst, .expected_crc32 = ge.blob_crc32 };
+                    spec_i += 1;
+                    break :blk dst;
+                } else try source.loadIntoArenaOpt(ge, &w_arena, verify_crcs);
+                const u_raw = if (file_specs) |fs| blk: {
+                    const dst = try w_arena.allocPages(@intCast(ue.blob_bytes));
+                    fs[spec_i] = .{ .file_offset = ue.blob_offset, .dst = dst, .expected_crc32 = ue.blob_crc32 };
+                    spec_i += 1;
+                    break :blk dst;
+                } else try source.loadIntoArenaOpt(ue, &w_arena, verify_crcs);
+                const d_raw = if (file_specs) |fs| blk: {
+                    const dst = try w_arena.allocPages(@intCast(de.blob_bytes));
+                    fs[spec_i] = .{ .file_offset = de.blob_offset, .dst = dst, .expected_crc32 = de.blob_crc32 };
+                    spec_i += 1;
+                    break :blk dst;
+                } else try source.loadIntoArenaOpt(de, &w_arena, verify_crcs);
                 const g_off = w_arena.offsetOf(g_raw.ptr);
                 const u_off = w_arena.offsetOf(u_raw.ptr);
                 const d_off = w_arena.offsetOf(d_raw.ptr);
@@ -2224,6 +2285,9 @@ pub const LoadedCpuMoeStore = struct {
                     },
                 };
             }
+        }
+        if (file_specs) |fs| {
+            try source.file.file.loadBlobSpecs(allocator, fs[0..spec_i], .{ .verify_crcs = verify_crcs });
         }
         const scratch_act_f32 = try allocator.alloc(f32, config.moe_intermediate_size);
         errdefer allocator.free(scratch_act_f32);

@@ -83,10 +83,18 @@ pub fn loadFromBytes(
     config: GraphConfig,
     options: GraphLoadOptions,
 ) GraphLoadError!GraphModel {
+    const t_total0 = try vmstat.nowNs();
     var parsed = try amf.Parsed.parseBytes(allocator, amf_bytes);
     defer parsed.deinit(allocator);
+    const open_ns = (try vmstat.nowNs()) -| t_total0;
     var model: GraphModel = undefined;
     try loadInternal(&model, allocator, .{ .bytes = .{ .parsed = &parsed, .raw = amf_bytes } }, config, options);
+    const total_ns = (try vmstat.nowNs()) -| t_total0;
+    model.load_timings.open_ns = open_ns;
+    model.load_timings.total_ns = total_ns;
+    const accounted = model.load_timings.open_ns +| model.load_timings.mlock_ns +|
+        model.load_timings.pread_ns +| model.load_timings.crc_ns;
+    model.load_timings.setup_ns = total_ns -| accounted;
     return model;
 }
 
@@ -96,10 +104,17 @@ pub fn loadFromFile(
     config: GraphConfig,
     options: GraphLoadOptions,
 ) GraphLoadError!GraphModel {
+    const t_total0 = try vmstat.nowNs();
     var file = try amf.AmfFile.open(allocator, amf_path);
     defer file.close(allocator);
     var model: GraphModel = undefined;
     try loadInternal(&model, allocator, .{ .file = .{ .file = &file, .path = amf_path } }, config, options);
+    const total_ns = (try vmstat.nowNs()) -| t_total0;
+    model.load_timings.open_ns = file.open_ns;
+    model.load_timings.total_ns = total_ns;
+    const accounted = model.load_timings.open_ns +| model.load_timings.mlock_ns +|
+        model.load_timings.pread_ns +| model.load_timings.crc_ns;
+    model.load_timings.setup_ns = total_ns -| accounted;
     return model;
 }
 
@@ -263,6 +278,7 @@ pub fn loadInternal(
     config: GraphConfig,
     options: GraphLoadOptions,
 ) GraphLoadError!void {
+    const t_internal0 = try vmstat.nowNs();
     try config.validate();
     if (options.max_seq_len == 0 or options.chunk_tokens == 0) return error.InvalidConfig;
     if (options.max_tree_nodes == 0 or options.max_tree_nodes > hybrid.MAX_TREE_NODES) return error.InvalidConfig;
@@ -574,6 +590,7 @@ pub fn loadInternal(
         allocator.free(weight_shards);
     }
 
+    const t_mlock0 = try vmstat.nowNs();
     var total_wired_bytes: u64 = 0;
     for (shard_sizes.items, 0..) |sz, si| {
         const aligned_sz = try page.alignUp(sz);
@@ -591,6 +608,7 @@ pub fn loadInternal(
         shards_built += 1;
         total_wired_bytes += aligned_sz;
     }
+    const weight_mlock_ns = (try vmstat.nowNs()) -| t_mlock0;
 
     const entry_offsets = try allocator.alloc(u64, entries.len);
     defer allocator.free(entry_offsets);
@@ -602,14 +620,78 @@ pub fn loadInternal(
     @memset(entry_slices, &.{});
     @memset(entry_page_slices, &.{});
 
-    for (entries, 0..) |*e, idx| {
-        const si = entry_shard[idx];
-        if (si == std.math.maxInt(u16)) continue;
-        const len: usize = @intCast(e.blob_bytes);
-        const raw = try source.loadIntoArena(e, &weight_shards[si].arena);
-        entry_offsets[idx] = weight_shards[si].arena.offsetOf(raw.ptr);
-        entry_slices[idx] = raw[0..len];
-        entry_page_slices[idx] = raw;
+    var load_timings: amf.LoadTimings = .{
+        .mlock_ns = weight_mlock_ns,
+        .verify_crcs = options.verify_crcs,
+    };
+    switch (source) {
+        .file => |f| {
+            var wired_spec_count: usize = 0;
+            for (entries, 0..) |_, idx| {
+                if (entry_shard[idx] != std.math.maxInt(u16)) wired_spec_count += 1;
+            }
+            const blob_specs = try allocator.alloc(amf.BlobLoadSpec, wired_spec_count);
+            defer allocator.free(blob_specs);
+
+            var spec_i: usize = 0;
+            for (entries, 0..) |*e, idx| {
+                const si = entry_shard[idx];
+                if (si == std.math.maxInt(u16)) continue;
+                const len: usize = @intCast(e.blob_bytes);
+                const raw = try weight_shards[si].arena.allocPages(len);
+                entry_offsets[idx] = weight_shards[si].arena.offsetOf(raw.ptr);
+                entry_slices[idx] = raw[0..len];
+                entry_page_slices[idx] = raw;
+                blob_specs[spec_i] = .{
+                    .file_offset = e.blob_offset,
+                    .dst = raw,
+                    .expected_crc32 = e.blob_crc32,
+                };
+                spec_i += 1;
+            }
+            try f.file.loadBlobSpecs(allocator, blob_specs, .{
+                .verify_crcs = options.verify_crcs,
+                .max_workers = options.load_workers,
+                .max_coalesce_bytes = options.load_coalesce_bytes,
+                .timings = &load_timings,
+            });
+            load_timings.mlock_ns = weight_mlock_ns;
+        },
+        .bytes => |b| {
+            var total_bytes: u64 = 0;
+            var blob_count: u32 = 0;
+            var copy_ns: u64 = 0;
+            var crc_ns: u64 = 0;
+            for (entries, 0..) |*e, idx| {
+                const si = entry_shard[idx];
+                if (si == std.math.maxInt(u16)) continue;
+                const len: usize = @intCast(e.blob_bytes);
+                const t0 = try vmstat.nowNs();
+                const raw = try b.parsed.loadBlobFromBytesOpt(b.raw, e, &weight_shards[si].arena, false);
+                const t1 = try vmstat.nowNs();
+                copy_ns += t1 -| t0;
+                if (options.verify_crcs) {
+                    if (amf.Crc32.hash(raw) != e.blob_crc32) {
+                        return error.BlobChecksumMismatch;
+                    }
+                    const t2 = try vmstat.nowNs();
+                    crc_ns += t2 -| t1;
+                }
+                entry_offsets[idx] = weight_shards[si].arena.offsetOf(raw.ptr);
+                entry_slices[idx] = raw[0..len];
+                entry_page_slices[idx] = raw;
+                total_bytes += len;
+                blob_count += 1;
+            }
+            load_timings.pread_ns = copy_ns;
+            load_timings.crc_ns = crc_ns;
+            load_timings.thread_pread_ns = copy_ns;
+            load_timings.thread_crc_ns = crc_ns;
+            load_timings.bytes_read = total_bytes;
+            load_timings.blob_count = blob_count;
+            load_timings.coalesced_reads = blob_count;
+            load_timings.worker_threads = if (blob_count > 0) 1 else 0;
+        },
     }
 
     // Build lookup map: entry pointer -> index.
@@ -4970,6 +5052,7 @@ pub fn loadInternal(
             max_m,
             wired_budget,
             &total_wired_bytes,
+            options.verify_crcs,
         );
     }
 
@@ -5126,6 +5209,12 @@ pub fn loadInternal(
             );
         }
     }
+
+    const internal_total_ns = (try vmstat.nowNs()) -| t_internal0;
+    load_timings.total_ns = load_timings.open_ns +| internal_total_ns;
+    const internal_accounted = load_timings.open_ns +| load_timings.mlock_ns +|
+        load_timings.pread_ns +| load_timings.crc_ns;
+    load_timings.setup_ns = load_timings.total_ns -| internal_accounted;
 
     out.* = .{
         .config = config,
@@ -5404,6 +5493,7 @@ pub fn loadInternal(
         .wp_ds_engram_emb_host = wp_ds_engram_emb_host,
         .wp_ds_engram_wkv_out_bind = wp_ds_engram_wkv_out_bind,
         .ds_active_multimodal = false,
+        .load_timings = load_timings,
     };
 }
 
@@ -5564,6 +5654,7 @@ pub fn loadStepLoraAdapters(
     max_m: u32,
     wired_budget: budget_mod.Budget,
     total_wired_bytes: *u64,
+    verify_crcs: bool,
 ) GraphLoadError!*LoopAdapterRuntime {
     var ext_file: ?amf.AmfFile = null;
     defer if (ext_file) |*f| f.close(allocator);
@@ -5589,11 +5680,19 @@ pub fn loadStepLoraAdapters(
         errdefer ea.deinit();
         const slices = try allocator.alloc([]u8, f.parsed.entries.len);
         errdefer allocator.free(slices);
+        const adapter_specs = try allocator.alloc(amf.BlobLoadSpec, f.parsed.entries.len);
+        defer allocator.free(adapter_specs);
         for (f.parsed.entries, 0..) |*e, i| {
             const len: usize = @intCast(e.blob_bytes);
-            const raw = try f.loadBlob(e, &ea);
+            const raw = try ea.allocPages(len);
             slices[i] = raw[0..len];
+            adapter_specs[i] = .{
+                .file_offset = e.blob_offset,
+                .dst = raw,
+                .expected_crc32 = e.blob_crc32,
+            };
         }
+        try f.loadBlobSpecs(allocator, adapter_specs, .{ .verify_crcs = verify_crcs });
         total_wired_bytes.* += aligned;
         ext_file = f;
         ext_arena = ea;

@@ -2,6 +2,7 @@
 //! and wired-arena loader (ADR-0006). Every section and blob is 16 KiB page
 //! aligned and protected by CRC-32 IEEE checksums.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const page = @import("../mem/page.zig");
 const arena_mod = @import("../mem/arena.zig");
@@ -317,11 +318,239 @@ pub inline fn align64(len: usize) usize {
     return (len + 63) & ~@as(usize, 63);
 }
 
+/// Hardware-accelerated CRC-32 IEEE 802.3 (ISO-HDLC, polynomial `0xEDB88320`)
+/// matching `std.hash.Crc32` bit-for-bit (`M9.20.1` B5 / C34).
+/// Uses ARMv8 `FEAT_CRC32` (`crc32x`/`crc32w`/`crc32h`/`crc32b`, unconditionally
+/// present on Apple Silicon M1–M5) on `aarch64`, with a clean fallback to
+/// `std.hash.Crc32` on targets without `.crc`.
+pub const Crc32 = struct {
+    pub const use_hw: bool = builtin.cpu.arch == .aarch64 and
+        std.Target.aarch64.featureSetHas(builtin.cpu.features, .crc);
+
+    state: if (use_hw) u32 else std.hash.Crc32,
+
+    pub inline fn isHardwareAccelerated() bool {
+        return use_hw;
+    }
+
+    pub inline fn init() Crc32 {
+        if (comptime use_hw) {
+            return .{ .state = 0xFFFF_FFFF };
+        } else {
+            return .{ .state = std.hash.Crc32.init() };
+        }
+    }
+
+    pub fn update(self: *Crc32, bytes: []const u8) void {
+        if (comptime use_hw) {
+            self.state = updateHw(self.state, bytes);
+        } else {
+            self.state.update(bytes);
+        }
+    }
+
+    pub inline fn final(self: *const Crc32) u32 {
+        if (comptime use_hw) {
+            return ~self.state;
+        } else {
+            return self.state.final();
+        }
+    }
+
+    pub fn hash(bytes: []const u8) u32 {
+        if (comptime use_hw) {
+            return ~updateHw(0xFFFF_FFFF, bytes);
+        } else {
+            return std.hash.Crc32.hash(bytes);
+        }
+    }
+
+    inline fn crc32b(crc: u32, v: u8) u32 {
+        return asm ("crc32b %[res:w], %[c:w], %[v:w]"
+            : [res] "=r" (-> u32),
+            : [c] "r" (crc),
+              [v] "r" (@as(u32, v)),
+        );
+    }
+
+    inline fn crc32h(crc: u32, v: u16) u32 {
+        return asm ("crc32h %[res:w], %[c:w], %[v:w]"
+            : [res] "=r" (-> u32),
+            : [c] "r" (crc),
+              [v] "r" (@as(u32, v)),
+        );
+    }
+
+    inline fn crc32w(crc: u32, v: u32) u32 {
+        return asm ("crc32w %[res:w], %[c:w], %[v:w]"
+            : [res] "=r" (-> u32),
+            : [c] "r" (crc),
+              [v] "r" (v),
+        );
+    }
+
+    inline fn crc32x(crc: u32, v: u64) u32 {
+        return asm ("crc32x %[res:w], %[c:w], %[v:x]"
+            : [res] "=r" (-> u32),
+            : [c] "r" (crc),
+              [v] "r" (v),
+        );
+    }
+
+    fn updateHw(init_crc: u32, bytes: []const u8) u32 {
+        var crc: u32 = init_crc;
+        var ptr: [*]const u8 = bytes.ptr;
+        var rem: usize = bytes.len;
+
+        // Align pointer to 8 bytes so bulk 64-byte loops never cross unaligned
+        // word boundaries, while supporting arbitrary unaligned slices cleanly.
+        if (rem >= 8) {
+            const misalign = @intFromPtr(ptr) & 7;
+            if (misalign != 0) {
+                var head = 8 - misalign;
+                if ((head & 1) != 0) {
+                    crc = crc32b(crc, ptr[0]);
+                    ptr += 1;
+                    rem -= 1;
+                    head -= 1;
+                }
+                if ((head & 2) != 0) {
+                    crc = crc32h(crc, std.mem.readInt(u16, ptr[0..2], .little));
+                    ptr += 2;
+                    rem -= 2;
+                    head -= 2;
+                }
+                if ((head & 4) != 0) {
+                    crc = crc32w(crc, std.mem.readInt(u32, ptr[0..4], .little));
+                    ptr += 4;
+                    rem -= 4;
+                }
+            }
+        }
+
+        // Unrolled 64-byte loop (8 x crc32x per iteration).
+        while (rem >= 64) {
+            const w: [*]align(8) const u64 = @ptrCast(@alignCast(ptr));
+            crc = crc32x(crc, w[0]);
+            crc = crc32x(crc, w[1]);
+            crc = crc32x(crc, w[2]);
+            crc = crc32x(crc, w[3]);
+            crc = crc32x(crc, w[4]);
+            crc = crc32x(crc, w[5]);
+            crc = crc32x(crc, w[6]);
+            crc = crc32x(crc, w[7]);
+            ptr += 64;
+            rem -= 64;
+        }
+
+        while (rem >= 8) {
+            const w: *align(8) const u64 = @ptrCast(@alignCast(ptr));
+            crc = crc32x(crc, w.*);
+            ptr += 8;
+            rem -= 8;
+        }
+
+        if (rem >= 4) {
+            crc = crc32w(crc, std.mem.readInt(u32, ptr[0..4], .little));
+            ptr += 4;
+            rem -= 4;
+        }
+        if (rem >= 2) {
+            crc = crc32h(crc, std.mem.readInt(u16, ptr[0..2], .little));
+            ptr += 2;
+            rem -= 2;
+        }
+        if (rem >= 1) {
+            crc = crc32b(crc, ptr[0]);
+        }
+        return crc;
+    }
+};
+
+/// One-shot hardware-accelerated CRC-32 IEEE 802.3 checksum.
+pub fn crc32(bytes: []const u8) u32 {
+    return Crc32.hash(bytes);
+}
+
+/// Zero-alloc per-phase startup load telemetry (`M9.20.1` B5 / C34).
+pub const LoadTimings = struct {
+    open_ns: u64 = 0,
+    mlock_ns: u64 = 0,
+    pread_ns: u64 = 0,
+    crc_ns: u64 = 0,
+    setup_ns: u64 = 0,
+    total_ns: u64 = 0,
+    /// Summed worker-thread nanoseconds spent in `pread` (`== pread_ns` when single-threaded).
+    thread_pread_ns: u64 = 0,
+    /// Summed worker-thread nanoseconds spent in CRC-32 (`== crc_ns` when single-threaded).
+    thread_crc_ns: u64 = 0,
+    bytes_read: u64 = 0,
+    blob_count: u32 = 0,
+    coalesced_reads: u32 = 0,
+    worker_threads: u32 = 0,
+    verify_crcs: bool = true,
+
+    pub inline fn openMs(self: LoadTimings) f64 {
+        return @as(f64, @floatFromInt(self.open_ns)) / 1_000_000.0;
+    }
+
+    pub inline fn mlockMs(self: LoadTimings) f64 {
+        return @as(f64, @floatFromInt(self.mlock_ns)) / 1_000_000.0;
+    }
+
+    pub inline fn preadMs(self: LoadTimings) f64 {
+        return @as(f64, @floatFromInt(self.pread_ns)) / 1_000_000.0;
+    }
+
+    pub inline fn crcMs(self: LoadTimings) f64 {
+        return @as(f64, @floatFromInt(self.crc_ns)) / 1_000_000.0;
+    }
+
+    pub inline fn setupMs(self: LoadTimings) f64 {
+        return @as(f64, @floatFromInt(self.setup_ns)) / 1_000_000.0;
+    }
+
+    pub inline fn totalMs(self: LoadTimings) f64 {
+        return @as(f64, @floatFromInt(self.total_ns)) / 1_000_000.0;
+    }
+
+    pub inline fn throughputGbs(self: LoadTimings) f64 {
+        const io_ns = self.pread_ns + self.crc_ns;
+        if (io_ns == 0) return 0.0;
+        return @as(f64, @floatFromInt(self.bytes_read)) / @as(f64, @floatFromInt(io_ns));
+    }
+};
+
+/// Pre-carved 16 KiB-aligned destination specification for bulk `F_NOCACHE` loading.
+pub const BlobLoadSpec = struct {
+    file_offset: u64,
+    dst: []align(page.APPLE_PAGE_SIZE) u8,
+    expected_crc32: u32,
+};
+
+pub const MAX_LOAD_WORKERS: usize = 8;
+pub const DEFAULT_LOAD_WORKERS: u32 = 4;
+pub const DEFAULT_COALESCE_BYTES: usize = 4 * 1024 * 1024;
+pub const MIN_PARALLEL_LOAD_BYTES: u64 = 1024 * 1024;
+const GIANT_SPAN_PRIORITY_BYTES: usize = 16 * 1024 * 1024;
+
+pub const LoadWiredOptions = struct {
+    verify_crcs: bool = true,
+    /// `0` = auto (`DEFAULT_LOAD_WORKERS` when `bytes >= MIN_PARALLEL_LOAD_BYTES` and `spans >= 2`,
+    /// else `1`); `1` = serial on caller thread; `2..MAX_LOAD_WORKERS` = bounded parallel workers.
+    max_workers: u32 = 0,
+    /// Maximum coalesced contiguous `pread` span in bytes (`0` = `DEFAULT_COALESCE_BYTES`;
+    /// `1` = disable multi-blob coalescing for A/B benchmarking).
+    max_coalesce_bytes: usize = 0,
+    /// Optional zero-alloc phase timing receiver.
+    timings: ?*LoadTimings = null,
+};
+
 /// Computes the CRC-32 IEEE of `hdr` with `header_crc32` treated as zero.
 pub fn computeHeaderCrc32(hdr: *const Header) u32 {
     var copy = hdr.*;
     copy.header_crc32 = 0;
-    return std.hash.Crc32.hash(std.mem.asBytes(&copy));
+    return Crc32.hash(std.mem.asBytes(&copy));
 }
 
 pub const ParseError = error{
@@ -417,11 +646,11 @@ pub const Parsed = struct {
 
         if (count > 0) {
             const dir_slice = bytes[dir_off..dir_end];
-            if (std.hash.Crc32.hash(dir_slice) != hdr.directory_crc32) {
+            if (Crc32.hash(dir_slice) != hdr.directory_crc32) {
                 return error.DirectoryChecksumMismatch;
             }
             @memcpy(std.mem.sliceAsBytes(entries), dir_slice);
-        } else if (hdr.directory_crc32 != std.hash.Crc32.hash(&.{})) {
+        } else if (hdr.directory_crc32 != Crc32.hash(&.{})) {
             return error.DirectoryChecksumMismatch;
         }
 
@@ -438,7 +667,7 @@ pub const Parsed = struct {
             const len = std.math.cast(usize, entry.blob_bytes) orelse return error.BlobOutOfBounds;
             const end = std.math.add(usize, start, len) catch return error.BlobOutOfBounds;
             if (end > bytes.len) return error.BlobOutOfBounds;
-            if (std.hash.Crc32.hash(bytes[start..end]) != entry.blob_crc32) {
+            if (Crc32.hash(bytes[start..end]) != entry.blob_crc32) {
                 return error.BlobChecksumMismatch;
             }
         }
@@ -516,7 +745,7 @@ pub const Parsed = struct {
         const data_len = std.math.cast(usize, entry.data_bytes) orelse return error.BlobOutOfBounds;
         const blob_end = std.math.add(usize, start, blob_len) catch return error.BlobOutOfBounds;
         if (blob_end > bytes.len or data_len > blob_len) return error.BlobOutOfBounds;
-        if (std.hash.Crc32.hash(bytes[start..blob_end]) != entry.blob_crc32) {
+        if (Crc32.hash(bytes[start..blob_end]) != entry.blob_crc32) {
             return error.BlobChecksumMismatch;
         }
         return bytes[start .. start + data_len];
@@ -551,6 +780,18 @@ pub const Parsed = struct {
         entry: *const TensorEntry,
         arena: *arena_mod.WiredArena,
     ) (ParseError || arena_mod.WiredArena.AllocError)![]align(page.APPLE_PAGE_SIZE) u8 {
+        return self.loadBlobFromBytesOpt(bytes, entry, arena, true);
+    }
+
+    /// Copies one blob from an in-memory `.amf` image into a 16 KiB page slice
+    /// carved from `arena`, optionally verifying its hardware CRC-32.
+    pub fn loadBlobFromBytesOpt(
+        self: *const Parsed,
+        bytes: []const u8,
+        entry: *const TensorEntry,
+        arena: *arena_mod.WiredArena,
+        verify_crc: bool,
+    ) (ParseError || arena_mod.WiredArena.AllocError)![]align(page.APPLE_PAGE_SIZE) u8 {
         _ = self;
         const start = std.math.cast(usize, entry.blob_offset) orelse return error.BlobOutOfBounds;
         const len = std.math.cast(usize, entry.blob_bytes) orelse return error.BlobOutOfBounds;
@@ -558,7 +799,7 @@ pub const Parsed = struct {
         if (end > bytes.len) return error.BlobOutOfBounds;
         const dst = try arena.allocPages(len);
         @memcpy(dst, bytes[start..end]);
-        if (std.hash.Crc32.hash(dst) != entry.blob_crc32) {
+        if (verify_crc and Crc32.hash(dst) != entry.blob_crc32) {
             return error.BlobChecksumMismatch;
         }
         return dst;
@@ -569,12 +810,15 @@ pub const Parsed = struct {
 pub const AmfFile = struct {
     fd: std.c.fd_t,
     parsed: Parsed,
+    /// Monotonic nanoseconds spent inside `AmfFile.open` (open + `F_NOCACHE` + header/dir CRC).
+    open_ns: u64 = 0,
 
     pub const OpenError = ParseError || IoError;
 
     /// Opens an `.amf` file with `F_NOCACHE`, reads and validates page 0 and
     /// the directory, and checks all alignment and overlap invariants.
     pub fn open(allocator: std.mem.Allocator, path: [:0]const u8) OpenError!AmfFile {
+        const t_open0 = monotonicNowNs();
         const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd < 0) return error.OpenFailed;
         errdefer _ = std.c.close(fd);
@@ -607,11 +851,11 @@ pub const AmfFile = struct {
             try preadExact(fd, dir_buf, hdr.directory_offset);
 
             const dir_raw_len = count * @sizeOf(TensorEntry);
-            if (std.hash.Crc32.hash(dir_buf[0..dir_raw_len]) != hdr.directory_crc32) {
+            if (Crc32.hash(dir_buf[0..dir_raw_len]) != hdr.directory_crc32) {
                 return error.DirectoryChecksumMismatch;
             }
             @memcpy(std.mem.sliceAsBytes(entries), dir_buf[0..dir_raw_len]);
-        } else if (hdr.directory_crc32 != std.hash.Crc32.hash(&.{})) {
+        } else if (hdr.directory_crc32 != Crc32.hash(&.{})) {
             return error.DirectoryChecksumMismatch;
         }
 
@@ -625,6 +869,7 @@ pub const AmfFile = struct {
                 .file_size = file_size,
                 .index = index,
             },
+            .open_ns = monotonicNowNs() -| t_open0,
         };
     }
 
@@ -667,7 +912,7 @@ pub const AmfFile = struct {
         const scratch = try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), chunk_len);
         defer allocator.free(scratch);
 
-        var hasher = std.hash.Crc32.init();
+        var hasher = Crc32.init();
         var done: usize = 0;
         while (done < blob_len) {
             const take: usize = @min(blob_len - done, chunk_len);
@@ -692,16 +937,269 @@ pub const AmfFile = struct {
         allocator: std.mem.Allocator,
         arena: *arena_mod.WiredArena,
     ) (ParseError || IoError || arena_mod.WiredArena.AllocError)![]?[]align(page.APPLE_PAGE_SIZE) u8 {
+        return self.loadWiredWithOptions(allocator, arena, .{});
+    }
+
+    /// Loads every startup-wired blob into `arena` using coalesced `F_NOCACHE`
+    /// `pread` and bounded static-thread parallel I/O + concurrent hardware
+    /// `Crc32` verification, recording optional zero-alloc `LoadTimings`.
+    pub fn loadWiredWithOptions(
+        self: *const AmfFile,
+        allocator: std.mem.Allocator,
+        arena: *arena_mod.WiredArena,
+        options: LoadWiredOptions,
+    ) (ParseError || IoError || arena_mod.WiredArena.AllocError)![]?[]align(page.APPLE_PAGE_SIZE) u8 {
+        const t_total0 = monotonicNowNs();
         const out = try allocator.alloc(?[]align(page.APPLE_PAGE_SIZE) u8, self.parsed.entries.len);
         errdefer allocator.free(out);
         @memset(out, null);
 
+        var wired_count: usize = 0;
+        for (self.parsed.entries) |*entry| {
+            if (try entry.isWired()) wired_count += 1;
+        }
+
+        const specs = try allocator.alloc(BlobLoadSpec, wired_count);
+        defer allocator.free(specs);
+
+        var si: usize = 0;
         for (self.parsed.entries, 0..) |*entry, i| {
             if (try entry.isWired()) {
-                out[i] = try self.loadBlob(entry, arena);
+                const len: usize = @intCast(entry.blob_bytes);
+                const dst = try arena.allocPages(len);
+                out[i] = dst;
+                specs[si] = .{
+                    .file_offset = entry.blob_offset,
+                    .dst = dst,
+                    .expected_crc32 = entry.blob_crc32,
+                };
+                si += 1;
             }
         }
+
+        try self.loadBlobSpecs(allocator, specs, options);
+        if (options.timings) |tm| {
+            const load_elapsed = monotonicNowNs() -| t_total0;
+            tm.total_ns = self.open_ns + tm.mlock_ns + load_elapsed;
+        }
         return out;
+    }
+
+    /// Populates pre-carved 16 KiB-aligned `WiredArena` destination slices via
+    /// coalesced `F_NOCACHE` `pread` and bounded static-thread parallel I/O +
+    /// L2-hot hardware `Crc32` verification. Cleanly joins all spawned threads
+    /// and destroys synchronization primitives on both success and error paths.
+    pub fn loadBlobSpecs(
+        self: *const AmfFile,
+        allocator: std.mem.Allocator,
+        specs: []const BlobLoadSpec,
+        options: LoadWiredOptions,
+    ) (ParseError || IoError)!void {
+        if (specs.len == 0) {
+            if (options.timings) |tm| {
+                tm.open_ns = self.open_ns;
+                tm.pread_ns = 0;
+                tm.crc_ns = 0;
+                tm.thread_pread_ns = 0;
+                tm.thread_crc_ns = 0;
+                tm.bytes_read = 0;
+                tm.blob_count = 0;
+                tm.coalesced_reads = 0;
+                tm.worker_threads = 0;
+                tm.verify_crcs = options.verify_crcs;
+            }
+            return;
+        }
+
+        var total_bytes: u64 = 0;
+        for (specs) |spec| {
+            std.debug.assert(std.mem.isAligned(@intFromPtr(spec.dst.ptr), page.APPLE_PAGE_SIZE));
+            std.debug.assert(spec.dst.len % page.APPLE_PAGE_SIZE == 0);
+            std.debug.assert(spec.file_offset % page.APPLE_PAGE_SIZE == 0);
+            total_bytes += spec.dst.len;
+        }
+
+        const effective_coalesce_cap: usize = if (options.max_coalesce_bytes == 0)
+            DEFAULT_COALESCE_BYTES
+        else if (options.max_coalesce_bytes < page.APPLE_PAGE_SIZE)
+            1
+        else
+            (options.max_coalesce_bytes / page.APPLE_PAGE_SIZE) * page.APPLE_PAGE_SIZE;
+
+        const stream_chunk_bytes: usize = if (effective_coalesce_cap >= page.APPLE_PAGE_SIZE)
+            effective_coalesce_cap
+        else
+            DEFAULT_COALESCE_BYTES;
+
+        // Pass 1: count coalesced spans.
+        var span_count: usize = 1;
+        var cur_span_bytes: usize = specs[0].dst.len;
+        for (1..specs.len) |i| {
+            if (canCoalesce(specs[i - 1], specs[i], cur_span_bytes, effective_coalesce_cap)) {
+                cur_span_bytes += specs[i].dst.len;
+            } else {
+                span_count += 1;
+                cur_span_bytes = specs[i].dst.len;
+            }
+        }
+
+        var stack_spans: [256]CoalescedSpan = undefined;
+        var heap_spans: ?[]CoalescedSpan = null;
+        defer if (heap_spans) |hs| allocator.free(hs);
+        const spans: []CoalescedSpan = if (span_count <= stack_spans.len)
+            stack_spans[0..span_count]
+        else blk: {
+            const alloc_spans = try allocator.alloc(CoalescedSpan, span_count);
+            heap_spans = alloc_spans;
+            break :blk alloc_spans;
+        };
+
+        // Pass 2: materialize coalesced spans.
+        var sp_i: usize = 0;
+        spans[0] = .{ .first_blob = 0, .blob_count = 1, .total_bytes = specs[0].dst.len };
+        for (1..specs.len) |i| {
+            if (canCoalesce(specs[i - 1], specs[i], spans[sp_i].total_bytes, effective_coalesce_cap)) {
+                spans[sp_i].blob_count += 1;
+                spans[sp_i].total_bytes += specs[i].dst.len;
+            } else {
+                sp_i += 1;
+                spans[sp_i] = .{ .first_blob = i, .blob_count = 1, .total_bytes = specs[i].dst.len };
+            }
+        }
+        std.debug.assert(sp_i + 1 == span_count);
+
+        const desired_workers: usize = blk: {
+            if (spans.len <= 1) break :blk 1;
+            if (options.max_workers == 1) break :blk 1;
+            if (options.max_workers > 1) {
+                break :blk @min(@as(usize, options.max_workers), @min(MAX_LOAD_WORKERS, spans.len));
+            }
+            if (total_bytes < MIN_PARALLEL_LOAD_BYTES) break :blk 1;
+            break :blk @min(@as(usize, DEFAULT_LOAD_WORKERS), @min(MAX_LOAD_WORKERS, spans.len));
+        };
+
+        // Schedule giant single-blob spans (e.g. end-of-file `lm_head`) ahead of
+        // small spans when running in parallel so no single worker forms a long tail.
+        if (desired_workers > 1) {
+            var front: usize = 0;
+            for (0..spans.len) |i| {
+                if (spans[i].total_bytes >= GIANT_SPAN_PRIORITY_BYTES) {
+                    if (i != front) {
+                        const tmp = spans[front];
+                        spans[front] = spans[i];
+                        spans[i] = tmp;
+                    }
+                    front += 1;
+                }
+            }
+        }
+
+        const t_wall0 = monotonicNowNs();
+        var sum_pread_ns: u64 = 0;
+        var sum_crc_ns: u64 = 0;
+        var actual_workers: usize = 1;
+
+        if (desired_workers == 1) {
+            var abort_dummy = std.atomic.Value(bool).init(false);
+            for (spans) |span| {
+                try processCoalescedSpan(
+                    self.fd,
+                    specs,
+                    span,
+                    options.verify_crcs,
+                    stream_chunk_bytes,
+                    &abort_dummy,
+                    &sum_pread_ns,
+                    &sum_crc_ns,
+                );
+            }
+        } else {
+            var state: SharedLoadState = .{
+                .fd = self.fd,
+                .specs = specs,
+                .spans = spans,
+                .verify_crcs = options.verify_crcs,
+                .stream_chunk_bytes = stream_chunk_bytes,
+                .next_span = std.atomic.Value(usize).init(0),
+                .abort = std.atomic.Value(bool).init(false),
+                .err_mutex = std.c.PTHREAD_MUTEX_INITIALIZER,
+                .first_err = null,
+                .worker_pread_ns = @splat(0),
+                .worker_crc_ns = @splat(0),
+            };
+            defer _ = std.c.pthread_mutex_destroy(&state.err_mutex);
+
+            var threads: [MAX_LOAD_WORKERS - 1]?std.Thread = @splat(null);
+            var spawned: usize = 0;
+            // LIFO defer runs BEFORE `pthread_mutex_destroy` and `state` unwind:
+            // guarantees all spawned workers observe abort and join on every path.
+            defer {
+                state.abort.store(true, .release);
+                for (0..spawned) |ti| {
+                    if (threads[ti]) |th| {
+                        th.join();
+                        threads[ti] = null;
+                    }
+                }
+            }
+
+            for (0..desired_workers - 1) |ti| {
+                if (std.Thread.spawn(.{}, loadBlobWorkerMain, .{ &state, ti + 1 })) |th| {
+                    threads[ti] = th;
+                    spawned += 1;
+                } else |_| {
+                    break;
+                }
+            }
+            actual_workers = 1 + spawned;
+
+            // Main thread participates as worker 0.
+            loadBlobWorkerMain(&state, 0);
+
+            for (0..spawned) |ti| {
+                if (threads[ti]) |th| {
+                    th.join();
+                    threads[ti] = null;
+                }
+            }
+
+            if (state.first_err) |err| return err;
+
+            for (0..actual_workers) |wi| {
+                sum_pread_ns += state.worker_pread_ns[wi];
+                sum_crc_ns += state.worker_crc_ns[wi];
+            }
+        }
+
+        const wall_ns = monotonicNowNs() -| t_wall0;
+        if (options.timings) |tm| {
+            tm.open_ns = self.open_ns;
+            tm.thread_pread_ns = sum_pread_ns;
+            tm.thread_crc_ns = sum_crc_ns;
+            tm.bytes_read = total_bytes;
+            tm.blob_count = @intCast(specs.len);
+            tm.coalesced_reads = @intCast(spans.len);
+            tm.worker_threads = @intCast(actual_workers);
+            tm.verify_crcs = options.verify_crcs;
+
+            if (!options.verify_crcs or sum_crc_ns == 0) {
+                tm.pread_ns = wall_ns;
+                tm.crc_ns = 0;
+            } else if (actual_workers == 1) {
+                tm.pread_ns = sum_pread_ns;
+                tm.crc_ns = sum_crc_ns;
+            } else {
+                const denom = sum_pread_ns + sum_crc_ns;
+                if (denom == 0) {
+                    tm.pread_ns = wall_ns;
+                    tm.crc_ns = 0;
+                } else {
+                    const crc_share: u64 = @intCast((@as(u128, wall_ns) * @as(u128, sum_crc_ns)) / @as(u128, denom));
+                    tm.crc_ns = crc_share;
+                    tm.pread_ns = wall_ns -| crc_share;
+                }
+            }
+        }
     }
 
     /// Reads one blob directly into a 16 KiB-aligned `WiredArena` slice via
@@ -711,10 +1209,40 @@ pub const AmfFile = struct {
         entry: *const TensorEntry,
         arena: *arena_mod.WiredArena,
     ) (ParseError || IoError || arena_mod.WiredArena.AllocError)![]align(page.APPLE_PAGE_SIZE) u8 {
+        return self.loadBlobOpt(entry, arena, true);
+    }
+
+    /// Reads one blob directly into a 16 KiB-aligned `WiredArena` slice via
+    /// `F_NOCACHE` `pread`, optionally verifying its hardware CRC-32 (streamed
+    /// in L2-hot chunks for multi-MiB blobs).
+    pub fn loadBlobOpt(
+        self: *const AmfFile,
+        entry: *const TensorEntry,
+        arena: *arena_mod.WiredArena,
+        verify_crc: bool,
+    ) (ParseError || IoError || arena_mod.WiredArena.AllocError)![]align(page.APPLE_PAGE_SIZE) u8 {
         const len: usize = @intCast(entry.blob_bytes);
         const dst = try arena.allocPages(len);
-        try preadExact(self.fd, dst, entry.blob_offset);
-        if (std.hash.Crc32.hash(dst) != entry.blob_crc32) {
+        if (!verify_crc) {
+            try preadExact(self.fd, dst, entry.blob_offset);
+            return dst;
+        }
+        if (len <= DEFAULT_COALESCE_BYTES) {
+            try preadExact(self.fd, dst, entry.blob_offset);
+            if (Crc32.hash(dst) != entry.blob_crc32) {
+                return error.BlobChecksumMismatch;
+            }
+            return dst;
+        }
+        var hasher = Crc32.init();
+        var done: usize = 0;
+        while (done < len) {
+            const take: usize = @min(len - done, DEFAULT_COALESCE_BYTES);
+            try preadExact(self.fd, dst[done .. done + take], entry.blob_offset + done);
+            hasher.update(dst[done .. done + take]);
+            done += take;
+        }
+        if (hasher.final() != entry.blob_crc32) {
             return error.BlobChecksumMismatch;
         }
         return dst;
@@ -742,7 +1270,7 @@ pub const AmfFile = struct {
         const buf = try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), scratch_len);
         defer allocator.free(buf);
         for (self.parsed.entries) |*entry| {
-            var hasher = std.hash.Crc32.init();
+            var hasher = Crc32.init();
             var done: u64 = 0;
             while (done < entry.blob_bytes) {
                 const take: usize = @intCast(@min(entry.blob_bytes - done, @as(u64, scratch_len)));
@@ -754,6 +1282,154 @@ pub const AmfFile = struct {
         }
     }
 };
+
+const CoalescedSpan = struct {
+    first_blob: usize,
+    blob_count: usize,
+    total_bytes: usize,
+};
+
+const BlobLoadError = ParseError || IoError;
+
+const SharedLoadState = struct {
+    fd: std.c.fd_t,
+    specs: []const BlobLoadSpec,
+    spans: []const CoalescedSpan,
+    verify_crcs: bool,
+    stream_chunk_bytes: usize,
+    next_span: std.atomic.Value(usize),
+    abort: std.atomic.Value(bool),
+    err_mutex: std.c.pthread_mutex_t,
+    first_err: ?BlobLoadError,
+    worker_pread_ns: [MAX_LOAD_WORKERS]u64,
+    worker_crc_ns: [MAX_LOAD_WORKERS]u64,
+};
+
+fn monotonicNowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.UPTIME_RAW, &ts) != 0) return 0;
+    if (ts.sec < 0 or ts.nsec < 0) return 0;
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+fn canCoalesce(
+    prev: BlobLoadSpec,
+    cur: BlobLoadSpec,
+    cur_span_bytes: usize,
+    cap: usize,
+) bool {
+    if (cap < page.APPLE_PAGE_SIZE) return false;
+    if (cur.dst.len == 0 or cur.dst.len > cap or cur_span_bytes > cap - cur.dst.len) return false;
+    if (cur.file_offset < prev.file_offset or cur.file_offset - prev.file_offset != prev.dst.len) return false;
+    const prev_addr = @intFromPtr(prev.dst.ptr);
+    const cur_addr = @intFromPtr(cur.dst.ptr);
+    if (cur_addr < prev_addr or cur_addr - prev_addr != prev.dst.len) return false;
+    return true;
+}
+
+fn processCoalescedSpan(
+    fd: std.c.fd_t,
+    specs: []const BlobLoadSpec,
+    span: CoalescedSpan,
+    verify_crcs: bool,
+    stream_chunk_bytes: usize,
+    abort: *const std.atomic.Value(bool),
+    pread_ns_out: *u64,
+    crc_ns_out: *u64,
+) (ParseError || IoError)!void {
+    const first_spec = specs[span.first_blob];
+    if (span.total_bytes == 0) {
+        if (verify_crcs) {
+            const c0 = monotonicNowNs();
+            for (0..span.blob_count) |k| {
+                const s = specs[span.first_blob + k];
+                if (Crc32.hash(s.dst) != s.expected_crc32) return error.BlobChecksumMismatch;
+            }
+            crc_ns_out.* += monotonicNowNs() -| c0;
+        }
+        return;
+    }
+
+    // Large single-blob spans stream in L2-hot chunks so CRC-32 runs while the
+    // freshly read pages are still resident in cache and another worker's error
+    // cancels long reads promptly.
+    if (span.blob_count == 1 and span.total_bytes > stream_chunk_bytes) {
+        var hasher = Crc32.init();
+        var done: usize = 0;
+        while (done < first_spec.dst.len) {
+            if (abort.load(.acquire)) return;
+            const take: usize = @min(first_spec.dst.len - done, stream_chunk_bytes);
+            const t0 = monotonicNowNs();
+            try preadExact(fd, first_spec.dst[done .. done + take], first_spec.file_offset + done);
+            const t1 = monotonicNowNs();
+            pread_ns_out.* += t1 -| t0;
+            if (verify_crcs) {
+                hasher.update(first_spec.dst[done .. done + take]);
+                const t2 = monotonicNowNs();
+                crc_ns_out.* += t2 -| t1;
+            }
+            done += take;
+        }
+        if (verify_crcs and !abort.load(.acquire)) {
+            if (hasher.final() != first_spec.expected_crc32) {
+                return error.BlobChecksumMismatch;
+            }
+        }
+        return;
+    }
+
+    const combined: []u8 = first_spec.dst.ptr[0..span.total_bytes];
+    std.debug.assert(std.mem.isAligned(@intFromPtr(combined.ptr), page.APPLE_PAGE_SIZE));
+    std.debug.assert(combined.len % page.APPLE_PAGE_SIZE == 0);
+
+    const t0 = monotonicNowNs();
+    try preadExact(fd, combined, first_spec.file_offset);
+    const t1 = monotonicNowNs();
+    pread_ns_out.* += t1 -| t0;
+
+    if (verify_crcs) {
+        for (0..span.blob_count) |k| {
+            if (abort.load(.acquire)) return;
+            const s = specs[span.first_blob + k];
+            if (Crc32.hash(s.dst) != s.expected_crc32) {
+                return error.BlobChecksumMismatch;
+            }
+        }
+        const t2 = monotonicNowNs();
+        crc_ns_out.* += t2 -| t1;
+    }
+}
+
+fn recordLoadError(state: *SharedLoadState, err: BlobLoadError) void {
+    state.abort.store(true, .release);
+    _ = std.c.pthread_mutex_lock(&state.err_mutex);
+    if (state.first_err == null) state.first_err = err;
+    _ = std.c.pthread_mutex_unlock(&state.err_mutex);
+}
+
+fn loadBlobWorkerMain(state: *SharedLoadState, worker_id: usize) void {
+    var local_pread_ns: u64 = 0;
+    var local_crc_ns: u64 = 0;
+    while (!state.abort.load(.acquire)) {
+        const span_idx = state.next_span.fetchAdd(1, .monotonic);
+        if (span_idx >= state.spans.len) break;
+        processCoalescedSpan(
+            state.fd,
+            state.specs,
+            state.spans[span_idx],
+            state.verify_crcs,
+            state.stream_chunk_bytes,
+            &state.abort,
+            &local_pread_ns,
+            &local_crc_ns,
+        ) catch |err| {
+            recordLoadError(state, err);
+            break;
+        };
+    }
+    state.worker_pread_ns[worker_id] = local_pread_ns;
+    state.worker_crc_ns[worker_id] = local_crc_ns;
+}
 
 const MAX_PREAD_CHUNK: usize = 0x7fff_c000;
 
@@ -1158,7 +1834,7 @@ pub fn resolveMetadataAlloc(
         return .{
             .bytes = bytes,
             .source = .explicit_override,
-            .crc32 = std.hash.Crc32.hash(bytes),
+            .crc32 = Crc32.hash(bytes),
         };
     }
 
@@ -1183,7 +1859,7 @@ pub fn resolveMetadataAlloc(
     return .{
         .bytes = bytes,
         .source = .sidecar,
-        .crc32 = std.hash.Crc32.hash(bytes),
+        .crc32 = Crc32.hash(bytes),
     };
 }
 
@@ -1230,7 +1906,7 @@ pub fn resolveChatTemplateJsonAlloc(
         return .{
             .bytes = bytes,
             .source = .explicit_override,
-            .crc32 = std.hash.Crc32.hash(bytes),
+            .crc32 = Crc32.hash(bytes),
         };
     }
     if (try amf_file.readMetadataAlloc(allocator, META_CHAT_TEMPLATE_JSON)) |embedded_bytes| {
@@ -1335,14 +2011,14 @@ pub fn embedMetadataIntoAmfBytes(
         const dst_off: usize = @intCast(dst_e.blob_offset);
         const blob_len: usize = @intCast(dst_e.blob_bytes);
         @memcpy(out[dst_off .. dst_off + att.payload.len], att.payload);
-        dst_e.blob_crc32 = std.hash.Crc32.hash(out[dst_off .. dst_off + blob_len]);
+        dst_e.blob_crc32 = Crc32.hash(out[dst_off .. dst_off + blob_len]);
     }
 
     const dir_slice = std.mem.sliceAsBytes(new_entries);
     if (dir_slice.len > 0) {
         @memcpy(out[dir_offset .. dir_offset + dir_slice.len], dir_slice);
     }
-    const dir_crc = std.hash.Crc32.hash(dir_slice);
+    const dir_crc = Crc32.hash(dir_slice);
 
     var hdr = parsed.header;
     hdr.tensor_count = @intCast(total_entries);
@@ -1822,7 +2498,7 @@ fn verifyMetaEntryReport(
     const scratch = try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), chunk_len);
     defer allocator.free(scratch);
 
-    var hasher = std.hash.Crc32.init();
+    var hasher = Crc32.init();
     var done: usize = 0;
     while (done < blob_len) {
         const take: usize = @min(blob_len - done, chunk_len);
@@ -3546,4 +4222,291 @@ test "L6 nextPreadChunkLen clamps >= 2 GiB spans below macOS INT_MAX EINVAL boun
     try std.testing.expectEqual(@as(usize, 0), c1 % page.APPLE_PAGE_SIZE);
     const rem = (two_gib + page.APPLE_PAGE_SIZE) - c1;
     try std.testing.expectEqual(rem, nextPreadChunkLen(rem));
+}
+
+test "B5 ARMv8 hardware Crc32 matches std.hash.Crc32 bit-for-bit across lengths, alignments, tails, and streaming" {
+    const gpa = std.testing.allocator;
+    if (builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos) {
+        try std.testing.expect(Crc32.isHardwareAccelerated());
+    }
+
+    // Standard IEEE 802.3 known vectors.
+    try std.testing.expectEqual(@as(u32, 0x0000_0000), crc32(""));
+    try std.testing.expectEqual(@as(u32, 0xCBF4_3926), crc32("123456789"));
+    try std.testing.expectEqual(std.hash.Crc32.hash("123456789"), Crc32.hash("123456789"));
+
+    // Allocate 65536 + 32 bytes filled with deterministic pseudo-random data.
+    const max_len: usize = 65536;
+    const buf = try gpa.alloc(u8, max_len + 32);
+    defer gpa.free(buf);
+    var prng = std.Random.DefaultPrng.init(0xB5C3_4A1F_9E2D_7081);
+    prng.random().bytes(buf);
+
+    // 1. Exhaustive lengths 0..512 (covering every odd tail 1..15, 64-byte loop boundary, etc.)
+    //    across all 16 unaligned start offsets 0..15.
+    for (0..16) |off| {
+        for (0..260) |len| {
+            const slice = buf[off .. off + len];
+            const expected = std.hash.Crc32.hash(slice);
+            try std.testing.expectEqual(expected, crc32(slice));
+        }
+    }
+
+    // 2. Large lengths up to 65536 (exact powers of two, +/- 1..15 odd tails, and stride samples)
+    //    across unaligned offsets.
+    const boundary_lens = [_]usize{
+        511,   512,   513,   1023,  1024,  1025,  4095,  4096,  4097,
+        16383, 16384, 16385, 32767, 32768, 32769, 65520, 65521, 65527,
+        65528, 65529, 65531, 65533, 65535, 65536,
+    };
+    for (boundary_lens) |len| {
+        for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 13 }) |off| {
+            const slice = buf[off .. off + len];
+            try std.testing.expectEqual(std.hash.Crc32.hash(slice), Crc32.hash(slice));
+        }
+    }
+
+    // Dense length sweep across 0..65536 (step 257 hits every mod-64 residue).
+    var sweep_len: usize = 0;
+    while (sweep_len <= max_len) : (sweep_len += 257) {
+        const off = sweep_len % 15;
+        const slice = buf[off .. off + sweep_len];
+        try std.testing.expectEqual(std.hash.Crc32.hash(slice), Crc32.hash(slice));
+    }
+
+    // 3. Multi-chunk streaming parity with prime, tiny, unaligned, and empty chunks.
+    const chunk_pattern = [_]usize{ 0, 1, 2, 3, 5, 7, 8, 9, 13, 15, 16, 17, 31, 63, 64, 65, 127, 1021, 4099 };
+    for ([_]usize{ 0, 1, 3, 7 }) |base_off| {
+        const full = buf[base_off .. base_off + max_len];
+        const expected = std.hash.Crc32.hash(full);
+
+        var hw = Crc32.init();
+        var sw = std.hash.Crc32.init();
+        var pos: usize = 0;
+        var pat_i: usize = 0;
+        while (pos < full.len) {
+            const take = @min(full.len - pos, chunk_pattern[pat_i % chunk_pattern.len]);
+            hw.update(full[pos .. pos + take]);
+            sw.update(full[pos .. pos + take]);
+            pos += take;
+            pat_i += 1;
+        }
+        try std.testing.expectEqual(expected, sw.final());
+        try std.testing.expectEqual(expected, hw.final());
+    }
+}
+
+test "B5 AmfFile.loadWiredWithOptions coalesces F_NOCACHE pread, runs parallel hw CRC, and fails closed on corruption" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Build an .amf image with:
+    //  - 4 contiguous wired 16 KiB tensors (coalesce into 1 span under 64 KiB cap)
+    //  - 1 cold_expert tensor (creates a disk gap -> breaks coalescing, stays null)
+    //  - 3 contiguous wired 16 KiB tensors
+    //  - 1 large 96 KiB wired tensor (exceeds 32 KiB test coalesce cap -> exercises streaming path)
+    //  - 2 trailing contiguous wired 16 KiB tensors
+    const num_entries: usize = 11;
+    const blob_pages = [num_entries]usize{ 1, 1, 1, 1, 1, 1, 1, 1, 6, 1, 1 };
+    const is_cold = [num_entries]bool{ false, false, false, false, true, false, false, false, false, false, false };
+
+    const dir_offset: usize = page.APPLE_PAGE_SIZE;
+    const dir_raw = num_entries * @sizeOf(TensorEntry);
+    const dir_bytes = try page.alignUp(dir_raw);
+    var total_blob_pages: usize = 0;
+    for (blob_pages) |p| total_blob_pages += p;
+    const total_size = dir_offset + dir_bytes + total_blob_pages * page.APPLE_PAGE_SIZE;
+
+    const image = try gpa.alloc(u8, total_size);
+    defer gpa.free(image);
+    @memset(image, 0);
+
+    var prng = std.Random.DefaultPrng.init(0xC34B_5001_2026_1208);
+    var cursor: usize = dir_offset + dir_bytes;
+    var entries_arr: [num_entries]TensorEntry = undefined;
+    var wired_bytes_expected: u64 = 0;
+    for (0..num_entries) |i| {
+        var name_buf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "layers.{d}.weight", .{i});
+        const kind: TensorKind = if (is_cold[i]) .cold_expert else .dense;
+        const blen = blob_pages[i] * page.APPLE_PAGE_SIZE;
+        var e = TensorEntry.zeroed(name, kind, .f16);
+        e.rank = 1;
+        e.shape = .{ @intCast(blen / 2), 0, 0, 0 };
+        e.data_bytes = blen;
+        e.blob_offset = cursor;
+        e.blob_bytes = blen;
+        if (is_cold[i]) {
+            e.layer = 0;
+            e.expert = 0;
+        } else {
+            wired_bytes_expected += blen;
+        }
+        prng.random().bytes(image[cursor .. cursor + blen]);
+        e.blob_crc32 = std.hash.Crc32.hash(image[cursor .. cursor + blen]);
+        entries_arr[i] = e;
+        cursor += blen;
+    }
+    @memcpy(image[dir_offset .. dir_offset + dir_raw], std.mem.sliceAsBytes(&entries_arr));
+
+    var hdr: Header = .{
+        .magic = MAGIC,
+        .version = FORMAT_VERSION,
+        .flags = 0,
+        .page_size = page.APPLE_PAGE_SIZE,
+        .checksum_algo = CHECKSUM_CRC32_IEEE,
+        .tensor_count = num_entries,
+        .reserved0 = 0,
+        .directory_offset = dir_offset,
+        .directory_bytes = dir_bytes,
+        .directory_crc32 = std.hash.Crc32.hash(image[dir_offset .. dir_offset + dir_raw]),
+        .header_crc32 = 0,
+        .model_id = @splat(0),
+        .reserved1 = 0,
+    };
+    const mid = "b5-parallel-load-test";
+    @memcpy(hdr.model_id[0..mid.len], mid);
+    hdr.header_crc32 = computeHeaderCrc32(&hdr);
+    @memcpy(image[0..@sizeOf(Header)], std.mem.asBytes(&hdr));
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "good.amf", .data = image });
+    var good_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const good_raw = try std.fmt.bufPrint(&good_buf, ".zig-cache/tmp/{s}/good.amf", .{tmp.sub_path});
+    good_buf[good_raw.len] = 0;
+    const good_path: [:0]const u8 = good_buf[0..good_raw.len :0];
+
+    var af = try AmfFile.open(gpa, good_path);
+    defer af.close(gpa);
+    try std.testing.expectEqual(wired_bytes_expected, af.totalWiredBytes());
+
+    const budget = budget_mod.Budget.compute(.{
+        .memory_bytes = 64 * 1024 * 1024,
+        .user_wire_limit = 64 * 1024 * 1024,
+        .global_user_wire_limit = 64 * 1024 * 1024,
+        .gpu_working_set_bytes = 64 * 1024 * 1024,
+        .configured_cap = null,
+        .headroom_bytes = page.APPLE_PAGE_SIZE,
+    });
+
+    // 1. Serial verified load (baseline) with coalescing disabled (max_coalesce_bytes = 1).
+    var serial_arena = try arena_mod.WiredArena.init(@intCast(wired_bytes_expected), budget);
+    defer serial_arena.deinit();
+    var t_serial: LoadTimings = .{};
+    const serial_ptrs = try af.loadWiredWithOptions(gpa, &serial_arena, .{
+        .verify_crcs = true,
+        .max_workers = 1,
+        .max_coalesce_bytes = 1,
+        .timings = &t_serial,
+    });
+    defer gpa.free(serial_ptrs);
+    try std.testing.expectEqual(@as(u32, 10), t_serial.blob_count);
+    try std.testing.expectEqual(@as(u32, 10), t_serial.coalesced_reads);
+    try std.testing.expectEqual(@as(u32, 1), t_serial.worker_threads);
+    try std.testing.expectEqual(wired_bytes_expected, t_serial.bytes_read);
+    try std.testing.expect(serial_ptrs[4] == null);
+
+    // 2. Parallel coalesced verified load (4 workers, 32 KiB coalesce cap -> merges 2+2, 2+1, 1x96KiB streamed, 2 -> 6 spans).
+    var par_arena = try arena_mod.WiredArena.init(@intCast(wired_bytes_expected), budget);
+    defer par_arena.deinit();
+    var t_par: LoadTimings = .{};
+    const par_ptrs = try af.loadWiredWithOptions(gpa, &par_arena, .{
+        .verify_crcs = true,
+        .max_workers = 4,
+        .max_coalesce_bytes = 32 * 1024,
+        .timings = &t_par,
+    });
+    defer gpa.free(par_ptrs);
+    try std.testing.expectEqual(@as(u32, 10), t_par.blob_count);
+    try std.testing.expectEqual(@as(u32, 6), t_par.coalesced_reads);
+    try std.testing.expectEqual(@as(u32, 4), t_par.worker_threads);
+    try std.testing.expect(t_par.verify_crcs);
+    try std.testing.expectEqualSlices(u8, serial_arena.bytes(), par_arena.bytes());
+    for (0..num_entries) |i| {
+        if (is_cold[i]) {
+            try std.testing.expect(par_ptrs[i] == null);
+        } else {
+            try std.testing.expectEqualSlices(u8, serial_ptrs[i].?, par_ptrs[i].?);
+        }
+    }
+
+    // 3. Parallel coalesced `-V` (`verify_crcs = false`) load: crc_ns == 0, bit-exact payload.
+    var nocrc_arena = try arena_mod.WiredArena.init(@intCast(wired_bytes_expected), budget);
+    defer nocrc_arena.deinit();
+    var t_nocrc: LoadTimings = .{};
+    const nocrc_ptrs = try af.loadWiredWithOptions(gpa, &nocrc_arena, .{
+        .verify_crcs = false,
+        .max_workers = 4,
+        .max_coalesce_bytes = 32 * 1024,
+        .timings = &t_nocrc,
+    });
+    defer gpa.free(nocrc_ptrs);
+    try std.testing.expectEqual(@as(u64, 0), t_nocrc.crc_ns);
+    try std.testing.expect(!t_nocrc.verify_crcs);
+    try std.testing.expectEqualSlices(u8, serial_arena.bytes(), nocrc_arena.bytes());
+
+    // 4. Corrupt a byte inside the streamed 96 KiB blob (entry 8) -> MUST fail closed
+    //    with `error.BlobChecksumMismatch` under both serial and parallel modes (zero leaks!).
+    const bad_blob_img = try gpa.dupe(u8, image);
+    defer gpa.free(bad_blob_img);
+    const corrupt_pos: usize = @intCast(entries_arr[8].blob_offset + 50_000);
+    bad_blob_img[corrupt_pos] ^= 0x40;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad_blob.amf", .data = bad_blob_img });
+    var bad_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const bad_raw = try std.fmt.bufPrint(&bad_buf, ".zig-cache/tmp/{s}/bad_blob.amf", .{tmp.sub_path});
+    bad_buf[bad_raw.len] = 0;
+    var bad_af = try AmfFile.open(gpa, bad_buf[0..bad_raw.len :0]);
+    defer bad_af.close(gpa);
+
+    {
+        var err_arena = try arena_mod.WiredArena.init(@intCast(wired_bytes_expected), budget);
+        defer err_arena.deinit();
+        try std.testing.expectError(
+            error.BlobChecksumMismatch,
+            bad_af.loadWiredWithOptions(gpa, &err_arena, .{ .verify_crcs = true, .max_workers = 4, .max_coalesce_bytes = 32 * 1024 }),
+        );
+    }
+    {
+        var err_arena = try arena_mod.WiredArena.init(@intCast(wired_bytes_expected), budget);
+        defer err_arena.deinit();
+        try std.testing.expectError(
+            error.BlobChecksumMismatch,
+            bad_af.loadWiredWithOptions(gpa, &err_arena, .{ .verify_crcs = true, .max_workers = 1, .max_coalesce_bytes = 32 * 1024 }),
+        );
+    }
+    // With `verify_crcs = false`, payload CRC is skipped while header/dir CRC already succeeded.
+    {
+        var skip_arena = try arena_mod.WiredArena.init(@intCast(wired_bytes_expected), budget);
+        defer skip_arena.deinit();
+        const skip_ptrs = try bad_af.loadWiredWithOptions(gpa, &skip_arena, .{ .verify_crcs = false, .max_workers = 4, .max_coalesce_bytes = 32 * 1024 });
+        defer gpa.free(skip_ptrs);
+        try std.testing.expectEqual(bad_blob_img[corrupt_pos], skip_ptrs[8].?[50_000]);
+    }
+
+    // 5. Corrupt a byte inside a coalesced small blob (entry 2) -> fails closed under parallel load.
+    const bad_small_img = try gpa.dupe(u8, image);
+    defer gpa.free(bad_small_img);
+    bad_small_img[@intCast(entries_arr[2].blob_offset + 123)] ^= 0x01;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad_small.amf", .data = bad_small_img });
+    const bad_s_raw = try std.fmt.bufPrint(&bad_buf, ".zig-cache/tmp/{s}/bad_small.amf", .{tmp.sub_path});
+    bad_buf[bad_s_raw.len] = 0;
+    var bad_s_af = try AmfFile.open(gpa, bad_buf[0..bad_s_raw.len :0]);
+    defer bad_s_af.close(gpa);
+    {
+        var err_arena = try arena_mod.WiredArena.init(@intCast(wired_bytes_expected), budget);
+        defer err_arena.deinit();
+        try std.testing.expectError(
+            error.BlobChecksumMismatch,
+            bad_s_af.loadWiredWithOptions(gpa, &err_arena, .{ .verify_crcs = true, .max_workers = 4, .max_coalesce_bytes = 64 * 1024 }),
+        );
+    }
+
+    // 6. Corrupt header byte -> `AmfFile.open` always fails closed with `HeaderChecksumMismatch`.
+    const bad_hdr_img = try gpa.dupe(u8, image);
+    defer gpa.free(bad_hdr_img);
+    bad_hdr_img[48] ^= 0x80; // model_id byte inside header
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bad_hdr.amf", .data = bad_hdr_img });
+    const bad_h_raw = try std.fmt.bufPrint(&bad_buf, ".zig-cache/tmp/{s}/bad_hdr.amf", .{tmp.sub_path});
+    bad_buf[bad_h_raw.len] = 0;
+    try std.testing.expectError(error.HeaderChecksumMismatch, AmfFile.open(gpa, bad_buf[0..bad_h_raw.len :0]));
 }
