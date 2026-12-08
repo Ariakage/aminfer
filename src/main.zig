@@ -2070,23 +2070,61 @@ fn isDmtpAmfFile(allocator: std.mem.Allocator, amf_path: [:0]const u8) ?bool {
     var af_opt: ?aminfer.amf.AmfFile = aminfer.amf.AmfFile.open(allocator, amf_path) catch null;
     if (af_opt) |*af| {
         defer af.close(allocator);
-        if (af.parsed.find("mtp_prefix_conditioner.norm.weight") != null or
-            af.parsed.find("mtp_prefix_conditioner.proj.weight") != null or
-            af.parsed.find("candidate_selector.hidden_projection.weight") != null or
-            af.parsed.find("layers.0.attn_conv.base_kernel") != null)
-        {
+        var has_mtp_prefix_cond = false;
+        var has_hc_mixer = false;
+        var has_attn_hc = false;
+        var has_fc = false;
+        var has_mtp_markers = false;
+        for (af.parsed.entries) |*entry| {
+            const name = entry.nameSlice();
+            if (std.mem.startsWith(u8, name, "mtp_prefix_conditioner.")) {
+                has_mtp_prefix_cond = true;
+            } else if (std.mem.startsWith(u8, name, "hc_mixer.")) {
+                has_hc_mixer = true;
+            } else if (std.mem.startsWith(u8, name, "layers.0.attn_hc.")) {
+                has_attn_hc = true;
+            } else if (std.mem.eql(u8, name, "fc.weight")) {
+                has_fc = true;
+            } else if (std.mem.eql(u8, name, "fc_embedding.weight") or
+                std.mem.eql(u8, name, "fc_hidden.weight") or
+                std.mem.eql(u8, name, "pre_fc_norm_embedding.weight"))
+            {
+                has_mtp_markers = true;
+            }
+        }
+        if (has_mtp_prefix_cond or (has_fc and has_hc_mixer and has_attn_hc)) {
             return true;
         }
-        if (af.parsed.find("fc_embedding.weight") != null or
-            af.parsed.find("fc_hidden.weight") != null or
-            af.parsed.find("pre_fc_norm_embedding.weight") != null)
-        {
+        if (has_mtp_markers) {
             return false;
+        }
+    }
+    return null;
+}
+
+fn hasStandaloneDFlareAmfMarkers(allocator: std.mem.Allocator, amf_path: [:0]const u8) bool {
+    var af_opt: ?aminfer.amf.AmfFile = aminfer.amf.AmfFile.open(allocator, amf_path) catch null;
+    if (af_opt) |*af| {
+        defer af.close(allocator);
+        if (af.parsed.find("layers.0.attn_conv.base_kernel") != null or
+            af.parsed.find("candidate_selector.hidden_projection.weight") != null or
+            af.parsed.find("dflare.fc.weight") != null)
+        {
+            return true;
         }
         if (af.parsed.find("fc.weight") != null and af.parsed.find("hidden_norm.weight") != null) {
             return true;
         }
     }
+    return false;
+}
+
+fn classifyDraftJsonIsDmtp(allocator: std.mem.Allocator, json_bytes: []const u8) ?bool {
+    if (isDmtpJsonConfig(allocator, json_bytes)) return true;
+    if (aminfer.dflare_dfly.detectDraftKindFromJson(json_bytes) != null) return false;
+    if (aminfer.draft.DraftConfig.fromJson(allocator, json_bytes)) |_| {
+        return false;
+    } else |_| {}
     return null;
 }
 
@@ -2099,10 +2137,7 @@ fn detectExplicitDraftIsDmtp(
         const raw = readFileAllocPosix(allocator, cp, 4 * 1024 * 1024) catch null;
         if (raw) |b| {
             defer allocator.free(b);
-            if (isDmtpJsonConfig(allocator, b)) return true;
-            if (aminfer.draft.DraftConfig.fromJson(allocator, b)) |dc| {
-                if (dc.format == .mtp) return false;
-            } else |_| {}
+            if (classifyDraftJsonIsDmtp(allocator, b)) |is_dmtp| return is_dmtp;
         }
     }
     if (amf_path_opt) |ap| {
@@ -2114,26 +2149,20 @@ fn detectExplicitDraftIsDmtp(
                     const raw = readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024) catch null;
                     if (raw) |b| {
                         defer allocator.free(b);
-                        if (isDmtpJsonConfig(allocator, b)) return true;
-                        if (aminfer.draft.DraftConfig.fromJson(allocator, b)) |dc| {
-                            if (dc.format == .mtp) return false;
-                        } else |_| {}
+                        if (classifyDraftJsonIsDmtp(allocator, b)) |is_dmtp| return is_dmtp;
                     }
                 }
             } else |_| {}
         }
         if (readEmbeddedMetaConfigJsonAlloc(allocator, ap)) |emb| {
             defer allocator.free(emb);
-            if (isDmtpJsonConfig(allocator, emb)) return true;
-            if (aminfer.draft.DraftConfig.fromJson(allocator, emb)) |dc| {
-                if (dc.format == .mtp) return false;
-            } else |_| {}
+            if (classifyDraftJsonIsDmtp(allocator, emb)) |is_dmtp| return is_dmtp;
         }
         if (isDmtpAmfFile(allocator, ap)) |amf_is_dmtp| {
             return amf_is_dmtp;
         }
         const base = std.fs.path.basename(ap);
-        if (std.mem.indexOf(u8, base, "dmtp") != null or std.mem.indexOf(u8, base, "dflash") != null) {
+        if (std.mem.indexOf(u8, base, "dmtp") != null) {
             return true;
         }
     }
@@ -2260,6 +2289,29 @@ fn findDmtpCompanionAmfAlloc(
     return null;
 }
 
+fn readStemConfigBytesAlloc(
+    allocator: std.mem.Allocator,
+    amf_path: []const u8,
+    cfg_dirs: []const []const u8,
+) !?[]u8 {
+    if (!std.mem.endsWith(u8, amf_path, ".amf")) return null;
+    const dstem = amf_path[0 .. amf_path.len - ".amf".len];
+    const exact_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{dstem}, 0);
+    defer allocator.free(exact_cfg);
+    if (fileExistsPosix(exact_cfg)) {
+        return try readFileAllocPosix(allocator, exact_cfg, 4 * 1024 * 1024);
+    }
+    const base_name = std.fs.path.basename(dstem);
+    if (base_name.len > 0) {
+        const stem_cfg_name = try std.fmt.allocPrint(allocator, "{s}_config.json", .{base_name});
+        defer allocator.free(stem_cfg_name);
+        if (try readFirstExistingConfigAlloc(allocator, cfg_dirs, &.{stem_cfg_name})) |raw| {
+            return raw;
+        }
+    }
+    return null;
+}
+
 fn readMtpConfigBytesAlloc(
     allocator: std.mem.Allocator,
     mtp_amf_path: [:0]const u8,
@@ -2274,6 +2326,9 @@ fn readMtpConfigBytesAlloc(
     }
     if (readEmbeddedMetaConfigJsonAlloc(allocator, mtp_amf_path)) |emb| {
         return emb;
+    }
+    if (try readStemConfigBytesAlloc(allocator, mtp_amf_path, cfg_dirs)) |raw| {
+        return raw;
     }
     if (gcfg.mtp_config_file) |mcf| {
         if (mcf.len > 0) {
@@ -2290,14 +2345,6 @@ fn readMtpConfigBytesAlloc(
     }
     if (try readFirstExistingConfigAlloc(allocator, cfg_dirs, &.{"mtp_config.json"})) |raw| {
         return raw;
-    }
-    if (std.mem.endsWith(u8, mtp_amf_path, ".amf")) {
-        const dstem = mtp_amf_path[0 .. mtp_amf_path.len - ".amf".len];
-        const sc = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{dstem}, 0);
-        defer allocator.free(sc);
-        if (fileExistsPosix(sc)) {
-            return try readFileAllocPosix(allocator, sc, 4 * 1024 * 1024);
-        }
     }
     const anchor_path: []const u8 = config_path orelse amf_path_target;
     const stem_opt: ?[]const u8 = if (std.mem.endsWith(u8, anchor_path, ".amf"))
@@ -2325,21 +2372,8 @@ fn readDmtpConfigBytesAlloc(
     if (explicit_cfg_override) |p| {
         return try readFileAllocPosix(allocator, p, 4 * 1024 * 1024);
     }
-    if (std.mem.endsWith(u8, dmtp_amf_path, ".amf")) {
-        const dstem = dmtp_amf_path[0 .. dmtp_amf_path.len - ".amf".len];
-        const exact_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{dstem}, 0);
-        defer allocator.free(exact_cfg);
-        if (fileExistsPosix(exact_cfg)) {
-            return try readFileAllocPosix(allocator, exact_cfg, 4 * 1024 * 1024);
-        }
-        const base_name = std.fs.path.basename(dstem);
-        if (base_name.len > 0) {
-            const stem_cfg_name = try std.fmt.allocPrint(allocator, "{s}_config.json", .{base_name});
-            defer allocator.free(stem_cfg_name);
-            if (try readFirstExistingConfigAlloc(allocator, cfg_dirs, &.{stem_cfg_name})) |raw| {
-                return raw;
-            }
-        }
+    if (try readStemConfigBytesAlloc(allocator, dmtp_amf_path, cfg_dirs)) |raw| {
+        return raw;
     }
     if (try readFirstExistingConfigAlloc(allocator, cfg_dirs, &.{"dmtp_config.json"})) |raw| {
         return raw;
@@ -2541,34 +2575,31 @@ fn resolveStandardDraftSpecAlloc(
     } else if (readEmbeddedMetaConfigJsonAlloc(allocator, amf_path)) |emb| {
         cfg_bytes_owned = emb;
     } else {
-        if (gcfg_opt) |gcfg| {
-            if (gcfg.mtp_config_file) |mcf| {
-                if (mcf.len > 0) {
-                    const g_cfg = try resolveRelativeModelFileAlloc(allocator, mcf, config_path, amf_path_target);
-                    defer allocator.free(g_cfg);
-                    if (fileExistsPosix(g_cfg)) {
-                        cfg_bytes_owned = try readFileAllocPosix(allocator, g_cfg, 4 * 1024 * 1024);
+        const draft_dir = std.fs.path.dirname(amf_path) orelse ".";
+        const cand_dirs = [_][]const u8{ draft_dir, dir, target_dir };
+        if (explicit_mode == .mtp or explicit_mode == null) {
+            cfg_bytes_owned = try readStemConfigBytesAlloc(allocator, amf_path, &cand_dirs);
+        }
+        if (cfg_bytes_owned == null) {
+            if (gcfg_opt) |gcfg| {
+                if (gcfg.mtp_config_file) |mcf| {
+                    if (mcf.len > 0) {
+                        const g_cfg = try resolveRelativeModelFileAlloc(allocator, mcf, config_path, amf_path_target);
+                        defer allocator.free(g_cfg);
+                        if (fileExistsPosix(g_cfg)) {
+                            cfg_bytes_owned = try readFileAllocPosix(allocator, g_cfg, 4 * 1024 * 1024);
+                        }
                     }
                 }
             }
         }
         if (cfg_bytes_owned == null and (explicit_mode == .mtp or explicit_mode == null)) {
-            const draft_dir = std.fs.path.dirname(amf_path) orelse ".";
-            const cand_dirs = [_][]const u8{ draft_dir, dir, target_dir };
             for (cand_dirs) |cd| {
                 const sib_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}/mtp_config.json", .{cd}, 0);
                 defer allocator.free(sib_cfg);
                 if (fileExistsPosix(sib_cfg)) {
                     cfg_bytes_owned = try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
                     break;
-                }
-            }
-            if (cfg_bytes_owned == null and std.mem.endsWith(u8, amf_path, ".amf")) {
-                const dstem = amf_path[0 .. amf_path.len - ".amf".len];
-                const sc = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{dstem}, 0);
-                defer allocator.free(sc);
-                if (fileExistsPosix(sc)) {
-                    cfg_bytes_owned = try readFileAllocPosix(allocator, sc, 4 * 1024 * 1024);
                 }
             }
             if (cfg_bytes_owned == null) {
@@ -2697,21 +2728,8 @@ fn readDFlareExternalConfigAlloc(
     cfg_dirs: []const []const u8,
     gcfg: *const aminfer.graph.GraphConfig,
 ) !?[]u8 {
-    if (std.mem.endsWith(u8, amf_path, ".amf")) {
-        const dstem = amf_path[0 .. amf_path.len - ".amf".len];
-        const exact_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{dstem}, 0);
-        defer allocator.free(exact_cfg);
-        if (fileExistsPosix(exact_cfg)) {
-            return try readFileAllocPosix(allocator, exact_cfg, 4 * 1024 * 1024);
-        }
-        const base_name = std.fs.path.basename(dstem);
-        if (base_name.len > 0) {
-            const stem_cfg_name = try std.fmt.allocPrint(allocator, "{s}_config.json", .{base_name});
-            defer allocator.free(stem_cfg_name);
-            if (try readFirstExistingConfigAlloc(allocator, cfg_dirs, &.{stem_cfg_name})) |raw| {
-                return raw;
-            }
-        }
+    if (try readStemConfigBytesAlloc(allocator, amf_path, cfg_dirs)) |raw| {
+        return raw;
     }
     const cfg_candidates: [3][]const u8 = if (gcfg.is_glm5_next or gcfg.is_qwen4_exp)
         .{ "dflash2_config.json", "dflare_config.json", "dflash_config.json" }
@@ -2792,6 +2810,18 @@ fn resolveM82DraftSpecAlloc(
                         if (cfg_bytes == null) cfg_bytes = raw else allocator.free(raw);
                     } else {
                         allocator.free(raw);
+                    }
+                }
+            }
+            if (detected_mode == null and draft_config_override == null) {
+                if (hasStandaloneDFlareAmfMarkers(allocator, da_path)) {
+                    detected_mode = .dflare;
+                } else {
+                    const base = std.fs.path.basename(da_path);
+                    if (std.mem.indexOf(u8, base, "dfly2") != null) {
+                        detected_mode = .dfly2;
+                    } else if (std.mem.indexOf(u8, base, "dflash") != null or std.mem.indexOf(u8, base, "dflare") != null) {
+                        detected_mode = .dflare;
                     }
                 }
             }
@@ -18079,5 +18109,178 @@ test "M9.20 end-to-end runSpecDecode -M dmtp parity vs runDecode with synthetic 
         const spec_text = extractCliLineValue(spec_out, "spec.text") orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings(dec_tokens, spec_tokens);
         try std.testing.expectEqualStrings(dec_text, spec_text);
+    }
+}
+
+test "M9.20 regression: standalone DFlash2 auto-detection avoids DMTP hijack and MTP/DFlare stem config precedence" {
+    const alloc = std.testing.allocator;
+    const tmp_root = try aminfer.graph.makeTestTempDir(alloc, "m920_cli_reg");
+    defer {
+        aminfer.graph.removeTestDir(alloc, tmp_root);
+        alloc.free(tmp_root);
+    }
+
+    const q4_cfg_json =
+        \\{"model_type":"qwen4_exp","vocab_size":512,"hidden_size":128,"num_hidden_layers":4,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":32,"linear_value_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64,"hc_count":4,"hc_lowrank":16,"mtp":{"amf_file":"mtp.amf","config_file":"mtp_config.json"}}
+    ;
+    var q4_gcfg = try aminfer.graph.GraphConfig.fromJson(alloc, q4_cfg_json);
+    defer q4_gcfg.deinit(alloc);
+
+    const dflash2_cfg_json =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","draft_kind":"dflash2","dflare_format":"dflash2","dflash_version":2,"num_hidden_layers":5,"hidden_size":128,"intermediate_size":256,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"dflash_config":{"block_size":8,"target_layer_ids":[0,1,2,3],"mask_token_id":120}}
+    ;
+    const dmtp_cfg_json =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","draft_kind":"dflash2","dflare_format":"dflash2","dflash_version":2,"num_hidden_layers":5,"hidden_size":128,"intermediate_size":256,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"block_size":8,"target_layer_ids":[0,1,2,3],"mask_token_id":120,"mtp":true,"mtp_prefix":true,"mtp_t1_residual":true}
+    ;
+    const mtp_cfg_generic_json =
+        \\{"draft_format":"qwen4_exp_mtp","num_hidden_layers":1,"hidden_size":128,"intermediate_size":256,"vocab_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"hc_count":4,"hc_lowrank":16,"output_gate_type":"sigmoid","indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64}
+    ;
+    const mtp_cfg_variant_json =
+        \\{"draft_format":"qwen4_exp_mtp","num_hidden_layers":1,"hidden_size":256,"intermediate_size":512,"vocab_size":512,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"hc_count":4,"hc_lowrank":16,"output_gate_type":"sigmoid","indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64}
+    ;
+    const eagle3_cfg_json =
+        \\{"architectures":["Eagle3DraftModel"],"vocab_size":512,"hidden_size":128,"intermediate_size":256,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32}
+    ;
+
+    const dummy_f16 = try alloc.alloc(u8, 64);
+    defer alloc.free(dummy_f16);
+    @memset(dummy_f16, 0x3c);
+
+    // Standalone DFlash2 AMF with all DFlash2 markers (`fc.weight`, `hidden_norm.weight`,
+    // `layers.0.attn_conv.base_kernel`, `candidate_selector.hidden_projection.weight`), NO DMTP tensors.
+    const dflash2_amf_bytes = try aminfer.graph.buildTestAmf(alloc, "cli-standalone-dflash2", &.{
+        .{ .name = "fc.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 4, 8, 0, 0 }, .ndim = 2, .bytes = dummy_f16 },
+        .{ .name = "hidden_norm.weight", .kind = .norm, .dtype = .bf16, .shape = .{ 4, 0, 0, 0 }, .ndim = 1, .bytes = dummy_f16[0..8] },
+        .{ .name = "layers.0.attn_conv.base_kernel", .kind = .dense, .dtype = .bf16, .layer = 0, .shape = .{ 2, 2, 4, 0 }, .ndim = 3, .bytes = dummy_f16[0..32] },
+        .{ .name = "candidate_selector.hidden_projection.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 4, 4, 0, 0 }, .ndim = 2, .bytes = dummy_f16[0..32] },
+    });
+    defer alloc.free(dflash2_amf_bytes);
+
+    const dflash2_emb_bytes = try aminfer.amf.embedMetadataIntoAmfBytes(alloc, dflash2_amf_bytes, &.{
+        .{ .name = aminfer.amf.META_CONFIG_JSON, .payload = dflash2_cfg_json },
+    });
+    defer alloc.free(dflash2_emb_bytes);
+
+    // DMTP AMFs (by `mtp_prefix_conditioner.*`, and by `hc_mixer.* + layers.0.attn_hc.* + fc.weight`).
+    const dmtp_cond_bytes = try aminfer.graph.buildTestAmf(alloc, "cli-dmtp-cond", &.{
+        .{ .name = "mtp_prefix_conditioner.norm.weight", .kind = .norm, .dtype = .bf16, .shape = .{ 4, 0, 0, 0 }, .ndim = 1, .bytes = dummy_f16[0..8] },
+    });
+    defer alloc.free(dmtp_cond_bytes);
+
+    const dmtp_hc_bytes = try aminfer.graph.buildTestAmf(alloc, "cli-dmtp-hc", &.{
+        .{ .name = "fc.weight", .kind = .dense, .dtype = .bf16, .shape = .{ 4, 8, 0, 0 }, .ndim = 2, .bytes = dummy_f16 },
+        .{ .name = "hc_mixer.hc_norm.weight", .kind = .norm, .dtype = .bf16, .shape = .{ 4, 0, 0, 0 }, .ndim = 1, .bytes = dummy_f16[0..8] },
+        .{ .name = "layers.0.attn_hc.hc_norm.weight", .kind = .norm, .dtype = .bf16, .layer = 0, .shape = .{ 4, 0, 0, 0 }, .ndim = 1, .bytes = dummy_f16[0..8] },
+    });
+    defer alloc.free(dmtp_hc_bytes);
+
+    const model_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "model.amf" });
+    defer alloc.free(model_p);
+    const cfg_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "config.json" });
+    defer alloc.free(cfg_p);
+    const dflash2_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "dflash2.amf" });
+    defer alloc.free(dflash2_p);
+    const dflash2_cfg_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "dflash2_config.json" });
+    defer alloc.free(dflash2_cfg_p);
+    const dflash_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "dflash.amf" });
+    defer alloc.free(dflash_p);
+    const dflash2_emb_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "standalone_emb.amf" });
+    defer alloc.free(dflash2_emb_p);
+    const eagle3_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "eagle3.amf" });
+    defer alloc.free(eagle3_p);
+    const eagle3_cfg_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "eagle3_config.json" });
+    defer alloc.free(eagle3_cfg_p);
+    const dmtp_cond_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "custom_stage2_cond.amf" });
+    defer alloc.free(dmtp_cond_p);
+    const dmtp_hc_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "custom_stage2_hc.amf" });
+    defer alloc.free(dmtp_hc_p);
+    const dmtp_q4_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "dmtp-q4.amf" });
+    defer alloc.free(dmtp_q4_p);
+    const dmtp_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "dmtp.amf" });
+    defer alloc.free(dmtp_p);
+    const dmtp_cfg_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "dmtp_config.json" });
+    defer alloc.free(dmtp_cfg_p);
+    const mtp_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "mtp.amf" });
+    defer alloc.free(mtp_p);
+    const mtp_cfg_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "mtp_config.json" });
+    defer alloc.free(mtp_cfg_p);
+    const mtp_var_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "mtp-variant.amf" });
+    defer alloc.free(mtp_var_p);
+    const mtp_var_cfg_p = try std.fs.path.joinZ(alloc, &.{ tmp_root, "mtp-variant_config.json" });
+    defer alloc.free(mtp_var_cfg_p);
+
+    try writeCliTestBytes(model_p, "stub-model");
+    try writeCliTestBytes(cfg_p, q4_cfg_json);
+    try writeCliTestBytes(dflash2_p, dflash2_amf_bytes);
+    try writeCliTestBytes(dflash2_cfg_p, dflash2_cfg_json);
+    try writeCliTestBytes(dflash_p, dflash2_amf_bytes);
+    try writeCliTestBytes(dflash2_emb_p, dflash2_emb_bytes);
+    try writeCliTestBytes(eagle3_p, "stub-eagle3");
+    try writeCliTestBytes(eagle3_cfg_p, eagle3_cfg_json);
+    try writeCliTestBytes(dmtp_cond_p, dmtp_cond_bytes);
+    try writeCliTestBytes(dmtp_hc_p, dmtp_hc_bytes);
+    try writeCliTestBytes(dmtp_q4_p, "stub-dmtp-q4");
+
+    // 1. Auto-mode (`explicit_mode = null`) without sibling `mtp.amf`:
+    //    `dflash2.amf`, `dflash.amf`, embedded `standalone_emb.amf`, and `eagle3.amf` must NOT be DMTP.
+    try std.testing.expect(!detectExplicitDraftIsDmtp(alloc, dflash2_p, null));
+    try std.testing.expect(!detectExplicitDraftIsDmtp(alloc, dflash2_p, dflash2_cfg_p));
+    try std.testing.expect(!detectExplicitDraftIsDmtp(alloc, dflash_p, null));
+    try std.testing.expect(!detectExplicitDraftIsDmtp(alloc, dflash2_emb_p, null));
+    try std.testing.expect(!detectExplicitDraftIsDmtp(alloc, eagle3_p, eagle3_cfg_p));
+    {
+        var res = (try resolveM82DraftSpecAlloc(alloc, null, dflash2_p, null, cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer res.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, res.mode);
+        try std.testing.expectEqualStrings(dflash2_p, res.amf_path.?);
+        try std.testing.expectEqualStrings(dflash2_cfg_json, res.config_bytes.?);
+
+        try std.testing.expect((try resolveDmtpDraftSpecAlloc(alloc, null, dflash2_p, null, null, null, null, cfg_p, model_p, &q4_gcfg)) == null);
+
+        var res_nojson = (try resolveM82DraftSpecAlloc(alloc, null, dflash_p, null, cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer res_nojson.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, res_nojson.mode);
+        try std.testing.expectEqualStrings(dflash_p, res_nojson.amf_path.?);
+    }
+
+    // 2. Real-shaped DMTP artifacts (`mtp_prefix_conditioner.*`, `hc_mixer + attn_hc + fc.weight`,
+    //    `dmtp-q4.amf`, or `dmtp_config.json`) ARE detected as DMTP.
+    try writeCliTestBytes(dmtp_p, dmtp_cond_bytes);
+    try writeCliTestBytes(dmtp_cfg_p, dmtp_cfg_json);
+    try std.testing.expect(detectExplicitDraftIsDmtp(alloc, dmtp_cond_p, null));
+    try std.testing.expect(detectExplicitDraftIsDmtp(alloc, dmtp_hc_p, null));
+    try std.testing.expect(detectExplicitDraftIsDmtp(alloc, dmtp_q4_p, null));
+    try std.testing.expect(detectExplicitDraftIsDmtp(alloc, dflash2_emb_p, dmtp_cfg_p));
+
+    // 3. Auto-mode (`explicit_mode = null`) WITH sibling `mtp.amf` + `dmtp.amf`:
+    //    standalone `dflash2.amf` still resolves as `.dflare`, never `.dmtp`.
+    try writeCliTestBytes(mtp_p, "stub-mtp");
+    try writeCliTestBytes(mtp_cfg_p, mtp_cfg_generic_json);
+    try std.testing.expect(!detectExplicitDraftIsDmtp(alloc, dflash2_p, null));
+    {
+        var res_with_mtp = (try resolveM82DraftSpecAlloc(alloc, null, dflash2_p, null, cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer res_with_mtp.deinit(alloc);
+        try std.testing.expectEqual(aminfer.draft.DraftMode.dflare, res_with_mtp.mode);
+        try std.testing.expectEqualStrings(dflash2_p, res_with_mtp.amf_path.?);
+        try std.testing.expect((try resolveDmtpDraftSpecAlloc(alloc, null, dflash2_p, null, null, null, null, cfg_p, model_p, &q4_gcfg)) == null);
+    }
+
+    // 4. Stem-matched `{dstem}_config.json` beats `gcfg.mtp_config_file` / generic `mtp_config.json`.
+    try writeCliTestBytes(mtp_var_p, "stub-mtp-variant");
+    try writeCliTestBytes(mtp_var_cfg_p, mtp_cfg_variant_json);
+    {
+        const raw_cfg = (try readMtpConfigBytesAlloc(alloc, mtp_var_p, null, &.{tmp_root}, cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(raw_cfg);
+        try std.testing.expectEqualStrings(mtp_cfg_variant_json, raw_cfg);
+
+        var dmtp_res = (try resolveDmtpDraftSpecAlloc(alloc, .dmtp, mtp_var_p, null, null, null, null, cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer dmtp_res.deinit(alloc);
+        try std.testing.expectEqualStrings(mtp_var_p, dmtp_res.mtp_amf_path);
+        try std.testing.expectEqual(@as(u32, 256), dmtp_res.mtp_config.hidden_size);
+
+        var std_res = (try resolveStandardDraftSpecAlloc(alloc, .mtp, mtp_var_p, null, cfg_p, model_p, &q4_gcfg)) orelse return error.TestUnexpectedResult;
+        defer std_res.deinit(alloc);
+        try std.testing.expectEqualStrings(mtp_var_p, std_res.amf_path);
+        try std.testing.expectEqual(@as(u32, 256), std_res.config.hidden_size);
     }
 }
