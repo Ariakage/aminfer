@@ -565,18 +565,27 @@ kernel void ami_gdn_tree_verify(const device half *q [[buffer(0)]],
     threadgroup uchar tg_depth[64];
     threadgroup uchar tg_path[64];
     threadgroup uint tg_path_len;
+    threadgroup uchar tg_chain_ok[2];
     threadgroup float tg_q_fac[64];
     threadgroup float tg_k_fac[64];
     threadgroup float tg_alpha[64];
     threadgroup float tg_beta[64];
 
+    bool chain_ok = true;
     if (tid < p.num_nodes) {
         const ulong m = ancestor_masks[tid];
         tg_masks[tid] = m;
         tg_depth[tid] = uchar(popcount(m));
+        chain_ok = (tid < 64u) && (m == ((~0ul) >> (63u - tid)));
         const ulong gb_idx = ulong(tid) * p.num_v_heads + vh;
         tg_alpha[tid] = exp(g[gb_idx]);
         tg_beta[tid] = hybrid_sigmoid(beta[gb_idx]);
+    }
+    if (sg_id < 2u) {
+        const bool sg_ok = simd_all(chain_ok);
+        if (lane == 0u) {
+            tg_chain_ok[sg_id] = sg_ok ? uchar(1u) : uchar(0u);
+        }
     }
     // Precompute per-node L2 normalization factors cooperatively across 8 simdgroups.
     for (uint node = sg_id; node < p.num_nodes; node += 8u) {
@@ -620,6 +629,123 @@ kernel void ami_gdn_tree_verify(const device half *q [[buffer(0)]],
                 }
             }
         }
+    }
+
+    // O(M) 0-ULP single-pass fast path for linear draft chains
+    // (`ancestor_masks[i] == (~0ul) >> (63 - i)` for all `0 <= i < num_nodes`,
+    // i.e. `parent_ids[0] == 0` and `parent_ids[i] == i - 1` for `1 <= i < M`).
+    const bool is_linear_chain = (p.num_nodes <= 64u) && (tg_chain_ok[0] != 0u) && (tg_chain_ok[1] != 0u);
+    if (is_linear_chain) {
+        if (active_dv) {
+            for (uint node = 0u; node < p.num_nodes; node++) {
+                const float alpha = tg_alpha[node];
+                const float beta_sig = tg_beta[node];
+                const float k_fac = tg_k_fac[node];
+                const ulong k_off = (ulong(node) * p.num_k_heads + kh) * d_k;
+                const ulong v_idx = (ulong(node) * p.num_v_heads + vh) * d_v + dv;
+                const float v_val = float(v[v_idx]);
+
+                float pred_acc = 0.0f;
+                float k_reg[8];
+                if (GDN_HEAD_K_DIM == 64u) {
+                    for (uint r = 0u; r < 2u; r++) {
+                        const uint dk = lane + r * 32u;
+                        const float kv = float(k[k_off + dk]) * k_fac;
+                        k_reg[r] = kv;
+                        s_init[r] *= alpha;
+                        pred_acc = fma(s_init[r], kv, pred_acc);
+                    }
+                } else if (GDN_HEAD_K_DIM == 128u) {
+                    for (uint r = 0u; r < 4u; r++) {
+                        const uint dk = lane + r * 32u;
+                        const float kv = float(k[k_off + dk]) * k_fac;
+                        k_reg[r] = kv;
+                        s_init[r] *= alpha;
+                        pred_acc = fma(s_init[r], kv, pred_acc);
+                    }
+                } else {
+                    for (uint r = 0u; r < 8u; r++) {
+                        const uint dk = lane + r * 32u;
+                        if (dk < d_k) {
+                            const float kv = float(k[k_off + dk]) * k_fac;
+                            k_reg[r] = kv;
+                            s_init[r] *= alpha;
+                            pred_acc = fma(s_init[r], kv, pred_acc);
+                        } else {
+                            k_reg[r] = 0.0f;
+                        }
+                    }
+                }
+
+                const float pred_v = simd_sum(pred_acc);
+                const float delta = beta_sig * (v_val - pred_v);
+
+                if (GDN_HEAD_K_DIM == 64u) {
+                    for (uint r = 0u; r < 2u; r++) {
+                        s_init[r] = fma(k_reg[r], delta, s_init[r]);
+                    }
+                } else if (GDN_HEAD_K_DIM == 128u) {
+                    for (uint r = 0u; r < 4u; r++) {
+                        s_init[r] = fma(k_reg[r], delta, s_init[r]);
+                    }
+                } else {
+                    for (uint r = 0u; r < 8u; r++) {
+                        if (lane + r * 32u < d_k) {
+                            s_init[r] = fma(k_reg[r], delta, s_init[r]);
+                        }
+                    }
+                }
+
+                const float q_fac = tg_q_fac[node];
+                float o_acc = 0.0f;
+                if (GDN_HEAD_K_DIM == 64u) {
+                    for (uint r = 0u; r < 2u; r++) {
+                        const uint dk = lane + r * 32u;
+                        o_acc = fma(s_init[r], float(q[k_off + dk]) * q_fac, o_acc);
+                    }
+                } else if (GDN_HEAD_K_DIM == 128u) {
+                    for (uint r = 0u; r < 4u; r++) {
+                        const uint dk = lane + r * 32u;
+                        o_acc = fma(s_init[r], float(q[k_off + dk]) * q_fac, o_acc);
+                    }
+                } else {
+                    for (uint r = 0u; r < 8u; r++) {
+                        const uint dk = lane + r * 32u;
+                        if (dk < d_k) {
+                            o_acc = fma(s_init[r], float(q[k_off + dk]) * q_fac, o_acc);
+                        }
+                    }
+                }
+
+                float o_val = simd_sum(o_acc);
+                if (lane == 0u) {
+                    if (p.apply_out_gate != 0u) {
+                        o_val *= hybrid_gdn_out_gate(float(z[v_idx]), p.apply_out_gate);
+                    }
+                    out[v_idx] = half(o_val);
+                }
+
+                if (node == p.scratch_leaf_node) {
+                    if (GDN_HEAD_K_DIM == 64u) {
+                        for (uint r = 0u; r < 2u; r++) {
+                            state_out[head_state_base + ulong(lane + r * 32u) * d_v + dv] = s_init[r];
+                        }
+                    } else if (GDN_HEAD_K_DIM == 128u) {
+                        for (uint r = 0u; r < 4u; r++) {
+                            state_out[head_state_base + ulong(lane + r * 32u) * d_v + dv] = s_init[r];
+                        }
+                    } else {
+                        for (uint r = 0u; r < 8u; r++) {
+                            const uint dk = lane + r * 32u;
+                            if (dk < d_k) {
+                                state_out[head_state_base + ulong(dk) * d_v + dv] = s_init[r];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return;
     }
 
     for (uint node = 0u; node < p.num_nodes; node++) {
@@ -7138,16 +7264,25 @@ kernel void ami_kda_tree_verify(const device half *q [[buffer(0)]],
     threadgroup uchar tg_depth[64];
     threadgroup uchar tg_path[64];
     threadgroup uint tg_path_len;
+    threadgroup uchar tg_chain_ok[2];
     threadgroup float tg_beta[64];
     threadgroup float tg_q_fac[64];
     threadgroup float tg_k_fac[64];
 
+    bool chain_ok = true;
     if (tid < p.num_nodes) {
         const ulong mask = ancestor_masks[tid];
         tg_masks[tid] = mask;
         tg_depth[tid] = uchar(popcount(mask));
+        chain_ok = (tid < 64u) && (mask == ((~0ul) >> (63u - tid)));
         const float bv = beta[ulong(tid) * p.num_heads + h];
         tg_beta[tid] = (p.beta_apply_sigmoid != 0u) ? hybrid_sigmoid(bv) : bv;
+    }
+    if (sg_id < 2u) {
+        const bool sg_ok = simd_all(chain_ok);
+        if (lane == 0u) {
+            tg_chain_ok[sg_id] = sg_ok ? uchar(1u) : uchar(0u);
+        }
     }
     for (uint node = sg_id; node < p.num_nodes; node += 8u) {
         const ulong qk_off = (ulong(node) * p.num_heads + h) * d_k;
@@ -7179,6 +7314,99 @@ kernel void ami_kda_tree_verify(const device half *q [[buffer(0)]],
         if (lane + 160u < d_k) si5 = state_in[head_state_base + ulong(lane + 160u) * d_v + dv];
         if (lane + 192u < d_k) si6 = state_in[head_state_base + ulong(lane + 192u) * d_v + dv];
         if (lane + 224u < d_k) si7 = state_in[head_state_base + ulong(lane + 224u) * d_v + dv];
+    }
+
+    // O(M) 0-ULP single-pass fast path for linear draft chains
+    // (`ancestor_masks[i] == (~0ul) >> (63 - i)` for all `0 <= i < num_nodes`).
+    const bool is_linear_chain = (p.num_nodes <= 64u) && (tg_chain_ok[0] != 0u) && (tg_chain_ok[1] != 0u);
+    if (is_linear_chain) {
+        if (active_dv) {
+            for (uint node = 0u; node < p.num_nodes; ++node) {
+                const float beta_val = tg_beta[node];
+                const float k_fac = tg_k_fac[node];
+                const ulong qk_off = (ulong(node) * p.num_heads + h) * d_k;
+                const ulong v_idx = (ulong(node) * p.num_heads + h) * d_v + dv;
+                const float v_val = float(v[v_idx]);
+
+                float pred_acc = 0.0f;
+                float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+                float k4 = 0.0f, k5 = 0.0f, k6 = 0.0f, k7 = 0.0f;
+                if (GDN_HEAD_K_DIM == 64u) {
+                    k0 = float(k[qk_off + lane]) * k_fac;       si0 *= exp(g[qk_off + lane]);       pred_acc = fma(si0, k0, pred_acc);
+                    k1 = float(k[qk_off + lane + 32u]) * k_fac; si1 *= exp(g[qk_off + lane + 32u]); pred_acc = fma(si1, k1, pred_acc);
+                } else if (GDN_HEAD_K_DIM == 128u) {
+                    k0 = float(k[qk_off + lane]) * k_fac;       si0 *= exp(g[qk_off + lane]);       pred_acc = fma(si0, k0, pred_acc);
+                    k1 = float(k[qk_off + lane + 32u]) * k_fac; si1 *= exp(g[qk_off + lane + 32u]); pred_acc = fma(si1, k1, pred_acc);
+                    k2 = float(k[qk_off + lane + 64u]) * k_fac; si2 *= exp(g[qk_off + lane + 64u]); pred_acc = fma(si2, k2, pred_acc);
+                    k3 = float(k[qk_off + lane + 96u]) * k_fac; si3 *= exp(g[qk_off + lane + 96u]); pred_acc = fma(si3, k3, pred_acc);
+                } else {
+                    if (lane < d_k)        { k0 = float(k[qk_off + lane]) * k_fac;        si0 *= exp(g[qk_off + lane]);        pred_acc = fma(si0, k0, pred_acc); }
+                    if (lane + 32u < d_k)  { k1 = float(k[qk_off + lane + 32u]) * k_fac;  si1 *= exp(g[qk_off + lane + 32u]);  pred_acc = fma(si1, k1, pred_acc); }
+                    if (lane + 64u < d_k)  { k2 = float(k[qk_off + lane + 64u]) * k_fac;  si2 *= exp(g[qk_off + lane + 64u]);  pred_acc = fma(si2, k2, pred_acc); }
+                    if (lane + 96u < d_k)  { k3 = float(k[qk_off + lane + 96u]) * k_fac;  si3 *= exp(g[qk_off + lane + 96u]);  pred_acc = fma(si3, k3, pred_acc); }
+                    if (lane + 128u < d_k) { k4 = float(k[qk_off + lane + 128u]) * k_fac; si4 *= exp(g[qk_off + lane + 128u]); pred_acc = fma(si4, k4, pred_acc); }
+                    if (lane + 160u < d_k) { k5 = float(k[qk_off + lane + 160u]) * k_fac; si5 *= exp(g[qk_off + lane + 160u]); pred_acc = fma(si5, k5, pred_acc); }
+                    if (lane + 192u < d_k) { k6 = float(k[qk_off + lane + 192u]) * k_fac; si6 *= exp(g[qk_off + lane + 192u]); pred_acc = fma(si6, k6, pred_acc); }
+                    if (lane + 224u < d_k) { k7 = float(k[qk_off + lane + 224u]) * k_fac; si7 *= exp(g[qk_off + lane + 224u]); pred_acc = fma(si7, k7, pred_acc); }
+                }
+
+                const float pred_v = simd_sum(pred_acc);
+                const float delta = beta_val * (v_val - pred_v);
+
+                if (GDN_HEAD_K_DIM == 64u) {
+                    si0 = fma(k0, delta, si0); si1 = fma(k1, delta, si1);
+                } else if (GDN_HEAD_K_DIM == 128u) {
+                    si0 = fma(k0, delta, si0); si1 = fma(k1, delta, si1);
+                    si2 = fma(k2, delta, si2); si3 = fma(k3, delta, si3);
+                } else {
+                    if (lane < d_k)        si0 = fma(k0, delta, si0);
+                    if (lane + 32u < d_k)  si1 = fma(k1, delta, si1);
+                    if (lane + 64u < d_k)  si2 = fma(k2, delta, si2);
+                    if (lane + 96u < d_k)  si3 = fma(k3, delta, si3);
+                    if (lane + 128u < d_k) si4 = fma(k4, delta, si4);
+                    if (lane + 160u < d_k) si5 = fma(k5, delta, si5);
+                    if (lane + 192u < d_k) si6 = fma(k6, delta, si6);
+                    if (lane + 224u < d_k) si7 = fma(k7, delta, si7);
+                }
+
+                const float q_fac = tg_q_fac[node];
+                float o_acc = 0.0f;
+                if (GDN_HEAD_K_DIM == 64u) {
+                    o_acc = fma(si0, float(q[qk_off + lane]) * q_fac, si1 * (float(q[qk_off + lane + 32u]) * q_fac));
+                } else if (GDN_HEAD_K_DIM == 128u) {
+                    o_acc = fma(si0, float(q[qk_off + lane]) * q_fac,
+                            fma(si1, float(q[qk_off + lane + 32u]) * q_fac,
+                            fma(si2, float(q[qk_off + lane + 64u]) * q_fac,
+                                si3 * (float(q[qk_off + lane + 96u]) * q_fac))));
+                } else {
+                    if (lane < d_k)        o_acc = fma(si0, float(q[qk_off + lane]) * q_fac, o_acc);
+                    if (lane + 32u < d_k)  o_acc = fma(si1, float(q[qk_off + lane + 32u]) * q_fac, o_acc);
+                    if (lane + 64u < d_k)  o_acc = fma(si2, float(q[qk_off + lane + 64u]) * q_fac, o_acc);
+                    if (lane + 96u < d_k)  o_acc = fma(si3, float(q[qk_off + lane + 96u]) * q_fac, o_acc);
+                    if (lane + 128u < d_k) o_acc = fma(si4, float(q[qk_off + lane + 128u]) * q_fac, o_acc);
+                    if (lane + 160u < d_k) o_acc = fma(si5, float(q[qk_off + lane + 160u]) * q_fac, o_acc);
+                    if (lane + 192u < d_k) o_acc = fma(si6, float(q[qk_off + lane + 192u]) * q_fac, o_acc);
+                    if (lane + 224u < d_k) o_acc = fma(si7, float(q[qk_off + lane + 224u]) * q_fac, o_acc);
+                }
+
+                const float o_val = simd_sum(o_acc);
+                if (lane == 0u) {
+                    out[v_idx] = half(o_val);
+                }
+
+                if (node == p.scratch_leaf_node) {
+                    if (lane < d_k)        state_out[head_state_base + ulong(lane) * d_v + dv] = si0;
+                    if (lane + 32u < d_k)  state_out[head_state_base + ulong(lane + 32u) * d_v + dv] = si1;
+                    if (lane + 64u < d_k)  state_out[head_state_base + ulong(lane + 64u) * d_v + dv] = si2;
+                    if (lane + 96u < d_k)  state_out[head_state_base + ulong(lane + 96u) * d_v + dv] = si3;
+                    if (lane + 128u < d_k) state_out[head_state_base + ulong(lane + 128u) * d_v + dv] = si4;
+                    if (lane + 160u < d_k) state_out[head_state_base + ulong(lane + 160u) * d_v + dv] = si5;
+                    if (lane + 192u < d_k) state_out[head_state_base + ulong(lane + 192u) * d_v + dv] = si6;
+                    if (lane + 224u < d_k) state_out[head_state_base + ulong(lane + 224u) * d_v + dv] = si7;
+                }
+            }
+        }
+        return;
     }
 
     for (uint node = 0u; node < p.num_nodes; ++node) {

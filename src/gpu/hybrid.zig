@@ -18022,3 +18022,703 @@ test "M9.18 Qwen4 HC specialized norm_w_dtype (bf16/f16/f32) GPU parity across M
         }
     }
 }
+
+fn kdaStepCpuRef(
+    q_in: []const f16,
+    k_in: []const f16,
+    v_in: []const f16,
+    g_in: []const f32,
+    beta_in: []const f32,
+    state: []f32,
+    out_f32: []f32,
+    num_heads: u32,
+    head_k_dim: u32,
+    head_v_dim: u32,
+    q_scale: f32,
+    l2_eps: f32,
+    apply_l2_norm: bool,
+    beta_apply_sigmoid: bool,
+) void {
+    const dk: usize = head_k_dim;
+    const dv: usize = head_v_dim;
+    for (0..num_heads) |h| {
+        const qk_off = h * dk;
+        const v_off = h * dv;
+        const s_off = h * dk * dv;
+        var q_sq: f32 = 0.0;
+        var k_sq: f32 = 0.0;
+        for (0..dk) |i| {
+            const qv: f32 = @floatCast(q_in[qk_off + i]);
+            const kv: f32 = @floatCast(k_in[qk_off + i]);
+            q_sq += qv * qv;
+            k_sq += kv * kv;
+        }
+        const q_fac: f32 = if (apply_l2_norm) q_scale / @sqrt(q_sq + l2_eps) else q_scale;
+        const k_fac: f32 = if (apply_l2_norm) 1.0 / @sqrt(k_sq + l2_eps) else 1.0;
+        const b_raw = beta_in[h];
+        const b_val: f32 = if (beta_apply_sigmoid) 1.0 / (1.0 + @exp(-b_raw)) else b_raw;
+
+        for (0..dv) |j| {
+            var pred_v: f32 = 0.0;
+            for (0..dk) |i| {
+                const kv: f32 = @as(f32, @floatCast(k_in[qk_off + i])) * k_fac;
+                state[s_off + i * dv + j] *= @exp(g_in[qk_off + i]);
+                pred_v += state[s_off + i * dv + j] * kv;
+            }
+            const delta = b_val * (@as(f32, @floatCast(v_in[v_off + j])) - pred_v);
+            var o_val: f32 = 0.0;
+            for (0..dk) |i| {
+                const kv: f32 = @as(f32, @floatCast(k_in[qk_off + i])) * k_fac;
+                state[s_off + i * dv + j] += kv * delta;
+                const qv: f32 = @as(f32, @floatCast(q_in[qk_off + i])) * q_fac;
+                o_val += state[s_off + i * dv + j] * qv;
+            }
+            out_f32[v_off + j] = o_val;
+        }
+    }
+}
+
+test "M9.20.2 G34 GDN tree_verify linear-chain 0-ULP parity (d64, d128, dyn) and branching tree ref" {
+    const gpa = std.testing.allocator;
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try HybridPipelines.init(device, library);
+    defer pipes.close();
+
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+
+    const bind = struct {
+        fn of(b: metal.Buffer, a: *const arena_mod.WiredArena, ptr: [*]u8) metal.BufferBinding {
+            return .{ .buffer = b, .offset = a.offsetOf(ptr) };
+        }
+    }.of;
+
+    const Spec = struct {
+        num_k_heads: u32,
+        num_v_heads: u32,
+        head_k_dim: u32,
+        head_v_dim: u32,
+        include_m63: bool,
+    };
+    const specs = [_]Spec{
+        .{ .num_k_heads = 2, .num_v_heads = 4, .head_k_dim = 64, .head_v_dim = 64, .include_m63 = false },
+        .{ .num_k_heads = 2, .num_v_heads = 4, .head_k_dim = 128, .head_v_dim = 64, .include_m63 = true },
+        .{ .num_k_heads = 2, .num_v_heads = 4, .head_k_dim = 96, .head_v_dim = 96, .include_m63 = false }, // dyn
+    };
+
+    const max_m: u32 = 64;
+    var arena = try makeTestArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const q_raw = try arena.allocAligned(@as(usize, max_m) * 4 * 128 * @sizeOf(f16), 64);
+    const k_raw = try arena.allocAligned(@as(usize, max_m) * 4 * 128 * @sizeOf(f16), 64);
+    const v_raw = try arena.allocAligned(@as(usize, max_m) * 4 * 128 * @sizeOf(f16), 64);
+    const z_raw = try arena.allocAligned(@as(usize, max_m) * 4 * 128 * @sizeOf(f16), 64);
+    const g_raw = try arena.allocAligned(@as(usize, max_m) * 4 * @sizeOf(f32), 64);
+    const beta_raw = try arena.allocAligned(@as(usize, max_m) * 4 * @sizeOf(f32), 64);
+    const masks_chain_raw = try arena.allocAligned(@as(usize, max_m) * @sizeOf(u64), 64);
+    const masks_oracle_raw = try arena.allocAligned(@as(usize, max_m) * @sizeOf(u64), 64);
+    const state_in_raw = try arena.allocAligned(@as(usize, 4) * 128 * 128 * @sizeOf(f32), 64);
+    const state_chain_raw = try arena.allocAligned(@as(usize, 4) * 128 * 128 * @sizeOf(f32), 64);
+    const state_oracle_raw = try arena.allocAligned(@as(usize, 4) * 128 * 128 * @sizeOf(f32), 64);
+    const out_chain_raw = try arena.allocAligned(@as(usize, max_m) * 4 * 128 * @sizeOf(f16), 64);
+    const out_oracle_raw = try arena.allocAligned(@as(usize, max_m) * 4 * 128 * @sizeOf(f16), 64);
+
+    const q_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_raw));
+    const k_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, k_raw));
+    const v_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, v_raw));
+    const z_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, z_raw));
+    const g_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, g_raw));
+    const beta_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, beta_raw));
+    const masks_chain: []u64 = @alignCast(std.mem.bytesAsSlice(u64, masks_chain_raw));
+    const masks_oracle: []u64 = @alignCast(std.mem.bytesAsSlice(u64, masks_oracle_raw));
+    const state_in_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, state_in_raw));
+    const state_chain_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, state_chain_raw));
+    const state_oracle_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, state_oracle_raw));
+    const out_chain_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_chain_raw));
+    const out_oracle_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_oracle_raw));
+
+    for (q_h, 0..) |*x, i| x.* = @floatCast(synthF32(i + 19, 0.06));
+    for (k_h, 0..) |*x, i| x.* = @floatCast(synthF32(i + 43, 0.06));
+    for (v_h, 0..) |*x, i| x.* = @floatCast(synthF32(i + 71, 0.07));
+    for (z_h, 0..) |*x, i| x.* = @floatCast(synthF32(i + 97, 0.05));
+    for (g_f, 0..) |*x, i| x.* = -0.05 - @abs(synthF32(i + 113, 0.03));
+    for (beta_f, 0..) |*x, i| x.* = synthF32(i + 151, 0.08);
+    for (state_in_f, 0..) |*x, i| x.* = synthF32(i + 509, 0.014);
+
+    const orig_state = try gpa.dupe(f32, state_in_f);
+    defer gpa.free(orig_state);
+
+    const buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer buf.close();
+    try compute.makeResident(&.{buf});
+    defer compute.removeResident(&.{buf}) catch |err| {
+        std.debug.panic("removeResident failed: {}", .{err});
+    };
+
+    // 1) 0-ULP bit-exact parity: linear-chain fast path vs general-tree oracle
+    //    (appending a 1-node fork at index M forces is_linear_chain == false while
+    //     nodes 0..M-1 execute the exact untouched general-tree replay path).
+    for (specs, 0..) |sp, sp_idx| {
+        const ms_all = [_]u32{ 1, 2, 4, 8, 16, 63 };
+        const ms = if (sp.include_m63) ms_all[0..] else ms_all[0..5];
+        const state_elems = @as(usize, sp.num_v_heads) * sp.head_k_dim * sp.head_v_dim;
+        for (ms) |m| {
+            for (0..m) |i| {
+                const mask = (~@as(u64, 0)) >> @intCast(63 - i);
+                masks_chain[i] = mask;
+                masks_oracle[i] = mask;
+            }
+            // Extra node M forks off root 0 -> forces general-tree path without touching nodes 0..M-1.
+            masks_oracle[m] = 1;
+
+            // Check both terminal (m - 1) and non-terminal (m / 2) scratch_leaf_node.
+            const leaf_cases = if (m >= 2) [_]?u32{ m - 1, m / 2, null } else [_]?u32{ 0, null, null };
+            const n_cases: usize = if (m >= 2) 3 else 2;
+            for (leaf_cases[0..n_cases], 0..) |leaf_opt, c_idx| {
+                @memset(state_chain_f[0..state_elems], -999.0);
+                @memset(state_oracle_f[0..state_elems], -999.0);
+                const out_elems = @as(usize, m) * sp.num_v_heads * sp.head_v_dim;
+                @memset(out_chain_h[0..out_elems], @as(f16, 0.0));
+                @memset(out_oracle_h[0 .. out_elems + @as(usize, sp.num_v_heads) * sp.head_v_dim], @as(f16, 0.0));
+
+                const use_z = ((sp_idx + c_idx) % 2 == 0);
+                const use_sig = (c_idx == 1);
+
+                var frame = try compute.beginFrame(5000);
+                errdefer frame.abort();
+                try pipes.encodeGdnTreeVerify(&frame, .{
+                    .q = bind(buf, &arena, q_raw.ptr),
+                    .k = bind(buf, &arena, k_raw.ptr),
+                    .v = bind(buf, &arena, v_raw.ptr),
+                    .g = bind(buf, &arena, g_raw.ptr),
+                    .beta = bind(buf, &arena, beta_raw.ptr),
+                    .z = if (use_z) bind(buf, &arena, z_raw.ptr) else null,
+                    .out_gate_sigmoid = use_sig,
+                    .ancestor_masks = bind(buf, &arena, masks_chain_raw.ptr),
+                    .state_in = bind(buf, &arena, state_in_raw.ptr),
+                    .state_out = if (leaf_opt != null) bind(buf, &arena, state_chain_raw.ptr) else null,
+                    .scratch_leaf_node = leaf_opt,
+                    .out = bind(buf, &arena, out_chain_raw.ptr),
+                    .num_nodes = m,
+                    .num_k_heads = sp.num_k_heads,
+                    .num_v_heads = sp.num_v_heads,
+                    .head_k_dim = sp.head_k_dim,
+                    .head_v_dim = sp.head_v_dim,
+                }, false);
+                try pipes.encodeGdnTreeVerify(&frame, .{
+                    .q = bind(buf, &arena, q_raw.ptr),
+                    .k = bind(buf, &arena, k_raw.ptr),
+                    .v = bind(buf, &arena, v_raw.ptr),
+                    .g = bind(buf, &arena, g_raw.ptr),
+                    .beta = bind(buf, &arena, beta_raw.ptr),
+                    .z = if (use_z) bind(buf, &arena, z_raw.ptr) else null,
+                    .out_gate_sigmoid = use_sig,
+                    .ancestor_masks = bind(buf, &arena, masks_oracle_raw.ptr),
+                    .state_in = bind(buf, &arena, state_in_raw.ptr),
+                    .state_out = if (leaf_opt != null) bind(buf, &arena, state_oracle_raw.ptr) else null,
+                    .scratch_leaf_node = leaf_opt,
+                    .out = bind(buf, &arena, out_oracle_raw.ptr),
+                    .num_nodes = m + 1,
+                    .num_k_heads = sp.num_k_heads,
+                    .num_v_heads = sp.num_v_heads,
+                    .head_k_dim = sp.head_k_dim,
+                    .head_v_dim = sp.head_v_dim,
+                }, true);
+                const sig = try frame.commit();
+                try compute.wait(sig, 5000);
+
+                // Strict 0-ULP bit-exact output equality.
+                for (0..out_elems) |i| {
+                    try std.testing.expectEqual(@as(u16, @bitCast(out_oracle_h[i])), @as(u16, @bitCast(out_chain_h[i])));
+                }
+                // Strict 0-ULP bit-exact state_out equality (and untouched when leaf_opt == null).
+                for (0..state_elems) |i| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(state_oracle_f[i])), @as(u32, @bitCast(state_chain_f[i])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(orig_state[i])), @as(u32, @bitCast(state_in_f[i])));
+                }
+            }
+        }
+    }
+
+    // 2) Full-width M = 64 linear chain (exercises tid == 63 -> (~0ul) >> 0) vs CPU ref.
+    {
+        const m64: u32 = 64;
+        const nkh: u32 = 2;
+        const nvh: u32 = 4;
+        const dk: u32 = 128;
+        const dv: u32 = 64;
+        const state_elems = @as(usize, nvh) * dk * dv;
+        const out_elems = @as(usize, m64) * nvh * dv;
+        const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+        for (0..m64) |i| masks_chain[i] = (~@as(u64, 0)) >> @intCast(63 - i);
+        @memset(state_chain_f[0..state_elems], 0.0);
+        @memset(out_chain_h[0..out_elems], @as(f16, 0.0));
+
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodeGdnTreeVerify(&frame, .{
+            .q = bind(buf, &arena, q_raw.ptr),
+            .k = bind(buf, &arena, k_raw.ptr),
+            .v = bind(buf, &arena, v_raw.ptr),
+            .g = bind(buf, &arena, g_raw.ptr),
+            .beta = bind(buf, &arena, beta_raw.ptr),
+            .z = bind(buf, &arena, z_raw.ptr),
+            .ancestor_masks = bind(buf, &arena, masks_chain_raw.ptr),
+            .state_in = bind(buf, &arena, state_in_raw.ptr),
+            .state_out = bind(buf, &arena, state_chain_raw.ptr),
+            .scratch_leaf_node = 41,
+            .out = bind(buf, &arena, out_chain_raw.ptr),
+            .num_nodes = m64,
+            .num_k_heads = nkh,
+            .num_v_heads = nvh,
+            .head_k_dim = dk,
+            .head_v_dim = dv,
+        }, false);
+        const sig = try frame.commit();
+        try compute.wait(sig, 5000);
+
+        const cpu_state = try gpa.dupe(f32, orig_state[0..state_elems]);
+        defer gpa.free(cpu_state);
+        const cpu_leaf41 = try gpa.alloc(f32, state_elems);
+        defer gpa.free(cpu_leaf41);
+        const cpu_out = try gpa.alloc(f32, out_elems);
+        defer gpa.free(cpu_out);
+        for (0..m64) |node| {
+            gdnStepCpuRef(
+                q_h[node * nkh * dk ..][0 .. nkh * dk],
+                k_h[node * nkh * dk ..][0 .. nkh * dk],
+                v_h[node * nvh * dv ..][0 .. nvh * dv],
+                g_f[node * nvh ..][0..nvh],
+                beta_f[node * nvh ..][0..nvh],
+                z_h[node * nvh * dv ..][0 .. nvh * dv],
+                null,
+                .f16,
+                false,
+                cpu_state,
+                cpu_state,
+                cpu_out[node * nvh * dv ..][0 .. nvh * dv],
+                nkh,
+                nvh,
+                dk,
+                dv,
+                q_scale,
+                1e-6,
+                1e-6,
+                true,
+            );
+            if (node == 41) @memcpy(cpu_leaf41, cpu_state);
+        }
+        for (0..out_elems) |i| {
+            try std.testing.expectApproxEqAbs(cpu_out[i], @as(f32, @floatCast(out_chain_h[i])), 2e-3);
+        }
+        for (0..state_elems) |i| {
+            try std.testing.expectApproxEqAbs(cpu_leaf41[i], state_chain_f[i], 1e-4);
+        }
+    }
+
+    // 3) Branching tree + non-monotonic node order (`0 -> 2 -> 1`, `0 -> 3 -> 4`, `0 -> 2 -> 5`)
+    //    must take the general path and match CPU FP32 reference.
+    {
+        const m_tree: u32 = 6;
+        const nkh: u32 = 2;
+        const nvh: u32 = 4;
+        const dk: u32 = 128;
+        const dv: u32 = 64;
+        const state_elems = @as(usize, nvh) * dk * dv;
+        const out_elems = @as(usize, m_tree) * nvh * dv;
+        const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+        const tree_masks = [m_tree]u64{
+            (1 << 0), // 0
+            (1 << 0) | (1 << 2) | (1 << 1), // 0 -> 2 -> 1 (swapped order!)
+            (1 << 0) | (1 << 2), // 0 -> 2
+            (1 << 0) | (1 << 3), // 0 -> 3
+            (1 << 0) | (1 << 3) | (1 << 4), // 0 -> 3 -> 4
+            (1 << 0) | (1 << 2) | (1 << 5), // 0 -> 2 -> 5
+        };
+        const tree_paths = [m_tree][]const u16{
+            &.{0},
+            &.{ 0, 2, 1 },
+            &.{ 0, 2 },
+            &.{ 0, 3 },
+            &.{ 0, 3, 4 },
+            &.{ 0, 2, 5 },
+        };
+        @memcpy(masks_oracle[0..m_tree], &tree_masks);
+
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodeGdnTreeVerify(&frame, .{
+            .q = bind(buf, &arena, q_raw.ptr),
+            .k = bind(buf, &arena, k_raw.ptr),
+            .v = bind(buf, &arena, v_raw.ptr),
+            .g = bind(buf, &arena, g_raw.ptr),
+            .beta = bind(buf, &arena, beta_raw.ptr),
+            .z = bind(buf, &arena, z_raw.ptr),
+            .ancestor_masks = bind(buf, &arena, masks_oracle_raw.ptr),
+            .state_in = bind(buf, &arena, state_in_raw.ptr),
+            .state_out = bind(buf, &arena, state_oracle_raw.ptr),
+            .scratch_leaf_node = 1,
+            .out = bind(buf, &arena, out_oracle_raw.ptr),
+            .num_nodes = m_tree,
+            .num_k_heads = nkh,
+            .num_v_heads = nvh,
+            .head_k_dim = dk,
+            .head_v_dim = dv,
+        }, false);
+        const sig = try frame.commit();
+        try compute.wait(sig, 5000);
+
+        const tmp_state = try gpa.alloc(f32, state_elems);
+        defer gpa.free(tmp_state);
+        const leaf_ref = try gpa.alloc(f32, state_elems);
+        defer gpa.free(leaf_ref);
+        const out_ref = try gpa.alloc(f32, out_elems);
+        defer gpa.free(out_ref);
+        for (0..m_tree) |node| {
+            @memcpy(tmp_state, orig_state[0..state_elems]);
+            for (tree_paths[node]) |anc| {
+                const a: usize = anc;
+                gdnStepCpuRef(
+                    q_h[a * nkh * dk ..][0 .. nkh * dk],
+                    k_h[a * nkh * dk ..][0 .. nkh * dk],
+                    v_h[a * nvh * dv ..][0 .. nvh * dv],
+                    g_f[a * nvh ..][0..nvh],
+                    beta_f[a * nvh ..][0..nvh],
+                    z_h[a * nvh * dv ..][0 .. nvh * dv],
+                    null,
+                    .f16,
+                    false,
+                    tmp_state,
+                    tmp_state,
+                    out_ref[node * nvh * dv ..][0 .. nvh * dv],
+                    nkh,
+                    nvh,
+                    dk,
+                    dv,
+                    q_scale,
+                    1e-6,
+                    1e-6,
+                    true,
+                );
+            }
+            if (node == 1) @memcpy(leaf_ref, tmp_state);
+        }
+        for (0..out_elems) |i| {
+            try std.testing.expectApproxEqAbs(out_ref[i], @as(f32, @floatCast(out_oracle_h[i])), 2e-3);
+        }
+        for (0..state_elems) |i| {
+            try std.testing.expectApproxEqAbs(leaf_ref[i], state_oracle_f[i], 1e-4);
+            try std.testing.expectEqual(@as(u32, @bitCast(orig_state[i])), @as(u32, @bitCast(state_in_f[i])));
+        }
+    }
+}
+
+test "M9.20.2 G34 KDA tree_verify linear-chain 0-ULP parity (d64, d128, dyn) and branching tree ref" {
+    const gpa = std.testing.allocator;
+    const device = try metal.Device.open();
+    defer device.close();
+    const library = try metal.Library.openEmbedded(device);
+    defer library.close();
+    const pipes = try HybridPipelines.init(device, library);
+    defer pipes.close();
+
+    var compute = try metal.Compute.initWithFrames(device, 2);
+    defer compute.close();
+
+    const bind = struct {
+        fn of(b: metal.Buffer, a: *const arena_mod.WiredArena, ptr: [*]u8) metal.BufferBinding {
+            return .{ .buffer = b, .offset = a.offsetOf(ptr) };
+        }
+    }.of;
+
+    const Spec = struct {
+        num_heads: u32,
+        head_k_dim: u32,
+        head_v_dim: u32,
+        include_m63: bool,
+    };
+    const specs = [_]Spec{
+        .{ .num_heads = 2, .head_k_dim = 64, .head_v_dim = 64, .include_m63 = false },
+        .{ .num_heads = 2, .head_k_dim = 128, .head_v_dim = 64, .include_m63 = true },
+        .{ .num_heads = 2, .head_k_dim = 96, .head_v_dim = 96, .include_m63 = false }, // dyn
+    };
+
+    const max_m: u32 = 64;
+    var arena = try makeTestArena(4 * 1024 * 1024);
+    defer arena.deinit();
+
+    const q_raw = try arena.allocAligned(@as(usize, max_m) * 2 * 128 * @sizeOf(f16), 64);
+    const k_raw = try arena.allocAligned(@as(usize, max_m) * 2 * 128 * @sizeOf(f16), 64);
+    const v_raw = try arena.allocAligned(@as(usize, max_m) * 2 * 128 * @sizeOf(f16), 64);
+    const g_raw = try arena.allocAligned(@as(usize, max_m) * 2 * 128 * @sizeOf(f32), 64);
+    const beta_raw = try arena.allocAligned(@as(usize, max_m) * 2 * @sizeOf(f32), 64);
+    const masks_chain_raw = try arena.allocAligned(@as(usize, max_m) * @sizeOf(u64), 64);
+    const masks_oracle_raw = try arena.allocAligned(@as(usize, max_m) * @sizeOf(u64), 64);
+    const state_in_raw = try arena.allocAligned(@as(usize, 2) * 128 * 128 * @sizeOf(f32), 64);
+    const state_chain_raw = try arena.allocAligned(@as(usize, 2) * 128 * 128 * @sizeOf(f32), 64);
+    const state_oracle_raw = try arena.allocAligned(@as(usize, 2) * 128 * 128 * @sizeOf(f32), 64);
+    const out_chain_raw = try arena.allocAligned(@as(usize, max_m) * 2 * 128 * @sizeOf(f16), 64);
+    const out_oracle_raw = try arena.allocAligned(@as(usize, max_m) * 2 * 128 * @sizeOf(f16), 64);
+
+    const q_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, q_raw));
+    const k_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, k_raw));
+    const v_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, v_raw));
+    const g_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, g_raw));
+    const beta_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, beta_raw));
+    const masks_chain: []u64 = @alignCast(std.mem.bytesAsSlice(u64, masks_chain_raw));
+    const masks_oracle: []u64 = @alignCast(std.mem.bytesAsSlice(u64, masks_oracle_raw));
+    const state_in_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, state_in_raw));
+    const state_chain_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, state_chain_raw));
+    const state_oracle_f: []f32 = @alignCast(std.mem.bytesAsSlice(f32, state_oracle_raw));
+    const out_chain_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_chain_raw));
+    const out_oracle_h: []f16 = @alignCast(std.mem.bytesAsSlice(f16, out_oracle_raw));
+
+    for (q_h, 0..) |*x, i| x.* = @floatCast(synthF32(i + 23, 0.06));
+    for (k_h, 0..) |*x, i| x.* = @floatCast(synthF32(i + 53, 0.06));
+    for (v_h, 0..) |*x, i| x.* = @floatCast(synthF32(i + 79, 0.07));
+    for (g_f, 0..) |*x, i| x.* = -0.05 - @abs(synthF32(i + 127, 0.04));
+    for (beta_f, 0..) |*x, i| x.* = 0.25 + @abs(synthF32(i + 163, 0.03));
+    for (state_in_f, 0..) |*x, i| x.* = synthF32(i + 601, 0.014);
+
+    const orig_state = try gpa.dupe(f32, state_in_f);
+    defer gpa.free(orig_state);
+
+    const buf = try metal.Buffer.wrap(device, arena.bytes());
+    defer buf.close();
+    try compute.makeResident(&.{buf});
+    defer compute.removeResident(&.{buf}) catch |err| {
+        std.debug.panic("removeResident failed: {}", .{err});
+    };
+
+    // 1) 0-ULP bit-exact parity: linear-chain fast path vs general-tree oracle.
+    for (specs, 0..) |sp, sp_idx| {
+        const ms_all = [_]u32{ 1, 2, 4, 8, 16, 63 };
+        const ms = if (sp.include_m63) ms_all[0..] else ms_all[0..5];
+        const state_elems = @as(usize, sp.num_heads) * sp.head_k_dim * sp.head_v_dim;
+        for (ms) |m| {
+            for (0..m) |i| {
+                const mask = (~@as(u64, 0)) >> @intCast(63 - i);
+                masks_chain[i] = mask;
+                masks_oracle[i] = mask;
+            }
+            masks_oracle[m] = 1;
+
+            const leaf_cases = if (m >= 2) [_]?u32{ m - 1, m / 2, null } else [_]?u32{ 0, null, null };
+            const n_cases: usize = if (m >= 2) 3 else 2;
+            for (leaf_cases[0..n_cases], 0..) |leaf_opt, c_idx| {
+                @memset(state_chain_f[0..state_elems], -999.0);
+                @memset(state_oracle_f[0..state_elems], -999.0);
+                const out_elems = @as(usize, m) * sp.num_heads * sp.head_v_dim;
+                @memset(out_chain_h[0..out_elems], @as(f16, 0.0));
+                @memset(out_oracle_h[0 .. out_elems + @as(usize, sp.num_heads) * sp.head_v_dim], @as(f16, 0.0));
+
+                const beta_sig = ((sp_idx + c_idx) % 2 == 1);
+
+                var frame = try compute.beginFrame(5000);
+                errdefer frame.abort();
+                try pipes.encodeKdaTreeVerify(&frame, .{
+                    .q = bind(buf, &arena, q_raw.ptr),
+                    .k = bind(buf, &arena, k_raw.ptr),
+                    .v = bind(buf, &arena, v_raw.ptr),
+                    .g = bind(buf, &arena, g_raw.ptr),
+                    .beta = bind(buf, &arena, beta_raw.ptr),
+                    .ancestor_masks = bind(buf, &arena, masks_chain_raw.ptr),
+                    .state_in = bind(buf, &arena, state_in_raw.ptr),
+                    .state_out = if (leaf_opt != null) bind(buf, &arena, state_chain_raw.ptr) else null,
+                    .scratch_leaf_node = leaf_opt,
+                    .out = bind(buf, &arena, out_chain_raw.ptr),
+                    .num_nodes = m,
+                    .num_heads = sp.num_heads,
+                    .head_k_dim = sp.head_k_dim,
+                    .head_v_dim = sp.head_v_dim,
+                    .beta_apply_sigmoid = beta_sig,
+                }, false);
+                try pipes.encodeKdaTreeVerify(&frame, .{
+                    .q = bind(buf, &arena, q_raw.ptr),
+                    .k = bind(buf, &arena, k_raw.ptr),
+                    .v = bind(buf, &arena, v_raw.ptr),
+                    .g = bind(buf, &arena, g_raw.ptr),
+                    .beta = bind(buf, &arena, beta_raw.ptr),
+                    .ancestor_masks = bind(buf, &arena, masks_oracle_raw.ptr),
+                    .state_in = bind(buf, &arena, state_in_raw.ptr),
+                    .state_out = if (leaf_opt != null) bind(buf, &arena, state_oracle_raw.ptr) else null,
+                    .scratch_leaf_node = leaf_opt,
+                    .out = bind(buf, &arena, out_oracle_raw.ptr),
+                    .num_nodes = m + 1,
+                    .num_heads = sp.num_heads,
+                    .head_k_dim = sp.head_k_dim,
+                    .head_v_dim = sp.head_v_dim,
+                    .beta_apply_sigmoid = beta_sig,
+                }, true);
+                const sig = try frame.commit();
+                try compute.wait(sig, 5000);
+
+                for (0..out_elems) |i| {
+                    try std.testing.expectEqual(@as(u16, @bitCast(out_oracle_h[i])), @as(u16, @bitCast(out_chain_h[i])));
+                }
+                for (0..state_elems) |i| {
+                    try std.testing.expectEqual(@as(u32, @bitCast(state_oracle_f[i])), @as(u32, @bitCast(state_chain_f[i])));
+                    try std.testing.expectEqual(@as(u32, @bitCast(orig_state[i])), @as(u32, @bitCast(state_in_f[i])));
+                }
+            }
+        }
+    }
+
+    // 2) Full-width M = 64 KDA linear chain vs CPU FP32 reference.
+    {
+        const m64: u32 = 64;
+        const nh: u32 = 2;
+        const dk: u32 = 128;
+        const dv: u32 = 64;
+        const state_elems = @as(usize, nh) * dk * dv;
+        const out_elems = @as(usize, m64) * nh * dv;
+        const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+        for (0..m64) |i| masks_chain[i] = (~@as(u64, 0)) >> @intCast(63 - i);
+
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodeKdaTreeVerify(&frame, .{
+            .q = bind(buf, &arena, q_raw.ptr),
+            .k = bind(buf, &arena, k_raw.ptr),
+            .v = bind(buf, &arena, v_raw.ptr),
+            .g = bind(buf, &arena, g_raw.ptr),
+            .beta = bind(buf, &arena, beta_raw.ptr),
+            .ancestor_masks = bind(buf, &arena, masks_chain_raw.ptr),
+            .state_in = bind(buf, &arena, state_in_raw.ptr),
+            .state_out = bind(buf, &arena, state_chain_raw.ptr),
+            .scratch_leaf_node = 37,
+            .out = bind(buf, &arena, out_chain_raw.ptr),
+            .num_nodes = m64,
+            .num_heads = nh,
+            .head_k_dim = dk,
+            .head_v_dim = dv,
+            .beta_apply_sigmoid = true,
+        }, false);
+        const sig = try frame.commit();
+        try compute.wait(sig, 5000);
+
+        const cpu_state = try gpa.dupe(f32, orig_state[0..state_elems]);
+        defer gpa.free(cpu_state);
+        const cpu_leaf37 = try gpa.alloc(f32, state_elems);
+        defer gpa.free(cpu_leaf37);
+        const cpu_out = try gpa.alloc(f32, out_elems);
+        defer gpa.free(cpu_out);
+        for (0..m64) |node| {
+            kdaStepCpuRef(
+                q_h[node * nh * dk ..][0 .. nh * dk],
+                k_h[node * nh * dk ..][0 .. nh * dk],
+                v_h[node * nh * dv ..][0 .. nh * dv],
+                g_f[node * nh * dk ..][0 .. nh * dk],
+                beta_f[node * nh ..][0..nh],
+                cpu_state,
+                cpu_out[node * nh * dv ..][0 .. nh * dv],
+                nh,
+                dk,
+                dv,
+                q_scale,
+                1e-6,
+                true,
+                true,
+            );
+            if (node == 37) @memcpy(cpu_leaf37, cpu_state);
+        }
+        for (0..out_elems) |i| {
+            try std.testing.expectApproxEqAbs(cpu_out[i], @as(f32, @floatCast(out_chain_h[i])), 2e-3);
+        }
+        for (0..state_elems) |i| {
+            try std.testing.expectApproxEqAbs(cpu_leaf37[i], state_chain_f[i], 1e-4);
+        }
+    }
+
+    // 3) Branching tree + swapped-order topology (`0 -> 2 -> 1`, `0 -> 3 -> 4`, `0 -> 2 -> 5`)
+    //    must take the general path and match CPU FP32 KDA reference.
+    {
+        const m_tree: u32 = 6;
+        const nh: u32 = 2;
+        const dk: u32 = 128;
+        const dv: u32 = 64;
+        const state_elems = @as(usize, nh) * dk * dv;
+        const out_elems = @as(usize, m_tree) * nh * dv;
+        const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
+        const tree_masks = [m_tree]u64{
+            (1 << 0),
+            (1 << 0) | (1 << 2) | (1 << 1),
+            (1 << 0) | (1 << 2),
+            (1 << 0) | (1 << 3),
+            (1 << 0) | (1 << 3) | (1 << 4),
+            (1 << 0) | (1 << 2) | (1 << 5),
+        };
+        const tree_paths = [m_tree][]const u16{
+            &.{0},
+            &.{ 0, 2, 1 },
+            &.{ 0, 2 },
+            &.{ 0, 3 },
+            &.{ 0, 3, 4 },
+            &.{ 0, 2, 5 },
+        };
+        @memcpy(masks_oracle[0..m_tree], &tree_masks);
+
+        var frame = try compute.beginFrame(5000);
+        errdefer frame.abort();
+        try pipes.encodeKdaTreeVerify(&frame, .{
+            .q = bind(buf, &arena, q_raw.ptr),
+            .k = bind(buf, &arena, k_raw.ptr),
+            .v = bind(buf, &arena, v_raw.ptr),
+            .g = bind(buf, &arena, g_raw.ptr),
+            .beta = bind(buf, &arena, beta_raw.ptr),
+            .ancestor_masks = bind(buf, &arena, masks_oracle_raw.ptr),
+            .state_in = bind(buf, &arena, state_in_raw.ptr),
+            .state_out = bind(buf, &arena, state_oracle_raw.ptr),
+            .scratch_leaf_node = 4,
+            .out = bind(buf, &arena, out_oracle_raw.ptr),
+            .num_nodes = m_tree,
+            .num_heads = nh,
+            .head_k_dim = dk,
+            .head_v_dim = dv,
+            .beta_apply_sigmoid = false,
+        }, false);
+        const sig = try frame.commit();
+        try compute.wait(sig, 5000);
+
+        const tmp_state = try gpa.alloc(f32, state_elems);
+        defer gpa.free(tmp_state);
+        const leaf_ref = try gpa.alloc(f32, state_elems);
+        defer gpa.free(leaf_ref);
+        const out_ref = try gpa.alloc(f32, out_elems);
+        defer gpa.free(out_ref);
+        for (0..m_tree) |node| {
+            @memcpy(tmp_state, orig_state[0..state_elems]);
+            for (tree_paths[node]) |anc| {
+                const a: usize = anc;
+                kdaStepCpuRef(
+                    q_h[a * nh * dk ..][0 .. nh * dk],
+                    k_h[a * nh * dk ..][0 .. nh * dk],
+                    v_h[a * nh * dv ..][0 .. nh * dv],
+                    g_f[a * nh * dk ..][0 .. nh * dk],
+                    beta_f[a * nh ..][0..nh],
+                    tmp_state,
+                    out_ref[node * nh * dv ..][0 .. nh * dv],
+                    nh,
+                    dk,
+                    dv,
+                    q_scale,
+                    1e-6,
+                    true,
+                    false,
+                );
+            }
+            if (node == 4) @memcpy(leaf_ref, tmp_state);
+        }
+        for (0..out_elems) |i| {
+            try std.testing.expectApproxEqAbs(out_ref[i], @as(f32, @floatCast(out_oracle_h[i])), 2e-3);
+        }
+        for (0..state_elems) |i| {
+            try std.testing.expectApproxEqAbs(leaf_ref[i], state_oracle_f[i], 1e-4);
+            try std.testing.expectEqual(@as(u32, @bitCast(orig_state[i])), @as(u32, @bitCast(state_in_f[i])));
+        }
+    }
+}
