@@ -49,6 +49,7 @@ items. ADRs record decisions, not capability status — that lives in
 | [0029](0029-m911-max-4bit-quantization-policy.md) | Max-4bit quantization policy for `Qwen4-35B-A3B` on 24 GB (`M9.11`) | Accepted | 2026-12-04 |
 | [0030](0030-m912-cold-expert-media-separation.md) | Cold-expert media separation (hot/cold split storage) for `M9.12` | Accepted | 2026-12-05 |
 | [0031](0031-a2-predictor-and-power-telemetry.md) | Raw-linear ANE expert prediction (no learned artifact) and macmon-class power telemetry design | Accepted | 2026-12-06 |
+| [0032](0032-m920-followup-perf-optimization-and-scheduling.md) | Post-`M9.20` performance optimization adoption, rejections, and accelerated milestone schedule (`M9.20.1`–`M9.22`) | Accepted | 2026-12-08 |
 
 ## Template
 
