@@ -515,6 +515,7 @@ pub const DraftMode = enum(u32) {
     l1 = 2,
     dflare = 3,
     dfly2 = 4,
+    dmtp = 5,
 };
 
 pub const SpecOptions = extern struct {
@@ -617,6 +618,7 @@ comptime {
     std.debug.assert(@backingInt(DraftMode.none) == sdk_c.AMI_SDK_DRAFT_NONE);
     std.debug.assert(@backingInt(DraftMode.dflare) == sdk_c.AMI_SDK_DRAFT_DFLARE);
     std.debug.assert(@backingInt(DraftMode.dfly2) == sdk_c.AMI_SDK_DRAFT_DFLY2);
+    std.debug.assert(@backingInt(DraftMode.dmtp) == sdk_c.AMI_SDK_DRAFT_DMTP);
     std.debug.assert(@hasDecl(sdk_c, "ami_sdk_quantize_rows_affine_raw"));
     std.debug.assert(@typeInfo(@TypeOf(sdk_c.ami_sdk_quantize_rows_affine_raw)).@"fn".param_types.len == 13);
     std.debug.assert(@hasDecl(sdk_c, "ami_sdk_dequant_nvfp4_rows_f32"));
@@ -1320,9 +1322,11 @@ pub const SdkEngine = struct {
     owned_tokenizer: ?*SdkTokenizer,
     chat_template: chat_template_mod.ChatTemplate = chat_template_mod.ChatTemplate.preset(.chatml),
     spec_mode: DraftMode = .none,
+    mtp_draft_head: ?*draft_mod.DraftHead = null,
     dflare_loaded: ?*spec_engine.LoadedDFlareProposer = null,
     dfly2_loaded: ?*spec_engine.LoadedDFly2Proposer = null,
     spec_eng: ?*spec_engine.SpecEngine = null,
+    verify_crcs: bool = true,
     lora_registry: ?*lora_mod.LoraRegistry = null,
     active_lora_slot: u32 = lora_mod.NO_ADAPTER,
     qwen3_vision: ?Qwen3SdkVisionState = null,
@@ -1553,6 +1557,14 @@ pub const SdkEngine = struct {
             dl.deinit(allocator);
             self.dflare_loaded = null;
         }
+        if (self.mtp_draft_head) |dh| {
+            switch (self.backend) {
+                .graph => |*gm| dh.deinitForGraph(allocator, gm),
+                .qwen3 => |*qm| dh.deinit(allocator, qm),
+            }
+            allocator.destroy(dh);
+            self.mtp_draft_head = null;
+        }
         if (self.dfly2_loaded) |dl| {
             dl.deinit(allocator);
             self.dfly2_loaded = null;
@@ -1683,6 +1695,10 @@ fn estimateExternalDraftReserveBytes(draft_path_opt: ?[]const u8) u64 {
     return file_bytes +| workspace_bytes;
 }
 
+fn estimateCombinedDraftReserveBytes(first_opt: ?[]const u8, second_opt: ?[]const u8) u64 {
+    return estimateExternalDraftReserveBytes(first_opt) +| estimateExternalDraftReserveBytes(second_opt);
+}
+
 fn isSafeSiblingLeaf(leaf: []const u8) bool {
     if (leaf.len == 0 or leaf[0] == '/') return false;
     var it = std.mem.splitScalar(u8, leaf, '/');
@@ -1695,15 +1711,18 @@ fn isSafeSiblingLeaf(leaf: []const u8) bool {
 const SdkSiblingDraftKind = enum {
     dflare,
     dfly2,
+    dmtp,
     standard,
 };
 
 const SdkSiblingDraftResult = struct {
     kind: SdkSiblingDraftKind,
     amf_path: [:0]u8,
+    companion_amf_path: ?[:0]u8 = null,
 
     fn deinit(self: *SdkSiblingDraftResult, allocator: std.mem.Allocator) void {
         allocator.free(self.amf_path);
+        if (self.companion_amf_path) |cp| allocator.free(cp);
     }
 };
 
@@ -1771,6 +1790,15 @@ fn resolveSdkSiblingDraftWithConfigAlloc(
     if (gcfg.is_mimo_v2 or gcfg.is_glm5_next or gcfg.is_qwen4_exp) {
         if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{ "dflash2.amf", "dflash.amf", "dflare.amf" })) |sib| {
             return .{ .kind = .dflare, .amf_path = sib };
+        }
+        if (gcfg.is_qwen4_exp) {
+            if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{"dmtp.amf"})) |dmtp_sib| {
+                errdefer allocator.free(dmtp_sib);
+                if (try findSdkMtpCompanionAlloc(allocator, anchors, gcfg)) |mtp_sib| {
+                    return .{ .kind = .dmtp, .amf_path = dmtp_sib, .companion_amf_path = mtp_sib };
+                }
+                allocator.free(dmtp_sib);
+            }
         }
         return null;
     }
@@ -1841,15 +1869,173 @@ fn readSdkDFlareConfigJsonAlloc(
     }
 
     const prefer_dflash2 = if (gcfg_opt) |gcfg| (gcfg.is_glm5_next or gcfg.is_qwen4_exp) else false;
-    const cfg_candidates: [3][]const u8 = if (prefer_dflash2)
-        .{ "dflash2_config.json", "dflare_config.json", "dflash_config.json" }
+    const cfg_candidates: [4][]const u8 = if (prefer_dflash2)
+        .{ "dmtp_config.json", "dflash2_config.json", "dflare_config.json", "dflash_config.json" }
     else
-        .{ "dflare_config.json", "dflash_config.json", "dflash2_config.json" };
+        .{ "dflare_config.json", "dflash_config.json", "dflash2_config.json", "dmtp_config.json" };
     if (try findFirstExistingSiblingAlloc(allocator, anchors, &cfg_candidates)) |sib_cfg| {
         defer allocator.free(sib_cfg);
         return try readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024);
     }
     return readEmbeddedMetaConfigJson(allocator, draft_amf_path);
+}
+
+fn findSdkMtpCompanionAlloc(
+    allocator: std.mem.Allocator,
+    anchors: []const []const u8,
+    gcfg_opt: ?*const graph.GraphConfig,
+) error{OutOfMemory}!?[:0]u8 {
+    if (gcfg_opt) |gcfg| {
+        if (gcfg.mtp_amf_file) |mf| {
+            if (isSafeSiblingLeaf(mf)) {
+                if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{mf})) |sib| return sib;
+            }
+        }
+    }
+    return try findFirstExistingSiblingAlloc(allocator, anchors, &.{"mtp.amf"});
+}
+
+fn readSdkMtpConfigJsonAlloc(
+    allocator: std.mem.Allocator,
+    mtp_amf_path: [:0]const u8,
+    config_path: ?[]const u8,
+    target_amf_path: []const u8,
+    gcfg_opt: ?*const graph.GraphConfig,
+) FileIoError!?[]u8 {
+    if (readEmbeddedMetaConfigJson(allocator, mtp_amf_path)) |emb| {
+        return emb;
+    }
+    var anchors_buf: [3][]const u8 = undefined;
+    var anchor_count: usize = 0;
+    appendSdkUniqueAnchor(&anchors_buf, &anchor_count, mtp_amf_path);
+    appendSdkUniqueAnchor(&anchors_buf, &anchor_count, target_amf_path);
+    if (config_path) |cp| {
+        if (cp.len > 0) appendSdkUniqueAnchor(&anchors_buf, &anchor_count, cp);
+    }
+    const anchors = anchors_buf[0..anchor_count];
+    if (gcfg_opt) |gcfg| {
+        if (gcfg.mtp_config_file) |mcf| {
+            if (isSafeSiblingLeaf(mcf)) {
+                if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{mcf})) |sib| {
+                    defer allocator.free(sib);
+                    return try readFileAllocPosix(allocator, sib, 4 * 1024 * 1024);
+                }
+            }
+        }
+    }
+    if (try findFirstExistingSiblingAlloc(allocator, anchors, &.{"mtp_config.json"})) |sib| {
+        defer allocator.free(sib);
+        return try readFileAllocPosix(allocator, sib, 4 * 1024 * 1024);
+    }
+    if (std.mem.endsWith(u8, mtp_amf_path, ".amf")) {
+        const stem = mtp_amf_path[0 .. mtp_amf_path.len - ".amf".len];
+        const exact_cfg = try std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{stem}, 0);
+        defer allocator.free(exact_cfg);
+        if (fileExistsPosix(exact_cfg)) {
+            return try readFileAllocPosix(allocator, exact_cfg, 4 * 1024 * 1024);
+        }
+    }
+    return null;
+}
+
+fn sdkJsonFieldIsTrue(obj: std.json.ObjectMap, key: []const u8) bool {
+    const val = obj.get(key) orelse return false;
+    return switch (val) {
+        .bool => |b| b,
+        else => false,
+    };
+}
+
+fn isSdkDmtpJsonConfig(allocator: std.mem.Allocator, json_bytes: []const u8) bool {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+    if (sdkJsonFieldIsTrue(obj, "mtp") or sdkJsonFieldIsTrue(obj, "mtp_prefix") or sdkJsonFieldIsTrue(obj, "mtp_t1_residual")) {
+        return true;
+    }
+    if (obj.get("dflash_config")) |df| {
+        if (df == .object) {
+            if (sdkJsonFieldIsTrue(df.object, "mtp") or sdkJsonFieldIsTrue(df.object, "mtp_prefix") or sdkJsonFieldIsTrue(df.object, "mtp_t1_residual")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn isSdkDmtpAmfFile(allocator: std.mem.Allocator, amf_path: [:0]const u8) ?bool {
+    var af_opt: ?amf_mod.AmfFile = amf_mod.AmfFile.open(allocator, amf_path) catch null;
+    if (af_opt) |*af| {
+        defer af.close(allocator);
+        if (af.parsed.find("mtp_prefix_conditioner.norm.weight") != null or
+            af.parsed.find("mtp_prefix_conditioner.proj.weight") != null or
+            af.parsed.find("candidate_selector.hidden_projection.weight") != null or
+            af.parsed.find("layers.0.attn_conv.base_kernel") != null)
+        {
+            return true;
+        }
+        if (af.parsed.find("fc_embedding.weight") != null or
+            af.parsed.find("fc_hidden.weight") != null or
+            af.parsed.find("pre_fc_norm_embedding.weight") != null)
+        {
+            return false;
+        }
+        if (af.parsed.find("fc.weight") != null and af.parsed.find("hidden_norm.weight") != null) {
+            return true;
+        }
+    }
+    return null;
+}
+
+fn detectSdkExplicitDraftIsDmtp(
+    allocator: std.mem.Allocator,
+    amf_path_opt: ?[:0]const u8,
+    config_path_opt: ?[:0]const u8,
+) bool {
+    if (config_path_opt) |cp| {
+        const raw = readFileAllocPosix(allocator, cp, 4 * 1024 * 1024) catch null;
+        if (raw) |b| {
+            defer allocator.free(b);
+            if (isSdkDmtpJsonConfig(allocator, b)) return true;
+            if (draft_mod.DraftConfig.fromJson(allocator, b)) |dc| {
+                if (dc.format == .mtp) return false;
+            } else |_| {}
+        }
+    }
+    if (amf_path_opt) |ap| {
+        if (std.mem.endsWith(u8, ap, ".amf")) {
+            const stem = ap[0 .. ap.len - ".amf".len];
+            if (std.fmt.allocPrintSentinel(allocator, "{s}_config.json", .{stem}, 0)) |sib_cfg| {
+                defer allocator.free(sib_cfg);
+                if (fileExistsPosix(sib_cfg)) {
+                    const raw = readFileAllocPosix(allocator, sib_cfg, 4 * 1024 * 1024) catch null;
+                    if (raw) |b| {
+                        defer allocator.free(b);
+                        if (isSdkDmtpJsonConfig(allocator, b)) return true;
+                        if (draft_mod.DraftConfig.fromJson(allocator, b)) |dc| {
+                            if (dc.format == .mtp) return false;
+                        } else |_| {}
+                    }
+                }
+            } else |_| {}
+        }
+        if (readEmbeddedMetaConfigJson(allocator, ap)) |emb| {
+            defer allocator.free(emb);
+            if (isSdkDmtpJsonConfig(allocator, emb)) return true;
+            if (draft_mod.DraftConfig.fromJson(allocator, emb)) |dc| {
+                if (dc.format == .mtp) return false;
+            } else |_| {}
+        }
+        if (isSdkDmtpAmfFile(allocator, ap)) |amf_is_dmtp| {
+            return amf_is_dmtp;
+        }
+        const base = std.fs.path.basename(ap);
+        if (std.mem.indexOf(u8, base, "dmtp") != null or std.mem.indexOf(u8, base, "dflash") != null) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn parseExplicitDFlashTargetLayers(
@@ -2103,6 +2289,7 @@ fn mapRuntimeError(err: anytype) Status {
         error.DimensionMismatch,
         error.InvalidData,
         error.Truncated,
+        error.UnsupportedFormat,
         => AMI_SDK_ERR_FORMAT,
         error.PositionOutOfRange,
         error.SequenceFull,
@@ -2806,13 +2993,15 @@ pub export fn ami_sdk_engine_create(
             return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "draft path alloc failed");
         defer if (auto_draft_res) |*dr| dr.deinit(gpa);
         const auto_draft_path: ?[:0]u8 = if (auto_draft_res) |dr| dr.amf_path else null;
+        const auto_draft_companion: ?[:0]u8 = if (auto_draft_res) |dr| dr.companion_amf_path else null;
         const auto_draft_is_dflare: bool = if (auto_draft_res) |dr| dr.kind == .dflare else false;
-        const draft_reserve_bytes = estimateExternalDraftReserveBytes(auto_draft_path);
+        const auto_draft_is_dmtp: bool = if (auto_draft_res) |dr| dr.kind == .dmtp else false;
+        const draft_reserve_bytes = estimateCombinedDraftReserveBytes(auto_draft_path, auto_draft_companion);
 
         var dflash_taps_buf: [dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
         var dflash_cfg_owned: ?[]u8 = null;
         defer if (dflash_cfg_owned) |b| gpa.free(b);
-        if (auto_draft_is_dflare) {
+        if (auto_draft_is_dflare or auto_draft_is_dmtp) {
             if (auto_draft_path) |dap| {
                 dflash_cfg_owned = readSdkDFlareConfigJsonAlloc(gpa, dap, explicit_cfg, amf_path, &maybe_gcfg.?) catch |err| return mapFileIoError(err);
             }
@@ -2823,7 +3012,8 @@ pub export fn ami_sdk_engine_create(
             .max_seq_len = max_seq_len,
             .max_tree_nodes = tree_nodes,
             .enable_feature_taps = true,
-            .enable_dflare_taps = (auto_draft_is_dflare or maybe_gcfg.?.is_qwen4_exp),
+            .enable_aux_taps = !(auto_draft_is_dmtp or maybe_gcfg.?.is_qwen4_exp),
+            .enable_dflare_taps = (auto_draft_is_dflare or auto_draft_is_dmtp or maybe_gcfg.?.is_qwen4_exp),
             .dflare_target_layers = explicit_dflash_taps,
             .wired_budget_override = rem_budget,
             .external_wired_reserve_bytes = draft_reserve_bytes,
@@ -2930,6 +3120,7 @@ pub export fn ami_sdk_engine_create(
         .config_path_owned = config_path_owned,
         .owned_tokenizer = owned_tokenizer,
         .chat_template = resolved_chat_tpl,
+        .verify_crcs = (opts.verify_crcs != 0),
         .vocab_size = vocab_size,
         .hidden_size = hidden_size,
         .num_layers = num_layers,
@@ -3369,6 +3560,7 @@ pub export fn ami_sdk_engine_configure_speculative(
         2 => .l1,
         3 => .dflare,
         4 => .dfly2,
+        5 => .dmtp,
         else => return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "invalid draft_mode"),
     };
     if (req_mode == .none) {
@@ -3392,24 +3584,34 @@ pub export fn ami_sdk_engine_configure_speculative(
     if (explicit_cfg) |cfg_p| {
         cfg_bytes_owned = readFileAllocPosix(gpa, cfg_p, 4 * 1024 * 1024) catch |err| return mapFileIoError(err);
         if (resolved_mode == .auto) {
-            if (dflare_dfly.detectDraftKindFromJson(cfg_bytes_owned.?)) |dk| {
+            if (isSdkDmtpJsonConfig(gpa, cfg_bytes_owned.?)) {
+                resolved_mode = .dmtp;
+            } else if (dflare_dfly.detectDraftKindFromJson(cfg_bytes_owned.?)) |dk| {
                 resolved_mode = if (dk == .dflare) .dflare else .dfly2;
             }
         }
     }
     if (resolved_mode == .auto and explicit_amf != null) {
         if (readEmbeddedMetaConfigJson(gpa, explicit_amf.?)) |raw| {
-            if (dflare_dfly.detectDraftKindFromJson(raw)) |dk| {
+            if (isSdkDmtpJsonConfig(gpa, raw)) {
+                resolved_mode = .dmtp;
+                if (cfg_bytes_owned == null) cfg_bytes_owned = raw else gpa.free(raw);
+            } else if (dflare_dfly.detectDraftKindFromJson(raw)) |dk| {
                 resolved_mode = if (dk == .dflare) .dflare else .dfly2;
                 if (cfg_bytes_owned == null) cfg_bytes_owned = raw else gpa.free(raw);
             } else {
                 gpa.free(raw);
             }
         }
+        if (resolved_mode == .auto and detectSdkExplicitDraftIsDmtp(gpa, explicit_amf, explicit_cfg)) {
+            resolved_mode = .dmtp;
+        }
     }
 
     var resolved_amf_owned: ?[:0]u8 = null;
     defer if (resolved_amf_owned) |p| gpa.free(p);
+    var resolved_companion_amf_owned: ?[:0]u8 = null;
+    defer if (resolved_companion_amf_owned) |p| gpa.free(p);
 
     if (resolved_mode == .auto) {
         if (eng.graph_cfg) |*gcfg| {
@@ -3420,10 +3622,17 @@ pub export fn ami_sdk_engine_configure_speculative(
                     .dflare => {
                         resolved_mode = .dflare;
                         resolved_amf_owned = sr.amf_path;
+                        if (sr.companion_amf_path) |cp| gpa.free(cp);
                     },
                     .dfly2 => {
                         resolved_mode = .dfly2;
                         resolved_amf_owned = sr.amf_path;
+                        if (sr.companion_amf_path) |cp| gpa.free(cp);
+                    },
+                    .dmtp => {
+                        resolved_mode = .dmtp;
+                        resolved_amf_owned = sr.amf_path;
+                        resolved_companion_amf_owned = sr.companion_amf_path;
                     },
                     .standard => sr.deinit(gpa),
                 }
@@ -3437,6 +3646,17 @@ pub export fn ami_sdk_engine_configure_speculative(
     const enable_pruning = (opts.enable_pruning != 0);
 
     var committed = false;
+    var new_mtp_dh: ?*draft_mod.DraftHead = null;
+    var new_mtp_dh_loaded = false;
+    defer if (!committed) if (new_mtp_dh) |dh| {
+        if (new_mtp_dh_loaded) {
+            switch (eng.backend) {
+                .graph => |*gm| dh.deinitForGraph(gpa, gm),
+                .qwen3 => |*qm| dh.deinit(gpa, qm),
+            }
+        }
+        gpa.destroy(dh);
+    };
     var new_dflare: ?*spec_engine.LoadedDFlareProposer = null;
     defer if (!committed) if (new_dflare) |dl| dl.deinit(gpa);
     var new_dfly2: ?*spec_engine.LoadedDFly2Proposer = null;
@@ -3539,10 +3759,125 @@ pub export fn ami_sdk_engine_configure_speculative(
                 .enable_pruning = enable_pruning,
             }) catch |err| return mapRuntimeError(err);
         },
+        .dmtp => {
+            const gm = switch (eng.backend) {
+                .graph => |*m| m,
+                .qwen3 => return fail(AMI_SDK_ERR_UNSUPPORTED, "DMTP requires a GraphModel target"),
+            };
+            const gcfg_ptr: ?*const graph.GraphConfig = if (eng.graph_cfg) |*gc| gc else null;
+            var dmtp_anchors_buf: [3][]const u8 = undefined;
+            var dmtp_anchor_count: usize = 0;
+            if (explicit_amf) |ea| appendSdkUniqueAnchor(&dmtp_anchors_buf, &dmtp_anchor_count, ea);
+            appendSdkUniqueAnchor(&dmtp_anchors_buf, &dmtp_anchor_count, eng.amf_path_owned);
+            if (eng.config_path_owned) |cp| {
+                if (cp.len > 0) appendSdkUniqueAnchor(&dmtp_anchors_buf, &dmtp_anchor_count, cp);
+            }
+            const dmtp_anchors = dmtp_anchors_buf[0..dmtp_anchor_count];
+
+            var mtp_cfg_override_owned: ?[]u8 = null;
+            defer if (mtp_cfg_override_owned) |b| gpa.free(b);
+
+            var dmtp_amf: [:0]const u8 = undefined;
+            var mtp_amf: [:0]const u8 = undefined;
+
+            if (explicit_amf) |ea| {
+                if (detectSdkExplicitDraftIsDmtp(gpa, ea, explicit_cfg)) {
+                    dmtp_amf = ea;
+                    resolved_companion_amf_owned = (findSdkMtpCompanionAlloc(gpa, dmtp_anchors, gcfg_ptr) catch
+                        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed")) orelse
+                        return fail(AMI_SDK_ERR_IO, "sibling mtp.amf not found for DMTP");
+                    mtp_amf = resolved_companion_amf_owned.?;
+                } else {
+                    mtp_amf = ea;
+                    mtp_cfg_override_owned = cfg_bytes_owned;
+                    cfg_bytes_owned = null;
+                    resolved_amf_owned = (findFirstExistingSiblingAlloc(gpa, dmtp_anchors, &.{"dmtp.amf"}) catch
+                        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed")) orelse
+                        return fail(AMI_SDK_ERR_IO, "sibling dmtp.amf not found for DMTP");
+                    dmtp_amf = resolved_amf_owned.?;
+                }
+            } else {
+                if (resolved_amf_owned == null) {
+                    resolved_amf_owned = (findFirstExistingSiblingAlloc(gpa, dmtp_anchors, &.{"dmtp.amf"}) catch
+                        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed")) orelse
+                        return fail(AMI_SDK_ERR_IO, "sibling dmtp.amf not found for DMTP");
+                }
+                if (resolved_companion_amf_owned == null) {
+                    resolved_companion_amf_owned = (findSdkMtpCompanionAlloc(gpa, dmtp_anchors, gcfg_ptr) catch
+                        return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "path alloc failed")) orelse
+                        return fail(AMI_SDK_ERR_IO, "sibling mtp.amf not found for DMTP");
+                }
+                dmtp_amf = resolved_amf_owned.?;
+                mtp_amf = resolved_companion_amf_owned.?;
+            }
+            if (!fileExistsPosix(dmtp_amf)) return fail(AMI_SDK_ERR_IO, "DMTP draft file does not exist");
+            if (!fileExistsPosix(mtp_amf)) return fail(AMI_SDK_ERR_IO, "MTP Stage 1 draft file does not exist");
+
+            const mtp_cfg_bytes: []u8 = mtp_cfg_override_owned orelse blk: {
+                const read_mtp = (readSdkMtpConfigJsonAlloc(gpa, mtp_amf, eng.config_path_owned, eng.amf_path_owned, gcfg_ptr) catch |err|
+                    return mapFileIoError(err)) orelse
+                    return fail(AMI_SDK_ERR_FORMAT, "missing MTP Stage 1 config JSON for DMTP");
+                mtp_cfg_override_owned = read_mtp;
+                break :blk read_mtp;
+            };
+            var mtp_cfg = draft_mod.DraftConfig.fromJson(gpa, mtp_cfg_bytes) catch |err| return mapRuntimeError(err);
+            if (mtp_cfg.format != .mtp) return fail(AMI_SDK_ERR_FORMAT, "DMTP Stage 1 config must have MTP format");
+            mtp_cfg.format = .mtp;
+
+            if (cfg_bytes_owned == null) {
+                cfg_bytes_owned = readSdkDFlareConfigJsonAlloc(gpa, dmtp_amf, eng.config_path_owned, eng.amf_path_owned, gcfg_ptr) catch |err|
+                    return mapFileIoError(err);
+            }
+
+            var dflash_taps_buf: [dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
+            if (parseExplicitDFlashTargetLayers(gpa, cfg_bytes_owned, &dflash_taps_buf)) |taps| {
+                if (gm.dflare_tap_count != taps.len) {
+                    return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "DMTP target_layer_ids count mismatches GraphModel dflare_tap_count");
+                }
+                for (taps) |layer_id| {
+                    if (layer_id >= gm.config.num_hidden_layers) {
+                        return fail(AMI_SDK_ERR_FORMAT, "DMTP target_layer_ids index out of range");
+                    }
+                }
+                if (!std.mem.eql(u16, gm.dflare_target_layers[0..taps.len], taps)) {
+                    if (gm.dflare_ctx_hist_len > 0) {
+                        return fail(AMI_SDK_ERR_INVALID_ARGUMENT, "cannot change DMTP target_layer_ids after prefill");
+                    }
+                    @memcpy(gm.dflare_target_layers[0..taps.len], taps);
+                }
+            }
+            gm.enable_aux_taps = false;
+
+            const dh_ptr = gpa.create(draft_mod.DraftHead) catch return fail(AMI_SDK_ERR_OUT_OF_MEMORY, "DraftHead alloc failed");
+            new_mtp_dh = dh_ptr;
+            const tree_slots: u32 = @min(@as(u32, 64), @max(max_nodes_u32, 32));
+            dh_ptr.* = draft_mod.DraftHead.loadFromFileForGraph(gpa, gm, mtp_amf, mtp_cfg, .{
+                .placement = .auto,
+                .max_seq_len = gm.max_seq_len,
+                .max_tree_slots = tree_slots,
+                .verify_crcs = eng.verify_crcs,
+            }) catch |err| return mapRuntimeError(err);
+            new_mtp_dh_loaded = true;
+
+            new_dflare = spec_engine.LoadedDFlareProposer.loadFromFile(
+                gpa,
+                gm,
+                dmtp_amf,
+                cfg_bytes_owned,
+                null,
+                null,
+            ) catch |err| return mapRuntimeError(err);
+            new_se.* = spec_engine.SpecEngine.initWithDmtp(gpa, gm, dh_ptr, new_dflare.?.proposer(), .{
+                .mode = .dmtp,
+                .max_tree_nodes = max_nodes,
+                .enable_pruning = enable_pruning,
+            }) catch |err| return mapRuntimeError(err);
+        },
         .none, .auto => unreachable,
     }
 
     eng.clearSpeculative(gpa);
+    eng.mtp_draft_head = new_mtp_dh;
     eng.dflare_loaded = new_dflare;
     eng.dfly2_loaded = new_dfly2;
     eng.spec_eng = new_se;
@@ -9242,4 +9577,463 @@ test "sdk.c_api: ami_sdk_engine_configure_speculative frees allocations on fail-
     var stats: SpecStats = undefined;
     try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_query_spec_stats(eng, &stats));
     try std.testing.expectEqual(@as(u32, 2), stats.active_draft_mode);
+}
+
+fn fillSdkTestBf16(
+    alloc: std.mem.Allocator,
+    seed: u64,
+    count: usize,
+    amp: f32,
+    center: f32,
+) ![]u8 {
+    const out = try alloc.alloc(u8, count * 2);
+    var s = seed ^ 0x9e3779b97f4a7c15;
+    for (0..count) |i| {
+        s = s *% 6364136223846793005 +% 1442695040888963407;
+        const u = @as(f32, @floatFromInt((s >> 33) & 0x7FFF)) / 32767.0;
+        const val = center + (u * 2.0 - 1.0) * amp;
+        const bits: u16 = @truncate(@as(u32, @bitCast(val)) >> 16);
+        std.mem.writeInt(u16, out[i * 2 ..][0..2], bits, .little);
+    }
+    return out;
+}
+
+fn writeSdkTestBytes(path_z: [:0]const u8, body: []const u8) !void {
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (fd < 0) return error.FileCreateFailed;
+    defer _ = std.c.close(fd);
+    var off: usize = 0;
+    while (off < body.len) {
+        const rc = std.c.write(fd, body.ptr + off, body.len - off);
+        if (rc <= 0) return error.WriteFailed;
+        off += @intCast(rc);
+    }
+}
+
+test "sdk.c_api: M9.20 AMI_SDK_DRAFT_DMTP ABI parity, sibling discovery, combined reserve, and fail-closed guards" {
+    const ta = std.testing.allocator;
+    const ws_overhead: u64 = 96 * 1024 * 1024;
+
+    // 1. ABI constant & zero struct-size regression checks.
+    try std.testing.expectEqual(@as(u32, 5), sdk_c.AMI_SDK_DRAFT_DMTP);
+    try std.testing.expectEqual(@as(u32, 5), @backingInt(DraftMode.dmtp));
+    try std.testing.expectEqual(@sizeOf(sdk_c.ami_sdk_spec_options), @sizeOf(SpecOptions));
+    try std.testing.expectEqual(@sizeOf(sdk_c.ami_sdk_spec_stats), @sizeOf(SpecStats));
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(EngineOptions));
+
+    // 2. Sibling DMTP discovery & combined wired reserve.
+    const tmp_root = try graph.makeTestTempDir(ta, "sdk_m920_dmtp_disc");
+    defer {
+        graph.removeTestDir(ta, tmp_root);
+        ta.free(tmp_root);
+    }
+    const q4_cfg_json =
+        \\{"model_type":"qwen4_exp","vocab_size":512,"hidden_size":128,"num_hidden_layers":40,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":32,"linear_num_key_heads":2,"linear_num_value_heads":4,"linear_key_head_dim":32,"linear_value_head_dim":32,"num_experts":8,"num_experts_per_tok":2,"moe_intermediate_size":64,"shared_expert_intermediate_size":64,"hc_count":4,"hc_lowrank":16,"mtp":{"amf_file":"mtp.amf","config_file":"mtp_config.json"}}
+    ;
+    var q4_cfg = try graph.GraphConfig.fromJson(ta, q4_cfg_json);
+    defer q4_cfg.deinit(ta);
+
+    const dmtp_cfg_json =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","num_hidden_layers":5,"hidden_size":2048,"intermediate_size":6144,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":128,"block_size":8,"target_layer_ids":[0,10,20,30,39],"mask_token_id":248280,"mtp":true,"mtp_prefix":true,"mtp_t1_residual":true}
+    ;
+
+    const model_p = try std.fs.path.joinZ(ta, &.{ tmp_root, "model.amf" });
+    defer ta.free(model_p);
+    const dmtp_p = try std.fs.path.joinZ(ta, &.{ tmp_root, "dmtp.amf" });
+    defer ta.free(dmtp_p);
+    const dmtp_cfg_p = try std.fs.path.joinZ(ta, &.{ tmp_root, "dmtp_config.json" });
+    defer ta.free(dmtp_cfg_p);
+    const mtp_p = try std.fs.path.joinZ(ta, &.{ tmp_root, "mtp.amf" });
+    defer ta.free(mtp_p);
+
+    const dmtp_payload = "SDK_DMTP_STAGE2_BYTES";
+    const mtp_payload = "SDK_MTP_STAGE1_BYTES_1234";
+    try writeSdkTestBytes(model_p, "stub-model");
+    try writeSdkTestBytes(dmtp_p, dmtp_payload);
+    try writeSdkTestBytes(dmtp_cfg_p, dmtp_cfg_json);
+
+    // `dmtp.amf` alone without `mtp.amf` must NOT trigger auto `.dmtp` discovery.
+    try std.testing.expect((try resolveSdkSiblingDraftWithConfigAlloc(ta, null, model_p, &q4_cfg)) == null);
+
+    // Adding `mtp.amf` activates `.dmtp` discovery with BOTH reserve sizes summed and `[0,10,20,30,39]`.
+    try writeSdkTestBytes(mtp_p, mtp_payload);
+    var res = (try resolveSdkSiblingDraftWithConfigAlloc(ta, null, model_p, &q4_cfg)) orelse return error.TestUnexpectedResult;
+    defer res.deinit(ta);
+    try std.testing.expectEqual(SdkSiblingDraftKind.dmtp, res.kind);
+    try std.testing.expectEqualStrings(dmtp_p, res.amf_path);
+    try std.testing.expectEqualStrings(mtp_p, res.companion_amf_path.?);
+    try std.testing.expectEqual(
+        (@as(u64, dmtp_payload.len) + ws_overhead) + (@as(u64, mtp_payload.len) + ws_overhead),
+        estimateCombinedDraftReserveBytes(res.amf_path, res.companion_amf_path),
+    );
+    const read_cfg = (try readSdkDFlareConfigJsonAlloc(ta, res.amf_path, null, model_p, &q4_cfg)) orelse return error.TestUnexpectedResult;
+    defer ta.free(read_cfg);
+    try std.testing.expect(isSdkDmtpJsonConfig(ta, read_cfg));
+    var taps_buf: [dflare_dfly.MAX_TARGET_TAPS]u16 = undefined;
+    const taps = parseExplicitDFlashTargetLayers(ta, read_cfg, &taps_buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u16, &.{ 0, 10, 20, 30, 39 }, taps);
+
+    // 3. Non-graph Qwen3 target rejects AMI_SDK_DRAFT_DMTP fail-closed with AMI_SDK_ERR_UNSUPPORTED.
+    const tmp_q3 = try graph.makeTestTempDir(ta, "sdk_m920_q3_reject");
+    defer {
+        graph.removeTestDir(ta, tmp_q3);
+        ta.free(tmp_q3);
+    }
+    const q3_p = try std.fs.path.joinZ(ta, &.{ tmp_q3, "q3.amf" });
+    defer ta.free(q3_p);
+    const q3_cfg_p = try std.fs.path.joinZ(ta, &.{ tmp_q3, "config.json" });
+    defer ta.free(q3_cfg_p);
+    const qcfg: qwen3.ModelConfig = .{
+        .arch = .qwen3_dense,
+        .quant_bits = .q4,
+        .vocab_size = 320,
+        .hidden_size = 128,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .intermediate_size = 256,
+        .tie_word_embeddings = false,
+    };
+    const sf_bytes = try qwen3.buildSyntheticAmfImageWithSpec(ta, qcfg, .{
+        .linear_dtype = .q4_affine,
+        .embed_dtype = .f16,
+        .norm_dtype = .f16,
+    }, 77);
+    defer ta.free(sf_bytes);
+    const q3_cfg_json =
+        \\{"model_type":"qwen3","architectures":["Qwen3ForCausalLM"],"vocab_size":320,"hidden_size":128,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":64,"intermediate_size":256,"rms_norm_eps":1e-6,"rope_theta":1000000.0,"max_position_embeddings":2048,"tie_word_embeddings":false,"quantization":{"bits":4,"group_size":64}}
+    ;
+    try writeSdkTestBytes(q3_p, sf_bytes);
+    try writeSdkTestBytes(q3_cfg_p, q3_cfg_json);
+
+    var eopts: EngineOptions = undefined;
+    ami_sdk_engine_options_init(&eopts);
+    eopts.amf_path = q3_p;
+    eopts.config_json_path = q3_cfg_p;
+    eopts.max_seq_len = 64;
+    eopts.startup_canary = 0;
+
+    var eng: ?*SdkEngine = null;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_create(&eopts, &eng));
+    defer ami_sdk_engine_destroy(eng);
+
+    var dmtp_sopts: SpecOptions = undefined;
+    ami_sdk_spec_options_init(&dmtp_sopts);
+    dmtp_sopts.draft_mode = sdk_c.AMI_SDK_DRAFT_DMTP;
+    try std.testing.expectEqual(AMI_SDK_ERR_UNSUPPORTED, ami_sdk_engine_configure_speculative(eng, &dmtp_sopts));
+
+    var st: SpecStats = undefined;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_query_spec_stats(eng, &st));
+    try std.testing.expectEqual(@as(u32, sdk_c.AMI_SDK_DRAFT_NONE), st.active_draft_mode);
+}
+
+test "sdk.c_api: M9.20 end-to-end AMI_SDK_DRAFT_DMTP configure_speculative, generate parity, and teardown" {
+    const ta = std.testing.allocator;
+    const tmp_dir = try graph.makeTestTempDir(ta, "sdk_m920_dmtp_e2e");
+    defer {
+        graph.removeTestDir(ta, tmp_dir);
+        ta.free(tmp_dir);
+    }
+
+    const h: u32 = 64;
+    const vocab: u32 = 128;
+    const hc: u32 = 4;
+    const hc_h: u32 = hc * h;
+    const hc_lr: u32 = 64;
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 1;
+    const head_dim: u32 = 64;
+    const moe_inter: u32 = 64;
+    const sh_inter: u32 = 64;
+    const n_exp: u32 = 4;
+    const top_k: u32 = 2;
+    const taps: u32 = 4;
+    const dmtp_layers: u32 = 2;
+    const dmtp_inter: u32 = 64;
+    const dmtp_block: u32 = 8;
+    const mask_tok: u32 = 120;
+    const conv_k: u32 = 2;
+    const conv_g: u32 = 16;
+    const sel_rank: u32 = 64;
+    const sel_topk: u32 = 16;
+    const t1_rank: u32 = 64;
+
+    var target = try graph.buildSynthQwen4Bundle(ta, .{
+        .hidden_size = h,
+        .vocab_size = vocab,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .gdn_kh = 2,
+        .gdn_vh = 2,
+        .gdn_kd = 32,
+        .gdn_vd = 32,
+        .moe_inter = moe_inter,
+        .shared_inter = sh_inter,
+        .num_experts = n_exp,
+        .top_k = top_k,
+        .use_q4_experts = false,
+        .use_qwen4_hc = true,
+        .hc_lowrank = hc_lr,
+        .tmp_dir = tmp_dir,
+    });
+    defer target.deinit(ta);
+
+    const target_cfg_json = try std.fmt.allocPrint(
+        ta,
+        \\{{"model_type":"qwen4_exp","vocab_size":{d},"hidden_size":{d},"num_hidden_layers":4,"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"linear_num_key_heads":2,"linear_num_value_heads":2,"linear_key_head_dim":32,"linear_value_head_dim":32,"linear_conv_kernel_dim":4,"qsa_block_size":32,"qsa_top_k_blocks":4,"qsa_window_size":128,"moe_intermediate_size":{d},"shared_expert_intermediate_size":{d},"num_experts":{d},"num_experts_per_tok":{d},"norm_topk_prob":true,"hc_count":4,"hc_lowrank":{d},"layer_types":["linear_attention","linear_attention","linear_attention","full_attention"],"rope_theta":10000000.0,"rope_scaling":{{"rope_type":"yarn","factor":2.0,"original_max_position_embeddings":1024}},"bos_token_id":1,"eos_token_id":127,"mtp":{{"amf_file":"mtp.amf","config_file":"mtp_config.json"}}}}
+    ,
+        .{ vocab, h, n_heads, n_kv, head_dim, moe_inter, sh_inter, n_exp, top_k, hc_lr },
+    );
+    defer ta.free(target_cfg_json);
+
+    const addBlob = struct {
+        fn call(
+            a: std.mem.Allocator,
+            blobs: *std.ArrayListUnmanaged(graph.TestTensorBlob),
+            names: *std.ArrayListUnmanaged([]u8),
+            nm: []const u8,
+            kind: amf_mod.TensorKind,
+            dt: amf_mod.DType,
+            layer: u16,
+            expert_id: u16,
+            shape: [4]u32,
+            ndim: u8,
+            bytes: []u8,
+        ) !void {
+            try names.ensureUnusedCapacity(a, 1);
+            try blobs.ensureUnusedCapacity(a, 1);
+            const dup = try a.dupe(u8, nm);
+            names.appendAssumeCapacity(dup);
+            blobs.appendAssumeCapacity(.{
+                .name = dup,
+                .kind = kind,
+                .dtype = dt,
+                .layout = .row_major,
+                .layer = layer,
+                .expert = expert_id,
+                .shape = shape,
+                .ndim = ndim,
+                .bytes = bytes,
+            });
+        }
+    }.call;
+
+    const mtp_cfg_json = try std.fmt.allocPrint(
+        ta,
+        \\{{"draft_kind":"qwen4_exp_mtp","mtp_arch":"qwen4_exp","model_type":"qwen4_exp_mtp","vocab_size":{d},"draft_vocab_size":{d},"hidden_size":{d},"target_hidden_size":{d},"num_hidden_layers":1,"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"v_head_dim":{d},"partial_rotary_factor":0.25,"rope_dim":16,"hc_count":4,"hc_lowrank":{d},"output_gate_type":"sigmoid","indexer_n_heads":2,"indexer_kv_heads":1,"indexer_head_dim":32,"num_experts":{d},"num_experts_per_tok":{d},"moe_intermediate_size":{d},"shared_expert_intermediate_size":{d},"intermediate_size":{d},"rms_norm_eps":1e-6,"rope_theta":10000000.0,"share_embed_tokens":true,"share_lm_head":true}}
+    ,
+        .{ vocab, vocab, h, h, n_heads, n_kv, head_dim, head_dim, hc_lr, n_exp, top_k, moe_inter, sh_inter, moe_inter },
+    );
+    defer ta.free(mtp_cfg_json);
+
+    var mtp_blobs: std.ArrayListUnmanaged(graph.TestTensorBlob) = .empty;
+    var mtp_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (mtp_blobs.items) |b| ta.free(b.bytes);
+        mtp_blobs.deinit(ta);
+        for (mtp_names.items) |n| ta.free(n);
+        mtp_names.deinit(ta);
+    }
+
+    var s: u64 = 0x9200_2201;
+    const q_dim: u32 = n_heads * head_dim;
+    const kv_dim: u32 = n_kv * head_dim;
+    const inv_h: f32 = 0.4 / @sqrt(@as(f32, @floatFromInt(h)));
+    const inv_hc_h: f32 = 0.4 / @sqrt(@as(f32, @floatFromInt(hc_h)));
+    const inv_lr: f32 = 0.4 / @sqrt(@as(f32, @floatFromInt(hc_lr)));
+    var nbuf: [96]u8 = undefined;
+
+    try addBlob(ta, &mtp_blobs, &mtp_names, "pre_fc_norm_embedding.weight", .norm, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 1, h, 0.12, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "pre_fc_norm_hidden.weight", .norm, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 2, hc_h, 0.12, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "fc_embedding.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ h, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 3, h * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "fc_hidden.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ h, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 4, h * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 5, hc_h, 0.10, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "hc_mixer.in_mix_dn.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ hc_lr, hc_h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 6, hc_lr * hc_h, inv_hc_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "hc_mixer.in_mix_up.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ hc_h, hc_lr, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 7, hc_h * hc_lr, inv_lr, 0.0));
+    s += 10;
+    inline for (.{ "attn_hc", "mlp_hc" }) |tag| {
+        try addBlob(ta, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.{s}.hc_norm.weight", .{tag}), .norm, .bf16, 0, amf_mod.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 1, hc_h, 0.10, 0.0));
+        try addBlob(ta, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.{s}.in_mix_dn.weight", .{tag}), .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ hc_lr, hc_h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 2, hc_lr * hc_h, inv_hc_h, 0.0));
+        try addBlob(ta, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.{s}.in_mix_up.weight", .{tag}), .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ hc_h, hc_lr, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 3, hc_h * hc_lr, inv_lr, 0.0));
+        try addBlob(ta, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.{s}.blk_inj.weight", .{tag}), .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ hc, hc_h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 4, hc * hc_h, inv_hc_h, 0.0));
+        s += 5;
+    }
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.attn.idx.qk_proj.weight", .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ 3 * 32, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 1, 96 * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.attn.idx.q_norm.weight", .norm, .bf16, 0, amf_mod.NO_EXPERT, .{ 32, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 2, 32, 0.10, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.attn.idx.k_norm.weight", .norm, .bf16, 0, amf_mod.NO_EXPERT, .{ 32, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 3, 32, 0.10, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.self_attn.q_proj.weight", .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ q_dim, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 4, q_dim * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.self_attn.q_gate_proj.weight", .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ q_dim, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 5, q_dim * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.self_attn.k_proj.weight", .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ kv_dim, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 6, kv_dim * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.self_attn.v_proj.weight", .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ kv_dim, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 7, kv_dim * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.self_attn.o_proj.weight", .dense, .bf16, 0, amf_mod.NO_EXPERT, .{ h, q_dim, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 8, h * q_dim, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.self_attn.q_norm.weight", .norm, .bf16, 0, amf_mod.NO_EXPERT, .{ head_dim, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 9, head_dim, 0.10, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.self_attn.k_norm.weight", .norm, .bf16, 0, amf_mod.NO_EXPERT, .{ head_dim, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 10, head_dim, 0.10, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.mlp.gate.weight", .router, .bf16, 0, amf_mod.NO_EXPERT, .{ n_exp, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 11, n_exp * h, inv_h, 0.0));
+    s += 20;
+    for (0..n_exp) |e_idx| {
+        try addBlob(ta, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.mlp.experts.{d}.gate_proj.weight", .{e_idx}), .hot_expert, .bf16, 0, @intCast(e_idx), .{ moe_inter, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 1, moe_inter * h, inv_h, 0.0));
+        try addBlob(ta, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.mlp.experts.{d}.up_proj.weight", .{e_idx}), .hot_expert, .bf16, 0, @intCast(e_idx), .{ moe_inter, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 2, moe_inter * h, inv_h, 0.0));
+        try addBlob(ta, &mtp_blobs, &mtp_names, try std.fmt.bufPrint(&nbuf, "layers.0.mlp.experts.{d}.down_proj.weight", .{e_idx}), .hot_expert, .bf16, 0, @intCast(e_idx), .{ h, moe_inter, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 3, h * moe_inter, inv_h, 0.0));
+        s += 4;
+    }
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.mlp.shared_expert.gate_proj.weight", .shared_expert, .bf16, 0, amf_mod.NO_EXPERT, .{ sh_inter, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 1, sh_inter * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.mlp.shared_expert.up_proj.weight", .shared_expert, .bf16, 0, amf_mod.NO_EXPERT, .{ sh_inter, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 2, sh_inter * h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.mlp.shared_expert.down_proj.weight", .shared_expert, .bf16, 0, amf_mod.NO_EXPERT, .{ h, sh_inter, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 3, h * sh_inter, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, "layers.0.mlp.shared_expert_gate.weight", .shared_expert, .bf16, 0, amf_mod.NO_EXPERT, .{ 1, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 4, h, inv_h, 0.0));
+    try addBlob(ta, &mtp_blobs, &mtp_names, amf_mod.META_CONFIG_JSON, .metadata, .u32, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ @intCast(mtp_cfg_json.len), 0, 0, 0 }, 1, try ta.dupe(u8, mtp_cfg_json));
+    const mtp_bytes = try graph.buildTestAmf(ta, "sdk-test-mtp", mtp_blobs.items);
+    defer ta.free(mtp_bytes);
+
+    const dmtp_cfg_json = try std.fmt.allocPrint(
+        ta,
+        \\{{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","draft_kind":"dflash2","dflare_format":"dflash2","dflash_version":2,"hidden_size":{d},"intermediate_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"v_head_dim":{d},"vocab_size":{d},"block_size":{d},"mask_token_id":{d},"mask_mode":"consecutive","target_layer_ids":[0,1,2,3],"target_hidden_source":"post_next_hc_mix","layer_types":["sliding_attention","full_attention"],"sliding_window":2049,"swa_window_size":2048,"is_causal":false,"attention_causal":false,"rope_theta":10000000.0,"partial_rotary_factor":0.25,"rope_dim":16,"mrope_section":[3,3,2],"mrope_interleaved":true,"rms_norm_eps":1e-6,"use_gemma_norm":true,"rmsnorm_unit_offset":true,"use_hc":true,"hc_count":4,"hc_lowrank":{d},"hc_per_branch_norm":true,"use_final_hc_mixer":true,"has_final_layernorm":false,"use_attn_output_gate":true,"clip_mlp_output":1000.0,"conv_kernel_size":{d},"conv_group_size":{d},"conv_layout":"attn_conv","conv_base_kernel_identity_folded":true,"selector_rank":{d},"selector_top_k":{d},"output_multiplier":1.0,"has_embed_tokens":false,"mtp":true,"mtp_prefix":true,"mtp_t1_residual":true,"mtp_t1_residual_type":"frozen_t1_lowrank_rmsnorm","mtp_t1_residual_rank":{d},"mtp_t1_residual_eps":1e-6,"mtp_t1_residual_norm_zero_centered_gamma":false,"mtp_t1_input_slot":1,"scored_query_slots":[1,2,3,4,5,6],"mtp_proposal_token_count":1,"dflash_proposal_token_count":6,"total_proposal_token_count":{d}}}
+    ,
+        .{ h, dmtp_inter, dmtp_layers, n_heads, n_kv, head_dim, head_dim, vocab, dmtp_block, mask_tok, hc_lr, conv_k, conv_g, sel_rank, sel_topk, t1_rank, dmtp_block },
+    );
+    defer ta.free(dmtp_cfg_json);
+
+    var dmtp_blobs: std.ArrayListUnmanaged(graph.TestTensorBlob) = .empty;
+    var dmtp_names: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (dmtp_blobs.items) |b| ta.free(b.bytes);
+        dmtp_blobs.deinit(ta);
+        for (dmtp_names.items) |n| ta.free(n);
+        dmtp_names.deinit(ta);
+    }
+
+    s = 0x9200_6601;
+    const conv_groups: u32 = h / conv_g;
+    const conv_proj_rows: u32 = 2 * conv_k * conv_groups;
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "fc.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ h, taps * h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 1, h * taps * h, 0.08, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "hidden_norm.weight", .norm, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 2, h, 0.10, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "hc_mixer.hc_norm.weight", .norm, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 3, hc_h, 0.10, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "hc_mixer.in_mix_dn.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ hc_lr, hc_h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 4, hc_lr * hc_h, 0.08, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "hc_mixer.in_mix_up.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ hc_h, hc_lr, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 5, hc_h * hc_lr, 0.08, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "mtp_prefix_conditioner.norm.weight", .norm, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ h, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 6, h, 0.08, 1.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "mtp_prefix_conditioner.down_proj.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ t1_rank, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 7, t1_rank * h, 0.08, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "mtp_prefix_conditioner.proj.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ h, t1_rank, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 8, h * t1_rank, 0.08, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "candidate_selector.hidden_projection.weight", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ sel_rank, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 9, sel_rank * h, 0.08, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "candidate_selector.predecessor_codebook", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ vocab, sel_rank, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 10, vocab * sel_rank, 0.08, 0.0));
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, "candidate_selector.successor_codebook", .dense, .bf16, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ vocab, sel_rank, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 11, vocab * sel_rank, 0.08, 0.0));
+    s += 20;
+    for (0..dmtp_layers) |l| {
+        const lu16: u16 = @intCast(l);
+        inline for (.{ "attn_hc", "mlp_hc" }) |tag| {
+            try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.hc_norm.weight", .{ l, tag }), .norm, .bf16, lu16, amf_mod.NO_EXPERT, .{ hc_h, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 1, hc_h, 0.10, 0.0));
+            try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_dn.weight", .{ l, tag }), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ hc_lr, hc_h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 2, hc_lr * hc_h, 0.08, 0.0));
+            try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.in_mix_up.weight", .{ l, tag }), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ hc_h, hc_lr, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 3, hc_h * hc_lr, 0.08, 0.0));
+            try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.{s}.blk_inj.weight", .{ l, tag }), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ hc, hc_h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 4, hc * hc_h, 0.08, 0.0));
+            s += 5;
+        }
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn_conv.base_kernel", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ 2, conv_k, h, 0 }, 3, try fillSdkTestBf16(ta, s + 1, 2 * conv_k * h, 0.04, 0.5));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.attn_conv.kernel_projection.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ conv_proj_rows, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 2, conv_proj_rows * h, 0.06, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp_conv.base_kernel", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ 2, conv_k, h, 0 }, 3, try fillSdkTestBf16(ta, s + 3, 2 * conv_k * h, 0.04, 0.5));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp_conv.kernel_projection.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ conv_proj_rows, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 4, conv_proj_rows * h, 0.06, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_proj.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ q_dim, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 5, q_dim * h, 0.08, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_proj.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ kv_dim, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 6, kv_dim * h, 0.08, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.v_proj.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ kv_dim, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 7, kv_dim * h, 0.08, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.o_proj.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ h, q_dim, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 8, h * q_dim, 0.08, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.output_gate_proj.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ q_dim, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 9, q_dim * h, 0.08, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.q_norm.weight", .{l}), .norm, .bf16, lu16, amf_mod.NO_EXPERT, .{ head_dim, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 10, head_dim, 0.10, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.self_attn.k_norm.weight", .{l}), .norm, .bf16, lu16, amf_mod.NO_EXPERT, .{ head_dim, 0, 0, 0 }, 1, try fillSdkTestBf16(ta, s + 11, head_dim, 0.10, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.gate_proj.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ dmtp_inter, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 12, dmtp_inter * h, 0.08, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.up_proj.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ dmtp_inter, h, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 13, dmtp_inter * h, 0.08, 0.0));
+        try addBlob(ta, &dmtp_blobs, &dmtp_names, try std.fmt.bufPrint(&nbuf, "layers.{d}.mlp.down_proj.weight", .{l}), .dense, .bf16, lu16, amf_mod.NO_EXPERT, .{ h, dmtp_inter, 0, 0 }, 2, try fillSdkTestBf16(ta, s + 14, h * dmtp_inter, 0.08, 0.0));
+        s += 20;
+    }
+    try addBlob(ta, &dmtp_blobs, &dmtp_names, amf_mod.META_CONFIG_JSON, .metadata, .u32, amf_mod.NO_LAYER, amf_mod.NO_EXPERT, .{ @intCast(dmtp_cfg_json.len), 0, 0, 0 }, 1, try ta.dupe(u8, dmtp_cfg_json));
+    const dmtp_bytes = try graph.buildTestAmf(ta, "sdk-test-dmtp", dmtp_blobs.items);
+    defer ta.free(dmtp_bytes);
+
+    const cfg_p = try std.fs.path.joinZ(ta, &.{ tmp_dir, "config.json" });
+    defer ta.free(cfg_p);
+    const mtp_p = try std.fs.path.joinZ(ta, &.{ tmp_dir, "mtp.amf" });
+    defer ta.free(mtp_p);
+    const mtp_cfg_p = try std.fs.path.joinZ(ta, &.{ tmp_dir, "mtp_config.json" });
+    defer ta.free(mtp_cfg_p);
+    const dmtp_p = try std.fs.path.joinZ(ta, &.{ tmp_dir, "dmtp.amf" });
+    defer ta.free(dmtp_p);
+    const dmtp_cfg_p = try std.fs.path.joinZ(ta, &.{ tmp_dir, "dmtp_config.json" });
+    defer ta.free(dmtp_cfg_p);
+
+    try writeSdkTestBytes(cfg_p, target_cfg_json);
+    try writeSdkTestBytes(mtp_p, mtp_bytes);
+    try writeSdkTestBytes(mtp_cfg_p, mtp_cfg_json);
+    try writeSdkTestBytes(dmtp_p, dmtp_bytes);
+    try writeSdkTestBytes(dmtp_cfg_p, dmtp_cfg_json);
+
+    var eopts: EngineOptions = undefined;
+    ami_sdk_engine_options_init(&eopts);
+    eopts.amf_path = target.amf_file_path.?.ptr;
+    eopts.config_json_path = cfg_p.ptr;
+    eopts.max_seq_len = 64;
+    eopts.startup_canary = 0;
+
+    var eng: ?*SdkEngine = null;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_create(&eopts, &eng));
+    defer ami_sdk_engine_destroy(eng);
+
+    // Auto-configured target taps on `ami_sdk_engine_create`: `enable_aux_taps = false`, `dflare_target_layers = [0,1,2,3]`.
+    try std.testing.expect(!eng.?.backend.graph.enable_aux_taps);
+    try std.testing.expectEqual(@as(usize, 4), eng.?.backend.graph.dflare_tap_count);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 2, 3 }, eng.?.backend.graph.dflare_target_layers[0..4]);
+
+    const prompt = [_]u32{ 3, 7, 11, 15, 19, 23 };
+    var gp: GenParams = undefined;
+    ami_sdk_gen_params_init(&gp);
+    gp.max_tokens = 12;
+    gp.ignore_eos = 1;
+    gp.temperature = 0.0;
+    gp.reset_kv_cache = 1;
+
+    var base_tokens: [12]u32 = undefined;
+    var base_res: GenResult = undefined;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_generate_tokens(eng, &prompt, prompt.len, &gp, null, null, &base_tokens, base_tokens.len, &base_res));
+    try std.testing.expectEqual(@as(u32, 12), base_res.generated_tokens);
+
+    // Test explicit `AMI_SDK_DRAFT_DMTP`, `AMI_SDK_DRAFT_AUTO`, and single-flag `draft_amf_path = mtp.amf` / `dmtp.amf`.
+    const mode_cases = [_]struct {
+        mode: u32,
+        amf_path: ?[*:0]const u8,
+        cfg_path: ?[*:0]const u8,
+    }{
+        .{ .mode = sdk_c.AMI_SDK_DRAFT_DMTP, .amf_path = null, .cfg_path = null },
+        .{ .mode = sdk_c.AMI_SDK_DRAFT_AUTO, .amf_path = null, .cfg_path = null },
+        .{ .mode = sdk_c.AMI_SDK_DRAFT_DMTP, .amf_path = mtp_p.ptr, .cfg_path = mtp_cfg_p.ptr },
+        .{ .mode = sdk_c.AMI_SDK_DRAFT_DMTP, .amf_path = dmtp_p.ptr, .cfg_path = dmtp_cfg_p.ptr },
+    };
+    for (mode_cases) |mc| {
+        var sopts: SpecOptions = undefined;
+        ami_sdk_spec_options_init(&sopts);
+        sopts.draft_mode = mc.mode;
+        sopts.draft_amf_path = mc.amf_path;
+        sopts.draft_config_path = mc.cfg_path;
+        sopts.max_tree_nodes = 8;
+        sopts.enable_pruning = 0;
+        try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_configure_speculative(eng, &sopts));
+        try std.testing.expect(eng.?.mtp_draft_head != null);
+        try std.testing.expect(eng.?.dflare_loaded != null);
+
+        var spec_tokens: [12]u32 = undefined;
+        var spec_res: GenResult = undefined;
+        try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_generate_tokens(eng, &prompt, prompt.len, &gp, null, null, &spec_tokens, spec_tokens.len, &spec_res));
+        try std.testing.expectEqual(@as(u32, 12), spec_res.generated_tokens);
+        try std.testing.expectEqualSlices(u32, &base_tokens, &spec_tokens);
+
+        var st: SpecStats = undefined;
+        try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_query_spec_stats(eng, &st));
+        try std.testing.expectEqual(@as(u32, sdk_c.AMI_SDK_DRAFT_DMTP), st.active_draft_mode);
+        try std.testing.expect(st.rounds >= 1);
+    }
+
+    // Clear speculative state cleanly and verify pointers are freed and cleared.
+    var none_opts: SpecOptions = undefined;
+    ami_sdk_spec_options_init(&none_opts);
+    none_opts.draft_mode = sdk_c.AMI_SDK_DRAFT_NONE;
+    try std.testing.expectEqual(AMI_SDK_OK, ami_sdk_engine_configure_speculative(eng, &none_opts));
+    try std.testing.expect(eng.?.mtp_draft_head == null);
+    try std.testing.expect(eng.?.dflare_loaded == null);
+    try std.testing.expect(eng.?.spec_eng == null);
 }

@@ -120,20 +120,21 @@ typedef enum ami_sdk_vision_format {
     AMI_SDK_VISION_FMT_F16   = 3
 } ami_sdk_vision_format;
 
-/* Speculative draft mode for ami_sdk_engine_configure_speculative (M8.2 D14). */
+/* Speculative draft mode for ami_sdk_engine_configure_speculative (M8.2 D14, M9.20 D20). */
 typedef enum ami_sdk_draft_mode {
     AMI_SDK_DRAFT_NONE   = 0,
     AMI_SDK_DRAFT_AUTO   = 1,
     AMI_SDK_DRAFT_L1     = 2,
     AMI_SDK_DRAFT_DFLARE = 3,
-    AMI_SDK_DRAFT_DFLY2  = 4
+    AMI_SDK_DRAFT_DFLY2  = 4,
+    AMI_SDK_DRAFT_DMTP   = 5
 } ami_sdk_draft_mode;
 
 /* Speculative decoding configuration attached to an engine handle (M8.2). */
 typedef struct ami_sdk_spec_options {
     uint32_t struct_size;
     uint32_t draft_mode;              /* ami_sdk_draft_mode */
-    const char *draft_amf_path;       /* NULL => auto-discover sibling dflare.amf / dfly2.amf */
+    const char *draft_amf_path;       /* NULL => auto-discover sibling dflare.amf / dfly2.amf / dmtp.amf */
     const char *draft_config_path;    /* NULL => auto-discover sibling JSON or embedded __meta */
     uint32_t max_tree_nodes;          /* 0 => 16 default */
     uint32_t enable_pruning;          /* 0 => disabled, 1 => D7 expert-budget pruning */

@@ -29,6 +29,7 @@ from aminfer._bindings import (
     AMI_SDK_DRAFT_AUTO,
     AMI_SDK_DRAFT_DFLARE,
     AMI_SDK_DRAFT_DFLY2,
+    AMI_SDK_DRAFT_DMTP,
     AMI_SDK_DRAFT_L1,
     AMI_SDK_DRAFT_NONE,
     AMI_SDK_EFFORT_CUSTOM_FLOAT,
@@ -144,6 +145,7 @@ class DraftMode(enum.IntEnum):
     L1 = AMI_SDK_DRAFT_L1
     DFLARE = AMI_SDK_DRAFT_DFLARE
     DFLY2 = AMI_SDK_DRAFT_DFLY2
+    DMTP = AMI_SDK_DRAFT_DMTP
 
 
 def _coerce_draft_mode(mode: DraftMode | str) -> DraftMode:
@@ -162,6 +164,8 @@ def _coerce_draft_mode(mode: DraftMode | str) -> DraftMode:
         return DraftMode.DFLARE
     if norm in ("dfly2", "dfly"):
         return DraftMode.DFLY2
+    if norm == "dmtp":
+        return DraftMode.DMTP
     raise _invalid_arg(f"unsupported draft_mode: {mode!r}")
 
 

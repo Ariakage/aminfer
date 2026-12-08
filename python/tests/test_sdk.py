@@ -65,6 +65,7 @@ from aminfer import (  # noqa: E402
     CancelledError,
     CancelToken,
     Dialect,
+    DraftMode,
     DType,
     Engine,
     FinishReason,
@@ -78,6 +79,7 @@ from aminfer import (  # noqa: E402
     VisionInput,
 )
 from aminfer._bindings import (  # noqa: E402
+    AMI_SDK_DRAFT_DMTP,
     AMI_SDK_EFFORT_CUSTOM_FLOAT,
     AMI_SDK_EFFORT_DEFAULT,
     AMI_SDK_EFFORT_HIGH,
@@ -97,10 +99,17 @@ from aminfer._bindings import (  # noqa: E402
     BusyError,
     EngineOptionsC,
     GenParamsC,
+    SpecOptionsC,
+    SpecStatsC,
     find_libaminfer,
     load_lib,
 )
-from aminfer.engine import ReasoningEffort, RerankMode, VisionFormat  # noqa: E402
+from aminfer.engine import (  # noqa: E402
+    ReasoningEffort,
+    RerankMode,
+    VisionFormat,
+    _coerce_draft_mode,
+)
 
 
 def _make_deepseek_tokenizer_json() -> str:
@@ -1564,6 +1573,28 @@ print("APPENDIX_A1_SAFE_OK")
             lib.ami_sdk_engine_create(ctypes.byref(stale), ctypes.byref(out_h)),
             AMI_SDK_ERR_ABI_MISMATCH,
         )
+
+    def test_15_dmtp_draft_mode_enum_and_c_abi_parity(self) -> None:
+        self.assertEqual(AMI_SDK_DRAFT_DMTP, 5)
+        self.assertEqual(int(DraftMode.DMTP), 5)
+        self.assertIs(DraftMode(5), DraftMode.DMTP)
+        self.assertIs(_coerce_draft_mode("dmtp"), DraftMode.DMTP)
+        self.assertIs(_coerce_draft_mode(" DMTP "), DraftMode.DMTP)
+
+        # M9.20 D20 preserves C-ABI struct sizes for SpecOptions and SpecStats.
+        self.assertEqual(ctypes.sizeof(SpecOptionsC), 40)
+        self.assertEqual(ctypes.sizeof(SpecStatsC), 72)
+
+        with Engine(self.amf_path, max_seq_len=64, startup_canary=False) as engine:
+            # Verify DraftMode.DMTP (5) is recognized by the native C ABI (not rejected
+            # as invalid arg or ABI mismatch) when probing on a non-DMTP Qwen3 fixture.
+            with self.assertRaises(AminferError) as cm_str:
+                engine.configure_speculative("dmtp")
+            self.assertEqual(cm_str.exception.status, AMI_SDK_ERR_UNSUPPORTED)
+
+            with self.assertRaises(AminferError) as cm_enum:
+                engine.configure_speculative(DraftMode.DMTP)
+            self.assertEqual(cm_enum.exception.status, AMI_SDK_ERR_UNSUPPORTED)
 
 
 if __name__ == "__main__":

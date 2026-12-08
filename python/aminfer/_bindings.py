@@ -34,12 +34,13 @@ AMI_SDK_EFFORT_XHIGH: Final[int] = 7
 AMI_SDK_EFFORT_MAX: Final[int] = 8
 AMI_SDK_EFFORT_CUSTOM_FLOAT: Final[int] = 9
 
-# Speculative draft modes (must match include/aminfer.h, M8.2 D14).
+# Speculative draft modes (must match include/aminfer.h, M8.2 D14 / M9.20 D20).
 AMI_SDK_DRAFT_NONE: Final[int] = 0
 AMI_SDK_DRAFT_AUTO: Final[int] = 1
 AMI_SDK_DRAFT_L1: Final[int] = 2
 AMI_SDK_DRAFT_DFLARE: Final[int] = 3
 AMI_SDK_DRAFT_DFLY2: Final[int] = 4
+AMI_SDK_DRAFT_DMTP: Final[int] = 5
 
 # Status codes (must match include/aminfer.h).
 AMI_SDK_OK: Final[int] = 0
