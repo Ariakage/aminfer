@@ -3937,3 +3937,105 @@ test "server access logging: lifecycle, streaming/non-streaming metrics, errors,
     try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "DEBUG ") != null);
     try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "GET /health 200") != null);
 }
+
+test "serve payload auto-scaling accepts >64 KiB Anthropic bodies, 24 tools, and vision base64 budgets" {
+    const gpa = std.testing.allocator;
+
+    // 1. Auto-scaling formula checks across context sizes, vision, high max_conns, and explicit overrides.
+    const b_4k = types.computeServePayloadBudgets(4096, 32, false, types.DEFAULT_MAX_MEDIA_BYTES, null, null);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), b_4k.max_request_bytes);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), b_4k.max_prompt_bytes);
+    try std.testing.expectEqual(@as(usize, 128 * 1024), b_4k.nonstream_content_bytes);
+
+    const b_32k = types.computeServePayloadBudgets(32768, 32, false, types.DEFAULT_MAX_MEDIA_BYTES, null, null);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), b_32k.max_request_bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), b_32k.max_prompt_bytes);
+    try std.testing.expectEqual(@as(usize, 256 * 1024), b_32k.nonstream_content_bytes);
+
+    const b_128k = types.computeServePayloadBudgets(131072, 32, false, types.DEFAULT_MAX_MEDIA_BYTES, null, null);
+    try std.testing.expectEqual(@as(usize, 4 * 1024 * 1024), b_128k.max_request_bytes);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), b_128k.max_prompt_bytes);
+    try std.testing.expectEqual(@as(usize, 1024 * 1024), b_128k.nonstream_content_bytes);
+
+    const b_vis = types.computeServePayloadBudgets(32768, 32, true, 4 * 1024 * 1024, null, null);
+    try std.testing.expect(b_vis.max_request_bytes >= 6 * 1024 * 1024);
+
+    const b_many = types.computeServePayloadBudgets(262144, 512, false, types.DEFAULT_MAX_MEDIA_BYTES, null, null);
+    try std.testing.expect((b_many.max_request_bytes + b_many.max_prompt_bytes + b_many.nonstream_content_bytes) * 512 <= types.AUTO_PAYLOAD_SLAB_SOFT_CAP_BYTES);
+
+    const b_ovr = types.computeServePayloadBudgets(32768, 32, false, types.DEFAULT_MAX_MEDIA_BYTES, 3 * 1024 * 1024, 512 * 1024);
+    try std.testing.expectEqual(@as(usize, 3 * 1024 * 1024), b_ovr.max_request_bytes);
+    try std.testing.expectEqual(@as(usize, 512 * 1024), b_ovr.max_prompt_bytes);
+    try std.testing.expectEqual(@as(usize, 512 * 1024), b_ovr.nonstream_content_bytes);
+
+    // 2. Live HTTP server configured with auto-scaled 32K budgets accepts a ~110 KiB Anthropic
+    //    /v1/messages request carrying 24 tool definitions without 413 Payload Too Large!
+    const MockOk = struct {
+        seen_prompt_len: std.atomic.Value(usize) = .init(0),
+        fn run(ctx: *anyopaque, job: *const InferenceJob, stream: *types.TokenStream) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.seen_prompt_len.store(job.prompt.len, .release);
+            _ = stream.setPromptTokens(1024);
+            _ = stream.emitTokenBytes("ok");
+            stream.finish(.stop, 1024);
+        }
+        fn handler(self: *@This()) types.EngineHandler {
+            return .{ .ctx = self, .generateFn = run };
+        }
+    };
+    var mock = MockOk{};
+    const srv = try Server.init(gpa, .{
+        .port = 0,
+        .model_id = "qwen4-large-payload-test",
+        .max_conns = 2,
+        .max_active_requests = 1,
+        .max_request_bytes = b_32k.max_request_bytes,
+        .max_prompt_bytes = b_32k.max_prompt_bytes,
+        .nonstream_content_bytes = b_32k.nonstream_content_bytes,
+        .max_prompt_tokens = 32768,
+        .apply_qos = false,
+    });
+    defer srv.deinit(gpa);
+    try srv.startNetworkThread();
+    var worker_thread = try std.Thread.spawn(.{}, struct {
+        fn entry(s: *Server, m: *MockOk) void {
+            s.runWorkerLoop(m.handler());
+        }
+    }.entry, .{ srv, &mock });
+    defer {
+        srv.stop();
+        worker_thread.join();
+    }
+
+    // Build a ~110 KiB JSON request body with 24 tools (exceeds old 64 KiB body & 16-tool caps).
+    const body_buf = try gpa.alloc(u8, 160 * 1024);
+    defer gpa.free(body_buf);
+    var bw = framing.FixedWriter.init(body_buf);
+    try bw.writeAll("{\"model\":\"qwen4-large-payload-test\",\"max_tokens\":8,\"stream\":false,\"tools\":[");
+    for (0..24) |ti| {
+        if (ti > 0) try bw.writeByte(',');
+        try bw.print(
+            "{{\"name\":\"tool_{d}\",\"description\":\"Demo tool {d}\",\"input_schema\":{{\"type\":\"object\",\"properties\":{{\"arg\":{{\"type\":\"string\"}}}}}}}}",
+            .{ ti, ti },
+        );
+    }
+    try bw.writeAll("],\"messages\":[{\"role\":\"user\",\"content\":\"");
+    for (0..105 * 1024) |_| try bw.writeByte('A');
+    try bw.writeAll("\"}]}");
+    const body = bw.written();
+    try std.testing.expect(body.len > 100 * 1024);
+
+    const req_buf = try gpa.alloc(u8, body.len + 512);
+    defer gpa.free(req_buf);
+    var rw = framing.FixedWriter.init(req_buf);
+    try rw.print(
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nanthropic-version: 2023-06-01\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{body.len},
+    );
+    try rw.writeAll(body);
+
+    var resp_buf: [8192]u8 = undefined;
+    const resp = try testHttpExchange(srv.boundPort(), rw.written(), &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
+    try std.testing.expect(mock.seen_prompt_len.load(.acquire) > 100 * 1024);
+}

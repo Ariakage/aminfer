@@ -1607,7 +1607,7 @@ fn parseMultimodalObject(r: *JsonScan, mm: *MultimodalSpec) TemplateError!void {
 // ---------------------------------------------------------------------------
 
 pub const MAX_TRACKED_TOOL_CALL_NAMES: usize = 64;
-pub const MAX_PROMPT_SPANS: usize = 512;
+pub const MAX_PROMPT_SPANS: usize = 1024;
 
 pub const PromptSpan = struct {
     len: u32,

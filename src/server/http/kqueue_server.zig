@@ -282,7 +282,11 @@ pub const Server = struct {
             config.max_conns
         else
             config.stateful_response_slots;
-        const per_resp_bytes = DEFAULT_STATEFUL_RESPONSE_PROMPT_BYTES +
+        const stateful_prompt_bytes = @max(
+            DEFAULT_STATEFUL_RESPONSE_PROMPT_BYTES,
+            @min(config.max_prompt_bytes, @as(usize, 512 * 1024)),
+        );
+        const per_resp_bytes = stateful_prompt_bytes +
             DEFAULT_STATEFUL_RESPONSE_REASONING_BYTES +
             DEFAULT_STATEFUL_RESPONSE_CONTENT_BYTES +
             DEFAULT_STATEFUL_RESPONSE_INPUT_ITEMS_BYTES;
@@ -301,8 +305,8 @@ pub const Server = struct {
         {
             var r_off: usize = 0;
             for (response_store) |*rs| {
-                const c_buf = response_store_slab[r_off .. r_off + DEFAULT_STATEFUL_RESPONSE_PROMPT_BYTES];
-                r_off += DEFAULT_STATEFUL_RESPONSE_PROMPT_BYTES;
+                const c_buf = response_store_slab[r_off .. r_off + stateful_prompt_bytes];
+                r_off += stateful_prompt_bytes;
                 const r_buf = response_store_slab[r_off .. r_off + DEFAULT_STATEFUL_RESPONSE_REASONING_BYTES];
                 r_off += DEFAULT_STATEFUL_RESPONSE_REASONING_BYTES;
                 const o_buf = response_store_slab[r_off .. r_off + DEFAULT_STATEFUL_RESPONSE_CONTENT_BYTES];
@@ -324,7 +328,8 @@ pub const Server = struct {
         errdefer allocator.free(aux_embed_vectors);
         const aux_token_ids = allocator.alloc(u32, @max(config.max_prompt_tokens, 4096)) catch return error.OutOfMemory;
         errdefer allocator.free(aux_token_ids);
-        var aux_encode_scratch = tokenizer_mod.EncodeScratch.init(allocator, 4096) catch return error.OutOfMemory;
+        const aux_scratch_cap: usize = @max(@as(usize, 8192), @min(config.max_prompt_tokens *| 2, 262_144));
+        var aux_encode_scratch = tokenizer_mod.EncodeScratch.init(allocator, aux_scratch_cap) catch return error.OutOfMemory;
         errdefer aux_encode_scratch.deinit(allocator);
 
         const total_token_slots = std.math.mul(usize, config.max_conns, config.token_ring_cap) catch return error.InvalidConfig;

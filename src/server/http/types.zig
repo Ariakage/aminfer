@@ -49,8 +49,81 @@ pub const MAX_ANTHROPIC_VERSION_BYTES: usize = 32;
 pub const MAX_RESPONSE_ID_BYTES: usize = 48;
 pub const MAX_TOOL_NAME_BYTES: usize = 64;
 pub const MAX_TOOL_CALL_ID_BYTES: usize = 48;
-pub const MAX_TOOLS_PER_REQUEST: usize = 16;
+pub const MAX_TOOLS_PER_REQUEST: usize = 64;
 pub const MAX_STORED_TOOL_CALLS: usize = 8;
+
+/// Upper bounds for startup auto-scaled HTTP payload & prompt buffers (`computeServePayloadBudgets`).
+pub const MAX_AUTO_PROMPT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_AUTO_TEXT_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_AUTO_TOTAL_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+pub const AUTO_PAYLOAD_SLAB_SOFT_CAP_BYTES: usize = 512 * 1024 * 1024;
+
+pub const ServePayloadBudgets = struct {
+    max_request_bytes: usize,
+    max_prompt_bytes: usize,
+    nonstream_content_bytes: usize,
+};
+
+/// Computes startup preallocated HTTP request/prompt/scratch budgets from `max_seq_len`,
+/// vision capability, `max_media_bytes`, and `max_conns` (zero hot-path heap allocation).
+/// Explicit caller overrides (`explicit_request_bytes`, `explicit_prompt_bytes`) always win.
+pub fn computeServePayloadBudgets(
+    max_seq_len: u32,
+    max_conns: usize,
+    has_vision: bool,
+    max_media_bytes: usize,
+    explicit_request_bytes: ?usize,
+    explicit_prompt_bytes: ?usize,
+) ServePayloadBudgets {
+    const seq_bytes: usize = std.math.mul(usize, @as(usize, max_seq_len), 8) catch MAX_AUTO_PROMPT_BYTES;
+    var auto_prompt: usize = std.mem.alignForward(
+        usize,
+        @max(@as(usize, 128 * 1024), @min(seq_bytes, MAX_AUTO_PROMPT_BYTES)),
+        APPLE_PAGE_SIZE,
+    );
+    const text_req_unclamped: usize = std.math.mul(usize, auto_prompt, 4) catch MAX_AUTO_TEXT_REQUEST_BYTES;
+    const text_req: usize = std.mem.alignForward(
+        usize,
+        @max(@as(usize, 1024 * 1024), @min(text_req_unclamped, MAX_AUTO_TEXT_REQUEST_BYTES)),
+        APPLE_PAGE_SIZE,
+    );
+    const vision_b64_extra: usize = if (has_vision and max_media_bytes > 0) blk: {
+        const b64_bytes = std.math.mul(usize, (max_media_bytes + 2) / 3, 4) catch MAX_AUTO_TOTAL_REQUEST_BYTES;
+        const with_hdr = b64_bytes +| (64 * 1024);
+        break :blk std.mem.alignForward(usize, @min(with_hdr, MAX_AUTO_TOTAL_REQUEST_BYTES), APPLE_PAGE_SIZE);
+    } else 0;
+    var auto_req: usize = @min(MAX_AUTO_TOTAL_REQUEST_BYTES, text_req +| vision_b64_extra);
+
+    // Keep auto-scaled virtual slab bounded on extreme `--max-conns` without clipping normal servers.
+    if (explicit_request_bytes == null and explicit_prompt_bytes == null and max_conns > 0) {
+        const per_conn_soft_cap: usize = @max(@as(usize, 512 * 1024), AUTO_PAYLOAD_SLAB_SOFT_CAP_BYTES / max_conns);
+        const auto_ns: usize = @max(DEFAULT_NONSTREAM_CONTENT_BYTES, auto_prompt);
+        const total_per_conn: usize = auto_req +| auto_prompt +| auto_ns;
+        if (total_per_conn > per_conn_soft_cap) {
+            const capped_prompt = std.mem.alignBackward(
+                usize,
+                @max(@as(usize, 128 * 1024), @min(auto_prompt, per_conn_soft_cap / 4)),
+                APPLE_PAGE_SIZE,
+            );
+            const capped_req = std.mem.alignBackward(
+                usize,
+                @max(@as(usize, 256 * 1024), @min(auto_req, per_conn_soft_cap -| (capped_prompt * 2))),
+                APPLE_PAGE_SIZE,
+            );
+            auto_prompt = capped_prompt;
+            auto_req = @max(capped_req, capped_prompt);
+        }
+    }
+
+    const final_prompt: usize = explicit_prompt_bytes orelse auto_prompt;
+    const final_req: usize = explicit_request_bytes orelse @max(auto_req, final_prompt);
+    const final_ns_content: usize = @max(DEFAULT_NONSTREAM_CONTENT_BYTES, final_prompt);
+    return .{
+        .max_request_bytes = final_req,
+        .max_prompt_bytes = final_prompt,
+        .nonstream_content_bytes = final_ns_content,
+    };
+}
 pub const DEFAULT_STATEFUL_RESPONSE_SLOTS: usize = 64;
 pub const DEFAULT_STATEFUL_RESPONSE_PROMPT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_STATEFUL_RESPONSE_CONTENT_BYTES: usize = 64 * 1024;

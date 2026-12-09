@@ -196,6 +196,7 @@ const usage =
     \\                    [-H|--host 127.0.0.1] [-p|--port 8080] [-u|--unix-socket <path>] [-a|--api-key <secret>]
     \\                    [--log-level off|error|info|debug] [-q|--quiet]
     \\                    [--allow-public-no-auth] [--allow-any-host] [--cors-allow-origin <origin|none>] [--max-media-bytes N]
+    \\                    [--max-request-bytes N] [--max-prompt-bytes N]
     \\                    [--tls-cert <path>] [--tls-key <path>] [--tls-key-passphrase <secret>] [--tls-passphrase-env <ENV>]
     \\                    [--model-id <id>] [-L|--lora <name>=<path.amlora>] [-D|--disk-prefix-cache <dir> (continuous batching)]
     \\                    [--vision-sidecar <path.amf>]
@@ -7303,6 +7304,8 @@ const ServeCliArgs = struct {
     log_level: aminfer.server.LogLevel = .info,
     cors_allow_origin: ?[]const u8 = null,
     max_media_bytes: usize = aminfer.server.DEFAULT_MAX_MEDIA_BYTES,
+    max_request_bytes: ?usize = null,
+    max_prompt_bytes: ?usize = null,
     unix_socket_path: ?[]const u8 = null,
     tls_cert_path: ?[:0]const u8 = null,
     tls_key_path: ?[:0]const u8 = null,
@@ -7377,6 +7380,8 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     var log_level: aminfer.server.LogLevel = .info;
     var cors_allow_origin: ?[]const u8 = null;
     var max_media_bytes: usize = aminfer.server.DEFAULT_MAX_MEDIA_BYTES;
+    var max_request_bytes: ?usize = null;
+    var max_prompt_bytes: ?usize = null;
     var unix_socket_path: ?[]const u8 = null;
     var tls_cert_path: ?[:0]const u8 = null;
     var tls_key_path: ?[:0]const u8 = null;
@@ -7655,6 +7660,18 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
             max_media_bytes = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, flag, "--max-request-bytes")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            const v = try std.fmt.parseInt(usize, args[i], 10);
+            if (v < 512) return error.InvalidFlagValue;
+            max_request_bytes = v;
+        } else if (std.mem.eql(u8, flag, "--max-prompt-bytes")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            const v = try std.fmt.parseInt(usize, args[i], 10);
+            if (v < 256) return error.InvalidFlagValue;
+            max_prompt_bytes = v;
         } else if (std.mem.eql(u8, flag, "--unix-socket") or std.mem.eql(u8, flag, "-u")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -7732,6 +7749,8 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
         .log_level = log_level,
         .cors_allow_origin = cors_allow_origin,
         .max_media_bytes = max_media_bytes,
+        .max_request_bytes = max_request_bytes,
+        .max_prompt_bytes = max_prompt_bytes,
         .unix_socket_path = unix_socket_path,
         .tls_cert_path = tls_cert_path,
         .tls_key_path = tls_key_path,
@@ -8062,7 +8081,7 @@ const ServeRunner = struct {
         if (target == .graph and target.graph.hasVisionTower()) {
             try target.graph.preallocateMultimodalScratch(allocator, .{});
         }
-        var encode_scratch = try aminfer.tokenizer.EncodeScratch.init(allocator, @max(@as(usize, 8192), @as(usize, max_seq_len) * 2));
+        var encode_scratch = try aminfer.tokenizer.EncodeScratch.init(allocator, @max(@as(usize, 8192), @min(@as(usize, max_seq_len) * 2, 262_144)));
         errdefer encode_scratch.deinit(allocator);
         const prompt_ids_buf = try allocator.alloc(u32, max_seq_len);
         errdefer allocator.free(prompt_ids_buf);
@@ -9308,7 +9327,7 @@ const BatchServeRunner = struct {
     ) !BatchServeRunner {
         var encode_scratch = try aminfer.tokenizer.EncodeScratch.init(
             allocator,
-            @max(@as(usize, 8192), @as(usize, max_seq_len) * 2),
+            @max(@as(usize, 8192), @min(@as(usize, max_seq_len) * 2, 262_144)),
         );
         errdefer encode_scratch.deinit(allocator);
         const boundary_verify_buf = try allocator.alloc(u32, @max(@as(usize, 1), @as(usize, max_seq_len)));
@@ -11112,6 +11131,16 @@ fn runServeGraph(
     const total_wired_mib: u64 = total_wired_bytes >> 20;
     const model_id_str = cli.model_id orelse std.fs.path.stem(cli.amf_path);
 
+    const graph_has_vision = model.hasVisionTower() or (cli.m6.vision_sidecar_path != null);
+    const payload_budgets = aminfer.server.computeServePayloadBudgets(
+        max_seq_len,
+        cli.max_conns,
+        graph_has_vision,
+        cli.max_media_bytes,
+        cli.max_request_bytes,
+        cli.max_prompt_bytes,
+    );
+
     var discovery = try PreparedServeDiscovery.init(
         allocator,
         cli.amf_path,
@@ -11120,7 +11149,7 @@ fn runServeGraph(
         total_wired_mib,
         .{
             .reasoning = serve_chat_tpl.thinking.supported,
-            .vision = model.hasVisionTower() or (cli.m6.vision_sidecar_path != null),
+            .vision = graph_has_vision,
             .moe = (gcfg.axes.ffn_kind == .moe_swiglu),
             .embeddings = false,
             .rerank = false,
@@ -11141,6 +11170,9 @@ fn runServeGraph(
         .wired_mib = total_wired_mib,
         .max_conns = cli.max_conns,
         .max_active_requests = cli.max_active_requests,
+        .max_request_bytes = payload_budgets.max_request_bytes,
+        .max_prompt_bytes = payload_budgets.max_prompt_bytes,
+        .nonstream_content_bytes = payload_budgets.nonstream_content_bytes,
         .max_batch_size = batch_slots,
         .max_prompt_tokens = max_seq_len,
         .message_boundary_cache = cli.message_boundary_cache,
@@ -11208,6 +11240,7 @@ fn runServeGraph(
         \\serve.max_conns                  {d}
         \\serve.max_active_requests        {d}
         \\serve.max_seq_len                {d}
+        \\serve.payload_limits             max_request_bytes={d} max_prompt_bytes={d}
         \\
     , .{
         if (srv.isTlsEnabled()) "https" else "http",
@@ -11238,13 +11271,15 @@ fn runServeGraph(
         cli.max_conns,
         cli.max_active_requests,
         max_seq_len,
+        payload_budgets.max_request_bytes,
+        payload_budgets.max_prompt_bytes,
     });
     try writeLoadPhaseTimings("serve", model.loadTimings(), out);
     try out.flush();
     aminfer.server.logLifecycle(
         cli.log_level,
         null,
-        "server listening url={s}://{d}.{d}.{d}.{d}:{d} model={s} mode={s} max_seq_len={d} log_level={s}",
+        "server listening url={s}://{d}.{d}.{d}.{d}:{d} model={s} mode={s} max_seq_len={d} max_req_kib={d} max_prompt_kib={d} log_level={s}",
         .{
             if (srv.isTlsEnabled()) "https" else "http",
             host_ipv4[0],
@@ -11255,6 +11290,8 @@ fn runServeGraph(
             srv.modelId(),
             if (use_continuous) "continuous" else "serial",
             max_seq_len,
+            payload_budgets.max_request_bytes / 1024,
+            payload_budgets.max_prompt_bytes / 1024,
             cli.log_level.label(),
         },
     );
@@ -11746,6 +11783,15 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
     var prepared_tls = try PreparedServeTls.prepare(allocator, cli);
     defer prepared_tls.wipeAndDeinit(allocator);
 
+    const payload_budgets = aminfer.server.computeServePayloadBudgets(
+        max_seq_len,
+        cli.max_conns,
+        false,
+        cli.max_media_bytes,
+        cli.max_request_bytes,
+        cli.max_prompt_bytes,
+    );
+
     const srv = try aminfer.server.Server.init(allocator, .{
         .host = host_ipv4,
         .port = cli.port,
@@ -11753,6 +11799,9 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         .wired_mib = total_wired_mib,
         .max_conns = cli.max_conns,
         .max_active_requests = cli.max_active_requests,
+        .max_request_bytes = payload_budgets.max_request_bytes,
+        .max_prompt_bytes = payload_budgets.max_prompt_bytes,
+        .nonstream_content_bytes = payload_budgets.nonstream_content_bytes,
         .max_batch_size = batch_slots,
         .max_prompt_tokens = max_seq_len,
         .message_boundary_cache = cli.message_boundary_cache,
@@ -11824,6 +11873,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         \\serve.max_conns                  {d}
         \\serve.max_active_requests        {d}
         \\serve.max_seq_len                {d}
+        \\serve.payload_limits             max_request_bytes={d} max_prompt_bytes={d}
         \\
     , .{
         if (srv.isTlsEnabled()) "https" else "http",
@@ -11855,12 +11905,14 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         cli.max_conns,
         cli.max_active_requests,
         max_seq_len,
+        payload_budgets.max_request_bytes,
+        payload_budgets.max_prompt_bytes,
     });
     try out.flush();
     aminfer.server.logLifecycle(
         cli.log_level,
         null,
-        "server listening url={s}://{d}.{d}.{d}.{d}:{d} model={s} mode={s} max_seq_len={d} log_level={s}",
+        "server listening url={s}://{d}.{d}.{d}.{d}:{d} model={s} mode={s} max_seq_len={d} max_req_kib={d} max_prompt_kib={d} log_level={s}",
         .{
             if (srv.isTlsEnabled()) "https" else "http",
             host_ipv4[0],
@@ -11871,6 +11923,8 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
             srv.modelId(),
             if (use_continuous) "continuous" else "serial",
             max_seq_len,
+            payload_budgets.max_request_bytes / 1024,
+            payload_budgets.max_prompt_bytes / 1024,
             cli.log_level.label(),
         },
     );
@@ -12555,7 +12609,7 @@ const ChatEngineRunner = struct {
     ) !ChatEngineRunner {
         var encode_scratch = try aminfer.tokenizer.EncodeScratch.init(
             allocator,
-            @max(@as(usize, 8192), @as(usize, max_seq_len) * 2),
+            @max(@as(usize, 8192), @min(@as(usize, max_seq_len) * 2, 262_144)),
         );
         errdefer encode_scratch.deinit(allocator);
         const prompt_ids_buf = try allocator.alloc(u32, max_seq_len);
@@ -12934,7 +12988,7 @@ const GraphChatEngineRunner = struct {
         }
         var encode_scratch = try aminfer.tokenizer.EncodeScratch.init(
             allocator,
-            @max(@as(usize, 8192), @as(usize, max_seq_len) * 2),
+            @max(@as(usize, 8192), @min(@as(usize, max_seq_len) * 2, 262_144)),
         );
         errdefer encode_scratch.deinit(allocator);
         const prompt_ids_buf = try allocator.alloc(u32, max_seq_len);
@@ -15615,6 +15669,15 @@ test "M9.5 & M9.6 CLI parsers, M82Runtime auto-serial routing, and vision prompt
     try std.testing.expectEqual(aminfer.server.LogLevel.off, (try parseServeArgs(&.{ "-m", "m.amf", "-q" })).log_level);
     try std.testing.expectError(error.InvalidFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--log-level", "verbose" }));
     try std.testing.expectError(error.MissingFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--log-level" }));
+    try std.testing.expect(s_def.max_request_bytes == null);
+    try std.testing.expect(s_def.max_prompt_bytes == null);
+    const s_pay = try parseServeArgs(&.{ "-m", "m.amf", "--max-request-bytes", "2097152", "--max-prompt-bytes", "524288" });
+    try std.testing.expectEqual(@as(?usize, 2097152), s_pay.max_request_bytes);
+    try std.testing.expectEqual(@as(?usize, 524288), s_pay.max_prompt_bytes);
+    try std.testing.expectError(error.InvalidFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--max-request-bytes", "256" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--max-prompt-bytes", "128" }));
+    try std.testing.expectError(error.MissingFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--max-request-bytes" }));
+    try std.testing.expectError(error.MissingFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--max-prompt-bytes" }));
 
     const s_custom = try parseServeArgs(&.{
         "--amf",               "m.amf",

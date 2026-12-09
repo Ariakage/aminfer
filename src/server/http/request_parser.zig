@@ -607,8 +607,8 @@ fn readReasoningEffortValue(r: *JsonReader) ParseError!ReasoningEffort {
     return error.InvalidFieldValue;
 }
 
-const MAX_CONTENT_PARTS_PER_MSG: usize = 32;
-const MAX_TOOL_CALLS_PER_MSG: usize = 16;
+const MAX_CONTENT_PARTS_PER_MSG: usize = 64;
+const MAX_TOOL_CALLS_PER_MSG: usize = 32;
 
 const PendingToolResultMsg = struct {
     tool_use_id: []const u8,
