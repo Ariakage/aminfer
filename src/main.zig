@@ -191,9 +191,10 @@ const usage =
     \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
     \\                    [--no-two-stage-moe] [--no-g18-fusion]
     \\                    [-A|--no-ane-predictor] [-n|--max-tokens N] [-e|--ignore-eos] [-V|--no-verify-crc]
-    \\  serve             start the zero-allocation kqueue HTTP/SSE inference server (C7, C8, C14, C15, C18, C21, C22, C28, W19, W24)
-    \\                    [-ABEhMNPSV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>]
+    \\  serve             start the zero-allocation kqueue HTTP/1.1 + SSE inference server (C7, C8, C14, C15, C18, C21, C22, C28, W19, W24)
+    \\                    [-ABEhMNPSVq] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>]
     \\                    [-H|--host 127.0.0.1] [-p|--port 8080] [-u|--unix-socket <path>] [-a|--api-key <secret>]
+    \\                    [--log-level off|error|info|debug] [-q|--quiet]
     \\                    [--allow-public-no-auth] [--allow-any-host] [--cors-allow-origin <origin|none>] [--max-media-bytes N]
     \\                    [--tls-cert <path>] [--tls-key <path>] [--tls-key-passphrase <secret>] [--tls-passphrase-env <ENV>]
     \\                    [--model-id <id>] [-L|--lora <name>=<path.amlora>] [-D|--disk-prefix-cache <dir> (continuous batching)]
@@ -7299,6 +7300,7 @@ const ServeCliArgs = struct {
     api_key: ?[]const u8 = null,
     allow_public_no_auth: bool = false,
     allow_any_host: bool = false,
+    log_level: aminfer.server.LogLevel = .info,
     cors_allow_origin: ?[]const u8 = null,
     max_media_bytes: usize = aminfer.server.DEFAULT_MAX_MEDIA_BYTES,
     unix_socket_path: ?[]const u8 = null,
@@ -7372,6 +7374,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
     var api_key: ?[]const u8 = null;
     var allow_public_no_auth = false;
     var allow_any_host = false;
+    var log_level: aminfer.server.LogLevel = .info;
     var cors_allow_origin: ?[]const u8 = null;
     var max_media_bytes: usize = aminfer.server.DEFAULT_MAX_MEDIA_BYTES;
     var unix_socket_path: ?[]const u8 = null;
@@ -7633,6 +7636,14 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
             allow_public_no_auth = true;
         } else if (std.mem.eql(u8, flag, "--allow-any-host")) {
             allow_any_host = true;
+        } else if (std.mem.eql(u8, flag, "--log-level")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            log_level = try aminfer.server.LogLevel.parse(args[i]);
+        } else if (std.mem.startsWith(u8, flag, "--log-level=")) {
+            log_level = try aminfer.server.LogLevel.parse(flag["--log-level=".len..]);
+        } else if (std.mem.eql(u8, flag, "--quiet")) {
+            log_level = .off;
         } else if (std.mem.eql(u8, flag, "--cors-allow-origin")) {
             i += 1;
             if (i >= args.len) return error.MissingFlagValue;
@@ -7689,6 +7700,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
                     'M' => adaptive_prefill_narrow = false,
                     'N' => m69.strict_nax = true,
                     'P' => enable_pruning = false,
+                    'q' => log_level = .off,
                     'S' => strict_live_ram = true,
                     'V' => verify_crcs = false,
                     else => return error.UnknownFlag,
@@ -7717,6 +7729,7 @@ fn parseServeArgs(args: []const [:0]const u8) !ServeCliArgs {
         .api_key = api_key,
         .allow_public_no_auth = allow_public_no_auth,
         .allow_any_host = allow_any_host,
+        .log_level = log_level,
         .cors_allow_origin = cors_allow_origin,
         .max_media_bytes = max_media_bytes,
         .unix_socket_path = unix_socket_path,
@@ -11154,6 +11167,7 @@ fn runServeGraph(
             .exclude_thinking = cli.loop_cd.exclude_thinking,
             .max_loops = cli.m6.max_loops orelse 0,
         },
+        .log_level = cli.log_level,
     });
     prepared_tls.wipeAndDeinit(allocator);
     defer srv.deinit(allocator);
@@ -11179,6 +11193,7 @@ fn runServeGraph(
         \\serve.status                     listening
         \\serve.url                        {s}://{d}.{d}.{d}.{d}:{d}
         \\serve.tls                        {s}
+        \\serve.log_level                  {s}
         \\serve.model_id                   {s}
         \\serve.arch                       graph ({s}, {s}, loop={s} R={d})
         \\serve.batch_mode                 {s} (max_batch_size={d})
@@ -11202,6 +11217,7 @@ fn runServeGraph(
         host_ipv4[3],
         srv.boundPort(),
         if (srv.isTlsEnabled()) "enabled (TLS 1.2/1.3, Network.framework)" else "disabled",
+        cli.log_level.label(),
         srv.modelId(),
         gcfg.axes.attentionSummaryLabel(),
         gcfg.axes.ffn_kind.label(),
@@ -11225,6 +11241,23 @@ fn runServeGraph(
     });
     try writeLoadPhaseTimings("serve", model.loadTimings(), out);
     try out.flush();
+    aminfer.server.logLifecycle(
+        cli.log_level,
+        null,
+        "server listening url={s}://{d}.{d}.{d}.{d}:{d} model={s} mode={s} max_seq_len={d} log_level={s}",
+        .{
+            if (srv.isTlsEnabled()) "https" else "http",
+            host_ipv4[0],
+            host_ipv4[1],
+            host_ipv4[2],
+            host_ipv4[3],
+            srv.boundPort(),
+            srv.modelId(),
+            if (use_continuous) "continuous" else "serial",
+            max_seq_len,
+            cli.log_level.label(),
+        },
+    );
 
     if (batch_runner_ptr) |br| {
         srv.runBatchedWorkerLoop(br.handler());
@@ -11235,6 +11268,12 @@ fn runServeGraph(
 
     const vm_after = try aminfer.vmstat.Snapshot.capture();
     const st = srv.stats();
+    aminfer.server.logLifecycle(
+        cli.log_level,
+        null,
+        "server stopped total_requests={d} rejected_503={d} cancelled={d}",
+        .{ st.total_requests, st.rejected_503_count, st.cancelled_count },
+    );
     const steady_hd = if (batch_runner_ptr) |br| br.steadyHeapDelta() else runner_ptr.?.steadyHeapDelta();
     if (batch_rt_ptr) |br| br.flushDiskPrefixCache();
     const batch_stats_opt: ?aminfer.graph.GraphBatchStats = if (batch_rt_ptr) |br| br.stats() else null;
@@ -11742,6 +11781,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
             .exclude_thinking = cli.loop_cd.exclude_thinking,
             .max_loops = cli.m6.max_loops orelse 0,
         },
+        .log_level = cli.log_level,
     });
     prepared_tls.wipeAndDeinit(allocator);
     defer srv.deinit(allocator);
@@ -11767,6 +11807,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         \\serve.status                     listening
         \\serve.url                        {s}://{d}.{d}.{d}.{d}:{d}
         \\serve.tls                        {s}
+        \\serve.log_level                  {s}
         \\serve.model_id                   {s}
         \\serve.arch                       {s} ({s})
         \\serve.batch_mode                 {s} (max_batch_size={d})
@@ -11792,6 +11833,7 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         host_ipv4[3],
         srv.boundPort(),
         if (srv.isTlsEnabled()) "enabled (TLS 1.2/1.3, Network.framework)" else "disabled",
+        cli.log_level.label(),
         srv.modelId(),
         cfg.arch.label(),
         cfg.precisionLabel(),
@@ -11815,6 +11857,23 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         max_seq_len,
     });
     try out.flush();
+    aminfer.server.logLifecycle(
+        cli.log_level,
+        null,
+        "server listening url={s}://{d}.{d}.{d}.{d}:{d} model={s} mode={s} max_seq_len={d} log_level={s}",
+        .{
+            if (srv.isTlsEnabled()) "https" else "http",
+            host_ipv4[0],
+            host_ipv4[1],
+            host_ipv4[2],
+            host_ipv4[3],
+            srv.boundPort(),
+            srv.modelId(),
+            if (use_continuous) "continuous" else "serial",
+            max_seq_len,
+            cli.log_level.label(),
+        },
+    );
 
     // Run inference worker loop on the main scheduler thread so Metal 4 / ANE
     // contexts remain bound to a single deterministic thread.
@@ -11827,6 +11886,12 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
 
     const vm_after = try aminfer.vmstat.Snapshot.capture();
     const st = srv.stats();
+    aminfer.server.logLifecycle(
+        cli.log_level,
+        null,
+        "server stopped total_requests={d} rejected_503={d} cancelled={d}",
+        .{ st.total_requests, st.rejected_503_count, st.cancelled_count },
+    );
     const steady_hd = if (batch_runner_ptr) |br| br.steadyHeapDelta() else runner_ptr.?.steadyHeapDelta();
     if (batch_rt_ptr) |br| br.flushDiskPrefixCache();
     const batch_stats_opt: ?aminfer.qwen3.BatchRuntimeStats = if (batch_rt_ptr) |br| br.stats() else null;
@@ -15541,7 +15606,15 @@ test "M9.5 & M9.6 CLI parsers, M82Runtime auto-serial routing, and vision prompt
     try std.testing.expect(s_def.cors_allow_origin == null);
     try std.testing.expect(!s_def.allow_public_no_auth);
     try std.testing.expect(!s_def.allow_any_host);
+    try std.testing.expectEqual(aminfer.server.LogLevel.info, s_def.log_level);
     try std.testing.expectEqual(aminfer.server.DEFAULT_MAX_MEDIA_BYTES, s_def.max_media_bytes);
+
+    try std.testing.expectEqual(aminfer.server.LogLevel.debug, (try parseServeArgs(&.{ "-m", "m.amf", "--log-level", "debug" })).log_level);
+    try std.testing.expectEqual(aminfer.server.LogLevel.err, (try parseServeArgs(&.{ "-m", "m.amf", "--log-level=error" })).log_level);
+    try std.testing.expectEqual(aminfer.server.LogLevel.off, (try parseServeArgs(&.{ "-m", "m.amf", "--quiet" })).log_level);
+    try std.testing.expectEqual(aminfer.server.LogLevel.off, (try parseServeArgs(&.{ "-m", "m.amf", "-q" })).log_level);
+    try std.testing.expectError(error.InvalidFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--log-level", "verbose" }));
+    try std.testing.expectError(error.MissingFlagValue, parseServeArgs(&.{ "-m", "m.amf", "--log-level" }));
 
     const s_custom = try parseServeArgs(&.{
         "--amf",               "m.amf",

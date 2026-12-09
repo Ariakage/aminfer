@@ -17,6 +17,11 @@ const tls_mod = @import("../../bridge/tls.zig");
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const framing = @import("framing_json.zig");
 const kqueue_server = @import("kqueue_server.zig");
+const access_log = @import("access_log.zig");
+
+pub const LogLevel = access_log.LogLevel;
+pub const LogSink = access_log.LogSink;
+pub const MAX_LOG_PATH_BYTES = access_log.MAX_LOG_PATH_BYTES;
 
 pub const APPLE_PAGE_SIZE: usize = 16384;
 /// Maximum byte length of a per-request `"ngram_domain"` identifier.
@@ -533,6 +538,11 @@ pub const ServerConfig = struct {
     max_media_bytes: usize = DEFAULT_MAX_MEDIA_BYTES,
     /// Default M9.8 `LoopCD` contrastive decoding settings when omitted per request (`C30`).
     loop_cd_defaults: LoopCdRequestParams = .{},
+    /// Structured server access & error logging verbosity (default `.off` keeps unit tests quiet;
+    /// `aminfer serve` CLI enables `.info` by default).
+    log_level: LogLevel = .off,
+    /// Optional zero-allocation callback sink overriding `stderr` (primarily for deterministic tests).
+    log_sink: ?LogSink = null,
 };
 
 /// Parses a dotted-quad IPv4 address string (e.g. `"127.0.0.1"`, `"0.0.0.0"`).
@@ -1054,6 +1064,11 @@ pub const ConnectionSlot = struct {
     rx_consumed_len: usize,
     read_start_ns: u64,
     last_activity_ns: u64,
+    log_method: framing.HttpMethod,
+    log_path_buf: [MAX_LOG_PATH_BYTES]u8,
+    log_path_len: u8,
+    log_start_ns: u64,
+    log_emitted: bool,
     admit_ns: u64,
     prefill_done_ns: u64,
     first_generated_token_ns: u64,
@@ -1101,6 +1116,18 @@ pub const ConnectionSlot = struct {
 
     pub fn previousResponseIdSlice(self: *const ConnectionSlot) []const u8 {
         return self.previous_response_id_buf[0..self.previous_response_id_len];
+    }
+
+    pub fn logPathSlice(self: *const ConnectionSlot) []const u8 {
+        return self.log_path_buf[0..self.log_path_len];
+    }
+
+    pub fn recordRequestForLog(self: *ConnectionSlot, method: framing.HttpMethod, path: []const u8, start_ns: u64) void {
+        self.log_method = method;
+        const n: usize = @min(path.len, self.log_path_buf.len);
+        if (n > 0) @memcpy(self.log_path_buf[0..n], path[0..n]);
+        self.log_path_len = @intCast(n);
+        if (self.log_start_ns == 0) self.log_start_ns = start_ns;
     }
 
     pub fn pendingTxLen(self: *const ConnectionSlot) usize {
@@ -1204,6 +1231,10 @@ pub const ConnectionSlot = struct {
         self.previous_response_id_len = 0;
         self.stateful_resp_slot_idx = null;
         self.cancelled.store(false, .release);
+        self.log_method = .other;
+        self.log_path_len = 0;
+        self.log_start_ns = 0;
+        self.log_emitted = false;
         self.admit_ns = 0;
         self.prefill_done_ns = 0;
         self.first_generated_token_ns = 0;

@@ -16,6 +16,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 const types = @import("types.zig");
 const framing = @import("framing_json.zig");
 const codecs_sse = @import("codecs_sse.zig");
+const access_log = @import("access_log.zig");
 
 const APPLE_PAGE_SIZE = types.APPLE_PAGE_SIZE;
 const BatchEngineHandler = types.BatchEngineHandler;
@@ -440,6 +441,11 @@ pub const Server = struct {
                 .rx_consumed_len = 0,
                 .read_start_ns = 0,
                 .last_activity_ns = 0,
+                .log_method = .other,
+                .log_path_buf = @splat(0),
+                .log_path_len = 0,
+                .log_start_ns = 0,
+                .log_emitted = false,
                 .admit_ns = 0,
                 .prefill_done_ns = 0,
                 .first_generated_token_ns = 0,
@@ -1551,12 +1557,14 @@ pub const Server = struct {
     fn admitAcceptedClientFd(self: *Server, client_fd: std.c.fd_t, is_network_tcp: bool, peer_ipv4: ?[4]u8) void {
         if (peer_ipv4) |p| {
             if (self.shouldRejectPeerLimit(p)) {
+                access_log.logRejected503(&self.config, peer_ipv4, is_network_tcp, "peer_limit");
                 self.rejectClientWith503(client_fd);
                 return;
             }
         }
         const slot = self.findFreeSlot() orelse {
             // Connection pool completely saturated: best-effort zero-alloc 503 + graceful half-close.
+            access_log.logRejected503(&self.config, peer_ipv4, is_network_tcp, "pool_full");
             self.rejectClientWith503(client_fd);
             return;
         };
@@ -1815,6 +1823,7 @@ pub const Server = struct {
 
         slot.headers_received = true;
         slot.keep_alive = !hdr.connection_close;
+        slot.recordRequestForLog(hdr.method, hdr.path, if (slot.read_start_ns > 0) slot.read_start_ns else monotonicNowNs());
 
         // Validate `Host` header against DNS rebinding on TCP sockets when `api_key` is unset (`F2`).
         if (self.api_key_len == 0 and !self.config.allow_any_host and slot.is_network_tcp) {
@@ -2249,6 +2258,10 @@ pub const internal = struct {
         if (was_client_abort and had_active_job) {
             if (!slot.cancelled.swap(true, .acq_rel)) {
                 _ = self.cancelled_count.fetchAdd(1, .monotonic);
+            }
+            if (!slot.log_emitted) {
+                slot.log_emitted = true;
+                access_log.logClientAbort(&self.config, slot, monotonicNowNs());
             }
         }
 

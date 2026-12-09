@@ -27,6 +27,7 @@ const framing = @import("http/framing_json.zig");
 const request_parser = @import("http/request_parser.zig");
 const codecs_sse = @import("http/codecs_sse.zig");
 const kqueue_server = @import("http/kqueue_server.zig");
+const access_log = @import("http/access_log.zig");
 const tests_core = @import("http/tests_core.zig");
 const tests_routes = @import("http/tests_routes.zig");
 
@@ -108,6 +109,10 @@ pub const formatRfc3339Utc = framing.formatRfc3339Utc;
 pub const percentDecodeUrlPath = framing.percentDecodeUrlPath;
 pub const ServerTlsConfig = types.ServerTlsConfig;
 pub const LoopCdRequestParams = types.LoopCdRequestParams;
+pub const LogLevel = access_log.LogLevel;
+pub const LogSink = access_log.LogSink;
+pub const MAX_LOG_PATH_BYTES = access_log.MAX_LOG_PATH_BYTES;
+pub const logLifecycle = access_log.logLifecycle;
 pub const ServerConfig = types.ServerConfig;
 pub const parseIpv4 = types.parseIpv4;
 pub const ServerStats = types.ServerStats;
@@ -155,6 +160,7 @@ test {
         _ = request_parser;
         _ = codecs_sse;
         _ = kqueue_server;
+        _ = access_log;
         _ = tests_core;
         _ = tests_routes;
     }

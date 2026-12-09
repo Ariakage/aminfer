@@ -3795,3 +3795,145 @@ test "M3 Expect: 100-continue + Transfer-Encoding: chunked EAGAIN does not doubl
         try std.testing.expect(!ts.thinkingBudgetExceeded());
     }
 }
+
+test "server access logging: lifecycle, streaming/non-streaming metrics, errors, health filtering & zero secret leakage" {
+    const gpa = std.testing.allocator;
+
+    const LogCapture = struct {
+        buf: [16384]u8 = undefined,
+        len: usize = 0,
+        lines: usize = 0,
+
+        fn reset(self: *@This()) void {
+            self.len = 0;
+            self.lines = 0;
+        }
+
+        fn slice(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+
+        fn sink(self: *@This()) types.LogSink {
+            return .{
+                .ctx = self,
+                .writeFn = onWrite,
+            };
+        }
+
+        fn onWrite(ctx: *anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const avail = self.buf.len -| self.len;
+            const n = @min(avail, line.len);
+            if (n > 0) {
+                @memcpy(self.buf[self.len .. self.len + n], line[0..n]);
+                self.len += n;
+            }
+            self.lines += 1;
+        }
+    };
+
+    const MockGen = struct {
+        fail_next: std.atomic.Value(bool) = .init(false),
+
+        fn run(ctx: *anyopaque, job: *const InferenceJob, stream: *types.TokenStream) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_next.swap(false, .acq_rel)) {
+                stream.fail("prompt exceeds max_seq_len or tokenizer scratch");
+                return;
+            }
+            _ = stream.setPromptTokensWithCached(128, 96);
+            _ = stream.emitTokenBytes("hello ");
+            _ = stream.emitTokenBytes("world");
+            stream.finish(.stop, 128);
+            _ = job;
+        }
+
+        fn handler(self: *@This()) types.EngineHandler {
+            return .{ .ctx = self, .generateFn = run };
+        }
+    };
+
+    var capture = LogCapture{};
+    var mock = MockGen{};
+    const srv = try Server.init(gpa, .{
+        .port = 0,
+        .model_id = "qwen4-log-test",
+        .api_key = "super-secret-lan-key",
+        .max_conns = 4,
+        .max_active_requests = 2,
+        .apply_qos = false,
+        .log_level = .info,
+        .log_sink = capture.sink(),
+    });
+    defer srv.deinit(gpa);
+    try srv.startNetworkThread();
+    var worker_thread = try std.Thread.spawn(.{}, struct {
+        fn entry(s: *Server, m: *MockGen) void {
+            s.runWorkerLoop(m.handler());
+        }
+    }.entry, .{ srv, &mock });
+    defer {
+        srv.stop();
+        worker_thread.join();
+    }
+
+    const port = srv.boundPort();
+    var resp_buf: [8192]u8 = undefined;
+
+    // 1. GET /health at `.info` must NOT emit a log line (prevents poller spam).
+    const h_resp = try testHttpExchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, h_resp, "200 OK") != null);
+    try std.testing.expectEqual(@as(usize, 0), capture.lines);
+
+    // 2. Unauthorized request logs WARN 401 without leaking the rejected API key or query string.
+    const unauth_resp = try testHttpExchange(
+        port,
+        "GET /v1/models?token=query-secret-999 HTTP/1.1\r\nHost: localhost\r\nx-api-key: wrong-secret-abc\r\nConnection: close\r\n\r\n",
+        &resp_buf,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, unauth_resp, "401 Unauthorized") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "WARN ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "GET /v1/models 401 code=invalid_api_key") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "wrong-secret-abc") == null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "query-secret-999") == null);
+    capture.reset();
+
+    // 3. Authenticated streaming Anthropic /v1/messages logs start + 200 completion with tokens & timings, zero secret leakage.
+    const ok_body = "{\"model\":\"qwen4-log-test\",\"max_tokens\":16,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    var req_buf: [1024]u8 = undefined;
+    const ok_req = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: super-secret-lan-key\r\nanthropic-version: 2023-06-01\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ ok_body.len, ok_body },
+    );
+    const ok_resp = try testHttpExchange(port, ok_req, &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, ok_resp, "200 OK") != null);
+    try std.testing.expectEqual(@as(usize, 2), capture.lines);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "POST /v1/messages start stream=true model=qwen4-log-test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "POST /v1/messages 200 finish=stop prompt=128 cached=96 gen=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "super-secret-lan-key") == null);
+    capture.reset();
+
+    // 4. Failed non-streaming generation logs start + single ERROR line (no duplicate sendErrorResponse log).
+    mock.fail_next.store(true, .release);
+    const fail_body = "{\"model\":\"qwen4-log-test\",\"max_tokens\":16,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"too long\"}]}";
+    const fail_req = try std.fmt.bufPrint(
+        &req_buf,
+        "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: super-secret-lan-key\r\nanthropic-version: 2023-06-01\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+        .{ fail_body.len, fail_body },
+    );
+    const fail_resp = try testHttpExchange(port, fail_req, &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, fail_resp, "500 Internal Server Error") != null);
+    try std.testing.expectEqual(@as(usize, 2), capture.lines);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "ERROR req=#") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "err=\"prompt exceeds max_seq_len or tokenizer scratch\"") != null);
+    capture.reset();
+
+    // 5. Debug level logs GET /health 200 and prefill_done.
+    srv.config.log_level = .debug;
+    const h_dbg = try testHttpExchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", &resp_buf);
+    try std.testing.expect(std.mem.indexOf(u8, h_dbg, "200 OK") != null);
+    try std.testing.expectEqual(@as(usize, 1), capture.lines);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "DEBUG ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "GET /health 200") != null);
+}

@@ -12,6 +12,7 @@ const types = @import("types.zig");
 const framing = @import("framing_json.zig");
 const request_parser = @import("request_parser.zig");
 const kqueue_server = @import("kqueue_server.zig");
+const access_log = @import("access_log.zig");
 
 const AnthropicBlockState = types.AnthropicBlockState;
 const AuxWorkerError = types.AuxWorkerError;
@@ -208,6 +209,10 @@ pub fn handleOptionsPreflight(self: *Server, slot: *ConnectionSlot) void {
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
         return;
     };
+    if (!slot.log_emitted) {
+        slot.log_emitted = true;
+        access_log.logHttpAccess(&self.config, slot, 204, monotonicNowNs());
+    }
     slot.state = .draining_response;
     if (kqueue_server.internal.flushTx(self, slot) and slot.pendingTxLen() == 0) {
         kqueue_server.internal.finishHttpExchange(self, slot);
@@ -259,6 +264,10 @@ pub fn writeHttpJsonOkHeadersAndSend(
     @memcpy(slot.tx_buf[hdr_start..header_reserve], hw.written());
     slot.tx_read_pos = hdr_start;
     slot.tx_write_pos = header_reserve + body_len;
+    if (!slot.log_emitted) {
+        slot.log_emitted = true;
+        access_log.logHttpAccess(&self.config, slot, 200, monotonicNowNs());
+    }
     slot.state = .draining_response;
     if (kqueue_server.internal.flushTx(self, slot) and slot.pendingTxLen() == 0) {
         kqueue_server.internal.finishHttpExchange(self, slot);
@@ -352,6 +361,10 @@ pub fn sendJsonResponse(
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
         return;
     };
+    if (!slot.log_emitted) {
+        slot.log_emitted = true;
+        access_log.logHttpAccess(&self.config, slot, status_code, monotonicNowNs());
+    }
     slot.state = .draining_response;
     if (kqueue_server.internal.flushTx(self, slot) and slot.pendingTxLen() == 0) {
         kqueue_server.internal.finishHttpExchange(self, slot);
@@ -368,6 +381,10 @@ pub fn sendErrorResponse(
     err_type: []const u8,
     err_code: []const u8,
 ) void {
+    if (!slot.log_emitted) {
+        slot.log_emitted = true;
+        access_log.logHttpError(&self.config, slot, status_code, err_code, message, monotonicNowNs());
+    }
     var body_buf: [512]u8 = undefined;
     var w = FixedWriter.init(&body_buf);
     w.writeAll("{\"error\":{\"message\":\"") catch {
@@ -2695,6 +2712,7 @@ pub fn admitInferenceRequest(self: *Server, slot: *ConnectionSlot, endpoint: End
         return;
     }
 
+    access_log.logGenerationStart(&self.config, slot, parsed.prompt_len, parsed.media_count);
     kqueue_server.internal.wakeWorkerLoop(self);
     if (parsed.stream) {
         _ = kqueue_server.internal.flushTx(self, slot);
@@ -2803,6 +2821,7 @@ pub fn drainSlotTokens(self: *Server, slot: *ConnectionSlot) void {
                 if (slot.prefill_done_ns == 0) {
                     slot.prefill_done_ns = if (ev.timestamp_ns != 0) ev.timestamp_ns else monotonicNowNs();
                 }
+                access_log.logPrefillDone(&self.config, slot, slot.prefill_done_ns);
                 if (slot.stream) {
                     ensureStreamPreamble(self, slot);
                 }
@@ -3771,6 +3790,16 @@ pub fn finishSlotResponse(self: *Server, slot: *ConnectionSlot, raw_reason: Fini
     if (timings.tok_per_s > 0.0 and std.math.isFinite(timings.tok_per_s)) {
         self.last_tok_per_s_x100.store(@intFromFloat(@min(timings.tok_per_s * 100.0, 1e12)), .release);
     }
+    if (!slot.log_emitted) {
+        slot.log_emitted = true;
+        access_log.logGenerationDone(
+            &self.config,
+            slot,
+            reason,
+            .{ .ttft_ms = timings.ttft_ms, .tok_per_s = timings.tok_per_s },
+            end_ns,
+        );
+    }
     const total_tokens: u32 = slot.prompt_tokens +| slot.completion_tokens;
     const was_truncated = slot.nonstream_reasoning_truncated or slot.nonstream_content_truncated or slot.tool_calls_truncated;
     const inc_reason: IncompleteReason = if (was_truncated)
@@ -4295,6 +4324,10 @@ pub fn writeNonStreamJsonResponse(
 
 pub fn failSlotResponse(self: *Server, slot: *ConnectionSlot, message: []const u8) void {
     const msg = if (message.len > 0) message else "inference engine error";
+    if (!slot.log_emitted) {
+        slot.log_emitted = true;
+        access_log.logGenerationFailed(&self.config, slot, if (slot.stream) 200 else 500, msg, monotonicNowNs());
+    }
     if (!slot.stream) {
         kqueue_server.internal.releaseRequestCount(self, slot);
         sendErrorResponse(self, slot, 500, "Internal Server Error", null, msg, "server_error", "inference_error");
