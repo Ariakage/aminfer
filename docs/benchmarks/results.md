@@ -9985,6 +9985,40 @@ Milestone `M9.22` (`e7f06ae` `R10` `L1`–`L3` hardening, `E1` SARIA selective a
   - Debug & `ReleaseSafe` `zig build test -j1 --summary all`: **`853/861` passed, `8` skipped, `0` failed** (`784 + 43 + 26` across `10/10` steps);
   - `tools/tests/test_repo_hygiene.py` (`3/3` OK) & `python/tests` (`16/16` OK, `AMINFER_REQUIRE_BIN=1`).
 
+## M9.24 (C35, C22, R11): Anthropic/Agent Serving Ergonomics and XGrammar Acceleration (2026-12-10)
+
+`M9.24` was implemented in the working tree on the `24 GB` M4 baseline. It combines structured context-limit errors, exact serial `R11` cache-read telemetry, and the `#56` XGrammar-style constrained-decoding acceleration.
+
+### 1. Live HTTP Context-Limit Classification (`Qwen3-0.6B BF16`, `stream:false` / `stream:true`)
+
+Both modes returned a real HTTP `400 Bad Request` before any SSE `200 OK` preamble:
+
+```json
+{"error":{"message":"prompt token array exceeds max_seq_len","type":"invalid_request_error","code":"context_length_exceeded"}}
+```
+
+### 2. Live Serial `R11` Cache Telemetry (`Inkling-2-Mini GSQ-RCO v2`, `aminfer serve --batch-mode serial`)
+
+| API | First request | Second request | Access log |
+| --- | ---: | ---: | --- |
+| OpenAI `/v1/chat/completions` | `cached_tokens=0` | **`cached_tokens=30`** | `prompt=43 cached=30` |
+| Anthropic `/v1/messages` | `cache_read_input_tokens=19` | **`cache_read_input_tokens=30`** | `prompt=43 cached=30` |
+
+### 3. `bench-m75` XGrammar Scale Microbenchmark (`ReleaseFast`, `parity=yes`, `malloc_blocks_delta=0`)
+
+| Vocabulary | Direct mask | Cold `VocabIndex` | Warm `PcMaskCache` | Cold speedup | Warm speedup | `isTokenAllowed` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-151K (`151,936`) | `11,923.36 us` | `31.43 us` | `0.39 us` | **`379.30x`** | **`30,929.8x`** | `32.8 ns` |
+| Qwen4-248K (`248,077`) | `19,479.90 us` | `33.72 us` | `0.55 us` | **`577.77x`** | **`35,103.2x`** | `24.5 ns` |
+
+### 4. Unified Verification Gate
+
+- `just fmt-check` PASS; zero-SDK `ci/typecheck` **`10/10`**; `zig build` Debug & ReleaseFast PASS.
+- Debug & ReleaseSafe `zig build test -j1 --summary all`: **`864/872` passed, `8` skipped, `0` failed**.
+- AGX register/spill check: **`94/94` ALL PASS, `0 B` spill**.
+- `tools/tests`: **`264` tests, `OK (skipped=9)`**; `python/tests`: **`16/16` OK**.
+- Regression coverage includes no-grammar `GrammarState` snapshots, structured overflow failures, serial cache telemetry, `VocabIndex` / `PcMaskCache` bit-exact parity, and zero-hot-path-allocation checks.
+
 
 
 

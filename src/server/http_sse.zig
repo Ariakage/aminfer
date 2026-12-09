@@ -100,6 +100,7 @@ pub const RerankResult = types.RerankResult;
 pub const RerankHandler = types.RerankHandler;
 pub const HealthTelemetry = types.HealthTelemetry;
 pub const TokenEventKind = types.TokenEventKind;
+pub const FailureKind = types.FailureKind;
 pub const TokenEvent = types.TokenEvent;
 pub const ModelCapabilities = types.ModelCapabilities;
 pub const ModelDetailMeta = types.ModelDetailMeta;
@@ -165,5 +166,6 @@ test {
         _ = access_log;
         _ = tests_core;
         _ = tests_routes;
+        if (FailureKind != types.FailureKind) @compileError("FailureKind re-export mismatch");
     }
 }

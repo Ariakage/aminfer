@@ -3010,3 +3010,257 @@ test "Server owns HealthPowerState per instance and tears it down cleanly on dei
     srv_b_alive = false;
     srv_b.deinit(std.testing.allocator);
 }
+
+test "C35 FailureKind on TokenEvent/TokenStream, max_gen == 0 empty-completion SSE, and post-prefill vs pre-prefill failure" {
+    const gpa = std.testing.allocator;
+
+    // 1. TokenEvent default failure_kind & ConnectionSlot.sse_headers_sent reset paths.
+    {
+        const default_ev = types.TokenEvent{};
+        try std.testing.expectEqual(types.FailureKind.server_error, default_ev.failure_kind);
+
+        const srv_unit = try Server.init(gpa, .{
+            .port = 0,
+            .max_conns = 2,
+            .max_active_requests = 1,
+            .apply_qos = false,
+        });
+        defer srv_unit.deinit(gpa);
+
+        const slot = &srv_unit.slots[0];
+        try std.testing.expect(!slot.sse_headers_sent);
+        slot.sse_headers_sent = true;
+        slot.preamble_sent = true;
+        slot.endpoint = .messages;
+        slot.resetForNextKeepAliveRequest(0, 123);
+        try std.testing.expect(!slot.sse_headers_sent);
+        try std.testing.expect(!slot.preamble_sent);
+        try std.testing.expectEqual(types.Endpoint.chat_completions, slot.endpoint);
+
+        // Direct TokenStream.fail vs failWithKind push semantics.
+        var ts = TokenStream{
+            .server = srv_unit,
+            .slot = slot,
+            .generation = 7,
+        };
+        ts.fail("legacy error");
+        const ev1 = slot.token_ring.tryPop() orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(types.TokenEventKind.failed, ev1.kind);
+        try std.testing.expectEqual(types.FailureKind.server_error, ev1.failure_kind);
+        try std.testing.expectEqualStrings("legacy error", ev1.textSlice());
+
+        var ts2 = TokenStream{
+            .server = srv_unit,
+            .slot = slot,
+            .generation = 8,
+            .defer_terminal = true,
+        };
+        ts2.failWithKind(.context_length_exceeded, "prompt exceeds max_seq_len");
+        try std.testing.expect(ts2.finished);
+        const ev2 = ts2.deferred_terminal orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(types.TokenEventKind.failed, ev2.kind);
+        try std.testing.expectEqual(types.FailureKind.context_length_exceeded, ev2.failure_kind);
+        try std.testing.expectEqualStrings("prompt exceeds max_seq_len", ev2.textSlice());
+    }
+
+    // 2. Live loopback server for max_gen == 0 streams, post-prefill SSE error, and invalid_request pre-prefill 400.
+    const Mode = enum(u8) {
+        max_gen_zero_with_prefill = 0,
+        max_gen_zero_no_prefill = 1,
+        fail_after_prefill = 2,
+        fail_invalid_request_pre_prefill = 3,
+    };
+
+    const MockEngine = struct {
+        mode: std.atomic.Value(u8) = .init(@backingInt(Mode.max_gen_zero_with_prefill)),
+
+        fn generate(ctx: *anyopaque, _: *const InferenceJob, stream: *TokenStream) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const mode: Mode = @fromBackingInt(@intCast(self.mode.load(.acquire)));
+            switch (mode) {
+                .max_gen_zero_with_prefill => {
+                    _ = stream.setPromptTokensWithCached(100, 85);
+                    stream.finish(.length, 100);
+                },
+                .max_gen_zero_no_prefill => {
+                    stream.finish(.length, 42);
+                },
+                .fail_after_prefill => {
+                    _ = stream.setPromptTokens(20);
+                    _ = stream.emitTokenBytes("partial ");
+                    // Ensure network thread has flushed HTTP 200 SSE headers before `.failed`.
+                    sleepNs(10 * std.time.ns_per_ms);
+                    stream.failWithKind(.server_error, "decode aborted mid-stream");
+                },
+                .fail_invalid_request_pre_prefill => {
+                    stream.failWithKind(.invalid_request, "unsupported runtime constraint");
+                },
+            }
+        }
+    };
+
+    var mock = MockEngine{};
+    const srv = try Server.init(gpa, .{
+        .port = 0,
+        .model_id = "qwen4-c35-core",
+        .max_conns = 8,
+        .max_active_requests = 4,
+        .stateful_response_slots = 4,
+        .cors_allow_origin = "*",
+        .apply_qos = false,
+    });
+    defer srv.deinit(gpa);
+    try srv.start(.{ .ctx = &mock, .generateFn = MockEngine.generate });
+    defer srv.stop();
+
+    const port = srv.boundPort();
+    var req_buf: [2048]u8 = undefined;
+    var resp_buf: [16384]u8 = undefined;
+
+    const routes = [_]struct {
+        path: []const u8,
+        stream_body: []const u8,
+        nonstream_body: []const u8,
+        is_anthropic: bool,
+    }{
+        .{
+            .path = "/v1/messages",
+            .stream_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"stream\":true,\"seed\":11}",
+            .nonstream_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"stream\":false}",
+            .is_anthropic = true,
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .stream_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"stream\":true,\"seed\":11}",
+            .nonstream_body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"stream\":false}",
+            .is_anthropic = false,
+        },
+        .{
+            .path = "/v1/responses",
+            .stream_body = "{\"input\":\"hi\",\"max_output_tokens\":1,\"stream\":true,\"seed\":11}",
+            .nonstream_body = "{\"input\":\"hi\",\"max_output_tokens\":1,\"stream\":false}",
+            .is_anthropic = false,
+        },
+        .{
+            .path = "/v1/completions",
+            .stream_body = "{\"prompt\":\"hi\",\"max_tokens\":1,\"stream\":true,\"seed\":11}",
+            .nonstream_body = "{\"prompt\":\"hi\",\"max_tokens\":1,\"stream\":false}",
+            .is_anthropic = false,
+        },
+    };
+
+    // 2a. max_gen == 0 with `.prefill_done` across all 4 streaming routes.
+    mock.mode.store(@backingInt(Mode.max_gen_zero_with_prefill), .release);
+    for (routes) |rt| {
+        const resp = try testHttpPostJson(port, rt.path, rt.stream_body, &req_buf, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expectEqualStrings("text/event-stream", extractHeaderValue(resp, "Content-Type") orelse "");
+        try std.testing.expectEqualStrings("11", extractHeaderValue(resp, "X-Aminfer-Seed-Used") orelse "");
+        try std.testing.expectEqualStrings("*", extractHeaderValue(resp, "Access-Control-Allow-Origin") orelse "");
+        const sse = extractHttpBody(resp) orelse return error.TestUnexpectedResult;
+        _ = try expectValidSseJsonFrames(sse);
+        if (std.mem.eql(u8, rt.path, "/v1/messages")) {
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: message_start\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: message_delta\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: message_stop\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "\"cache_read_input_tokens\":85") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "\"stop_reason\":\"max_tokens\"") != null);
+        } else if (std.mem.eql(u8, rt.path, "/v1/responses")) {
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: response.created\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: response.in_progress\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: response.completed\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "\"cached_tokens\":85") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "\"reason\":\"max_output_tokens\"") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, sse, "\"finish_reason\":\"length\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "\"cached_tokens\":85") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "data: [DONE]\n") != null);
+        }
+    }
+
+    // 2b. max_gen == 0 WITHOUT `.prefill_done` (only `.finished`) still emits headers + preamble + finish cleanly.
+    mock.mode.store(@backingInt(Mode.max_gen_zero_no_prefill), .release);
+    for (routes) |rt| {
+        const resp = try testHttpPostJson(port, rt.path, rt.stream_body, &req_buf, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expectEqualStrings("text/event-stream", extractHeaderValue(resp, "Content-Type") orelse "");
+        const sse = extractHttpBody(resp) orelse return error.TestUnexpectedResult;
+        _ = try expectValidSseJsonFrames(sse);
+        if (std.mem.eql(u8, rt.path, "/v1/messages")) {
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: message_start\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "\"input_tokens\":42") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: message_stop\n") != null);
+        } else if (std.mem.eql(u8, rt.path, "/v1/responses")) {
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: response.created\n") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "event: response.completed\n") != null);
+        } else {
+            try std.testing.expect(std.mem.indexOf(u8, sse, "\"prompt_tokens\":42") != null);
+            try std.testing.expect(std.mem.indexOf(u8, sse, "data: [DONE]\n") != null);
+        }
+    }
+
+    // 2c. stream: true failing AFTER `.prefill_done` (`sse_headers_sent == true`) emits HTTP 200 + SSE `event: error`.
+    mock.mode.store(@backingInt(Mode.fail_after_prefill), .release);
+    {
+        const r_ant = try testHttpPostJson(port, "/v1/messages", routes[0].stream_body, &req_buf, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_ant, "HTTP/1.1 200 OK\r\n"));
+        const sse_ant = extractHttpBody(r_ant) orelse return error.TestUnexpectedResult;
+        _ = try expectValidSseJsonFrames(sse_ant);
+        try std.testing.expect(std.mem.indexOf(u8, sse_ant, "event: message_start\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse_ant, "event: error\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse_ant, "\"type\":\"error\",\"error\":{\"type\":\"server_error\",\"message\":\"decode aborted mid-stream\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse_ant, "data: [DONE]") == null);
+
+        const r_oai = try testHttpPostJson(port, "/v1/chat/completions", routes[1].stream_body, &req_buf, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_oai, "HTTP/1.1 200 OK\r\n"));
+        const sse_oai = extractHttpBody(r_oai) orelse return error.TestUnexpectedResult;
+        _ = try expectValidSseJsonFrames(sse_oai);
+        try std.testing.expect(std.mem.indexOf(u8, sse_oai, "event: error\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse_oai, "\"type\":\"server_error\",\"code\":\"inference_error\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse_oai, "data: [DONE]\n") != null);
+
+        const r_resp = try testHttpPostJson(port, "/v1/responses", routes[2].stream_body, &req_buf, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_resp, "HTTP/1.1 200 OK\r\n"));
+        const sse_resp = extractHttpBody(r_resp) orelse return error.TestUnexpectedResult;
+        _ = try expectValidSseJsonFrames(sse_resp);
+        try std.testing.expect(std.mem.indexOf(u8, sse_resp, "event: response.created\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse_resp, "event: error\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sse_resp, "\"type\":\"server_error\"") != null);
+
+        // Stateful `/v1/responses` record created during post-prefill failure is marked `.failed` (not `.in_progress`).
+        var id_buf: [64]u8 = undefined;
+        const failed_id = framing.findJsonStringField(sse_resp, "id", &id_buf) orelse return error.TestUnexpectedResult;
+        var get_req_buf: [256]u8 = undefined;
+        var gw = FixedWriter.init(&get_req_buf);
+        try gw.print("GET /v1/responses/{s} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", .{failed_id});
+        const get_resp = try testHttpExchange(port, gw.written(), &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, get_resp, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, get_resp, "\"status\":\"failed\"") != null);
+    }
+
+    // 2d. `.invalid_request` before `.prefill_done` returns HTTP 400 JSON on both stream: true and stream: false.
+    mock.mode.store(@backingInt(Mode.fail_invalid_request_pre_prefill), .release);
+    for ([_][]const u8{ routes[0].stream_body, routes[0].nonstream_body }) |body| {
+        const r = try testHttpPostJson(port, "/v1/messages", body, &req_buf, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, r, "HTTP/1.1 200 OK") == null);
+        const json = extractHttpBody(r) orelse return error.TestUnexpectedResult;
+        try expectValidJson(json);
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"unsupported runtime constraint\"}") != null);
+    }
+    for ([_][]const u8{ routes[1].stream_body, routes[1].nonstream_body }) |body| {
+        const r = try testHttpPostJson(port, "/v1/chat/completions", body, &req_buf, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r, "HTTP/1.1 400 Bad Request\r\n"));
+        const json = extractHttpBody(r) orelse return error.TestUnexpectedResult;
+        try expectValidJson(json);
+        try std.testing.expect(std.mem.indexOf(u8, json, "\"type\":\"invalid_request_error\",\"code\":\"invalid_request\"") != null);
+    }
+
+    const wait_deadline = monotonicNowNs() + 1 * std.time.ns_per_s;
+    while (monotonicNowNs() < wait_deadline) {
+        if (srv.stats().active_requests == 0 and srv.stats().active_conns == 0) break;
+        sleepNs(500_000);
+    }
+    try std.testing.expectEqual(@as(usize, 0), srv.stats().active_requests);
+    try std.testing.expectEqual(@as(usize, 0), srv.stats().active_conns);
+}

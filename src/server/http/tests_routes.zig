@@ -4039,3 +4039,282 @@ test "serve payload auto-scaling accepts >64 KiB Anthropic bodies, 24 tools, and
     try std.testing.expect(std.mem.indexOf(u8, resp, "200 OK") != null);
     try std.testing.expect(mock.seen_prompt_len.load(.acquire) > 100 * 1024);
 }
+
+test "C35 deferred SSE 400 context_length_exceeded, stateful rollback, access_log status=400, and cached_tokens/cache_read_input_tokens parity" {
+    const gpa = std.testing.allocator;
+
+    const LogCapture = struct {
+        buf: [32768]u8 = undefined,
+        len: usize = 0,
+        lines: usize = 0,
+
+        fn reset(self: *@This()) void {
+            self.len = 0;
+            self.lines = 0;
+        }
+
+        fn slice(self: *const @This()) []const u8 {
+            return self.buf[0..self.len];
+        }
+
+        fn sink(self: *@This()) types.LogSink {
+            return .{
+                .ctx = self,
+                .writeFn = onWrite,
+            };
+        }
+
+        fn onWrite(ctx: *anyopaque, line: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const avail = self.buf.len -| self.len;
+            const n = @min(avail, line.len);
+            if (n > 0) {
+                @memcpy(self.buf[self.len .. self.len + n], line[0..n]);
+                self.len += n;
+            }
+            self.lines += 1;
+        }
+    };
+
+    const Mode = enum(u8) {
+        overflow_400 = 0,
+        cached_hit = 1,
+        hold_pre_prefill = 2,
+    };
+
+    const MockC35 = struct {
+        mode: std.atomic.Value(u8) = .init(@backingInt(Mode.overflow_400)),
+        hold_entered: std.atomic.Value(bool) = .init(false),
+        hold_saw_cancel: std.atomic.Value(bool) = .init(false),
+
+        fn generate(ctx: *anyopaque, _: *const InferenceJob, stream: *TokenStream) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const mode: Mode = @fromBackingInt(@intCast(self.mode.load(.acquire)));
+            switch (mode) {
+                .overflow_400 => {
+                    stream.failWithKind(.context_length_exceeded, "prompt exceeds max_seq_len");
+                },
+                .cached_hit => {
+                    _ = stream.setPromptTokensWithCached(100, 85);
+                    _ = stream.emitTokenBytes("ok");
+                    stream.finish(.stop, 100);
+                },
+                .hold_pre_prefill => {
+                    self.hold_entered.store(true, .release);
+                    while (!stream.isCancelled()) {
+                        sleepNs(1_000_000);
+                    }
+                    self.hold_saw_cancel.store(true, .release);
+                },
+            }
+        }
+
+        fn handler(self: *@This()) types.EngineHandler {
+            return .{ .ctx = self, .generateFn = generate };
+        }
+    };
+
+    var capture = LogCapture{};
+    var mock = MockC35{};
+    const srv = try Server.init(gpa, .{
+        .port = 0,
+        .model_id = "qwen4-c35-route",
+        .api_key = "c35-secret-key",
+        .max_conns = 8,
+        .max_active_requests = 4,
+        .stateful_response_slots = 4,
+        .apply_qos = false,
+        .log_level = .info,
+        .log_sink = capture.sink(),
+    });
+    defer srv.deinit(gpa);
+    try srv.startNetworkThread();
+    var worker_thread = try std.Thread.spawn(.{}, struct {
+        fn entry(s: *Server, m: *MockC35) void {
+            s.runWorkerLoop(m.handler());
+        }
+    }.entry, .{ srv, &mock });
+    defer {
+        srv.stop();
+        worker_thread.join();
+    }
+
+    const port = srv.boundPort();
+    var req_buf: [2048]u8 = undefined;
+    var resp_buf: [16384]u8 = undefined;
+
+    const RouteCase = struct {
+        path: []const u8,
+        is_anthropic: bool,
+        body_false: []const u8,
+        body_true: []const u8,
+    };
+    const cases = [_]RouteCase{
+        .{
+            .path = "/v1/messages",
+            .is_anthropic = true,
+            .body_false = "{\"messages\":[{\"role\":\"user\",\"content\":\"SECRET_USER_PROMPT\"}],\"max_tokens\":8,\"stream\":false}",
+            .body_true = "{\"messages\":[{\"role\":\"user\",\"content\":\"SECRET_USER_PROMPT\"}],\"max_tokens\":8,\"stream\":true}",
+        },
+        .{
+            .path = "/v1/chat/completions",
+            .is_anthropic = false,
+            .body_false = "{\"messages\":[{\"role\":\"user\",\"content\":\"SECRET_USER_PROMPT\"}],\"max_tokens\":8,\"stream\":false}",
+            .body_true = "{\"messages\":[{\"role\":\"user\",\"content\":\"SECRET_USER_PROMPT\"}],\"max_tokens\":8,\"stream\":true,\"stream_options\":{\"include_usage\":true}}",
+        },
+        .{
+            .path = "/v1/responses",
+            .is_anthropic = false,
+            .body_false = "{\"input\":\"SECRET_USER_PROMPT\",\"max_output_tokens\":8,\"stream\":false}",
+            .body_true = "{\"input\":\"SECRET_USER_PROMPT\",\"max_output_tokens\":8,\"stream\":true}",
+        },
+        .{
+            .path = "/v1/completions",
+            .is_anthropic = false,
+            .body_false = "{\"prompt\":\"SECRET_USER_PROMPT\",\"max_tokens\":8,\"stream\":false}",
+            .body_true = "{\"prompt\":\"SECRET_USER_PROMPT\",\"max_tokens\":8,\"stream\":true,\"stream_options\":{\"include_usage\":true}}",
+        },
+    };
+
+    const auth_hdr = "Authorization: Bearer c35-secret-key\r\n";
+
+    // 1. Pre-prefill `context_length_exceeded` on BOTH stream: false and stream: true across all 4 routes.
+    mock.mode.store(@backingInt(Mode.overflow_400), .release);
+    for (cases) |tc| {
+        for ([_]struct { stream: bool, body: []const u8 }{
+            .{ .stream = false, .body = tc.body_false },
+            .{ .stream = true, .body = tc.body_true },
+        }) |sub| {
+            capture.reset();
+            const resp = try testHttpPostJsonWithHeaders(port, tc.path, auth_hdr, sub.body, &req_buf, &resp_buf);
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
+            try std.testing.expect(std.mem.indexOf(u8, resp, "HTTP/1.1 200 OK") == null);
+            try std.testing.expect(std.mem.indexOf(u8, resp, "text/event-stream") == null);
+            try std.testing.expectEqualStrings("application/json", extractHeaderValue(resp, "Content-Type") orelse "");
+
+            const json = extractHttpBody(resp) orelse return error.TestUnexpectedResult;
+            try expectValidJson(json);
+
+            if (tc.is_anthropic) {
+                try std.testing.expectEqualStrings(
+                    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt exceeds max_seq_len\"}}",
+                    json,
+                );
+            } else {
+                try std.testing.expectEqualStrings(
+                    "{\"error\":{\"message\":\"prompt exceeds max_seq_len\",\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\"}}",
+                    json,
+                );
+            }
+
+            // Stateful `/v1/responses` slot must be rolled back (zero occupied slots!).
+            for (srv.response_store) |*rec| {
+                try std.testing.expect(!rec.occupied);
+            }
+
+            // Verify access_log recorded status 400 at `.info` without leaking secret or prompt text.
+            const expected_stream_tag = if (sub.stream) " 400 stream=true err=\"prompt exceeds max_seq_len\"" else " 400 stream=false err=\"prompt exceeds max_seq_len\"";
+            try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "WARN ") != null);
+            try std.testing.expect(std.mem.indexOf(u8, capture.slice(), expected_stream_tag) != null);
+            try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "c35-secret-key") == null);
+            try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "SECRET_USER_PROMPT") == null);
+        }
+    }
+
+    // Verify `access_log` also logs 400 at `.err` (`--log-level error`), and verify HTTP/1.1 keep-alive reuse after 400.
+    {
+        capture.reset();
+        srv.config.log_level = .err;
+        const r_err_lvl = try testHttpPostJsonWithHeaders(port, "/v1/messages", auth_hdr, cases[0].body_true, &req_buf, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_err_lvl, "HTTP/1.1 400 Bad Request\r\n"));
+        try std.testing.expectEqual(@as(usize, 1), capture.lines);
+        try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "WARN ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, capture.slice(), "POST /v1/messages 400 stream=true err=\"prompt exceeds max_seq_len\"") != null);
+        srv.config.log_level = .info;
+
+        // Keep-alive socket remains healthy after non-streaming 400 -> subsequent 200 succeeds on same fd.
+        const ka_fd = try testConnectLoopback(port);
+        defer _ = std.c.close(ka_fd);
+        var w1 = FixedWriter.init(&req_buf);
+        try w1.print(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ auth_hdr, cases[1].body_false.len, cases[1].body_false },
+        );
+        try testSendAll(ka_fd, w1.written());
+        const r_ka_400 = try testRecvOneHttpResponse(ka_fd, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_ka_400, "HTTP/1.1 400 Bad Request\r\n"));
+
+        mock.mode.store(@backingInt(Mode.cached_hit), .release);
+        var w2 = FixedWriter.init(&req_buf);
+        try w2.print(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ auth_hdr, cases[1].body_false.len, cases[1].body_false },
+        );
+        try testSendAll(ka_fd, w2.written());
+        const r_ka_200 = try testRecvOneHttpResponse(ka_fd, &resp_buf);
+        try std.testing.expect(std.mem.startsWith(u8, r_ka_200, "HTTP/1.1 200 OK\r\n"));
+    }
+
+    // 2. Verify `stream.setPromptTokensWithCached(100, 85)` across stream: false & stream: true on all 4 routes + access_log `cached=85`.
+    mock.mode.store(@backingInt(Mode.cached_hit), .release);
+    for (cases) |tc| {
+        for ([_]struct { stream: bool, body: []const u8 }{
+            .{ .stream = false, .body = tc.body_false },
+            .{ .stream = true, .body = tc.body_true },
+        }) |sub| {
+            capture.reset();
+            const resp = try testHttpPostJsonWithHeaders(port, tc.path, auth_hdr, sub.body, &req_buf, &resp_buf);
+            try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
+            const body = extractHttpBody(resp) orelse return error.TestUnexpectedResult;
+            if (sub.stream) {
+                _ = try expectValidSseJsonFrames(body);
+            } else {
+                try expectValidJson(body);
+            }
+            if (tc.is_anthropic) {
+                try std.testing.expect(std.mem.indexOf(u8, body, "\"input_tokens\":100") != null);
+                try std.testing.expect(std.mem.indexOf(u8, body, "\"cache_read_input_tokens\":85") != null);
+            } else if (std.mem.eql(u8, tc.path, "/v1/responses")) {
+                try std.testing.expect(std.mem.indexOf(u8, body, "\"input_tokens\":100") != null);
+                try std.testing.expect(std.mem.indexOf(u8, body, "\"input_tokens_details\":{\"cached_tokens\":85}") != null);
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, body, "\"prompt_tokens\":100") != null);
+                try std.testing.expect(std.mem.indexOf(u8, body, "\"prompt_tokens_details\":{\"cached_tokens\":85}") != null);
+            }
+            try std.testing.expect(std.mem.indexOf(u8, capture.slice(), " 200 finish=stop prompt=100 cached=85 ") != null);
+        }
+    }
+
+    // 3. Abrupt client disconnect on stream: true `/v1/responses` BEFORE `.prefill_done` rolls back stateful slot cleanly.
+    mock.mode.store(@backingInt(Mode.hold_pre_prefill), .release);
+    mock.hold_entered.store(false, .release);
+    mock.hold_saw_cancel.store(false, .release);
+    {
+        const fd = try testConnectLoopback(port);
+        var w = FixedWriter.init(&req_buf);
+        try w.print(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
+            .{ auth_hdr, cases[2].body_true.len, cases[2].body_true },
+        );
+        try testSendAll(fd, w.written());
+        var waited: usize = 0;
+        while (!mock.hold_entered.load(.acquire) and waited < 500) : (waited += 1) sleepNs(1_000_000);
+        try std.testing.expect(mock.hold_entered.load(.acquire));
+        _ = std.c.close(fd);
+    }
+    const cancel_deadline = monotonicNowNs() + 1 * std.time.ns_per_s;
+    while (monotonicNowNs() < cancel_deadline) {
+        if (mock.hold_saw_cancel.load(.acquire) and srv.stats().active_requests == 0 and srv.stats().active_conns == 0) break;
+        sleepNs(1_000_000);
+    }
+    try std.testing.expect(mock.hold_saw_cancel.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), srv.stats().active_requests);
+    try std.testing.expectEqual(@as(usize, 0), srv.stats().active_conns);
+    var occupied_after: usize = 0;
+    for (srv.response_store) |*rec| {
+        try std.testing.expect(rec.status != .in_progress);
+        if (rec.occupied) occupied_after += 1;
+    }
+    // Only the 2 completed responses from section 2 remain; section 3's pre-prefill disconnect rolled back cleanly.
+    try std.testing.expectEqual(@as(usize, 2), occupied_after);
+}

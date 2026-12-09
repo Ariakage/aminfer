@@ -403,10 +403,17 @@ pub const TokenEventKind = enum(u8) {
     failed = 3,
 };
 
+pub const FailureKind = enum(u8) {
+    server_error = 0,
+    invalid_request = 1,
+    context_length_exceeded = 2,
+};
+
 pub const TokenEvent = struct {
     generation: u64 = 0,
     kind: TokenEventKind = .token_text,
     finish_reason: FinishReason = .stop,
+    failure_kind: FailureKind = .server_error,
     token_count: u32 = 0,
     cached_tokens: u32 = 0,
     timestamp_ns: u64 = 0,
@@ -1162,6 +1169,7 @@ pub const ConnectionSlot = struct {
     thinking_hmac: HmacSha256,
     anthropic_block_had_delta: bool,
     sent_first_chunk: bool,
+    sse_headers_sent: bool,
     preamble_sent: bool,
     responses_seq_num: u32,
     responses_output_index: u32,
@@ -1278,6 +1286,7 @@ pub const ConnectionSlot = struct {
         self.aux_kind = .generate;
         self.aux_response_len = 0;
         self.aux_err = .none;
+        self.endpoint = .chat_completions;
         self.prompt_len = 0;
         self.prompt_token_ids_len = 0;
         self.prompt_span_count = 0;
@@ -1319,6 +1328,7 @@ pub const ConnectionSlot = struct {
         self.completion_tokens = 0;
         self.reasoning_tokens = 0;
         self.sent_first_chunk = false;
+        self.sse_headers_sent = false;
         self.preamble_sent = false;
         self.responses_seq_num = 0;
         self.responses_output_index = 0;
@@ -1544,8 +1554,8 @@ pub const TokenStream = struct {
         }
     }
 
-    /// Signals an unrecoverable inference error for this request.
-    pub fn fail(self: *TokenStream, message: []const u8) void {
+    /// Signals a classified unrecoverable inference error for this request.
+    pub fn failWithKind(self: *TokenStream, kind: FailureKind, message: []const u8) void {
         if (self.finished) return;
         self.finished = true;
         if (self.isCancelled()) return;
@@ -1554,6 +1564,7 @@ pub const TokenStream = struct {
             .generation = self.generation,
             .kind = .failed,
             .finish_reason = .err,
+            .failure_kind = kind,
             .token_count = self.prompt_tokens,
             .text_len = @intCast(n),
         };
@@ -1563,6 +1574,11 @@ pub const TokenStream = struct {
         } else {
             _ = self.pushEvent(ev);
         }
+    }
+
+    /// Signals an unrecoverable inference error for this request.
+    pub fn fail(self: *TokenStream, message: []const u8) void {
+        self.failWithKind(.server_error, message);
     }
 
     pub fn pushEvent(self: *TokenStream, ev: TokenEvent) bool {

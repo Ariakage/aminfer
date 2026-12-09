@@ -267,7 +267,7 @@ pub fn logGenerationDone(
     emitLine(cfg, &buf, pos);
 }
 
-/// Emits an `ERROR` log when an admitted generation request fails in the worker.
+/// Emits a `WARN` (`4xx`) or `ERROR` (`5xx` / mid-stream `200`) log when an admitted generation request fails in the worker.
 pub fn logGenerationFailed(
     cfg: *const types.ServerConfig,
     slot: *const types.ConnectionSlot,
@@ -279,7 +279,8 @@ pub fn logGenerationFailed(
     var buf: [512]u8 = undefined;
     const body = buf[0 .. buf.len - 1];
     var pos: usize = 0;
-    appendTimestampAndTag(body, &pos, "ERROR");
+    const tag: []const u8 = if (status_code >= 400 and status_code < 500) "WARN " else "ERROR";
+    appendTimestampAndTag(body, &pos, tag);
     appendFmt(body, &pos, "req=#{d} ", .{slot.request_id});
     appendPeer(body, &pos, slot.peer_ipv4, slot.is_network_tcp);
     appendSlice(body, &pos, " ");

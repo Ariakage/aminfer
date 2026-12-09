@@ -15364,6 +15364,9 @@ pub const M75Config = struct {
     lora_rank: u32 = 8,
     grammar_vocab_size: u32 = 4096,
     grammar_eval_iters: u32 = 64,
+    c22_scale_vocab_qwen3: u32 = 151_936,
+    c22_scale_vocab_qwen4: u32 = 248_077,
+    c22_scale_iters: u32 = 16,
     telemetry_iters: u32 = 8,
     embed_iters: u32 = 16,
     rerank_iters: u32 = 8,
@@ -15400,6 +15403,25 @@ pub const M75CheckpointCheck = struct {
     decode_tok_s: f64 = 0.0,
 };
 
+pub const M75C22ScalePoint = struct {
+    label: []const u8 = "",
+    vocab_size: u32 = 0,
+    precomp_mask_kib: usize = 0,
+    direct_us: f64 = 0.0,
+    cold_us: f64 = 0.0,
+    warm_us: f64 = 0.0,
+    is_allowed_ns: f64 = 0.0,
+    cold_speedup: f64 = 0.0,
+    warm_speedup: f64 = 0.0,
+    parity_ok: bool = false,
+    heap_delta: vmstat.HeapDelta = .{
+        .blocks_in_use = 0,
+        .size_in_use = 0,
+        .max_size_in_use = 0,
+        .size_allocated = 0,
+    },
+};
+
 pub const M75Report = struct {
     chip_profile: chip_profile_mod.ChipProfile,
     gpu_name_buf: [128]u8,
@@ -15432,6 +15454,8 @@ pub const M75Report = struct {
     c22_mask_eval_us: f64,
     c22_schema_valid_match: bool,
     c22_heap_delta: vmstat.HeapDelta,
+    c22_scale_points: [2]M75C22ScalePoint = @splat(.{}),
+    c22_scale_count: usize = 0,
 
     // C19: rootless `aminfer monitor --json` telemetry sample
     c19_sample_us: f64,
@@ -15525,6 +15549,24 @@ pub const M75Report = struct {
             self.c19_json_bytes,
             self.c19_heap_delta.blocks_in_use,
         });
+        for (self.c22_scale_points[0..self.c22_scale_count]) |sp| {
+            try out.print(
+                "bench.m75.c22.xgrammar_scale     vocab={s}({d}) precomp_KiB={d} direct_us={d:.2} cold_us={d:.2} warm_us={d:.2} cold_speedup={d:.2}x warm_speedup={d:.1}x is_allowed_ns={d:.1} parity={s} malloc_blocks_delta={d}\n",
+                .{
+                    sp.label,
+                    sp.vocab_size,
+                    sp.precomp_mask_kib,
+                    sp.direct_us,
+                    sp.cold_us,
+                    sp.warm_us,
+                    sp.cold_speedup,
+                    sp.warm_speedup,
+                    sp.is_allowed_ns,
+                    if (sp.parity_ok) "yes" else "no",
+                    sp.heap_delta.blocks_in_use,
+                },
+            );
+        }
         try out.print(
             \\bench.m75.c21.embed_rerank       embed_dim={d} embed_us={d:.2} l2_norm={d:.4} rerank_docs={d} rerank_us={d:.2} sorted_ok={s} malloc_blocks_delta={d}
             \\bench.m75.r10.disk_prefix_cache  artifact_KiB={d} spill_us={d:.2} spill_GBs={d:.2} cold_reload_us={d:.2} reload_GBs={d:.2} token_verified={s} collision_rejected={s}
@@ -15697,6 +15739,266 @@ fn runOptionalRealCheckpointM75(
         .prefill_ms = prefill_ms,
         .decode_ms_per_tok = dec_ms,
         .decode_tok_s = tok_s,
+    };
+}
+
+fn runM75C22ScalePoint(
+    allocator: std.mem.Allocator,
+    label: []const u8,
+    vocab_size_u32: u32,
+    eval_iters_raw: u32,
+) !M75C22ScalePoint {
+    const v: usize = @max(@as(usize, 512), @min(@as(usize, vocab_size_u32), grammar.MAX_VOCAB_SIZE));
+    const eval_iters: usize = @max(@as(usize, 2), @as(usize, eval_iters_raw));
+    const direct_iters: usize = @max(@as(usize, 1), @min(eval_iters, @as(usize, 4)));
+
+    const tok_slices = try allocator.alloc(?[]const u8, v);
+    defer allocator.free(tok_slices);
+    const pool = try allocator.alloc(u8, v * 16);
+    defer allocator.free(pool);
+
+    var p_off: usize = 0;
+    tok_slices[0] = null; // EOS special token
+    for (1..257) |ti| {
+        pool[p_off] = @intCast(ti - 1);
+        tok_slices[ti] = pool[p_off .. p_off + 1];
+        p_off += 1;
+    }
+
+    const struct_lits = [_][]const u8{
+        "{\"name\":\"",
+        "\",\"score\":",
+        ",\"ratio\":",
+        ",\"active\":",
+        "true",
+        "false",
+        "null",
+        ",\"tags\":[\"",
+        "\"]}",
+        "\"}",
+        "\",",
+        "</think>",
+        "<think>",
+        "</th",
+        "<tool_call>",
+        "\\n",
+        "\\u00",
+        "\\\"",
+        "\"aminfer",
+        "a<b",
+    };
+    const alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_ ";
+    for (257..v) |ti| {
+        const start_off = p_off;
+        const k = ti - 257;
+        const bucket = k % 20;
+        if (k < struct_lits.len) {
+            tok_slices[ti] = struct_lits[k];
+            continue;
+        }
+        if (bucket < 9) {
+            // ~45%: unique plain-ASCII BPE words/subwords (3..8 bytes)
+            const len: usize = 3 + (k % 6);
+            var x: usize = k *% 2654435761 +% 17;
+            for (0..len) |_| {
+                pool[p_off] = alpha[x % alpha.len];
+                p_off += 1;
+                x = (x >> 5) ^ (x *% 31 +% 7);
+            }
+            tok_slices[ti] = pool[start_off..p_off];
+        } else if (bucket < 15) {
+            // ~30%: unique multi-byte UTF-8 CJK / accented / emoji tokens (3..9 bytes)
+            const n_chars: usize = 1 + (k % 3);
+            var x: usize = k;
+            for (0..n_chars) |ci| {
+                if ((k + ci) % 11 == 0) {
+                    // 4-byte emoji U+1F600..U+1F63F
+                    const cp: u21 = 0x1F600 + @as(u21, @intCast(x % 64));
+                    p_off += std.unicode.utf8Encode(cp, pool[p_off .. p_off + 4]) catch 0;
+                } else if ((k + ci) % 5 == 0) {
+                    // 2-byte Latin U+00C0..U+023F
+                    const cp: u21 = 0x00C0 + @as(u21, @intCast(x % 384));
+                    p_off += std.unicode.utf8Encode(cp, pool[p_off .. p_off + 4]) catch 0;
+                } else {
+                    // 3-byte CJK U+4E00..U+9EBF
+                    const cp: u21 = 0x4E00 + @as(u21, @intCast(x % 20_672));
+                    p_off += std.unicode.utf8Encode(cp, pool[p_off .. p_off + 4]) catch 0;
+                }
+                x = x / 7 + 13;
+            }
+            tok_slices[ti] = pool[start_off..p_off];
+        } else if (bucket < 17) {
+            // ~10%: unique numeric / integer / float / exponent tokens
+            const s = switch (k % 4) {
+                0 => std.fmt.bufPrint(pool[p_off .. p_off + 12], "{d}", .{k % 100_000}) catch "0",
+                1 => std.fmt.bufPrint(pool[p_off .. p_off + 12], "-{d}", .{1 + (k % 9_999)}) catch "-1",
+                2 => std.fmt.bufPrint(pool[p_off .. p_off + 12], ".{d}", .{k % 10_000}) catch ".5",
+                else => std.fmt.bufPrint(pool[p_off .. p_off + 12], "e+{d}", .{k % 99}) catch "e+1",
+            };
+            p_off += s.len;
+            tok_slices[ti] = pool[start_off..p_off];
+        } else if (bucket == 17) {
+            // ~5%: whitespace / indent tokens
+            const ws_chars = [_]u8{ ' ', ' ', '\n', '\t' };
+            const len: usize = 1 + (k % 6);
+            for (0..len) |wi| {
+                pool[p_off] = ws_chars[(k + wi) % ws_chars.len];
+                p_off += 1;
+            }
+            tok_slices[ti] = pool[start_off..p_off];
+        } else if (bucket == 18) {
+            // ~5%: mixed punctuation, quotes, escapes, `<` tokens
+            const pfx_kind = k % 5;
+            const s = switch (pfx_kind) {
+                0 => std.fmt.bufPrint(pool[p_off .. p_off + 12], "\"k{d}", .{k % 9999}) catch "\"k",
+                1 => std.fmt.bufPrint(pool[p_off .. p_off + 12], "v{d}\"", .{k % 9999}) catch "v\"",
+                2 => std.fmt.bufPrint(pool[p_off .. p_off + 12], "a{d}<b", .{k % 999}) catch "a<b",
+                3 => std.fmt.bufPrint(pool[p_off .. p_off + 12], "t{d}\\n", .{k % 999}) catch "t\\n",
+                else => std.fmt.bufPrint(pool[p_off .. p_off + 12], "{d},", .{k % 9999}) catch "1,",
+            };
+            p_off += s.len;
+            tok_slices[ti] = pool[start_off..p_off];
+        } else {
+            // ~5%: partial UTF-8 BPE byte fragments & control-containing tokens
+            if (k % 2 == 0) {
+                pool[p_off] = 0xE4 + @as(u8, @intCast(k % 6));
+                pool[p_off + 1] = 0x80 + @as(u8, @intCast((k >> 3) & 0x3F));
+                p_off += 2;
+            } else {
+                pool[p_off] = 0xF0;
+                pool[p_off + 1] = 0x90 + @as(u8, @intCast(k & 0x2F));
+                p_off += 2;
+            }
+            tok_slices[ti] = pool[start_off..p_off];
+        }
+    }
+
+    const eos_ids = [_]u32{0};
+    var vocab_index = try grammar.VocabIndex.initFromSlices(allocator, tok_slices, &eos_ids);
+    defer vocab_index.deinit(allocator);
+
+    var pc_cache = try grammar.PcMaskCache.init(allocator, v, 32);
+    defer pc_cache.deinit(allocator);
+
+    const schema_json =
+        \\{
+        \\  "type": "object",
+        \\  "properties": {
+        \\    "name": {"type": "string"},
+        \\    "score": {"type": "integer"},
+        \\    "ratio": {"type": "number"},
+        \\    "active": {"type": "boolean"},
+        \\    "tags": {"type": "array", "items": {"type": "string"}}
+        \\  },
+        \\  "required": ["name", "score", "ratio", "active", "tags"],
+        \\  "additionalProperties": false
+        \\}
+    ;
+    const gprog = try allocator.create(grammar.GrammarProgram);
+    defer allocator.destroy(gprog);
+    try grammar.compileJsonSchemaWithEnvelope(gprog, schema_json, .{
+        .thinking_mode = .already_in_think,
+        .think_open = "<think>",
+        .think_close = "</think>",
+    });
+
+    const state_prefixes = [_][]const u8{
+        "thinking step 1 ",
+        "plan</think>{\"name\":\"aminfer",
+        "plan</think>{\"name\":\"aminfer\",\"score\":",
+        "plan</think>{\"name\":\"aminfer\",\"score\":42,\"ratio\":3",
+    };
+    var states: [state_prefixes.len]grammar.GrammarState = undefined;
+    for (state_prefixes, 0..) |pfx, si| {
+        states[si] = gprog.initialState();
+        if (!gprog.advanceBytes(&states[si], pfx)) return error.InvalidConfig;
+    }
+
+    const mask_words = grammar.bitmaskWordCount(v);
+    const mask_dir = try allocator.alloc(u32, mask_words);
+    defer allocator.free(mask_dir);
+    const mask_cold = try allocator.alloc(u32, mask_words);
+    defer allocator.free(mask_cold);
+    const mask_warm = try allocator.alloc(u32, mask_words);
+    defer allocator.free(mask_warm);
+
+    // 1. Verify 100% bit-for-bit parity across all states (and prime warm PcMaskCache).
+    var parity_ok = true;
+    for (&states) |*st| {
+        grammar.fillAllowedTokenBitmaskDirect(gprog, st, tok_slices, &eos_ids, mask_dir);
+        vocab_index.fillAllowedTokenBitmask(gprog, st, mask_cold);
+        vocab_index.fillAllowedTokenBitmaskCached(gprog, st, &pc_cache, mask_warm);
+        if (!std.mem.eql(u32, mask_dir, mask_cold) or !std.mem.eql(u32, mask_dir, mask_warm)) {
+            parity_ok = false;
+        }
+        // Spot-check `isTokenAllowed` parity across evenly strided tokens across the entire vocab.
+        const stride: usize = @max(@as(usize, 1), v / 256);
+        var tid: usize = 0;
+        while (tid < v) : (tid += stride) {
+            if (vocab_index.isTokenAllowed(gprog, st, @intCast(tid)) != grammar.isTokenAllowed(mask_dir, @intCast(tid))) {
+                parity_ok = false;
+            }
+        }
+    }
+
+    // 2. Measure `fillAllowedTokenBitmaskDirect` baseline latency.
+    const d_t0 = try vmstat.nowNs();
+    for (0..direct_iters) |_| {
+        for (&states) |*st| {
+            grammar.fillAllowedTokenBitmaskDirect(gprog, st, tok_slices, &eos_ids, mask_dir);
+        }
+    }
+    const d_t1 = try vmstat.nowNs();
+    const direct_us = (@as(f64, @floatFromInt(d_t1 -| d_t0)) / @as(f64, @floatFromInt(direct_iters * states.len))) / 1000.0;
+
+    // 3. Measure accelerated cold (`fillAllowedTokenBitmask`), warm `PcMaskCache`, and T=0 `isTokenAllowed`
+    //    inside a zero-allocation malloc window.
+    const hb = try vmstat.Snapshot.capture();
+    const c_t0 = try vmstat.nowNs();
+    for (0..eval_iters) |_| {
+        for (&states) |*st| {
+            vocab_index.fillAllowedTokenBitmask(gprog, st, mask_cold);
+        }
+    }
+    const c_t1 = try vmstat.nowNs();
+
+    const w_t0 = try vmstat.nowNs();
+    const warm_iters = eval_iters * 8;
+    for (0..warm_iters) |_| {
+        for (&states) |*st| {
+            vocab_index.fillAllowedTokenBitmaskCached(gprog, st, &pc_cache, mask_warm);
+        }
+    }
+    const w_t1 = try vmstat.nowNs();
+
+    const probe_iters: usize = 4096;
+    const p_t0 = try vmstat.nowNs();
+    var allowed_acc: usize = 0;
+    for (0..probe_iters) |pi| {
+        const st = &states[pi & 3];
+        const tid: u32 = @intCast((pi *% 7919) % v);
+        if (vocab_index.isTokenAllowed(gprog, st, tid)) allowed_acc += 1;
+    }
+    std.mem.doNotOptimizeAway(allowed_acc);
+    const p_t1 = try vmstat.nowNs();
+    const ha = try vmstat.Snapshot.capture();
+
+    const cold_us = (@as(f64, @floatFromInt(c_t1 -| c_t0)) / @as(f64, @floatFromInt(eval_iters * states.len))) / 1000.0;
+    const warm_us = (@as(f64, @floatFromInt(w_t1 -| w_t0)) / @as(f64, @floatFromInt(warm_iters * states.len))) / 1000.0;
+    const is_allowed_ns = @as(f64, @floatFromInt(p_t1 -| p_t0)) / @as(f64, @floatFromInt(probe_iters));
+
+    return .{
+        .label = label,
+        .vocab_size = @intCast(v),
+        .precomp_mask_kib = vocab_index.precomputedMaskBytes() / 1024,
+        .direct_us = direct_us,
+        .cold_us = cold_us,
+        .warm_us = warm_us,
+        .is_allowed_ns = is_allowed_ns,
+        .cold_speedup = if (cold_us > 0.0) direct_us / cold_us else 0.0,
+        .warm_speedup = if (warm_us > 0.0) direct_us / warm_us else 0.0,
+        .parity_ok = parity_ok,
+        .heap_delta = vmstat.heapDelta(hb, ha),
     };
 }
 
@@ -15996,6 +16298,28 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
     const c22_mask_eval_us = (@as(f64, @floatFromInt(ev_t1 -| ev_t0)) / @as(f64, @floatFromInt(eval_iters))) / 1000.0;
     const c22_valid = gprog.matchesComplete("{\"name\":\"aminfer\",\"score\":100,\"active\":true,\"tags\":[\"m4\"]}") and
         (grammar.countAllowedTokens(bitmask, g_vocab) > 0);
+
+    // 3b. M9.24 (`#56`, `C22`, ADR-0035): 151K (`Qwen3`) & 248K (`Qwen4`) XGrammar scale microbench
+    var c22_scale_points: [2]M75C22ScalePoint = @splat(.{});
+    var c22_scale_count: usize = 0;
+    if (cfg.c22_scale_vocab_qwen3 > 0) {
+        c22_scale_points[c22_scale_count] = try runM75C22ScalePoint(
+            allocator,
+            "Qwen3-151K",
+            cfg.c22_scale_vocab_qwen3,
+            cfg.c22_scale_iters,
+        );
+        c22_scale_count += 1;
+    }
+    if (cfg.c22_scale_vocab_qwen4 > 0) {
+        c22_scale_points[c22_scale_count] = try runM75C22ScalePoint(
+            allocator,
+            "Qwen4-248K",
+            cfg.c22_scale_vocab_qwen4,
+            cfg.c22_scale_iters,
+        );
+        c22_scale_count += 1;
+    }
 
     // -----------------------------------------------------------------------
     // 4. C19: Rootless `aminfer monitor --json` telemetry snapshot latency
@@ -16601,6 +16925,8 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
         .c22_mask_eval_us = c22_mask_eval_us,
         .c22_schema_valid_match = c22_valid,
         .c22_heap_delta = c22_heap_delta,
+        .c22_scale_points = c22_scale_points,
+        .c22_scale_count = c22_scale_count,
         .c19_sample_us = c19_sample_us,
         .c19_p_cores = last_host.cpu.p_core_count,
         .c19_e_cores = last_host.cpu.e_core_count,
@@ -16647,6 +16973,9 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
         .lora_rank = 8,
         .grammar_vocab_size = 512,
         .grammar_eval_iters = 8,
+        .c22_scale_vocab_qwen3 = 2048,
+        .c22_scale_vocab_qwen4 = 4096,
+        .c22_scale_iters = 4,
         .telemetry_iters = 2,
         .embed_iters = 4,
         .rerank_iters = 2,
@@ -16663,6 +16992,12 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
     try std.testing.expect(report.w19_unload_restores_exact);
     try std.testing.expect(report.c22_schema_valid_match);
     try std.testing.expect(report.c22_heap_delta.blocks_in_use <= 0);
+    try std.testing.expectEqual(@as(usize, 2), report.c22_scale_count);
+    for (report.c22_scale_points[0..report.c22_scale_count]) |sp| {
+        try std.testing.expect(sp.parity_ok);
+        try std.testing.expect(sp.heap_delta.blocks_in_use <= 0);
+        try std.testing.expect(sp.precomp_mask_kib <= 2048);
+    }
     try std.testing.expect(report.c19_json_bytes > 64);
     try std.testing.expect(report.c19_heap_delta.blocks_in_use <= 0);
     try std.testing.expectApproxEqAbs(@as(f32, 1.0), report.c21_embed_l2_norm, 1e-3);
@@ -16682,6 +17017,7 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
     try report.write(&aw.writer);
     const rendered = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.w18.single_file_amf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.c22.xgrammar_scale") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.disk_prefix_cache") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.m5_sweep") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.m5_summary") != null);

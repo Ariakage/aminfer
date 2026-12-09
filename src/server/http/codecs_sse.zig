@@ -22,6 +22,7 @@ const EmbedRequest = types.EmbedRequest;
 const EmbedResult = types.EmbedResult;
 const Endpoint = types.Endpoint;
 const Error = types.Error;
+const FailureKind = types.FailureKind;
 const FinishReason = types.FinishReason;
 const IncompleteReason = types.IncompleteReason;
 const InferenceJob = types.InferenceJob;
@@ -371,6 +372,15 @@ pub fn sendJsonResponse(
     }
 }
 
+fn isAnthropicErrorRoute(slot: *const ConnectionSlot) bool {
+    const path = slot.logPathSlice();
+    if (path.len > 0) {
+        const norm = normalizeApiPath(path);
+        return std.mem.eql(u8, norm, "/messages") or std.mem.eql(u8, norm, "/messages/count_tokens");
+    }
+    return slot.endpoint == .messages;
+}
+
 pub fn sendErrorResponse(
     self: *Server,
     slot: *ConnectionSlot,
@@ -385,20 +395,24 @@ pub fn sendErrorResponse(
         slot.log_emitted = true;
         access_log.logHttpError(&self.config, slot, status_code, err_code, message, monotonicNowNs());
     }
-    var body_buf: [512]u8 = undefined;
+    var body_buf: [1024]u8 = undefined;
     var w = FixedWriter.init(&body_buf);
-    w.writeAll("{\"error\":{\"message\":\"") catch {
+    const write_ok = blk: {
+        if (isAnthropicErrorRoute(slot)) {
+            w.print("{{\"type\":\"error\",\"error\":{{\"type\":\"{s}\",\"message\":\"", .{err_type}) catch break :blk false;
+            w.writeJsonEscaped(message) catch break :blk false;
+            w.writeAll("\"}}") catch break :blk false;
+        } else {
+            w.writeAll("{\"error\":{\"message\":\"") catch break :blk false;
+            w.writeJsonEscaped(message) catch break :blk false;
+            w.print("\",\"type\":\"{s}\",\"code\":\"{s}\"}}}}", .{ err_type, err_code }) catch break :blk false;
+        }
+        break :blk true;
+    };
+    if (!write_ok) {
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
         return;
-    };
-    w.writeJsonEscaped(message) catch {
-        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
-        return;
-    };
-    w.print("\",\"type\":\"{s}\",\"code\":\"{s}\"}}}}", .{ err_type, err_code }) catch {
-        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
-        return;
-    };
+    }
     sendJsonResponse(self, slot, status_code, reason, allow_header, null, null, w.written());
 }
 
@@ -2519,6 +2533,7 @@ pub fn admitInferenceRequest(self: *Server, slot: *ConnectionSlot, endpoint: End
     slot.thinking_hmac = initThinkingHmac(&self.signature_key, slot.modelSlice());
     slot.anthropic_block_had_delta = false;
     slot.sent_first_chunk = false;
+    slot.sse_headers_sent = false;
     slot.preamble_sent = false;
     slot.responses_seq_num = 0;
     slot.responses_output_index = 0;
@@ -2603,40 +2618,6 @@ pub fn admitInferenceRequest(self: *Server, slot: *ConnectionSlot, endpoint: End
         slot.keep_alive = false;
     }
 
-    // For SSE streams, send HTTP 200 headers (with X-Aminfer-Seed-Used + CORS) immediately.
-    if (parsed.stream) {
-        var hdr_buf: [1024]u8 = undefined;
-        var w = FixedWriter.init(&hdr_buf);
-        w.print(
-            "HTTP/1.1 200 OK\r\n" ++
-                "Content-Type: text/event-stream\r\n" ++
-                "Cache-Control: no-cache\r\n" ++
-                "Connection: close\r\n" ++
-                "X-Aminfer-Seed-Used: {d}\r\n" ++
-                "X-Aminfer-Seed-Source: {s}\r\n",
-            .{ slot.seed_used, slot.seed_source.name() },
-        ) catch {
-            rollbackStatefulResponseSlot(self, slot);
-            kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
-            return;
-        };
-        appendCorsResponseHeaders(self, &w, false) catch {
-            rollbackStatefulResponseSlot(self, slot);
-            kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
-            return;
-        };
-        w.writeAll("\r\n") catch {
-            rollbackStatefulResponseSlot(self, slot);
-            kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
-            return;
-        };
-        slot.appendTx(w.written()) catch {
-            rollbackStatefulResponseSlot(self, slot);
-            kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
-            return;
-        };
-    }
-
     slot.worker_active.store(true, .release);
     slot.state = .streaming_active;
     slot.request_counted = true;
@@ -2714,9 +2695,6 @@ pub fn admitInferenceRequest(self: *Server, slot: *ConnectionSlot, endpoint: End
 
     access_log.logGenerationStart(&self.config, slot, parsed.prompt_len, parsed.media_count);
     kqueue_server.internal.wakeWorkerLoop(self);
-    if (parsed.stream) {
-        _ = kqueue_server.internal.flushTx(self, slot);
-    }
 }
 
 pub fn rollbackStatefulResponseSlot(self: *Server, slot: *ConnectionSlot) void {
@@ -2724,6 +2702,7 @@ pub fn rollbackStatefulResponseSlot(self: *Server, slot: *ConnectionSlot) void {
         if (r_idx < self.response_store.len) {
             const rec = &self.response_store[r_idx];
             rec.occupied = false;
+            rec.status = .cancelled;
             rec.active_conn_slot = null;
             rec.id_len = 0;
             rec.chatml_len = 0;
@@ -2823,7 +2802,7 @@ pub fn drainSlotTokens(self: *Server, slot: *ConnectionSlot) void {
                 }
                 access_log.logPrefillDone(&self.config, slot, slot.prefill_done_ns);
                 if (slot.stream) {
-                    ensureStreamPreamble(self, slot);
+                    if (!ensureStreamPreamble(self, slot)) return;
                 }
             },
             .token_text => {
@@ -2835,7 +2814,7 @@ pub fn drainSlotTokens(self: *Server, slot: *ConnectionSlot) void {
                     }
                 }
                 if (slot.stream) {
-                    ensureStreamPreamble(self, slot);
+                    if (!ensureStreamPreamble(self, slot)) return;
                 }
                 if (text.len > 0) {
                     feedSlotText(self, slot, text, ev.token_count);
@@ -2862,8 +2841,7 @@ pub fn drainSlotTokens(self: *Server, slot: *ConnectionSlot) void {
             },
             .failed => {
                 if (ev.token_count > 0) slot.prompt_tokens = ev.token_count;
-                finalizeStatefulResponseRecord(self, slot, .failed, .none);
-                failSlotResponse(self, slot, ev.textSlice());
+                failSlotResponse(self, slot, ev.failure_kind, ev.textSlice());
                 return;
             },
         }
@@ -3417,51 +3395,97 @@ pub fn appendNonStreamSpan(self: *Server, slot: *ConnectionSlot, channel: Stream
     }
 }
 
-pub fn ensureStreamPreamble(self: *Server, slot: *ConnectionSlot) void {
-    if (slot.preamble_sent) return;
+/// Emits HTTP/1.1 200 OK SSE headers lazily on the first `.prefill_done`,
+/// `.token_text`, or `.finished` event so pre-prefill runner rejections
+/// (e.g. `context_length_exceeded`) can return true HTTP 400 JSON responses
+/// even when `stream: true`.
+pub fn ensureStreamHeadersSent(self: *Server, slot: *ConnectionSlot) bool {
+    if (slot.sse_headers_sent) return true;
+    var hdr_buf: [1024]u8 = undefined;
+    var w = FixedWriter.init(&hdr_buf);
+    const write_ok = blk: {
+        w.print(
+            "HTTP/1.1 200 OK\r\n" ++
+                "Content-Type: text/event-stream\r\n" ++
+                "Cache-Control: no-cache\r\n" ++
+                "Connection: close\r\n" ++
+                "X-Aminfer-Seed-Used: {d}\r\n" ++
+                "X-Aminfer-Seed-Source: {s}\r\n",
+            .{ slot.seed_used, slot.seed_source.name() },
+        ) catch break :blk false;
+        appendCorsResponseHeaders(self, &w, false) catch break :blk false;
+        w.writeAll("\r\n") catch break :blk false;
+        break :blk true;
+    };
+    if (!write_ok) {
+        rollbackStatefulResponseSlot(self, slot);
+        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
+        return false;
+    }
+    slot.appendTx(w.written()) catch {
+        rollbackStatefulResponseSlot(self, slot);
+        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, false);
+        return false;
+    };
+    slot.sse_headers_sent = true;
+    return true;
+}
+
+pub fn ensureStreamPreamble(self: *Server, slot: *ConnectionSlot) bool {
+    if (!ensureStreamHeadersSent(self, slot)) return false;
+    if (slot.preamble_sent) return true;
     slot.preamble_sent = true;
 
     var buf: [1536]u8 = undefined;
     var w = FixedWriter.init(&buf);
-    switch (slot.endpoint) {
-        .chat_completions, .completions => return,
-        .responses => {
-            const s0 = slot.responses_seq_num;
-            slot.responses_seq_num += 1;
-            w.print(
-                "event: response.created\ndata: {{\"type\":\"response.created\",\"sequence_number\":{d},\"response\":{{\"id\":\"resp_{d}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"",
-                .{ s0, slot.request_id },
-            ) catch return;
-            w.writeJsonEscaped(slot.modelSlice()) catch return;
-            w.print("\",\"seed_used\":{d},\"seed_source\":\"{s}\"}}}}\n\n", .{
-                slot.seed_used,
-                slot.seed_source.name(),
-            }) catch return;
+    const write_ok = blk: {
+        switch (slot.endpoint) {
+            .chat_completions, .completions => return true,
+            .responses => {
+                const s0 = slot.responses_seq_num;
+                slot.responses_seq_num += 1;
+                w.print(
+                    "event: response.created\ndata: {{\"type\":\"response.created\",\"sequence_number\":{d},\"response\":{{\"id\":\"resp_{d}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"",
+                    .{ s0, slot.request_id },
+                ) catch break :blk false;
+                w.writeJsonEscaped(slot.modelSlice()) catch break :blk false;
+                w.print("\",\"seed_used\":{d},\"seed_source\":\"{s}\"}}}}\n\n", .{
+                    slot.seed_used,
+                    slot.seed_source.name(),
+                }) catch break :blk false;
 
-            const s1 = slot.responses_seq_num;
-            slot.responses_seq_num += 1;
-            w.print(
-                "event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"sequence_number\":{d},\"response\":{{\"id\":\"resp_{d}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"",
-                .{ s1, slot.request_id },
-            ) catch return;
-            w.writeJsonEscaped(slot.modelSlice()) catch return;
-            w.writeAll("\"}}\n\n") catch return;
-        },
-        .messages => {
-            w.print(
-                "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"",
-                .{slot.request_id},
-            ) catch return;
-            w.writeJsonEscaped(slot.modelSlice()) catch return;
-            w.print(
-                "\",\"seed_used\":{d},\"seed_source\":\"{s}\",\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":0}}}}}}\n\n",
-                .{ slot.seed_used, slot.seed_source.name(), slot.prompt_tokens, slot.cached_tokens },
-            ) catch return;
-        },
+                const s1 = slot.responses_seq_num;
+                slot.responses_seq_num += 1;
+                w.print(
+                    "event: response.in_progress\ndata: {{\"type\":\"response.in_progress\",\"sequence_number\":{d},\"response\":{{\"id\":\"resp_{d}\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"",
+                    .{ s1, slot.request_id },
+                ) catch break :blk false;
+                w.writeJsonEscaped(slot.modelSlice()) catch break :blk false;
+                w.writeAll("\"}}\n\n") catch break :blk false;
+            },
+            .messages => {
+                w.print(
+                    "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_{d}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"",
+                    .{slot.request_id},
+                ) catch break :blk false;
+                w.writeJsonEscaped(slot.modelSlice()) catch break :blk false;
+                w.print(
+                    "\",\"seed_used\":{d},\"seed_source\":\"{s}\",\"content\":[],\"stop_reason\":null,\"usage\":{{\"input_tokens\":{d},\"cache_read_input_tokens\":{d},\"output_tokens\":0}}}}}}\n\n",
+                    .{ slot.seed_used, slot.seed_source.name(), slot.prompt_tokens, slot.cached_tokens },
+                ) catch break :blk false;
+            },
+        }
+        break :blk true;
+    };
+    if (!write_ok) {
+        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, true);
+        return false;
     }
     slot.appendTx(w.written()) catch {
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, true);
+        return false;
     };
+    return true;
 }
 
 pub fn appendStreamDelta(
@@ -3692,6 +3716,9 @@ pub fn computeTimings(slot: *const ConnectionSlot, end_ns: u64) Timings {
 }
 
 pub fn finishSlotResponse(self: *Server, slot: *ConnectionSlot, raw_reason: FinishReason) void {
+    if (slot.stream) {
+        if (!ensureStreamPreamble(self, slot)) return;
+    }
     if (slot.endpoint == .completions) {
         const RawHoldFlushCtx = struct {
             server: *Server,
@@ -3817,7 +3844,6 @@ pub fn finishSlotResponse(self: *Server, slot: *ConnectionSlot, raw_reason: Fini
     finalizeStatefulResponseRecord(self, slot, rec_status, inc_reason);
 
     if (slot.stream) {
-        ensureStreamPreamble(self, slot);
         if (slot.endpoint == .responses) {
             flushAndCloseResponsesOpenItems(self, slot) catch {
                 kqueue_server.internal.closeSlotSocketAndRelease(self, slot, true);
@@ -4322,32 +4348,62 @@ pub fn writeNonStreamJsonResponse(
     writeHttpJsonOkHeadersAndSend(self, slot, body_len, HEADER_RESERVE, slot.seed_used, slot.seed_source);
 }
 
-pub fn failSlotResponse(self: *Server, slot: *ConnectionSlot, message: []const u8) void {
+pub fn failSlotResponse(self: *Server, slot: *ConnectionSlot, kind: FailureKind, message: []const u8) void {
     const msg = if (message.len > 0) message else "inference engine error";
+    const status_code: u16 = switch (kind) {
+        .context_length_exceeded, .invalid_request => 400,
+        .server_error => 500,
+    };
+    const reason: []const u8 = switch (kind) {
+        .context_length_exceeded, .invalid_request => "Bad Request",
+        .server_error => "Internal Server Error",
+    };
+    const err_type: []const u8 = switch (kind) {
+        .context_length_exceeded, .invalid_request => "invalid_request_error",
+        .server_error => "server_error",
+    };
+    const err_code: []const u8 = switch (kind) {
+        .context_length_exceeded => "context_length_exceeded",
+        .invalid_request => "invalid_request",
+        .server_error => "inference_error",
+    };
+
+    if (!slot.stream or !slot.sse_headers_sent) {
+        rollbackStatefulResponseSlot(self, slot);
+        if (!slot.log_emitted) {
+            slot.log_emitted = true;
+            access_log.logGenerationFailed(&self.config, slot, status_code, msg, monotonicNowNs());
+        }
+        kqueue_server.internal.releaseRequestCount(self, slot);
+        sendErrorResponse(self, slot, status_code, reason, null, msg, err_type, err_code);
+        return;
+    }
+
+    // SSE headers already sent: finalize stateful response as failed, emit terminal
+    // error event, log status 200, and close cleanly.
+    finalizeStatefulResponseRecord(self, slot, .failed, .none);
     if (!slot.log_emitted) {
         slot.log_emitted = true;
-        access_log.logGenerationFailed(&self.config, slot, if (slot.stream) 200 else 500, msg, monotonicNowNs());
+        access_log.logGenerationFailed(&self.config, slot, 200, msg, monotonicNowNs());
     }
-    if (!slot.stream) {
-        kqueue_server.internal.releaseRequestCount(self, slot);
-        sendErrorResponse(self, slot, 500, "Internal Server Error", null, msg, "server_error", "inference_error");
-        return;
-    }
-    // SSE headers already sent: emit terminal error event and close cleanly.
-    var buf: [512]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     var w = FixedWriter.init(&buf);
-    w.writeAll("event: error\ndata: {\"error\":{\"message\":\"") catch {
+    const write_ok = blk: {
+        if (slot.endpoint == .messages) {
+            w.print("event: error\ndata: {{\"type\":\"error\",\"error\":{{\"type\":\"{s}\",\"message\":\"", .{err_type}) catch break :blk false;
+            w.writeJsonEscaped(msg) catch break :blk false;
+            w.writeAll("\"}}\n\n") catch break :blk false;
+        } else {
+            w.writeAll("event: error\ndata: {\"error\":{\"message\":\"") catch break :blk false;
+            w.writeJsonEscaped(msg) catch break :blk false;
+            w.print("\",\"type\":\"{s}\",\"code\":\"{s}\"}}}}\n\ndata: [DONE]\n\n", .{ err_type, err_code }) catch break :blk false;
+        }
+        break :blk true;
+    };
+    if (!write_ok) {
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, true);
         return;
-    };
-    w.writeJsonEscaped(msg) catch {
-        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, true);
-        return;
-    };
-    w.writeAll("\",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n") catch {
-        kqueue_server.internal.closeSlotSocketAndRelease(self, slot, true);
-        return;
-    };
+    }
     slot.appendTx(w.written()) catch {
         kqueue_server.internal.closeSlotSocketAndRelease(self, slot, true);
         return;

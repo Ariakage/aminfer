@@ -471,6 +471,7 @@ pub const Server = struct {
                 .thinking_hmac = HmacSha256.init(&@as([32]u8, @splat(0))),
                 .anthropic_block_had_delta = false,
                 .sent_first_chunk = false,
+                .sse_headers_sent = false,
                 .preamble_sent = false,
                 .responses_seq_num = 0,
                 .responses_output_index = 0,
@@ -2275,6 +2276,21 @@ pub const internal = struct {
             slot.state = .waiting_worker_cancel;
             self.wakeWorkerLoop();
             return;
+        }
+
+        if (slot.stateful_resp_slot_idx) |r_idx| {
+            if (r_idx < self.response_store.len and
+                self.response_store[r_idx].occupied and
+                self.response_store[r_idx].request_id == slot.request_id and
+                self.response_store[r_idx].status == .in_progress)
+            {
+                if (!slot.sse_headers_sent) {
+                    codecs_sse.rollbackStatefulResponseSlot(self, slot);
+                } else {
+                    codecs_sse.finalizeStatefulResponseRecord(self, slot, .cancelled, .none);
+                }
+            }
+            slot.stateful_resp_slot_idx = null;
         }
 
         self.releaseRequestCount(slot);

@@ -8004,6 +8004,8 @@ fn hashServeMediaSha256(items: []const aminfer.server.MediaAttachment) [32]u8 {
     return digest;
 }
 
+const GRAMMAR_PC_CACHE_SLOTS: usize = 64;
+
 const ServeRunner = struct {
     allocator: std.mem.Allocator,
     target: ServeTarget,
@@ -8026,6 +8028,7 @@ const ServeRunner = struct {
     sampler_cand_ids: []u32,
     grammar_mask: []u32,
     vocab_index: ?aminfer.grammar.VocabIndex,
+    pc_mask_cache: ?aminfer.grammar.PcMaskCache,
     penalty_tracker: *aminfer.sampling.DefaultPenaltyTracker,
     gpu_sampler: ?aminfer.sampler.GpuSampler = null,
     model_mutex: ?*std.c.pthread_mutex_t = null,
@@ -8057,7 +8060,7 @@ const ServeRunner = struct {
             const mask = self_c.runner.grammar_mask[0..mask_len];
             if (self_c.gp) |gp| {
                 const vi = &(self_c.runner.vocab_index orelse return null);
-                vi.fillAllowedTokenBitmask(gp, self_c.gstate, mask);
+                vi.fillAllowedTokenBitmaskCached(gp, self_c.gstate, if (self_c.runner.pc_mask_cache) |*cache| cache else null, mask);
             } else {
                 aminfer.grammar.allowAllTokens(mask, v_len);
             }
@@ -8140,6 +8143,13 @@ const ServeRunner = struct {
             tok,
             stop_tokens[0..stop_cnt],
         )) |vi| vi else |_| null;
+        const pc_mask_cache: ?aminfer.grammar.PcMaskCache = blk: {
+            if (vocab_index == null) break :blk null;
+            break :blk aminfer.grammar.PcMaskCache.init(allocator, vocab_size, GRAMMAR_PC_CACHE_SLOTS) catch |err| switch (err) {
+                error.OutOfMemory => null,
+                error.EmptyVocab, error.VocabTooLarge => null,
+            };
+        };
 
         var gpu_sampler: ?aminfer.sampler.GpuSampler = null;
         if (spec_engine == null and vocab_size > 0 and vocab_size <= aminfer.sampler.MAX_VOCAB_SIZE) {
@@ -8182,6 +8192,7 @@ const ServeRunner = struct {
             .sampler_cand_ids = sampler_cand_ids,
             .grammar_mask = grammar_mask,
             .vocab_index = vocab_index,
+            .pc_mask_cache = pc_mask_cache,
             .penalty_tracker = penalty_tracker,
             .gpu_sampler = gpu_sampler,
             .round_buf = @splat(0),
@@ -8219,6 +8230,7 @@ const ServeRunner = struct {
             gs.close();
             self.gpu_sampler = null;
         }
+        if (self.pc_mask_cache) |*cache| cache.deinit(allocator);
         if (self.vocab_index) |*vi| vi.deinit(allocator);
         allocator.destroy(self.penalty_tracker);
         allocator.free(self.grammar_mask);
@@ -8353,7 +8365,7 @@ const ServeRunner = struct {
         if (job.grammar_program) |gp| {
             const vi = &(self.vocab_index orelse return null);
             const mask_len = @min(self.grammar_mask.len, (@as(usize, self.vocab_size) + 31) / 32);
-            vi.fillAllowedTokenBitmask(gp, gstate, self.grammar_mask[0..mask_len]);
+            vi.fillAllowedTokenBitmaskCached(gp, gstate, if (self.pc_mask_cache) |*cache| cache else null, self.grammar_mask[0..mask_len]);
             params.allowed_token_mask = self.grammar_mask[0..mask_len];
         }
 
@@ -8859,13 +8871,13 @@ const ServeRunner = struct {
         var prompt_ids: []const u32 = if (job.endpoint == .completions and job.prompt_token_ids != null) blk: {
             const raw_ids = job.prompt_token_ids.?;
             if (raw_ids.len > self.prompt_ids_buf.len) {
-                stream.fail("prompt token array exceeds max_seq_len");
+                stream.failWithKind(.context_length_exceeded, "prompt token array exceeds max_seq_len");
                 return;
             }
             const tok_cap = self.tok.vocabSize();
             for (raw_ids) |tid| {
                 if (tid >= self.vocab_size or tid >= tok_cap) {
-                    stream.fail("prompt token ID out of vocabulary range");
+                    stream.failWithKind(.invalid_request, "prompt token ID out of vocabulary range");
                     return;
                 }
             }
@@ -8877,12 +8889,12 @@ const ServeRunner = struct {
             job.prompt_spans,
             self.prompt_ids_buf,
         ) catch {
-            stream.fail("prompt exceeds max_seq_len or tokenizer scratch");
+            stream.failWithKind(.context_length_exceeded, "prompt exceeds max_seq_len or tokenizer scratch");
             return;
         };
         for (prompt_ids) |tid| {
             if (tid >= self.vocab_size) {
-                stream.fail("prompt token ID out of model vocabulary range");
+                stream.failWithKind(.invalid_request, "prompt token ID out of model vocabulary range");
                 return;
             }
         }
@@ -8891,7 +8903,7 @@ const ServeRunner = struct {
             prompt_ids = self.prompt_ids_buf[0..1];
         }
         if (prompt_ids.len + 1 >= self.max_seq_len) {
-            stream.fail("prompt exceeds max_seq_len");
+            stream.failWithKind(.context_length_exceeded, "prompt exceeds max_seq_len");
             return;
         }
         const prompt_len_u32: u32 = @intCast(prompt_ids.len);
@@ -8911,6 +8923,7 @@ const ServeRunner = struct {
                 eng.setConstraints(.{
                     .grammar_program = job.grammar_program,
                     .vocab_index = if (self.vocab_index) |*vi| vi else null,
+                    .pc_mask_cache = if (self.pc_mask_cache) |*cache| cache else null,
                     .token_bytes_fn = if (job.grammar_program != null) serveTokenBytesForSpec else tokenBytesForSpecLoopCd,
                     .token_bytes_ctx = self.tok,
                     .eos_token_ids = self.stop_tokens[0..self.stop_token_count],
@@ -8969,7 +8982,7 @@ const ServeRunner = struct {
                     stream.fail("speculative prefill failed");
                     return;
                 };
-            if (!stream.setPromptTokens(prompt_len_u32)) return;
+            if (!stream.setPromptTokensWithCached(prompt_len_u32, eng.last_reused_prefix_tokens)) return;
 
             var stop_hb: aminfer.sampling.StopHoldback = .{};
             switch (self.emitTokenWithStop(stream, first_tok, job.ignore_eos, job.stop_config, &stop_hb)) {
@@ -9124,6 +9137,7 @@ const ServeRunner = struct {
             self.penalty_tracker.recordSlice(prompt_ids);
         }
 
+        var reused_prefix_tokens: u32 = 0;
         const greedy_first = switch (self.target) {
             .qwen3 => |m| blk: {
                 m.seq_len = 0;
@@ -9146,6 +9160,7 @@ const ServeRunner = struct {
                     stream.fail("graph prefix prepare failed");
                     return;
                 };
+                reused_prefix_tokens = prep.start_pos;
                 g.setLoopCdRowMaskOverride(null, lcd_mask_cb);
                 if (job.endpoint == .completions) {
                     if (job.prompt_token_ids != null) {
@@ -9230,7 +9245,7 @@ const ServeRunner = struct {
         if (self.target == .graph) {
             observeGraphLoopCdToken(self.target.graph, self.tok, next_tok);
         }
-        if (!stream.setPromptTokens(prompt_len_u32)) return;
+        if (!stream.setPromptTokensWithCached(prompt_len_u32, reused_prefix_tokens)) return;
 
         self.runSingleStreamDecodeLoop(job, stream, prompt_len_u32, max_gen, next_tok, use_constrained, &gstate);
     }
@@ -9296,6 +9311,7 @@ const BatchServeRunner = struct {
     sampler_cand_ids: []u32,
     grammar_mask: []u32,
     vocab_index: ?aminfer.grammar.VocabIndex,
+    pc_mask_cache: ?aminfer.grammar.PcMaskCache,
     pending_jobs: [aminfer.batch_scheduler.MAX_BATCH_SLOTS * 2]PendingJobMeta = @splat(.{}),
     pending_seq: u64 = 0,
     slot_constraints: [aminfer.batch_scheduler.MAX_BATCH_SLOTS]SlotConstraint = @splat(.{}),
@@ -9389,6 +9405,13 @@ const BatchServeRunner = struct {
             tok,
             stop_tokens[0..stop_cnt],
         )) |vi| vi else |_| null;
+        const pc_mask_cache: ?aminfer.grammar.PcMaskCache = blk: {
+            if (vocab_index == null) break :blk null;
+            break :blk aminfer.grammar.PcMaskCache.init(allocator, vocab_size, GRAMMAR_PC_CACHE_SLOTS) catch |err| switch (err) {
+                error.OutOfMemory => null,
+                error.EmptyVocab, error.VocabTooLarge => null,
+            };
+        };
 
         return .{
             .inner_backend = inner_backend,
@@ -9408,6 +9431,7 @@ const BatchServeRunner = struct {
             .sampler_cand_ids = sampler_cand_ids,
             .grammar_mask = grammar_mask,
             .vocab_index = vocab_index,
+            .pc_mask_cache = pc_mask_cache,
             .slot_penalties = slot_penalties,
         };
     }
@@ -9417,6 +9441,7 @@ const BatchServeRunner = struct {
             gs.close();
             self.gpu_sampler = null;
         }
+        if (self.pc_mask_cache) |*cache| cache.deinit(allocator);
         if (self.vocab_index) |*vi| vi.deinit(allocator);
         allocator.free(self.slot_penalties);
         allocator.free(self.grammar_mask);
@@ -9522,7 +9547,7 @@ const BatchServeRunner = struct {
         const mask = self.grammar_mask[0..mask_len];
         if (sc.grammar_program) |gp| {
             const vi = &(self.vocab_index orelse return null);
-            vi.fillAllowedTokenBitmask(gp, &sc.gstate, mask);
+            vi.fillAllowedTokenBitmaskCached(gp, &sc.gstate, if (self.pc_mask_cache) |*cache| cache else null, mask);
         } else {
             aminfer.grammar.allowAllTokens(mask, v_len);
         }
@@ -9623,7 +9648,7 @@ const BatchServeRunner = struct {
         if (sc.grammar_program) |gp| {
             const vi = &(self.vocab_index orelse return null);
             const mask_len = @min(self.grammar_mask.len, (@max(n, @as(usize, self.vocab_size)) + 31) / 32);
-            vi.fillAllowedTokenBitmask(gp, &sc.gstate, self.grammar_mask[0..mask_len]);
+            vi.fillAllowedTokenBitmaskCached(gp, &sc.gstate, if (self.pc_mask_cache) |*cache| cache else null, self.grammar_mask[0..mask_len]);
             params.allowed_token_mask = self.grammar_mask[0..mask_len];
         }
         const rng_ptr = sc.rng orelse return null;
@@ -9998,7 +10023,7 @@ const BatchServeRunner = struct {
             if (sc.grammar_program) |gp| {
                 const vi = &(self.vocab_index orelse return null);
                 const mask_len = @min(self.grammar_mask.len, (@as(usize, vocab_size) + 31) / 32);
-                vi.fillAllowedTokenBitmask(gp, &sc.gstate, self.grammar_mask[0..mask_len]);
+                vi.fillAllowedTokenBitmaskCached(gp, &sc.gstate, if (self.pc_mask_cache) |*cache| cache else null, self.grammar_mask[0..mask_len]);
                 params.allowed_token_mask = self.grammar_mask[0..mask_len];
             }
             const rng_ptr = sc.rng orelse return null;
@@ -13991,7 +14016,6 @@ fn runChat(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !void {
         try aminfer.tui.writeAllFd(1, aminfer.chat_repl.HELP_TEXT);
         return;
     }
-    try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
     const amf_path = cli.model_path orelse return error.MissingRequiredFlag;
 
     var meta = try resolveConfigAndTokenizerAlloc(allocator, amf_path, cli.config_path, cli.tokenizer_path);
@@ -14050,8 +14074,12 @@ fn runChat(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !void {
         .max_slots = 1,
         .prefix_cache_chunks = @max(@as(u32, 4), cli.prefix_cache_chunks),
         .budget_override = budget_override,
+        .disk_prefix_cache_dir = cli.disk_prefix_cache_dir,
     });
     defer batch_rt.deinit(allocator);
+    if (cli.disk_prefix_cache_dir != null and batch_rt.disk_prefix_cache == null) {
+        return error.DiskPrefixCacheNotWired;
+    }
     batch_rt.attachLoraRegistry(lora_reg_ptr);
     try batch_rt.setSlotLora(0, active_lora_slot);
 
@@ -14863,6 +14891,7 @@ test "M7.5 CLI parsers handle W18 optional metadata flags, C18 --api-key/--unix-
     try std.testing.expectEqual(@as(usize, 1), chat.lora_spec_count);
     try std.testing.expectEqualStrings("coder", chat.lora_specs[0].name);
     try std.testing.expectEqualStrings("You are concise.", chat.chat_cfg.system_prompt);
+    try std.testing.expectEqualStrings("/tmp/aminfer_chat_kv", chat.disk_prefix_cache_dir.?);
     try std.testing.expect(!chat.chat_cfg.enable_thinking);
     try std.testing.expectEqual(@as(u32, 128), chat.chat_cfg.max_tokens);
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), chat.chat_cfg.temperature, 1e-6);
@@ -14885,6 +14914,7 @@ test "M7.5 CLI parsers handle W18 optional metadata flags, C18 --api-key/--unix-
     try std.testing.expect(!chat_posix.chat_cfg.enable_thinking);
     try std.testing.expect(chat_posix.strict_live_ram);
     try std.testing.expect(!chat_posix.verify_crcs);
+    try std.testing.expectEqualStrings("/tmp/kv", chat_posix.disk_prefix_cache_dir.?);
 
     const dec_posix = try parseDecodeArgs(&.{ "-AEelNRSV", "-m", "m.amf", "-p", "hi", "-n", "32" });
     try std.testing.expect(!dec_posix.enable_ane_predictor);
@@ -18397,7 +18427,8 @@ test "M9.18.1 / M9.22 H2 chat and serial serve fail closed on --disk-prefix-cach
     var sink_aw: Io.Writer.Allocating = .init(alloc);
     defer sink_aw.deinit();
 
-    // `runChat`, `runChatGraph`, and `serve --batch-mode serial` fail closed upfront on both `--disk-prefix-cache` and `-D`.
+    // Serial `serve`, Graph `chat`, and direct Graph entrypoints fail closed.
+    // Qwen3 `chat -D` passes the guard and reaches model open (`OpenFailed` here).
     try std.testing.expectError(
         error.DiskPrefixCacheNotWired,
         runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "--disk-prefix-cache", "/tmp/aminfer_dpc" }, &sink_aw.writer),
@@ -18406,12 +18437,14 @@ test "M9.18.1 / M9.22 H2 chat and serial serve fail closed on --disk-prefix-cach
         error.DiskPrefixCacheNotWired,
         runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "-D", "/tmp/aminfer_dpc" }, &sink_aw.writer),
     );
+    // Qwen3 `chat -D` now passes the guard and reaches model open; Graph chat and
+    // serial serve remain fail-closed until M9.25 Stage 2A/2B integration.
     try std.testing.expectError(
-        error.DiskPrefixCacheNotWired,
+        error.OpenFailed,
         runChat(alloc, &.{ "-m", "nonexistent.amf", "--disk-prefix-cache", "/tmp/aminfer_dpc" }),
     );
     try std.testing.expectError(
-        error.DiskPrefixCacheNotWired,
+        error.OpenFailed,
         runChat(alloc, &.{ "-m", "nonexistent.amf", "-D", "/tmp/aminfer_dpc" }),
     );
 
@@ -19432,6 +19465,93 @@ test "M9.20.2 B3 CLI parsers enable spec gate by default and support --no-spec-g
     try std.testing.expect(!dec_off.enable_spec_gate);
 }
 
+test "M9.24 ServeRunner classifies context overflow and invalid prompt token IDs before prefill" {
+    const alloc = std.testing.allocator;
+    const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
+    defer alloc.free(tok_json);
+    var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(alloc, tok_json);
+    defer tok.deinit(alloc);
+
+    var bundle = try aminfer.graph.buildSynthLoopDenseBundle(alloc, .{
+        .vocab_size = 264,
+        .mode = .native_recurrent,
+        .max_loops = 1,
+    });
+    defer bundle.deinit(alloc);
+    var gm = try aminfer.graph.GraphModel.loadFromBytes(alloc, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 8,
+        .max_tree_nodes = 16,
+        .gpu_prefill_mode = .tree64,
+        .startup_canary = false,
+    });
+    defer gm.deinit(alloc);
+
+    const tpl = aminfer.chat_template.ChatTemplate.fromTokenizer(&tok);
+    var runner = try ServeRunner.init(alloc, .{ .graph = &gm }, null, null, &tok, tpl, 264, null, 257, 8);
+    defer runner.deinit(alloc);
+    const srv = try aminfer.server.Server.init(alloc, .{
+        .port = 0,
+        .model_id = "m924-overflow",
+        .max_conns = 1,
+        .max_active_requests = 1,
+        .apply_qos = false,
+    });
+    defer srv.deinit(alloc);
+
+    const runFailure = struct {
+        fn call(
+            r: *ServeRunner,
+            s: *aminfer.server.Server,
+            t: *const aminfer.tokenizer.Tokenizer,
+            ids: []const u32,
+            generation: u64,
+        ) !aminfer.server.FailureKind {
+            var rng = try aminfer.rng.RequestRng.init(7);
+            s.slots[0].generation = generation;
+            s.slots[0].cancelled.store(false, .release);
+            var stream = aminfer.server.TokenStream{
+                .server = s,
+                .slot = &s.slots[0],
+                .generation = generation,
+                .defer_terminal = false,
+            };
+            const job: aminfer.server.InferenceJob = .{
+                .slot_index = 0,
+                .generation = generation,
+                .request_id = generation,
+                .endpoint = .completions,
+                .prompt = "",
+                .prompt_token_ids = ids,
+                .prompt_spans = &.{},
+                .rng = &rng,
+                .seed_used = 7,
+                .seed_source = .explicit,
+                .max_tokens = 1,
+                .temperature = 0.0,
+                .stream = false,
+                .ignore_eos = true,
+                .enable_thinking = false,
+            };
+            _ = t;
+            r.generate(&job, &stream);
+            const ev = s.slots[0].token_ring.tryPop() orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(aminfer.server.TokenEventKind.failed, ev.kind);
+            return ev.failure_kind;
+        }
+    }.call;
+
+    const too_long = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    try std.testing.expectEqual(
+        aminfer.server.FailureKind.context_length_exceeded,
+        try runFailure(&runner, srv, &tok, &too_long, 1),
+    );
+    const invalid_id = [_]u32{300};
+    try std.testing.expectEqual(
+        aminfer.server.FailureKind.invalid_request,
+        try runFailure(&runner, srv, &tok, &invalid_id, 2),
+    );
+}
+
 test "M9.23 R11 serial ServeRunner and GraphChatEngineRunner multi-turn prefix reuse, /retry, and /edit snapshot rollback" {
     const alloc = std.testing.allocator;
     const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
@@ -19488,7 +19608,9 @@ test "M9.23 R11 serial ServeRunner and GraphChatEngineRunner multi-turn prefix r
                 prompt: []const u8,
                 bndry_off: ?usize,
                 out_buf: []u8,
+                cached_out: *u32,
             ) ![]const u8 {
+                cached_out.* = 0;
                 var rng = try aminfer.rng.RequestRng.init(7);
                 const spans = [_]aminfer.chat_template.PromptSpan{.{ .len = @intCast(prompt.len), .allow_special = false }};
                 s.slots[0].generation = gen;
@@ -19529,7 +19651,7 @@ test "M9.23 R11 serial ServeRunner and GraphChatEngineRunner multi-turn prefix r
                         },
                         .finished => saw_finish = true,
                         .failed => return error.TestUnexpectedResult,
-                        else => {},
+                        .prefill_done => cached_out.* = ev.cached_tokens,
                     }
                 }
                 if (!saw_finish) return error.TestUnexpectedResult;
@@ -19540,7 +19662,9 @@ test "M9.23 R11 serial ServeRunner and GraphChatEngineRunner multi-turn prefix r
         const sys_prefix = "SYSTEM: concise helper.\n";
         const req1 = "SYSTEM: concise helper.\nUSER: hello";
         var out1_buf: [64]u8 = undefined;
-        const out1 = try runOne(&runner, srv, 1, req1, sys_prefix.len, &out1_buf);
+        var cached1: u32 = undefined;
+        const out1 = try runOne(&runner, srv, 1, req1, sys_prefix.len, &out1_buf, &cached1);
+        try std.testing.expectEqual(@as(u32, 0), cached1);
         try std.testing.expectEqual(@as(u64, 1), gm.serialPrefixStats().misses);
         try std.testing.expect(gm.serialPrefixStats().snapshot_saves >= 2);
 
@@ -19560,10 +19684,14 @@ test "M9.23 R11 serial ServeRunner and GraphChatEngineRunner multi-turn prefix r
 
         var out2_buf: [64]u8 = undefined;
         var ref2_buf: [64]u8 = undefined;
-        const out2 = try runOne(&runner, srv, 2, req2, req2_len, &out2_buf);
+        var cached2: u32 = undefined;
+        var ref_cached2: u32 = undefined;
+        const out2 = try runOne(&runner, srv, 2, req2, req2_len, &out2_buf, &cached2);
         oracle.resetKvCache();
-        const ref2 = try runOne(&oracle_runner, srv, 3, req2, null, &ref2_buf);
+        const ref2 = try runOne(&oracle_runner, srv, 3, req2, null, &ref2_buf, &ref_cached2);
         try std.testing.expectEqualStrings(ref2, out2);
+        try std.testing.expectEqual(expected_reused, cached2);
+        try std.testing.expectEqual(@as(u32, 0), ref_cached2);
         try std.testing.expect(gm.serialPrefixStats().hits >= 1);
         try std.testing.expect(gm.serialPrefixStats().reused_tokens >= expected_reused);
         _ = out1;
@@ -19571,15 +19699,20 @@ test "M9.23 R11 serial ServeRunner and GraphChatEngineRunner multi-turn prefix r
         // Request 3: interleaved session sharing only `sys_prefix` -> Tier 2 snapshot restore (slot 0)!
         // First re-establish slot 0 at `sys_prefix` with req1, then send req3 sharing `sys_prefix`.
         gm.resetKvCache();
-        _ = try runOne(&runner, srv, 4, req1, sys_prefix.len, &out1_buf);
+        var cached4: u32 = undefined;
+        _ = try runOne(&runner, srv, 4, req1, sys_prefix.len, &out1_buf, &cached4);
         const req3 = "SYSTEM: concise helper.\nUSER: different branch";
         var out3_buf: [64]u8 = undefined;
         var ref3_buf: [64]u8 = undefined;
+        var cached5: u32 = undefined;
+        var ref_cached5: u32 = undefined;
         const restores_before = gm.serialPrefixStats().snapshot_restores;
-        const out3 = try runOne(&runner, srv, 5, req3, sys_prefix.len, &out3_buf);
+        const out3 = try runOne(&runner, srv, 5, req3, sys_prefix.len, &out3_buf, &cached5);
         oracle.resetKvCache();
-        const ref3 = try runOne(&oracle_runner, srv, 6, req3, null, &ref3_buf);
+        const ref3 = try runOne(&oracle_runner, srv, 6, req3, null, &ref3_buf, &ref_cached5);
         try std.testing.expectEqualStrings(ref3, out3);
+        try std.testing.expect(cached5 > 0);
+        try std.testing.expectEqual(@as(u32, 0), ref_cached5);
         try std.testing.expectEqual(restores_before + 1, gm.serialPrefixStats().snapshot_restores);
     }
 

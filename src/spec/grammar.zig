@@ -108,10 +108,25 @@ pub const ByteSet = struct {
             a.words[2] == b.words[2] and
             a.words[3] == b.words[3];
     }
+
+    pub inline fn isSupersetOf(self: ByteSet, other: ByteSet) bool {
+        return (self.words[0] & other.words[0]) == other.words[0] and
+            (self.words[1] & other.words[1]) == other.words[1] and
+            (self.words[2] & other.words[2]) == other.words[2] and
+            (self.words[3] & other.words[3]) == other.words[3];
+    }
 };
 
 pub inline fn isPlainAsciiStringByte(b: u8) bool {
     return b >= 0x20 and b <= 0x7E and b != '"' and b != '\\';
+}
+
+pub inline fn isJsonWsByte(b: u8) bool {
+    return b == ' ' or b == '\t' or b == '\n' or b == '\r';
+}
+
+pub inline fn isAsciiDigitByte(b: u8) bool {
+    return b >= '0' and b <= '9';
 }
 
 const PLAIN_ASCII_STRING_SET: ByteSet = blk: {
@@ -122,6 +137,210 @@ const PLAIN_ASCII_STRING_SET: ByteSet = blk: {
     }
     break :blk s;
 };
+
+const JSON_ASCII_STRING_SET: ByteSet = blk: {
+    var s = PLAIN_ASCII_STRING_SET;
+    s.insert(0x7F);
+    break :blk s;
+};
+
+const JSON_WS_SET: ByteSet = blk: {
+    var s = ByteSet.empty;
+    s.insert(' ');
+    s.insert('\t');
+    s.insert('\n');
+    s.insert('\r');
+    break :blk s;
+};
+
+const ASCII_DIGIT_SET: ByteSet = blk: {
+    var s = ByteSet.empty;
+    s.insertRange('0', '9');
+    break :blk s;
+};
+
+const NO_LT_SET: ByteSet = blk: {
+    var s = ByteSet.all;
+    s.remove('<');
+    break :blk s;
+};
+
+// Instruction & `GrammarState` fast-path flags (bits 0..8 align 1:1 with
+// `TrieNode.root_mask_flags`; bits 0..4 align 1:1 with `TrieNode.desc_loop_flags`).
+const INST_LOOP_PLAIN_ASCII: u16 = 1 << 0;
+const INST_LOOP_UTF8_JSON_STR: u16 = 1 << 1;
+const INST_LOOP_NO_LT: u16 = 1 << 2;
+const INST_LOOP_WS: u16 = 1 << 3;
+const INST_LOOP_DIGIT: u16 = 1 << 4;
+const INST_JSON_INT_START: u16 = 1 << 5;
+const INST_JSON_NUM_CONT: u16 = 1 << 6;
+const INST_JSON_BOOL_START: u16 = 1 << 7;
+const INST_JSON_NULL_START: u16 = 1 << 8;
+const INST_CAND_UTF8_JSON_STR: u16 = 1 << 15;
+
+const ROOT_MASK_ALL_FLAGS: u16 = 0x01FF;
+const DESC_LOOP_ALL_FLAGS: u8 = 0x1F;
+const PRECOMP_MASK_COUNT: usize = 9;
+
+/// Exact 8-state UTF-8 DFA mirroring `emitJsonStringChar` (RFC 8259 `[0x20..0x7F] \ {'"', '\\'}`
+/// plus strict valid 2/3/4-byte UTF-8 sequences). Returns `null` on rejection.
+inline fn utf8JsonStep(state: u3, b: u8) ?u3 {
+    return switch (state) {
+        0 => if (b >= 0x20 and b <= 0x7F and b != '"' and b != '\\')
+            0
+        else if (b >= 0xC2 and b <= 0xDF)
+            1
+        else if (b == 0xE0)
+            4
+        else if ((b >= 0xE1 and b <= 0xEC) or (b >= 0xEE and b <= 0xEF))
+            2
+        else if (b == 0xED)
+            5
+        else if (b == 0xF0)
+            6
+        else if (b >= 0xF1 and b <= 0xF3)
+            3
+        else if (b == 0xF4)
+            7
+        else
+            null,
+        1 => if (b >= 0x80 and b <= 0xBF) 0 else null,
+        2 => if (b >= 0x80 and b <= 0xBF) 1 else null,
+        3 => if (b >= 0x80 and b <= 0xBF) 2 else null,
+        4 => if (b >= 0xA0 and b <= 0xBF) 1 else null,
+        5 => if (b >= 0x80 and b <= 0x9F) 1 else null,
+        6 => if (b >= 0x90 and b <= 0xBF) 2 else null,
+        7 => if (b >= 0x80 and b <= 0x8F) 2 else null,
+    };
+}
+
+fn isJsonStringSafeUtf8(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    var st: u3 = 0;
+    for (raw) |b| {
+        st = utf8JsonStep(st, b) orelse return false;
+    }
+    return true;
+}
+
+fn isWsSlice(raw: []const u8) bool {
+    for (raw) |b| {
+        if (!isJsonWsByte(b)) return false;
+    }
+    return true;
+}
+
+fn isIntStartToken(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    var i: usize = 0;
+    if (raw[0] == '-') {
+        i = 1;
+        if (raw.len == 1) return true;
+    }
+    if (raw[i] == '0') return (i + 1) == raw.len;
+    if (raw[i] < '1' or raw[i] > '9') return false;
+    i += 1;
+    while (i < raw.len) : (i += 1) {
+        if (!isAsciiDigitByte(raw[i])) return false;
+    }
+    return true;
+}
+
+fn isNumContToken(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    var st: u8 = 0;
+    for (raw) |b| {
+        switch (st) {
+            0 => {
+                if (isAsciiDigitByte(b)) {
+                    st = 0;
+                } else if (b == '.') {
+                    st = 1;
+                } else if (b == 'e' or b == 'E') {
+                    st = 3;
+                } else return false;
+            },
+            1 => {
+                if (isAsciiDigitByte(b)) {
+                    st = 2;
+                } else return false;
+            },
+            2 => {
+                if (isAsciiDigitByte(b)) {
+                    st = 2;
+                } else if (b == 'e' or b == 'E') {
+                    st = 3;
+                } else return false;
+            },
+            3 => {
+                if (b == '+' or b == '-') {
+                    st = 4;
+                } else if (isAsciiDigitByte(b)) {
+                    st = 5;
+                } else return false;
+            },
+            4, 5 => {
+                if (isAsciiDigitByte(b)) {
+                    st = 5;
+                } else return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+fn isBoolPrefixToken(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    if (raw[0] == 't') {
+        if (raw.len <= 4) return std.mem.startsWith(u8, "true", raw);
+        return std.mem.startsWith(u8, raw, "true") and isWsSlice(raw[4..]);
+    }
+    if (raw[0] == 'f') {
+        if (raw.len <= 5) return std.mem.startsWith(u8, "false", raw);
+        return std.mem.startsWith(u8, raw, "false") and isWsSlice(raw[5..]);
+    }
+    return false;
+}
+
+fn isNullPrefixToken(raw: []const u8) bool {
+    if (raw.len == 0 or raw[0] != 'n') return false;
+    if (raw.len <= 4) return std.mem.startsWith(u8, "null", raw);
+    return std.mem.startsWith(u8, raw, "null") and isWsSlice(raw[4..]);
+}
+
+fn classifyTokenRootFlags(raw: []const u8) u16 {
+    if (raw.len == 0) return 0;
+    var flags: u16 = 0;
+
+    var all_plain = true;
+    var all_ws = true;
+    var all_digit = true;
+    var no_lt = true;
+    for (raw) |b| {
+        if (!isPlainAsciiStringByte(b)) all_plain = false;
+        if (!isJsonWsByte(b)) all_ws = false;
+        if (!isAsciiDigitByte(b)) all_digit = false;
+        if (b == '<') no_lt = false;
+    }
+    if (all_plain) {
+        flags |= INST_LOOP_PLAIN_ASCII | INST_LOOP_UTF8_JSON_STR;
+    } else if (isJsonStringSafeUtf8(raw)) {
+        flags |= INST_LOOP_UTF8_JSON_STR;
+    }
+    if (no_lt) flags |= INST_LOOP_NO_LT;
+    if (all_ws) flags |= INST_LOOP_WS;
+    if (all_digit) {
+        flags |= INST_LOOP_DIGIT | INST_JSON_NUM_CONT;
+        if (raw[0] != '0' or raw.len == 1) flags |= INST_JSON_INT_START;
+    } else {
+        if (isIntStartToken(raw)) flags |= INST_JSON_INT_START;
+        if (isNumContToken(raw)) flags |= INST_JSON_NUM_CONT;
+    }
+    if (isBoolPrefixToken(raw)) flags |= INST_JSON_BOOL_START;
+    if (isNullPrefixToken(raw)) flags |= INST_JSON_NULL_START;
+    return flags;
+}
 
 // ---------------------------------------------------------------------------
 // Bitmask utilities (`u32` words up to `MAX_VOCAB_SIZE = 262,144`)
@@ -137,6 +356,8 @@ pub inline fn isTokenAllowed(mask: []const u32, token_id: u32) bool {
     const bit: u5 = @intCast(token_id & 31);
     return ((mask[word_idx] >> bit) & 1) != 0;
 }
+
+const bitmaskIsTokenAllowed = isTokenAllowed;
 
 pub inline fn setTokenAllowed(mask: []u32, token_id: u32) void {
     const word_idx: usize = @as(usize, token_id) >> 5;
@@ -212,12 +433,24 @@ pub const Inst = struct {
     plain_ascii_self_loop: bool = false,
     arg: u16 = 0,
     next: u16 = 0,
+    /// Precomputed fast-path flags (`INST_LOOP_*` / `INST_JSON_*`) resolved in `finalizeSelfLoops`.
+    fast_flags: u16 = 0,
 };
 
 pub const Stack = struct {
     frames: [MAX_STACK_DEPTH]u16 = undefined,
     depth: u8 = 0,
     pc: u16 = 0,
+
+    pub inline fn copyFrom(dst: *Stack, src: *const Stack) void {
+        std.debug.assert(src.depth <= MAX_STACK_DEPTH);
+        const depth = @min(src.depth, MAX_STACK_DEPTH);
+        dst.pc = src.pc;
+        dst.depth = depth;
+        if (depth > 0) {
+            @memcpy(dst.frames[0..depth], src.frames[0..depth]);
+        }
+    }
 
     fn eql(a: *const Stack, b: *const Stack) bool {
         if (a.pc != b.pc or a.depth != b.depth) return false;
@@ -226,21 +459,48 @@ pub const Stack = struct {
 };
 
 /// Value-type PDA runtime state: zero pointers, zero heap allocations.
-/// Copying `GrammarState` via `snapshot()` / `restore()` is O(1).
+/// Copying active stacks via `copyFrom()` touches only `0..stack_count` stacks
+/// and `0..stack.depth` frames instead of the full fixed backing array.
 pub const GrammarState = struct {
     stacks: [MAX_ACTIVE_STACKS]Stack = undefined,
     stack_count: u8 = 0,
     can_accept_eof: bool = false,
     has_plain_ascii_self_loop: bool = false,
+    fast_flags: u16 = 0,
     allowed_bytes: ByteSet = ByteSet.empty,
     dropped_stacks: u32 = 0,
 
+    pub inline fn resetEmpty(self: *GrammarState) void {
+        self.stack_count = 0;
+        self.can_accept_eof = false;
+        self.has_plain_ascii_self_loop = false;
+        self.fast_flags = 0;
+        self.allowed_bytes = ByteSet.empty;
+        self.dropped_stacks = 0;
+    }
+
+    pub inline fn copyFrom(dst: *GrammarState, src: *const GrammarState) void {
+        std.debug.assert(src.stack_count <= MAX_ACTIVE_STACKS);
+        const stack_count = @min(src.stack_count, MAX_ACTIVE_STACKS);
+        dst.stack_count = stack_count;
+        dst.can_accept_eof = src.can_accept_eof;
+        dst.has_plain_ascii_self_loop = src.has_plain_ascii_self_loop;
+        dst.fast_flags = src.fast_flags;
+        dst.allowed_bytes = src.allowed_bytes;
+        dst.dropped_stacks = src.dropped_stacks;
+        for (0..stack_count) |i| {
+            dst.stacks[i].copyFrom(&src.stacks[i]);
+        }
+    }
+
     pub inline fn snapshot(self: *const GrammarState) GrammarState {
-        return self.*;
+        var out: GrammarState = undefined;
+        out.copyFrom(self);
+        return out;
     }
 
     pub inline fn restore(self: *GrammarState, snap: GrammarState) void {
-        self.* = snap;
+        self.copyFrom(&snap);
     }
 
     pub inline fn isAccepting(self: *const GrammarState) bool {
@@ -261,6 +521,9 @@ pub const GrammarProgram = struct {
     rule_entries: [MAX_RULES]u16 = @splat(INVALID_RULE),
     rule_count: u16 = 0,
     root_rule: u16 = 0,
+    /// Deterministic 64-bit hash over canonical compiled IR (`insts`, `charsets`, `rule_entries`, `root_rule`).
+    /// Computed at compile completion so stateless `HttpServer` requests share runner-owned `PcMaskCache` entries.
+    content_hash: u64 = 0,
 
     pub fn reset(self: *GrammarProgram) void {
         self.inst_count = 0;
@@ -268,6 +531,40 @@ pub const GrammarProgram = struct {
         self.rule_entries = @splat(INVALID_RULE);
         self.rule_count = 0;
         self.root_rule = 0;
+        self.content_hash = 0;
+    }
+
+    pub fn computeContentHash(self: *const GrammarProgram) u64 {
+        if (self.inst_count == 0 and self.rule_count == 0) return 0;
+        var hasher = std.hash.Wyhash.init(0x5847_5241_4D4D_4152);
+        var hdr: [8]u8 = undefined;
+        std.mem.writeInt(u16, hdr[0..2], self.root_rule, .little);
+        std.mem.writeInt(u16, hdr[2..4], self.inst_count, .little);
+        std.mem.writeInt(u16, hdr[4..6], self.charset_count, .little);
+        std.mem.writeInt(u16, hdr[6..8], self.rule_count, .little);
+        hasher.update(&hdr);
+
+        for (self.insts[0..self.inst_count]) |inst| {
+            var buf: [5]u8 = undefined;
+            buf[0] = @backingInt(inst.kind);
+            std.mem.writeInt(u16, buf[1..3], inst.arg, .little);
+            std.mem.writeInt(u16, buf[3..5], inst.next, .little);
+            hasher.update(&buf);
+        }
+        for (self.charsets[0..self.charset_count]) |cs| {
+            var buf: [32]u8 = undefined;
+            for (0..4) |w| {
+                std.mem.writeInt(u64, buf[w * 8 ..][0..8], cs.words[w], .little);
+            }
+            hasher.update(&buf);
+        }
+        for (self.rule_entries[0..self.rule_count]) |entry| {
+            var buf: [2]u8 = undefined;
+            std.mem.writeInt(u16, &buf, entry, .little);
+            hasher.update(&buf);
+        }
+        const h = hasher.final();
+        return if (h == 0) 1 else h;
     }
 
     fn allocRule(self: *GrammarProgram) CompileError!u16 {
@@ -296,25 +593,52 @@ pub const GrammarProgram = struct {
         return idx;
     }
 
-    /// Marks `.charset` instructions that include all plain ASCII string bytes and
-    /// immediately epsilon-reach themselves, enabling O(vocab/32) bitmask bulk OR.
+    /// Marks self-looping `.charset` / UTF-8 JSON string / `<think>` / JSON primitive
+    /// instructions and computes deterministic `content_hash` at compile completion.
     fn finalizeSelfLoops(self: *GrammarProgram) void {
         for (0..self.inst_count) |idx| {
             const inst = &self.insts[idx];
+            const is_utf8_cand = (inst.fast_flags & INST_CAND_UTF8_JSON_STR) != 0;
+            inst.fast_flags &= ~INST_CAND_UTF8_JSON_STR;
+
             if (inst.kind != .charset) continue;
             const cs = self.charsets[inst.arg];
-            var covers_plain = true;
-            for (0..4) |w| {
-                if ((cs.words[w] & PLAIN_ASCII_STRING_SET.words[w]) != PLAIN_ASCII_STRING_SET.words[w]) {
-                    covers_plain = false;
-                    break;
+            const pc_u16: u16 = @intCast(idx);
+
+            const covers_plain = cs.isSupersetOf(PLAIN_ASCII_STRING_SET);
+            const covers_no_lt = cs.isSupersetOf(NO_LT_SET);
+            const covers_ws = cs.isSupersetOf(JSON_WS_SET);
+            const covers_digit = cs.isSupersetOf(ASCII_DIGIT_SET);
+
+            if (covers_plain or covers_no_lt or covers_ws or covers_digit) {
+                if (self.canEpsilonReach(inst.next, pc_u16)) {
+                    if (covers_plain) {
+                        inst.plain_ascii_self_loop = true;
+                        inst.fast_flags |= INST_LOOP_PLAIN_ASCII;
+                    }
+                    if (covers_no_lt) inst.fast_flags |= INST_LOOP_NO_LT;
+                    if (covers_ws) inst.fast_flags |= INST_LOOP_WS;
+                    if (covers_digit) inst.fast_flags |= INST_LOOP_DIGIT;
                 }
             }
-            if (!covers_plain) continue;
-            if (self.canEpsilonReach(inst.next, @intCast(idx))) {
-                inst.plain_ascii_self_loop = true;
+
+            if (is_utf8_cand) {
+                // Locate the enclosing `.branch` whose `.arg == idx` (emitted by `emitJsonStringChar`
+                // or GBNF negated class) and verify `inst.next` epsilon-reaches that branch entry.
+                const scan_end = @min(idx + 48, @as(usize, self.inst_count));
+                var bi: usize = idx + 1;
+                while (bi < scan_end) : (bi += 1) {
+                    const binst = self.insts[bi];
+                    if (binst.kind == .branch and binst.arg == pc_u16) {
+                        if (self.canEpsilonReach(inst.next, @intCast(bi))) {
+                            inst.fast_flags |= INST_LOOP_UTF8_JSON_STR;
+                        }
+                        break;
+                    }
+                }
             }
         }
+        self.content_hash = self.computeContentHash();
     }
 
     fn canEpsilonReach(self: *const GrammarProgram, start_pc: u16, target_pc: u16) bool {
@@ -383,14 +707,11 @@ pub const GrammarProgram = struct {
         }
 
         const dst = &out.stacks[out.stack_count];
-        dst.depth = st.depth;
-        dst.pc = st.pc;
-        if (st.depth > 0) {
-            @memcpy(dst.frames[0..st.depth], st.frames[0..st.depth]);
-        }
+        dst.copyFrom(st);
         out.stack_count += 1;
 
         const inst = self.insts[st.pc];
+        out.fast_flags |= inst.fast_flags;
         switch (inst.kind) {
             .byte => out.allowed_bytes.insert(@intCast(inst.arg)),
             .charset => {
@@ -405,91 +726,191 @@ pub const GrammarProgram = struct {
 
     fn expandEpsilon(self: *const GrammarProgram, seed: *const Stack, out: *GrammarState) void {
         var work: [48]Stack = undefined;
-        work[0].depth = seed.depth;
-        work[0].pc = seed.pc;
-        if (seed.depth > 0) {
-            @memcpy(work[0].frames[0..seed.depth], seed.frames[0..seed.depth]);
-        }
+        work[0].copyFrom(seed);
         var sp: usize = 1;
         var steps: usize = 0;
 
         while (sp > 0 and steps < 512) : (steps += 1) {
-            sp -= 1;
-            var cur = work[sp];
+            const cur = &work[sp - 1];
 
             if (cur.pc == ACCEPT_PC) {
                 out.can_accept_eof = true;
+                sp -= 1;
                 continue;
             }
-            if (cur.pc >= self.inst_count) continue;
+            if (cur.pc >= self.inst_count) {
+                sp -= 1;
+                continue;
+            }
 
             const inst = self.insts[cur.pc];
             switch (inst.kind) {
                 .byte, .charset => {
-                    self.pushTerminalStack(&cur, out);
+                    self.pushTerminalStack(cur, out);
+                    sp -= 1;
                 },
                 .end => {
                     if (cur.depth == 0) {
                         out.can_accept_eof = true;
+                        sp -= 1;
                     } else {
                         cur.depth -= 1;
                         cur.pc = cur.frames[cur.depth];
-                        if (sp < work.len) {
-                            work[sp] = cur;
-                            sp += 1;
-                        }
                     }
                 },
                 .jump => {
                     cur.pc = inst.arg;
-                    if (sp < work.len) {
-                        work[sp] = cur;
-                        sp += 1;
-                    }
                 },
                 .branch => {
-                    // Push `next` first so `arg` is explored first (priority order).
+                    // Explore `arg` first and `next` second (exact DFS priority order),
+                    // copying only `0..cur.depth` frames into the pushed top slot.
                     if (sp < work.len) {
-                        var second = cur;
-                        second.pc = inst.next;
-                        work[sp] = second;
+                        work[sp].copyFrom(cur);
+                        cur.pc = inst.next;
+                        work[sp].pc = inst.arg;
                         sp += 1;
-                    }
-                    if (sp < work.len) {
-                        cur.pc = inst.arg;
-                        work[sp] = cur;
-                        sp += 1;
+                    } else {
+                        cur.pc = inst.next;
+                        out.dropped_stacks +|= 1;
                     }
                 },
                 .rule_ref => {
-                    if (inst.arg >= self.rule_count) continue;
+                    if (inst.arg >= self.rule_count) {
+                        sp -= 1;
+                        continue;
+                    }
                     const target_entry = self.rule_entries[inst.arg];
-                    if (target_entry == INVALID_RULE) continue;
+                    if (target_entry == INVALID_RULE) {
+                        sp -= 1;
+                        continue;
+                    }
 
                     // Tail-call optimization: skip pushing frame when return instruction is `.end`.
                     const is_tail = (inst.next < self.inst_count and self.insts[inst.next].kind == .end);
                     if (!is_tail) {
-                        if (cur.depth >= MAX_STACK_DEPTH) continue;
+                        if (cur.depth >= MAX_STACK_DEPTH) {
+                            sp -= 1;
+                            continue;
+                        }
                         cur.frames[cur.depth] = inst.next;
                         cur.depth += 1;
                     }
                     cur.pc = target_entry;
-                    if (sp < work.len) {
-                        work[sp] = cur;
-                        sp += 1;
-                    }
                 },
             }
         }
+        if (sp > 0) {
+            out.dropped_stacks +|= 1;
+        }
     }
 
-    /// Advances `state` in-place by one raw UTF-8/token byte. Returns `false` and
-    /// leaves `state` unchanged if `b` is rejected by the grammar.
-    pub fn advanceByte(self: *const GrammarProgram, state: *GrammarState, b: u8) bool {
-        if (!state.allowed_bytes.contains(b)) return false;
+    /// Lightweight early-exit check matching `expandEpsilon`: returns `true` as soon as
+    /// any terminal stack or EOF acceptance is reachable within the exact same bounds.
+    fn canExpandEpsilon(self: *const GrammarProgram, seed: *const Stack) bool {
+        var work: [48]Stack = undefined;
+        work[0].copyFrom(seed);
+        var sp: usize = 1;
+        var steps: usize = 0;
 
-        var next_state = GrammarState{};
-        for (state.stacks[0..state.stack_count]) |*st| {
+        while (sp > 0 and steps < 512) : (steps += 1) {
+            const cur = &work[sp - 1];
+
+            if (cur.pc == ACCEPT_PC) return true;
+            if (cur.pc >= self.inst_count) {
+                sp -= 1;
+                continue;
+            }
+
+            const inst = self.insts[cur.pc];
+            switch (inst.kind) {
+                .byte, .charset => return true,
+                .end => {
+                    if (cur.depth == 0) return true;
+                    cur.depth -= 1;
+                    cur.pc = cur.frames[cur.depth];
+                },
+                .jump => {
+                    cur.pc = inst.arg;
+                },
+                .branch => {
+                    if (sp < work.len) {
+                        work[sp].copyFrom(cur);
+                        cur.pc = inst.next;
+                        work[sp].pc = inst.arg;
+                        sp += 1;
+                    } else {
+                        cur.pc = inst.next;
+                    }
+                },
+                .rule_ref => {
+                    if (inst.arg >= self.rule_count) {
+                        sp -= 1;
+                        continue;
+                    }
+                    const target_entry = self.rule_entries[inst.arg];
+                    if (target_entry == INVALID_RULE) {
+                        sp -= 1;
+                        continue;
+                    }
+                    const is_tail = (inst.next < self.inst_count and self.insts[inst.next].kind == .end);
+                    if (!is_tail) {
+                        if (cur.depth >= MAX_STACK_DEPTH) {
+                            sp -= 1;
+                            continue;
+                        }
+                        cur.frames[cur.depth] = inst.next;
+                        cur.depth += 1;
+                    }
+                    cur.pc = target_entry;
+                },
+            }
+        }
+        return false;
+    }
+
+    /// Returns `true` iff consuming `b` from `src` produces a non-rejected state,
+    /// without materializing `dst`. Exact match with `advanceByteInto(src, b, &tmp)`.
+    pub fn canAdvanceByte(self: *const GrammarProgram, src: *const GrammarState, b: u8) bool {
+        if (!src.allowed_bytes.contains(b)) return false;
+
+        for (src.stacks[0..src.stack_count]) |*st| {
+            const inst = self.insts[st.pc];
+            const matched = switch (inst.kind) {
+                .byte => (@as(u8, @intCast(inst.arg)) == b),
+                .charset => self.charsets[inst.arg].contains(b),
+                else => false,
+            };
+            if (!matched) continue;
+
+            const next_pc = inst.next;
+            if (next_pc == ACCEPT_PC) return true;
+            if (next_pc < self.inst_count) {
+                const nkind = self.insts[next_pc].kind;
+                if (nkind == .byte or nkind == .charset or (nkind == .end and st.depth == 0)) {
+                    return true;
+                }
+            }
+
+            var stepped: Stack = undefined;
+            stepped.copyFrom(st);
+            stepped.pc = next_pc;
+            if (self.canExpandEpsilon(&stepped)) return true;
+        }
+        return false;
+    }
+
+    /// Zero-copy transition writing the next active stacks directly into `dst` without
+    /// copying `src` (`O(active_stacks * active_depth)`). Returns `false` on rejection.
+    pub fn advanceByteInto(
+        self: *const GrammarProgram,
+        src: *const GrammarState,
+        b: u8,
+        dst: *GrammarState,
+    ) bool {
+        if (!src.allowed_bytes.contains(b)) return false;
+
+        dst.resetEmpty();
+        for (src.stacks[0..src.stack_count]) |*st| {
             const inst = self.insts[st.pc];
             const matched = switch (inst.kind) {
                 .byte => (@as(u8, @intCast(inst.arg)) == b),
@@ -498,30 +919,66 @@ pub const GrammarProgram = struct {
             };
             if (matched) {
                 var stepped: Stack = undefined;
-                stepped.depth = st.depth;
+                stepped.copyFrom(st);
                 stepped.pc = inst.next;
-                if (st.depth > 0) {
-                    @memcpy(stepped.frames[0..st.depth], st.frames[0..st.depth]);
-                }
-                self.expandEpsilon(&stepped, &next_state);
+                self.expandEpsilon(&stepped, dst);
             }
         }
 
-        if (next_state.isRejected()) return false;
-        next_state.dropped_stacks +|= state.dropped_stacks;
-        state.* = next_state;
+        if (dst.isRejected()) return false;
+        dst.dropped_stacks +|= src.dropped_stacks;
+        return true;
+    }
+
+    /// Advances `state` in-place by one raw UTF-8/token byte. Returns `false` and
+    /// leaves `state` unchanged if `b` is rejected by the grammar.
+    pub fn advanceByte(self: *const GrammarProgram, state: *GrammarState, b: u8) bool {
+        var next_state: GrammarState = undefined;
+        if (!self.advanceByteInto(state, b, &next_state)) return false;
+        state.copyFrom(&next_state);
         return true;
     }
 
     /// Advances `state` across all bytes of `slice`. Atomic: on rejection, `state`
-    /// remains untouched and `false` is returned.
+    /// remains untouched and `false` is returned. Uses ping-pong `advanceByteInto`
+    /// to avoid full-struct copies per byte.
     pub fn advanceBytes(self: *const GrammarProgram, state: *GrammarState, slice: []const u8) bool {
-        var cur = state.*;
-        for (slice) |b| {
-            if (!self.advanceByte(&cur, b)) return false;
+        if (slice.len == 0) return true;
+        if (slice.len == 1) return self.advanceByte(state, slice[0]);
+
+        var buf_a: GrammarState = undefined;
+        var buf_b: GrammarState = undefined;
+        if (!self.advanceByteInto(state, slice[0], &buf_a)) return false;
+        var cur: *GrammarState = &buf_a;
+        var alt: *GrammarState = &buf_b;
+        for (slice[1..]) |b| {
+            if (!self.advanceByteInto(cur, b, alt)) return false;
+            const tmp = cur;
+            cur = alt;
+            alt = tmp;
         }
-        state.* = cur;
+        state.copyFrom(cur);
         return true;
+    }
+
+    /// Zero-allocation read-only check: returns `true` iff `advanceBytes` on a copy of
+    /// `state` would succeed for `slice`, using `canAdvanceByte` on the final byte.
+    pub fn canAdvanceBytes(self: *const GrammarProgram, state: *const GrammarState, slice: []const u8) bool {
+        if (slice.len == 0) return true;
+        if (slice.len == 1) return self.canAdvanceByte(state, slice[0]);
+
+        var buf_a: GrammarState = undefined;
+        var buf_b: GrammarState = undefined;
+        if (!self.advanceByteInto(state, slice[0], &buf_a)) return false;
+        var cur: *GrammarState = &buf_a;
+        var alt: *GrammarState = &buf_b;
+        for (slice[1 .. slice.len - 1]) |b| {
+            if (!self.advanceByteInto(cur, b, alt)) return false;
+            const tmp = cur;
+            cur = alt;
+            alt = tmp;
+        }
+        return self.canAdvanceByte(cur, slice[slice.len - 1]);
     }
 
     /// Returns `true` iff `full_input` is accepted from start to EOF by `self`.
@@ -543,22 +1000,263 @@ pub const TrieEdge = struct {
 
 pub const TrieNode = struct {
     first_edge: u32 = 0,
-    edge_count: u16 = 0,
     first_token: u32 = 0,
+    /// Exclusive end index in `node_tokens` for ALL tokens in this node's subtree
+    /// (contiguous because `nodes` and `node_tokens` are laid out in DFS pre-order).
+    subtree_token_end: u32 = 0,
     token_count: u32 = 0,
-    /// True iff path from root to this node AND all descendant edges below it
-    /// contain only `isPlainAsciiStringByte` bytes.
-    all_plain_from_root: bool = false,
+    edge_count: u16 = 0,
+    /// Root-relative pruning flags (`INST_*` bits 0..8): bit `k` is set iff EVERY
+    /// token in this node's subtree is already `1` in precomputed mask `k`.
+    root_mask_flags: u16 = 0,
+    /// Subtree-relative accept flags (`INST_LOOP_*` bits 0..4): bit `k` is set iff
+    /// EVERY descendant edge path starting from this node stays inside self-loop `k`.
+    desc_loop_flags: u8 = 0,
 };
 
-/// Startup-allocated flat prefix trie + plain-ASCII-string bitmask for fast
-/// zero-allocation per-token `fillAllowedTokenBitmask` up to `262,144` tokens.
+/// Maximum serialized `u16` length of a canonical PDA active-stack signature in `PcMaskCache`.
+pub const PC_CACHE_MAX_KEY_U16: usize = 192;
+
+const PcCacheSlotMeta = struct {
+    valid: bool = false,
+    can_accept_eof: bool = false,
+    program_hash: u64 = 0,
+    vocab_hash: u64 = 0,
+    state_hash: u64 = 0,
+    inst_count: u16 = 0,
+    rule_count: u16 = 0,
+    root_rule: u16 = 0,
+    key_len: u16 = 0,
+    last_used: u64 = 0,
+    key_u16: [PC_CACHE_MAX_KEY_U16]u16 = undefined,
+};
+
+/// Startup-preallocated fixed-slot LRU bitmask cache (`0` hot-path heap allocations,
+/// M9.24 `C22`, ADR-0035).
+///
+/// Keys include `(program.content_hash, vocab.vocab_hash, inst_count, rule_count,
+/// root_rule, can_accept_eof)` PLUS the exact active stack signature `(pc, depth,
+/// frames[0..depth])` for every active stack, guaranteeing zero hash-collision or
+/// stack-return aliasing across context-dependent rules while delivering ~1-2 us
+/// cache hits across repeated states and stateless HTTP requests.
+pub const PcMaskCache = struct {
+    vocab_size: usize,
+    vocab_words: usize,
+    slot_count: usize,
+    clock: u64 = 1,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    evictions: u64 = 0,
+    uncacheable: u64 = 0,
+    combined_tags: []u64,
+    metas: []PcCacheSlotMeta,
+    masks: []u32,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        vocab_size: usize,
+        slot_count: usize,
+    ) VocabError!PcMaskCache {
+        if (vocab_size == 0) return error.EmptyVocab;
+        if (vocab_size > MAX_VOCAB_SIZE) return error.VocabTooLarge;
+        const words = bitmaskWordCount(vocab_size);
+        if (slot_count == 0) {
+            return .{
+                .vocab_size = vocab_size,
+                .vocab_words = words,
+                .slot_count = 0,
+                .combined_tags = &.{},
+                .metas = &.{},
+                .masks = &.{},
+            };
+        }
+
+        const total_words = std.math.mul(usize, slot_count, words) catch return error.OutOfMemory;
+        const combined_tags = try allocator.alloc(u64, slot_count);
+        errdefer allocator.free(combined_tags);
+        @memset(combined_tags, 0);
+
+        const metas = try allocator.alloc(PcCacheSlotMeta, slot_count);
+        errdefer allocator.free(metas);
+        @memset(metas, .{});
+
+        const masks = try allocator.alloc(u32, total_words);
+        errdefer allocator.free(masks);
+        @memset(masks, 0);
+
+        return .{
+            .vocab_size = vocab_size,
+            .vocab_words = words,
+            .slot_count = slot_count,
+            .combined_tags = combined_tags,
+            .metas = metas,
+            .masks = masks,
+        };
+    }
+
+    pub fn deinit(self: *PcMaskCache, allocator: std.mem.Allocator) void {
+        if (self.slot_count > 0) {
+            allocator.free(self.masks);
+            allocator.free(self.metas);
+            allocator.free(self.combined_tags);
+        }
+        self.* = undefined;
+    }
+
+    pub fn reset(self: *PcMaskCache) void {
+        if (self.slot_count > 0) {
+            @memset(self.combined_tags, 0);
+            for (self.metas) |*m| m.valid = false;
+        }
+        self.clock = 1;
+        self.hits = 0;
+        self.misses = 0;
+        self.evictions = 0;
+        self.uncacheable = 0;
+    }
+
+    pub fn memoryBytes(self: *const PcMaskCache) usize {
+        return self.combined_tags.len * @sizeOf(u64) +
+            self.metas.len * @sizeOf(PcCacheSlotMeta) +
+            self.masks.len * @sizeOf(u32);
+    }
+
+    fn encodeStateKey(state: *const GrammarState, out_key: *[PC_CACHE_MAX_KEY_U16]u16) ?usize {
+        var n: usize = 0;
+        for (state.stacks[0..state.stack_count]) |*st| {
+            const need = 2 + @as(usize, st.depth);
+            if (n + need > PC_CACHE_MAX_KEY_U16) return null;
+            out_key[n] = st.pc;
+            out_key[n + 1] = st.depth;
+            if (st.depth > 0) {
+                @memcpy(out_key[n + 2 .. n + 2 + st.depth], st.frames[0..st.depth]);
+            }
+            n += need;
+        }
+        return n;
+    }
+
+    fn hashStateKey(state: *const GrammarState, key_slice: []const u16) u64 {
+        var hasher = std.hash.Wyhash.init(0x5043_4D41_534B_4348);
+        const hdr = [2]u8{ @intFromBool(state.can_accept_eof), state.stack_count };
+        hasher.update(&hdr);
+        for (key_slice) |v| {
+            var b: [2]u8 = undefined;
+            std.mem.writeInt(u16, &b, v, .little);
+            hasher.update(&b);
+        }
+        return hasher.final();
+    }
+
+    inline fn makeCombinedTag(program_hash: u64, vocab_hash: u64, state_hash: u64) u64 {
+        const t = program_hash ^ std.math.rotl(u64, vocab_hash, 17) ^ std.math.rotl(u64, state_hash, 37);
+        return if (t == 0) 1 else t;
+    }
+
+    fn lookup(
+        self: *PcMaskCache,
+        program: *const GrammarProgram,
+        vocab_hash: u64,
+        state: *const GrammarState,
+        key_slice: []const u16,
+        state_hash: u64,
+        combined_tag: u64,
+    ) ?[]const u32 {
+        for (self.combined_tags, 0..) |tag, i| {
+            if (tag != combined_tag) continue;
+            const meta = &self.metas[i];
+            if (!meta.valid) continue;
+            if (meta.program_hash != program.content_hash or
+                meta.vocab_hash != vocab_hash or
+                meta.state_hash != state_hash or
+                meta.inst_count != program.inst_count or
+                meta.rule_count != program.rule_count or
+                meta.root_rule != program.root_rule or
+                meta.can_accept_eof != state.can_accept_eof or
+                meta.key_len != key_slice.len)
+            {
+                continue;
+            }
+            if (!std.mem.eql(u16, meta.key_u16[0..meta.key_len], key_slice)) continue;
+            meta.last_used = self.clock;
+            self.clock += 1;
+            self.hits += 1;
+            const base = i * self.vocab_words;
+            return self.masks[base .. base + self.vocab_words];
+        }
+        return null;
+    }
+
+    fn store(
+        self: *PcMaskCache,
+        program: *const GrammarProgram,
+        vocab_hash: u64,
+        state: *const GrammarState,
+        key_slice: []const u16,
+        state_hash: u64,
+        combined_tag: u64,
+        mask_words: []const u32,
+    ) void {
+        if (self.slot_count == 0) return;
+        var victim: usize = 0;
+        var best_tick: u64 = std.math.maxInt(u64);
+        for (self.metas, 0..) |*m, i| {
+            if (!m.valid) {
+                victim = i;
+                break;
+            }
+            if (m.last_used < best_tick) {
+                best_tick = m.last_used;
+                victim = i;
+            }
+        }
+        if (self.metas[victim].valid) {
+            self.evictions += 1;
+        }
+        const meta = &self.metas[victim];
+        meta.valid = true;
+        meta.can_accept_eof = state.can_accept_eof;
+        meta.program_hash = program.content_hash;
+        meta.vocab_hash = vocab_hash;
+        meta.state_hash = state_hash;
+        meta.inst_count = program.inst_count;
+        meta.rule_count = program.rule_count;
+        meta.root_rule = program.root_rule;
+        meta.key_len = @intCast(key_slice.len);
+        meta.last_used = self.clock;
+        self.clock += 1;
+        if (key_slice.len > 0) {
+            @memcpy(meta.key_u16[0..key_slice.len], key_slice);
+        }
+        self.combined_tags[victim] = combined_tag;
+        const base = victim * self.vocab_words;
+        @memcpy(self.masks[base .. base + self.vocab_words], mask_words[0..self.vocab_words]);
+    }
+};
+
+/// Startup-allocated DFS pre-order flat prefix trie + 9 context-independent fast-path
+/// bitmasks (`<= 288 KiB` at `262,144` vocab) + contiguous token byte table for fast
+/// zero-allocation per-token `fillAllowedTokenBitmask`, `fillAllowedTokenBitmaskCached`,
+/// and `isTokenAllowed` up to `262,144` tokens (`M9.24` `C22`, ADR-0035).
 pub const VocabIndex = struct {
     vocab_size: usize,
+    vocab_hash: u64,
     nodes: []TrieNode,
     edges: []TrieEdge,
     node_tokens: []u32,
+    token_offsets: []u32,
+    token_bytes: []u8,
+    precomp_masks_slab: []u32,
     ascii_string_safe_mask: []u32,
+    no_quote_bs_ctrl_mask: []u32,
+    no_lt_mask: []u32,
+    ws_mask: []u32,
+    digit_mask: []u32,
+    int_start_mask: []u32,
+    num_cont_mask: []u32,
+    bool_prefix_mask: []u32,
+    null_prefix_mask: []u32,
+    root_child: [256]u32 = @splat(0),
     eos_tokens: [MAX_EOS_TOKENS]u32 = @splat(0),
     eos_count: u8 = 0,
 
@@ -615,8 +1313,10 @@ pub const VocabIndex = struct {
         const BuilderNode = struct {
             edges: std.ArrayListUnmanaged(BuilderEdge) = .empty,
             tokens: std.ArrayListUnmanaged(u32) = .empty,
-            path_all_plain: bool = true,
-            subtree_all_plain: bool = true,
+            own_token_flags: u16 = 0,
+            root_mask_flags: u16 = 0,
+            desc_loop_flags: u8 = 0,
+            utf8_dp: u8 = 0xFF,
         };
 
         var bnodes: std.ArrayListUnmanaged(BuilderNode) = .empty;
@@ -631,24 +1331,65 @@ pub const VocabIndex = struct {
         try bnodes.append(allocator, .{});
 
         const mask_words = bitmaskWordCount(vocab_size);
-        const safe_mask = try allocator.alloc(u32, mask_words);
-        errdefer allocator.free(safe_mask);
-        @memset(safe_mask, 0);
+        const slab_words = std.math.mul(usize, PRECOMP_MASK_COUNT, mask_words) catch return error.OutOfMemory;
+        const precomp_slab = try allocator.alloc(u32, slab_words);
+        errdefer allocator.free(precomp_slab);
+        @memset(precomp_slab, 0);
+
+        const ascii_mask = precomp_slab[0 * mask_words .. 1 * mask_words];
+        const utf8_str_mask = precomp_slab[1 * mask_words .. 2 * mask_words];
+        const no_lt_mask = precomp_slab[2 * mask_words .. 3 * mask_words];
+        const ws_mask = precomp_slab[3 * mask_words .. 4 * mask_words];
+        const digit_mask = precomp_slab[4 * mask_words .. 5 * mask_words];
+        const int_start_mask = precomp_slab[5 * mask_words .. 6 * mask_words];
+        const num_cont_mask = precomp_slab[6 * mask_words .. 7 * mask_words];
+        const bool_prefix_mask = precomp_slab[7 * mask_words .. 8 * mask_words];
+        const null_prefix_mask = precomp_slab[8 * mask_words .. 9 * mask_words];
+
+        const token_offsets = try allocator.alloc(u32, vocab_size + 1);
+        errdefer allocator.free(token_offsets);
+
+        var tok_bytes_list: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer tok_bytes_list.deinit(allocator);
+
+        var vocab_hasher = std.hash.Wyhash.init(0x564F_4341_4249_4E44);
+        {
+            var vh_hdr: [8]u8 = undefined;
+            std.mem.writeInt(u64, &vh_hdr, @intCast(vocab_size), .little);
+            vocab_hasher.update(&vh_hdr);
+            const n_eos_h = @min(eos_token_ids.len, MAX_EOS_TOKENS);
+            for (eos_token_ids[0..n_eos_h]) |eid| {
+                if (eid < vocab_size) {
+                    var eb: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &eb, eid, .little);
+                    vocab_hasher.update(&eb);
+                }
+            }
+        }
 
         var total_tokens_inserted: usize = 0;
 
         for (0..vocab_size) |tid_usize| {
             const tid: u32 = @intCast(tid_usize);
+            token_offsets[tid_usize] = @intCast(tok_bytes_list.items.len);
             const maybe_bytes = get_bytes_fn(ctx, tid);
-            const raw = maybe_bytes orelse continue;
-            if (raw.len == 0) continue;
+            const raw = maybe_bytes orelse {
+                vocab_hasher.update(&[_]u8{0});
+                continue;
+            };
+            if (raw.len == 0) {
+                vocab_hasher.update(&[_]u8{0});
+                continue;
+            }
+            var lb: [4]u8 = undefined;
+            std.mem.writeInt(u32, &lb, @intCast(raw.len), .little);
+            vocab_hasher.update(&lb);
+            vocab_hasher.update(raw);
 
-            var all_plain = true;
+            try tok_bytes_list.appendSlice(allocator, raw);
+
             var cur: u32 = 0;
             for (raw) |b| {
-                const plain_b = isPlainAsciiStringByte(b);
-                if (!plain_b) all_plain = false;
-
                 var found_child: ?u32 = null;
                 for (bnodes.items[cur].edges.items) |e| {
                     if (e.byte == b) {
@@ -660,25 +1401,35 @@ pub const VocabIndex = struct {
                     cur = c;
                 } else {
                     const new_idx: u32 = @intCast(bnodes.items.len);
-                    const parent_plain = bnodes.items[cur].path_all_plain;
-                    try bnodes.append(allocator, .{
-                        .path_all_plain = parent_plain and plain_b,
-                        .subtree_all_plain = parent_plain and plain_b,
-                    });
+                    try bnodes.append(allocator, .{});
                     try bnodes.items[cur].edges.append(allocator, .{ .byte = b, .child = new_idx });
                     cur = new_idx;
                 }
             }
 
+            if (bnodes.items[cur].tokens.items.len == 0) {
+                bnodes.items[cur].own_token_flags = classifyTokenRootFlags(raw);
+            }
+            const tflags = bnodes.items[cur].own_token_flags;
             try bnodes.items[cur].tokens.append(allocator, tid);
             total_tokens_inserted += 1;
-            if (all_plain) {
-                setTokenAllowed(safe_mask, tid);
-            }
-        }
 
-        // Sort edges by byte at each node and propagate `subtree_all_plain` bottom-up
-        // in reverse topological order (child index is always > parent index).
+            if ((tflags & INST_LOOP_PLAIN_ASCII) != 0) setTokenAllowed(ascii_mask, tid);
+            if ((tflags & INST_LOOP_UTF8_JSON_STR) != 0) setTokenAllowed(utf8_str_mask, tid);
+            if ((tflags & INST_LOOP_NO_LT) != 0) setTokenAllowed(no_lt_mask, tid);
+            if ((tflags & INST_LOOP_WS) != 0) setTokenAllowed(ws_mask, tid);
+            if ((tflags & INST_LOOP_DIGIT) != 0) setTokenAllowed(digit_mask, tid);
+            if ((tflags & INST_JSON_INT_START) != 0) setTokenAllowed(int_start_mask, tid);
+            if ((tflags & INST_JSON_NUM_CONT) != 0) setTokenAllowed(num_cont_mask, tid);
+            if ((tflags & INST_JSON_BOOL_START) != 0) setTokenAllowed(bool_prefix_mask, tid);
+            if ((tflags & INST_JSON_NULL_START) != 0) setTokenAllowed(null_prefix_mask, tid);
+        }
+        token_offsets[vocab_size] = @intCast(tok_bytes_list.items.len);
+        const token_bytes = try tok_bytes_list.toOwnedSlice(allocator);
+        errdefer allocator.free(token_bytes);
+
+        // Sort edges by byte and propagate exact `root_mask_flags`, single-byte `desc_loop_flags`,
+        // and the 8-state bottom-up UTF-8 DP in reverse topological order (child > parent).
         var rev: usize = bnodes.items.len;
         while (rev > 0) {
             rev -= 1;
@@ -688,13 +1439,40 @@ pub const VocabIndex = struct {
                     return a.byte < b.byte;
                 }
             }.lessThan);
-            var sub_plain = bn.path_all_plain;
+
+            var rflags: u16 = if (bn.tokens.items.len > 0) bn.own_token_flags else ROOT_MASK_ALL_FLAGS;
+            var dflags: u8 = DESC_LOOP_ALL_FLAGS & ~@as(u8, @truncate(INST_LOOP_UTF8_JSON_STR));
+            var utf8_dp: u8 = 0xFF;
+
             for (bn.edges.items) |e| {
-                if (!isPlainAsciiStringByte(e.byte) or !bnodes.items[e.child].subtree_all_plain) {
-                    sub_plain = false;
+                const child = &bnodes.items[e.child];
+                rflags &= child.root_mask_flags;
+
+                var edge_d: u8 = 0;
+                if (isPlainAsciiStringByte(e.byte)) edge_d |= @truncate(INST_LOOP_PLAIN_ASCII);
+                if (e.byte != '<') edge_d |= @truncate(INST_LOOP_NO_LT);
+                if (isJsonWsByte(e.byte)) edge_d |= @truncate(INST_LOOP_WS);
+                if (isAsciiDigitByte(e.byte)) edge_d |= @truncate(INST_LOOP_DIGIT);
+                dflags &= edge_d & child.desc_loop_flags;
+
+                var next_dp: u8 = 0;
+                for (0..8) |s_usize| {
+                    const s: u3 = @intCast(s_usize);
+                    if (((utf8_dp >> s) & 1) == 0) continue;
+                    if (utf8JsonStep(s, e.byte)) |ns| {
+                        if (((child.utf8_dp >> ns) & 1) != 0) {
+                            next_dp |= (@as(u8, 1) << s);
+                        }
+                    }
                 }
+                utf8_dp = next_dp;
             }
-            bn.subtree_all_plain = sub_plain;
+            if ((utf8_dp & 1) != 0) {
+                dflags |= @truncate(INST_LOOP_UTF8_JSON_STR);
+            }
+            bn.root_mask_flags = if (rev > 0) rflags else 0;
+            bn.desc_loop_flags = dflags;
+            bn.utf8_dp = utf8_dp;
         }
 
         var total_edges: usize = 0;
@@ -707,40 +1485,109 @@ pub const VocabIndex = struct {
         const node_tokens = try allocator.alloc(u32, total_tokens_inserted);
         errdefer allocator.free(node_tokens);
 
+        // Lay out `nodes`, `edges`, and `node_tokens` in iterative DFS pre-order so every
+        // node's entire subtree occupies a single contiguous `[first_token..subtree_token_end)` slice.
+        const LayoutFrame = struct {
+            old_idx: u32,
+            new_idx: u32,
+            edge_cursor: u16,
+        };
+        var layout_stack: std.ArrayListUnmanaged(LayoutFrame) = .empty;
+        defer layout_stack.deinit(allocator);
+
+        var next_node: u32 = 0;
         var edge_off: u32 = 0;
         var tok_off: u32 = 0;
-        for (bnodes.items, 0..) |*bn, idx| {
-            nodes[idx] = .{
-                .first_edge = edge_off,
-                .edge_count = @intCast(bn.edges.items.len),
-                .first_token = tok_off,
-                .token_count = @intCast(bn.tokens.items.len),
-                .all_plain_from_root = (idx > 0) and bn.subtree_all_plain,
-            };
-            for (bn.edges.items) |e| {
-                edges[edge_off] = .{ .byte = e.byte, .child = e.child };
-                edge_off += 1;
-            }
-            for (bn.tokens.items) |tid| {
+        var root_child: [256]u32 = @splat(0);
+
+        {
+            const bn0 = &bnodes.items[0];
+            const first_tok = tok_off;
+            for (bn0.tokens.items) |tid| {
                 node_tokens[tok_off] = tid;
                 tok_off += 1;
             }
+            const first_ed = edge_off;
+            edge_off += @intCast(bn0.edges.items.len);
+            nodes[0] = .{
+                .first_edge = first_ed,
+                .first_token = first_tok,
+                .subtree_token_end = tok_off,
+                .token_count = @intCast(bn0.tokens.items.len),
+                .edge_count = @intCast(bn0.edges.items.len),
+                .root_mask_flags = 0,
+                .desc_loop_flags = bn0.desc_loop_flags,
+            };
+            next_node = 1;
+            try layout_stack.append(allocator, .{ .old_idx = 0, .new_idx = 0, .edge_cursor = 0 });
         }
 
+        while (layout_stack.items.len > 0) {
+            const top = &layout_stack.items[layout_stack.items.len - 1];
+            const parent_bn = &bnodes.items[top.old_idx];
+            if (top.edge_cursor >= parent_bn.edges.items.len) {
+                nodes[top.new_idx].subtree_token_end = tok_off;
+                _ = layout_stack.pop();
+                continue;
+            }
+            const e_idx = top.edge_cursor;
+            const e = parent_bn.edges.items[e_idx];
+            top.edge_cursor += 1;
+
+            const child_new = next_node;
+            next_node += 1;
+            edges[nodes[top.new_idx].first_edge + e_idx] = .{ .byte = e.byte, .child = child_new };
+            if (top.new_idx == 0) {
+                root_child[e.byte] = child_new;
+            }
+
+            const cbn = &bnodes.items[e.child];
+            const c_first_tok = tok_off;
+            for (cbn.tokens.items) |tid| {
+                node_tokens[tok_off] = tid;
+                tok_off += 1;
+            }
+            const c_first_ed = edge_off;
+            edge_off += @intCast(cbn.edges.items.len);
+            nodes[child_new] = .{
+                .first_edge = c_first_ed,
+                .first_token = c_first_tok,
+                .subtree_token_end = tok_off,
+                .token_count = @intCast(cbn.tokens.items.len),
+                .edge_count = @intCast(cbn.edges.items.len),
+                .root_mask_flags = cbn.root_mask_flags,
+                .desc_loop_flags = cbn.desc_loop_flags,
+            };
+            try layout_stack.append(allocator, .{ .old_idx = e.child, .new_idx = child_new, .edge_cursor = 0 });
+        }
+
+        const vh_raw = vocab_hasher.final();
         var res = VocabIndex{
             .vocab_size = vocab_size,
+            .vocab_hash = if (vh_raw == 0) 1 else vh_raw,
             .nodes = nodes,
             .edges = edges,
             .node_tokens = node_tokens,
-            .ascii_string_safe_mask = safe_mask,
+            .token_offsets = token_offsets,
+            .token_bytes = token_bytes,
+            .precomp_masks_slab = precomp_slab,
+            .ascii_string_safe_mask = ascii_mask,
+            .no_quote_bs_ctrl_mask = utf8_str_mask,
+            .no_lt_mask = no_lt_mask,
+            .ws_mask = ws_mask,
+            .digit_mask = digit_mask,
+            .int_start_mask = int_start_mask,
+            .num_cont_mask = num_cont_mask,
+            .bool_prefix_mask = bool_prefix_mask,
+            .null_prefix_mask = null_prefix_mask,
+            .root_child = root_child,
         };
         const n_eos = @min(eos_token_ids.len, MAX_EOS_TOKENS);
-        for (eos_token_ids[0..n_eos], 0..) |eid, i| {
+        for (eos_token_ids[0..n_eos]) |eid| {
             if (eid < vocab_size) {
                 res.eos_tokens[res.eos_count] = eid;
                 res.eos_count += 1;
             }
-            _ = i;
         }
         return res;
     }
@@ -749,8 +1596,30 @@ pub const VocabIndex = struct {
         allocator.free(self.nodes);
         allocator.free(self.edges);
         allocator.free(self.node_tokens);
-        allocator.free(self.ascii_string_safe_mask);
+        allocator.free(self.token_offsets);
+        allocator.free(self.token_bytes);
+        allocator.free(self.precomp_masks_slab);
         self.* = undefined;
+    }
+
+    /// Total bytes used by startup-precomputed context-independent fast-path bitmasks.
+    pub fn precomputedMaskBytes(self: *const VocabIndex) usize {
+        return self.precomp_masks_slab.len * @sizeOf(u32);
+    }
+
+    /// Returns the raw byte slice for `token_id` (`&.{}` for special/empty/out-of-range tokens).
+    pub inline fn tokenBytes(self: *const VocabIndex, token_id: u32) []const u8 {
+        if (token_id >= self.vocab_size) return &.{};
+        const lo = self.token_offsets[token_id];
+        const hi = self.token_offsets[token_id + 1];
+        return self.token_bytes[lo..hi];
+    }
+
+    inline fn isEosToken(self: *const VocabIndex, token_id: u32) bool {
+        for (self.eos_tokens[0..self.eos_count]) |eid| {
+            if (eid == token_id) return true;
+        }
+        return false;
     }
 
     /// Advances `state` by `token_id` (handling EOS tokens when `isAccepting()`).
@@ -771,6 +1640,98 @@ pub const VocabIndex = struct {
         const bytes = tok.tokenBytes(token_id) catch return false;
         if (bytes.len == 0) return false;
         return program.advanceBytes(state, bytes);
+    }
+
+    /// Zero-allocation `O(token_bytes)` single-token validity predicate (`M9.24` `C22`, ADR-0035).
+    /// Bit-for-bit identical to testing bit `token_id` in `fillAllowedTokenBitmaskDirect`.
+    /// Enables `T = 0` constrained greedy bypass without materializing a full vocab bitmask.
+    pub fn isTokenAllowed(
+        self: *const VocabIndex,
+        program_opt: ?*const GrammarProgram,
+        state: *const GrammarState,
+        token_id: u32,
+    ) bool {
+        if (token_id >= self.vocab_size) return false;
+        const program = program_opt orelse return true;
+        if (state.can_accept_eof and self.isEosToken(token_id)) return true;
+        if (state.stack_count == 0) return false;
+
+        if (state.dropped_stacks == 0 and state.stack_count < MAX_ACTIVE_STACKS) {
+            const ff = state.fast_flags;
+            if ((ff & INST_LOOP_UTF8_JSON_STR) != 0 and bitmaskIsTokenAllowed(self.no_quote_bs_ctrl_mask, token_id)) return true;
+            if ((ff & INST_LOOP_NO_LT) != 0 and bitmaskIsTokenAllowed(self.no_lt_mask, token_id)) return true;
+            if ((ff & INST_LOOP_PLAIN_ASCII) != 0 and bitmaskIsTokenAllowed(self.ascii_string_safe_mask, token_id)) return true;
+            if ((ff & INST_LOOP_WS) != 0 and bitmaskIsTokenAllowed(self.ws_mask, token_id)) return true;
+            if ((ff & INST_LOOP_DIGIT) != 0 and bitmaskIsTokenAllowed(self.digit_mask, token_id)) return true;
+            if ((ff & INST_JSON_INT_START) != 0 and bitmaskIsTokenAllowed(self.int_start_mask, token_id)) return true;
+            if ((ff & INST_JSON_NUM_CONT) != 0 and bitmaskIsTokenAllowed(self.num_cont_mask, token_id)) return true;
+            if ((ff & INST_JSON_BOOL_START) != 0 and bitmaskIsTokenAllowed(self.bool_prefix_mask, token_id)) return true;
+            if ((ff & INST_JSON_NULL_START) != 0 and bitmaskIsTokenAllowed(self.null_prefix_mask, token_id)) return true;
+        }
+
+        const raw = self.tokenBytes(token_id);
+        if (raw.len == 0) return false;
+        if (!state.allowed_bytes.contains(raw[0])) return false;
+        return program.canAdvanceBytes(state, raw);
+    }
+
+    inline fn orMaskInto(dst: []u32, src: []const u32, words: usize) void {
+        for (0..words) |w| {
+            dst[w] |= src[w];
+        }
+    }
+
+    fn isSingleStackFixedPoint(program: *const GrammarProgram, state: *const GrammarState, sample_byte: u8) bool {
+        var probe: GrammarState = undefined;
+        if (!program.advanceByteInto(state, sample_byte, &probe)) return false;
+        return probe.stack_count == 1 and probe.dropped_stacks == 0 and probe.stacks[0].eql(&state.stacks[0]);
+    }
+
+    /// Zero-allocation P-core bitmask evaluation over `self` (`vocab_size <= 262,144`),
+    /// optionally accelerated by a runner-owned startup-preallocated `PcMaskCache`.
+    pub fn fillAllowedTokenBitmaskCached(
+        self: *const VocabIndex,
+        program_opt: ?*const GrammarProgram,
+        state: *const GrammarState,
+        cache_opt: ?*PcMaskCache,
+        out_mask: []u32,
+    ) void {
+        const program = program_opt orelse {
+            const max_mask_bits = std.math.mul(usize, out_mask.len, 32) catch std.math.maxInt(usize);
+            allowAllTokens(out_mask, @min(self.vocab_size, max_mask_bits));
+            return;
+        };
+
+        const words = bitmaskWordCount(self.vocab_size);
+        if (cache_opt) |cache| {
+            if (cache.slot_count > 0 and
+                state.stack_count > 0 and
+                program.content_hash != 0 and
+                cache.vocab_size == self.vocab_size and
+                out_mask.len >= words)
+            {
+                var key_buf: [PC_CACHE_MAX_KEY_U16]u16 = undefined;
+                if (PcMaskCache.encodeStateKey(state, &key_buf)) |key_len| {
+                    const key_slice = key_buf[0..key_len];
+                    const state_hash = PcMaskCache.hashStateKey(state, key_slice);
+                    const tag = PcMaskCache.makeCombinedTag(program.content_hash, self.vocab_hash, state_hash);
+                    if (cache.lookup(program, self.vocab_hash, state, key_slice, state_hash, tag)) |cached| {
+                        @memcpy(out_mask[0..words], cached[0..words]);
+                        if (out_mask.len > words) {
+                            @memset(out_mask[words..], 0);
+                        }
+                        return;
+                    }
+                    cache.misses += 1;
+                    self.fillAllowedTokenBitmask(program_opt, state, out_mask);
+                    cache.store(program, self.vocab_hash, state, key_slice, state_hash, tag, out_mask[0..words]);
+                    return;
+                } else {
+                    cache.uncacheable += 1;
+                }
+            }
+        }
+        self.fillAllowedTokenBitmask(program_opt, state, out_mask);
     }
 
     /// Zero-allocation P-core bitmask evaluation over `self` (`vocab_size <= 262,144`).
@@ -801,11 +1762,61 @@ pub const VocabIndex = struct {
         }
         if (state.stack_count == 0 or self.nodes.len == 0) return;
 
-        // Fast-path bulk OR when root state has a plain-ASCII-string self-loop.
-        const root_plain_loop = state.has_plain_ascii_self_loop;
-        if (root_plain_loop) {
-            for (0..active_words) |w| {
-                out_mask[w] |= self.ascii_string_safe_mask[w];
+        // 1. Bulk-OR all proven-sound startup-precomputed context-independent fast-path masks.
+        var active_root_flags: u16 = 0;
+        if (state.dropped_stacks == 0 and state.stack_count < MAX_ACTIVE_STACKS) {
+            const ff = state.fast_flags;
+            if ((ff & INST_LOOP_UTF8_JSON_STR) != 0) {
+                orMaskInto(out_mask, self.no_quote_bs_ctrl_mask, active_words);
+                active_root_flags |= INST_LOOP_UTF8_JSON_STR | INST_LOOP_PLAIN_ASCII;
+            } else if ((ff & INST_LOOP_PLAIN_ASCII) != 0) {
+                orMaskInto(out_mask, self.ascii_string_safe_mask, active_words);
+                active_root_flags |= INST_LOOP_PLAIN_ASCII;
+            }
+            if ((ff & INST_LOOP_NO_LT) != 0) {
+                orMaskInto(out_mask, self.no_lt_mask, active_words);
+                active_root_flags |= INST_LOOP_NO_LT;
+            }
+            if ((ff & INST_LOOP_WS) != 0) {
+                orMaskInto(out_mask, self.ws_mask, active_words);
+                active_root_flags |= INST_LOOP_WS;
+            }
+            if ((ff & INST_LOOP_DIGIT) != 0) {
+                orMaskInto(out_mask, self.digit_mask, active_words);
+                active_root_flags |= INST_LOOP_DIGIT;
+            }
+            if ((ff & INST_JSON_INT_START) != 0) {
+                orMaskInto(out_mask, self.int_start_mask, active_words);
+                active_root_flags |= INST_JSON_INT_START;
+            }
+            if ((ff & INST_JSON_NUM_CONT) != 0) {
+                orMaskInto(out_mask, self.num_cont_mask, active_words);
+                active_root_flags |= INST_JSON_NUM_CONT;
+            }
+            if ((ff & INST_JSON_BOOL_START) != 0) {
+                orMaskInto(out_mask, self.bool_prefix_mask, active_words);
+                active_root_flags |= INST_JSON_BOOL_START;
+            }
+            if ((ff & INST_JSON_NULL_START) != 0) {
+                orMaskInto(out_mask, self.null_prefix_mask, active_words);
+                active_root_flags |= INST_JSON_NULL_START;
+            }
+
+            // Exact zero-DFS fixed-point closure when the entire active state is a
+            // single self-looping charset whose transitions leave `state` unchanged.
+            if (state.stack_count == 1) {
+                const inst0 = program.insts[state.stacks[0].pc];
+                if (inst0.kind == .charset) {
+                    const cs0 = program.charsets[inst0.arg];
+                    if ((ff & INST_LOOP_WS) != 0 and cs0.eql(JSON_WS_SET) and
+                        isSingleStackFixedPoint(program, state, ' ')) return;
+                    if ((ff & INST_LOOP_DIGIT) != 0 and cs0.eql(ASCII_DIGIT_SET) and
+                        isSingleStackFixedPoint(program, state, '0')) return;
+                    if ((ff & INST_LOOP_PLAIN_ASCII) != 0 and cs0.eql(PLAIN_ASCII_STRING_SET) and
+                        isSingleStackFixedPoint(program, state, 'a')) return;
+                    if ((ff & INST_LOOP_NO_LT) != 0 and cs0.eql(NO_LT_SET) and
+                        isSingleStackFixedPoint(program, state, 'a')) return;
+                }
             }
         }
 
@@ -816,49 +1827,109 @@ pub const VocabIndex = struct {
         };
 
         // Preallocated stack frame array bounded by max token byte length (<= 128).
+        // Root edges are dispatched directly from set bits of `state.allowed_bytes` via
+        // `root_child[b]`, and transitions write directly into `dfs[depth].state` (`0` full copies!).
         var dfs: [128]Frame = undefined;
-        dfs[0] = .{
-            .node_idx = 0,
-            .edge_cursor = 0,
-            .state = state.*,
-        };
-        var depth: usize = 1;
 
-        while (depth > 0) {
-            const top = &dfs[depth - 1];
-            const node = self.nodes[top.node_idx];
-            if (top.edge_cursor >= node.edge_count) {
-                depth -= 1;
-                continue;
-            }
+        for (0..4) |bw| {
+            var word = state.allowed_bytes.words[bw];
+            while (word != 0) {
+                const bit: u6 = @intCast(@ctz(word));
+                word &= word - 1;
+                const b: u8 = @intCast((bw << 6) | @as(usize, bit));
+                const rchild_idx = self.root_child[b];
+                if (rchild_idx == 0) continue;
 
-            const edge = self.edges[node.first_edge + top.edge_cursor];
-            top.edge_cursor += 1;
+                const rchild = self.nodes[rchild_idx];
+                if ((rchild.root_mask_flags & active_root_flags) != 0) continue;
 
-            if (!top.state.allowed_bytes.contains(edge.byte)) continue;
-
-            const child_node = self.nodes[edge.child];
-            // Exact pruning: every token in `child_node`'s subtree consists purely of
-            // plain ASCII string bytes from root to leaf and was already marked `1` above.
-            if (root_plain_loop and child_node.all_plain_from_root) continue;
-
-            var next_st = top.state;
-            if (!program.advanceByte(&next_st, edge.byte)) continue;
-
-            if (child_node.token_count > 0) {
-                const tids = self.node_tokens[child_node.first_token .. child_node.first_token + child_node.token_count];
-                for (tids) |tid| {
-                    if (tid < target_vocab_bits) setTokenAllowed(out_mask, tid);
+                if (rchild.edge_count == 0) {
+                    if (!program.canAdvanceByte(state, b)) continue;
+                    if (rchild.token_count > 0) {
+                        const tids = self.node_tokens[rchild.first_token .. rchild.first_token + rchild.token_count];
+                        for (tids) |tid| {
+                            if (tid < target_vocab_bits) setTokenAllowed(out_mask, tid);
+                        }
+                    }
+                    continue;
                 }
-            }
 
-            if (child_node.edge_count > 0 and depth < dfs.len) {
-                dfs[depth] = .{
-                    .node_idx = edge.child,
-                    .edge_cursor = 0,
-                    .state = next_st,
-                };
-                depth += 1;
+                if (!program.advanceByteInto(state, b, &dfs[0].state)) continue;
+                if (rchild.token_count > 0) {
+                    const tids = self.node_tokens[rchild.first_token .. rchild.first_token + rchild.token_count];
+                    for (tids) |tid| {
+                        if (tid < target_vocab_bits) setTokenAllowed(out_mask, tid);
+                    }
+                }
+
+                // Subtree-relative self-loop bulk accept (e.g., right after `'"'` or `"<think>"`).
+                if (dfs[0].state.dropped_stacks == 0 and dfs[0].state.stack_count < MAX_ACTIVE_STACKS) {
+                    const dflags: u8 = @truncate(dfs[0].state.fast_flags & DESC_LOOP_ALL_FLAGS);
+                    if ((rchild.desc_loop_flags & dflags) != 0) {
+                        const desc_start = rchild.first_token + rchild.token_count;
+                        for (self.node_tokens[desc_start..rchild.subtree_token_end]) |tid| {
+                            if (tid < target_vocab_bits) setTokenAllowed(out_mask, tid);
+                        }
+                        continue;
+                    }
+                }
+
+                dfs[0].node_idx = rchild_idx;
+                dfs[0].edge_cursor = 0;
+                var depth: usize = 1;
+
+                while (depth > 0) {
+                    const top = &dfs[depth - 1];
+                    const node = self.nodes[top.node_idx];
+                    if (top.edge_cursor >= node.edge_count) {
+                        depth -= 1;
+                        continue;
+                    }
+
+                    const edge = self.edges[node.first_edge + top.edge_cursor];
+                    top.edge_cursor += 1;
+
+                    if (!top.state.allowed_bytes.contains(edge.byte)) continue;
+
+                    const child_node = self.nodes[edge.child];
+                    if ((child_node.root_mask_flags & active_root_flags) != 0) continue;
+
+                    if (child_node.edge_count == 0 or depth >= dfs.len) {
+                        if (!program.canAdvanceByte(&top.state, edge.byte)) continue;
+                        if (child_node.token_count > 0) {
+                            const tids = self.node_tokens[child_node.first_token .. child_node.first_token + child_node.token_count];
+                            for (tids) |tid| {
+                                if (tid < target_vocab_bits) setTokenAllowed(out_mask, tid);
+                            }
+                        }
+                        continue;
+                    }
+
+                    const dst_frame = &dfs[depth];
+                    if (!program.advanceByteInto(&top.state, edge.byte, &dst_frame.state)) continue;
+
+                    if (child_node.token_count > 0) {
+                        const tids = self.node_tokens[child_node.first_token .. child_node.first_token + child_node.token_count];
+                        for (tids) |tid| {
+                            if (tid < target_vocab_bits) setTokenAllowed(out_mask, tid);
+                        }
+                    }
+
+                    if (dst_frame.state.dropped_stacks == 0 and dst_frame.state.stack_count < MAX_ACTIVE_STACKS) {
+                        const dflags: u8 = @truncate(dst_frame.state.fast_flags & DESC_LOOP_ALL_FLAGS);
+                        if ((child_node.desc_loop_flags & dflags) != 0) {
+                            const desc_start = child_node.first_token + child_node.token_count;
+                            for (self.node_tokens[desc_start..child_node.subtree_token_end]) |tid| {
+                                if (tid < target_vocab_bits) setTokenAllowed(out_mask, tid);
+                            }
+                            continue;
+                        }
+                    }
+
+                    dst_frame.node_idx = edge.child;
+                    dst_frame.edge_cursor = 0;
+                    depth += 1;
+                }
             }
         }
     }
@@ -895,8 +1966,7 @@ pub fn fillAllowedTokenBitmaskDirect(
         const raw = maybe_tok orelse continue;
         if (raw.len == 0) continue;
         if (!state.allowed_bytes.contains(raw[0])) continue;
-        var st = state.*;
-        if (program.advanceBytes(&st, raw)) {
+        if (program.canAdvanceBytes(state, raw)) {
             setTokenAllowed(out_mask, @intCast(idx));
         }
     }
@@ -935,7 +2005,12 @@ fn emitJsonStringChar(prog: *GrammarProgram, after_pc: u16) CompileError!u16 {
     var ascii_set = PLAIN_ASCII_STRING_SET;
     ascii_set.insert(0x7F);
     const cs_ascii = try prog.internCharset(ascii_set);
-    const p_ascii = try prog.emitInst(.{ .kind = .charset, .arg = cs_ascii, .next = after_pc });
+    const p_ascii = try prog.emitInst(.{
+        .kind = .charset,
+        .arg = cs_ascii,
+        .next = after_pc,
+        .fast_flags = INST_CAND_UTF8_JSON_STR,
+    });
 
     var cont_set = ByteSet.empty;
     cont_set.insertRange(0x80, 0xBF);
@@ -1095,7 +2170,7 @@ fn buildJsonBaseRules(prog: *GrammarProgram) CompileError!JsonBaseRules {
         const zero_lit = try prog.emitInst(.{ .kind = .byte, .arg = '0', .next = trail_ws });
         const int_core = try prog.emitInst(.{ .kind = .branch, .arg = zero_lit, .next = nz_start });
 
-        const minus = try prog.emitInst(.{ .kind = .byte, .arg = '-', .next = int_core });
+        const minus = try prog.emitInst(.{ .kind = .byte, .arg = '-', .next = int_core, .fast_flags = INST_JSON_INT_START });
         const opt_minus = try prog.emitInst(.{ .kind = .branch, .arg = minus, .next = int_core });
         prog.rule_entries[r_integer] = opt_minus;
     }
@@ -1135,13 +2210,13 @@ fn buildJsonBaseRules(prog: *GrammarProgram) CompileError!JsonBaseRules {
 
         // Integer core
         const int_loop = try prog.emitInst(.{ .kind = .branch, .arg = 0, .next = opt_frac });
-        const int_more = try prog.emitInst(.{ .kind = .charset, .arg = cs_digit, .next = int_loop });
+        const int_more = try prog.emitInst(.{ .kind = .charset, .arg = cs_digit, .next = int_loop, .fast_flags = INST_JSON_NUM_CONT });
         prog.insts[int_loop].arg = int_more;
         const nz_start = try prog.emitInst(.{ .kind = .charset, .arg = cs_nonzero, .next = int_loop });
         const zero_lit = try prog.emitInst(.{ .kind = .byte, .arg = '0', .next = opt_frac });
         const int_core = try prog.emitInst(.{ .kind = .branch, .arg = zero_lit, .next = nz_start });
 
-        const minus = try prog.emitInst(.{ .kind = .byte, .arg = '-', .next = int_core });
+        const minus = try prog.emitInst(.{ .kind = .byte, .arg = '-', .next = int_core, .fast_flags = INST_JSON_INT_START });
         const opt_minus = try prog.emitInst(.{ .kind = .branch, .arg = minus, .next = int_core });
         prog.rule_entries[r_number] = opt_minus;
     }
@@ -1151,6 +2226,7 @@ fn buildJsonBaseRules(prog: *GrammarProgram) CompileError!JsonBaseRules {
         const end_pc = try prog.emitInst(.{ .kind = .end });
         const trail_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = r_ws, .next = end_pc });
         const t_lit = try emitLiteral(prog, "true", trail_ws);
+        prog.insts[t_lit].fast_flags |= INST_JSON_BOOL_START;
         const f_lit = try emitLiteral(prog, "false", trail_ws);
         prog.rule_entries[r_boolean] = try prog.emitInst(.{ .kind = .branch, .arg = t_lit, .next = f_lit });
     }
@@ -1159,7 +2235,9 @@ fn buildJsonBaseRules(prog: *GrammarProgram) CompileError!JsonBaseRules {
     {
         const end_pc = try prog.emitInst(.{ .kind = .end });
         const trail_ws = try prog.emitInst(.{ .kind = .rule_ref, .arg = r_ws, .next = end_pc });
-        prog.rule_entries[r_null] = try emitLiteral(prog, "null", trail_ws);
+        const null_lit = try emitLiteral(prog, "null", trail_ws);
+        prog.insts[null_lit].fast_flags |= INST_JSON_NULL_START;
+        prog.rule_entries[r_null] = null_lit;
     }
 
     // 7. `any_object ::= '{' ws (string ':' ws any_value (',' ws string ':' ws any_value)*)? '}' ws`
@@ -3198,7 +4276,12 @@ const GbnfCompiler = struct {
                         if (bset.contains(b8)) ascii_only.insert(b8);
                     }
                     const cs_ascii = try self.prog.internCharset(ascii_only);
-                    const p_ascii = try self.prog.emitInst(.{ .kind = .charset, .arg = cs_ascii, .next = after_pc });
+                    const p_ascii = try self.prog.emitInst(.{
+                        .kind = .charset,
+                        .arg = cs_ascii,
+                        .next = after_pc,
+                        .fast_flags = if (ascii_only.isSupersetOf(JSON_ASCII_STRING_SET)) INST_CAND_UTF8_JSON_STR else 0,
+                    });
 
                     var cont_set = ByteSet.empty;
                     cont_set.insertRange(0x80, 0xBF);
@@ -3906,5 +4989,11 @@ test "H1 dialect-aware ThinkingEnvelopeMode JSON/schema/GBNF and DeepSeek/Inklin
         });
         const hy_out = "plan</think:opensource><tool_calls:opensource><tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>\"Osaka\"</arg_value:opensource></tool_call:opensource></tool_calls:opensource>";
         try std.testing.expect(prog.matchesComplete(hy_out));
+    }
+}
+
+test "M9.24 C22 grammar acceleration test suite" {
+    comptime {
+        _ = @import("grammar_accel_test.zig");
     }
 }

@@ -144,6 +144,7 @@ pub const SpecConfig = struct {
 pub const SpecConstraints = struct {
     grammar_program: ?*const grammar_mod.GrammarProgram = null,
     vocab_index: ?*const grammar_mod.VocabIndex = null,
+    pc_mask_cache: ?*grammar_mod.PcMaskCache = null,
     token_slices: ?[]const ?[]const u8 = null,
     token_bytes_fn: ?*const fn (ctx: ?*const anyopaque, token_id: u32) ?[]const u8 = null,
     token_bytes_ctx: ?*const anyopaque = null,
@@ -220,6 +221,9 @@ pub const SpecStats = struct {
     spec_gate_bypassed_tokens: u64 = 0,
     spec_gate_reprobes: u64 = 0,
     spec_gate_bypass_active: bool = false,
+    // M9.24 (`C22`) T=0 constrained greedy bypass telemetry
+    grammar_greedy_bypass_hits: u64 = 0,
+    grammar_greedy_bypass_misses: u64 = 0,
 
     pub fn meanAcceptanceLength(self: *const SpecStats) f64 {
         if (self.rounds == 0) return 0.0;
@@ -1952,6 +1956,7 @@ pub const SpecEngine = struct {
     gpu_sampler_wired_bytes: u64,
     batch_row_reqs: [MAX_TREE_NODES]gpu_sampler_mod.RowRequest,
     vocab_index: ?*const grammar_mod.VocabIndex,
+    pc_mask_cache: ?*grammar_mod.PcMaskCache = null,
     token_slices: ?[]const ?[]const u8,
     token_bytes_fn: ?*const fn (ctx: ?*const anyopaque, token_id: u32) ?[]const u8,
     token_bytes_ctx: ?*const anyopaque,
@@ -1991,6 +1996,9 @@ pub const SpecEngine = struct {
 
     next_pos: u32,
     last_token: u32,
+    /// `M9.24` (`C35`, `R11`): exact prompt tokens skipped on the most recent
+    /// `prefillIncrementalWithOptions` call (`0` on full `prefill` or non-graph).
+    last_reused_prefix_tokens: u32 = 0,
     dspark_last_tap_row: u32 = 0,
     has_prefilled: bool,
     stats: SpecStats,
@@ -2392,17 +2400,19 @@ pub const SpecEngine = struct {
             .gpu_sampler_wired_bytes = gpu_sampler_wired,
             .batch_row_reqs = @splat(.{}),
             .vocab_index = null,
+            .pc_mask_cache = null,
             .token_slices = null,
             .token_bytes_fn = null,
             .token_bytes_ctx = null,
             .eos_token_ids = &.{},
             .grammar_program = null,
-            .grammar_state = undefined,
+            .grammar_state = .{},
             .sampling_params = .{},
             .node_grammar_states = undefined,
             .node_grammar_valid = @splat(true),
             .next_pos = 0,
             .last_token = 0,
+            .last_reused_prefix_tokens = 0,
             .dspark_last_tap_row = 0,
             .has_prefilled = false,
             .stats = stats,
@@ -2437,6 +2447,7 @@ pub const SpecEngine = struct {
     pub fn setConstraints(self: *SpecEngine, opts: SpecConstraints) void {
         self.grammar_program = opts.grammar_program;
         self.vocab_index = opts.vocab_index;
+        self.pc_mask_cache = opts.pc_mask_cache;
         self.token_slices = opts.token_slices;
         self.token_bytes_fn = opts.token_bytes_fn;
         self.token_bytes_ctx = opts.token_bytes_ctx;
@@ -2462,6 +2473,7 @@ pub const SpecEngine = struct {
     pub fn clearConstraints(self: *SpecEngine) void {
         self.grammar_program = null;
         self.vocab_index = null;
+        self.pc_mask_cache = null;
         self.token_slices = null;
         self.token_bytes_fn = null;
         self.token_bytes_ctx = null;
@@ -2551,6 +2563,7 @@ pub const SpecEngine = struct {
         self.pearl_enabled = computeInitialPearlEnabled(self.config, self.small_draft, self.cost_model);
         self.next_pos = 0;
         self.last_token = 0;
+        self.last_reused_prefix_tokens = 0;
         self.dspark_last_tap_row = 0;
         self.has_prefilled = false;
         self.stats = .{};
@@ -2683,7 +2696,7 @@ pub const SpecEngine = struct {
         const words = grammar_mod.bitmaskWordCount(v);
         const mask_out = self.grammar_mask[0..words];
         if (self.vocab_index) |vi| {
-            vi.fillAllowedTokenBitmask(self.grammar_program, st, mask_out);
+            vi.fillAllowedTokenBitmaskCached(self.grammar_program, st, self.pc_mask_cache, mask_out);
         } else if (self.token_slices) |slices| {
             grammar_mod.fillAllowedTokenBitmaskDirect(self.grammar_program, st, slices[0..@min(slices.len, v)], self.eos_token_ids, mask_out);
         } else if (self.token_bytes_fn) |get_fn| {
@@ -2823,6 +2836,40 @@ pub const SpecEngine = struct {
             const raw = get_fn(self.token_bytes_ctx, token_id) orelse return false;
             if (raw.len == 0) return false;
             return prog.advanceBytes(st, raw);
+        }
+        if (self.vocab_index) |vi| {
+            const raw = vi.tokenBytes(token_id);
+            if (raw.len == 0) return false;
+            return prog.advanceBytes(st, raw);
+        }
+        return false;
+    }
+
+    /// Zero-allocation `O(token_bytes)` validity test used by the `T = 0` constrained
+    /// greedy bypass (`M9.24` `C22`, ADR-0035). Never returns `true` for a token that
+    /// `advanceGrammarOnState` would reject.
+    fn isTokenAllowedForState(
+        self: *const SpecEngine,
+        st: *const grammar_mod.GrammarState,
+        token_id: u32,
+    ) bool {
+        const prog = self.grammar_program orelse return true;
+        if (self.isEosTokenId(token_id)) return st.isAccepting();
+        if (self.vocab_index) |vi| {
+            return vi.isTokenAllowed(self.grammar_program, st, token_id);
+        }
+        if (self.token_slices) |slices| {
+            if (token_id >= slices.len) return false;
+            const raw = slices[token_id] orelse return false;
+            if (raw.len == 0) return false;
+            if (!st.allowed_bytes.contains(raw[0])) return false;
+            return prog.canAdvanceBytes(st, raw);
+        }
+        if (self.token_bytes_fn) |get_fn| {
+            const raw = get_fn(self.token_bytes_ctx, token_id) orelse return false;
+            if (raw.len == 0) return false;
+            if (!st.allowed_bytes.contains(raw[0])) return false;
+            return prog.canAdvanceBytes(st, raw);
         }
         return false;
     }
@@ -3024,6 +3071,23 @@ pub const SpecEngine = struct {
 
         const seed_u64: u64 = if (rng) |r| r.int(u64) else 0;
         const v: usize = self.target.vocabSize();
+
+        // M9.24 (`C22`): T=0 constrained greedy bypass — when `T == 0`, no penalties /
+        // logit_bias / logprobs / external mask, and unconstrained argmax is already valid
+        // under grammar, skip full bitmask build & G21 bitmask upload (100% bit-exact).
+        if (self.grammar_program != null and eff_params.isUnconstrainedGreedy() and greedy_tok < v) {
+            if (self.isTokenAllowedForState(&self.grammar_state, greedy_tok)) {
+                var next_st: grammar_mod.GrammarState = undefined;
+                next_st.copyFrom(&self.grammar_state);
+                if (self.advanceGrammarOnState(&next_st, greedy_tok)) {
+                    self.grammar_state.copyFrom(&next_st);
+                    self.stats.grammar_greedy_bypass_hits += 1;
+                    return greedy_tok;
+                }
+            }
+            self.stats.grammar_greedy_bypass_misses += 1;
+        }
+
         var picked: u32 = greedy_tok;
 
         if (self.gpu_sampler) |*gs| {
@@ -3258,6 +3322,7 @@ pub const SpecEngine = struct {
             self.dh_last_shifted_token = first_tok;
         }
         self.has_prefilled = true;
+        self.last_reused_prefix_tokens = 0;
         self.stats.prefill_tokens = prompt_tokens.len;
         self.stats.prefix_reused_tokens = 0;
         self.loop_cd_think.observeTokenBytes(self.tokenBytesForLoopCd(first_tok));
@@ -3555,6 +3620,7 @@ pub const SpecEngine = struct {
             self.dh_last_shifted_token = first_tok;
         }
         self.has_prefilled = true;
+        self.last_reused_prefix_tokens = start_pos;
         self.stats.prefill_tokens = prompt_tokens.len - start_pos;
         self.stats.prefix_reused_tokens = start_pos;
         self.loop_cd_think.observeTokenBytes(self.tokenBytesForLoopCd(first_tok));
@@ -3742,6 +3808,128 @@ pub const SpecEngine = struct {
             }
         }
         return null;
+    }
+
+    /// `M9.24` (`C22`, ADR-0035): Bit-exact `T = 0` grammar-only speculative verification.
+    /// Walks the verified tree from root `0` testing the target's already-computed
+    /// unconstrained `vr.argmax_tokens[u]` via `O(token_bytes)` `isTokenAllowedForState`:
+    /// - When valid (common case), skips full bitmask build & `G21` bitmask upload (`0` GPU frames).
+    /// - Only on rows where unconstrained argmax is disallowed by grammar does it build
+    ///   that single row's bitmask (via `PcMaskCache`) and run single-row constrained argmax.
+    fn verifyGrammarGreedyFastPath(
+        self: *SpecEngine,
+        vr: qwen3.VerifyTreeResult,
+        eff_params: sampling_mod.SamplingParams,
+        out_tokens: []u32,
+    ) RunError!accept_mod.AcceptResult {
+        const v: usize = self.target.vocabSize();
+        const v_u32: u32 = @intCast(v);
+
+        var u: u16 = 0;
+        self.accepted_nodes[0] = 0;
+        var draft_accepted: u16 = 0;
+
+        while (true) {
+            const cand_greedy: u32 = if (u < vr.argmax_tokens.len) vr.argmax_tokens[u] else v_u32;
+            var t: u32 = cand_greedy;
+            var fast_hit = false;
+
+            if (cand_greedy < v_u32 and self.isTokenAllowedForState(&self.grammar_state, cand_greedy)) {
+                var next_st: grammar_mod.GrammarState = undefined;
+                next_st.copyFrom(&self.grammar_state);
+                if (self.advanceGrammarOnState(&next_st, cand_greedy)) {
+                    self.grammar_state.copyFrom(&next_st);
+                    self.stats.grammar_greedy_bypass_hits += 1;
+                    fast_hit = true;
+                }
+            }
+
+            if (!fast_hit) {
+                self.stats.grammar_greedy_bypass_misses += 1;
+                var prev_state: grammar_mod.GrammarState = undefined;
+                prev_state.copyFrom(&self.grammar_state);
+
+                if (prev_state.isRejected()) {
+                    return error.EmptyAllowedSet;
+                }
+
+                const mask = self.fillBitmaskForState(&prev_state);
+                var row_p = eff_params;
+                row_p.allowed_token_mask = mask;
+
+                if (self.gpu_sampler) |*gs| {
+                    const base_bind = self.target.logitsBaseBinding();
+                    const row_bind: metal.BufferBinding = .{
+                        .buffer = base_bind.buffer,
+                        .offset = base_bind.offset + @as(u64, u) * @as(u64, v) * @sizeOf(f16),
+                    };
+                    const g_out = try gs.sampleSync(self.target.gpuCompute(), .{
+                        .logits = row_bind,
+                        .logits_dtype = .f16,
+                        .vocab_size = v_u32,
+                        .params = row_p,
+                        .seen_frequencies = null,
+                        .rng_seed = 0,
+                    }, self.target.timeoutMs());
+                    t = g_out.token_id;
+                } else {
+                    const logits_row = vr.logits_f16[@as(usize, u) * v .. (@as(usize, u) + 1) * v];
+                    var rng_req = rng_mod.RequestRng.initDeterministic(0);
+                    const c_out = try sampling_mod.sampleToken(
+                        f16,
+                        logits_row,
+                        row_p,
+                        &.{},
+                        &rng_req,
+                        .{
+                            .logits_f32 = self.p_res,
+                            .cand_ids = self.sampler_cand_ids,
+                        },
+                    );
+                    t = c_out.token_id;
+                }
+
+                if (!self.advanceGrammarOnState(&self.grammar_state, t)) {
+                    self.grammar_state.copyFrom(&prev_state);
+                    if (draft_accepted == 0) return error.EmptyAllowedSet;
+                    const valid_tok = self.pickFirstAllowedTokenForState(&prev_state, v_u32) orelse {
+                        return error.EmptyAllowedSet;
+                    };
+                    if (!self.advanceGrammarOnState(&self.grammar_state, valid_tok)) {
+                        self.grammar_state.copyFrom(&prev_state);
+                        return error.EmptyAllowedSet;
+                    }
+                    t = valid_tok;
+                    out_tokens[draft_accepted] = t;
+                    return .{
+                        .accepted_node_count = draft_accepted + 1,
+                        .emitted_token_count = draft_accepted + 1,
+                        .draft_accepted = draft_accepted,
+                        .last_accepted_node = u,
+                        .bonus_token = t,
+                    };
+                }
+            }
+
+            if (self.draft_tree.findChild(u, t)) |child| {
+                if (self.node_grammar_valid[child] and (@as(usize, draft_accepted) + 1) < out_tokens.len) {
+                    out_tokens[draft_accepted] = t;
+                    draft_accepted += 1;
+                    self.accepted_nodes[draft_accepted] = child;
+                    u = child;
+                    continue;
+                }
+            }
+
+            out_tokens[draft_accepted] = t;
+            return .{
+                .accepted_node_count = draft_accepted + 1,
+                .emitted_token_count = draft_accepted + 1,
+                .draft_accepted = draft_accepted,
+                .last_accepted_node = u,
+                .bonus_token = t,
+            };
+        }
     }
 
     /// Computes the pre-prune candidate tree cap (`P5.3`): when D7 pruning is enabled,
@@ -4034,7 +4222,7 @@ pub const SpecEngine = struct {
                                         }
                                     }
 
-                                    var dmtp_gram_state = self.grammar_state.snapshot();
+                                    var dmtp_gram_state: grammar_mod.GrammarState = if (grammar_active) self.grammar_state.snapshot() else .{};
                                     const gram_opt: ?accept_mod.GrammarTreeAdapter = if (grammar_active)
                                         self.makeGrammarAdapter(&dmtp_gram_state)
                                     else
@@ -4115,7 +4303,7 @@ pub const SpecEngine = struct {
                                     dp.set3LTargetTaps(taps_buf[0..n_taps], base_pos);
                                 }
                             }
-                            var dp_state = self.grammar_state.snapshot();
+                            var dp_state: grammar_mod.GrammarState = if (grammar_active) self.grammar_state.snapshot() else .{};
                             const pr = if (grammar_active)
                                 try dp.proposeIntoConstrained(
                                     MAX_TREE_NODES,
@@ -4153,7 +4341,7 @@ pub const SpecEngine = struct {
                             defer dfp.config.max_tree_nodes = saved_max_nodes;
                             const g = self.target.graph;
                             const need_taps: usize = dfp.config.num_target_taps;
-                            var df_state = self.grammar_state.snapshot();
+                            var df_state: grammar_mod.GrammarState = if (grammar_active) self.grammar_state.snapshot() else .{};
                             const gpu_taps_opt: ?dflare_dfly.GpuTargetTaps = if (dfp.hasGpu()) blk: {
                                 if (g.dflareGpuTargetTaps()) |gt| {
                                     if (gt.taps.len == need_taps) break :blk gt;
@@ -4226,7 +4414,7 @@ pub const SpecEngine = struct {
                         if (max_allowed_depth >= 1 and candidate_cap > 1) {
                             const g = self.target.graph;
                             const kv_views: []const dflare_dfly.TargetKvLayerView = if (g.m82) |rt| rt.dflyTargetKvViews() else &.{};
-                            var df2_state = self.grammar_state.snapshot();
+                            var df2_state: grammar_mod.GrammarState = if (grammar_active) self.grammar_state.snapshot() else .{};
                             const pr = if (grammar_active)
                                 try df2.proposeIntoConstrained(
                                     MAX_TREE_NODES,
@@ -4455,6 +4643,8 @@ pub const SpecEngine = struct {
                 self.accepted_nodes[0..],
                 out_tokens,
             )
+        else if (grammar_active and eff_params.isUnconstrainedGreedy())
+            try self.verifyGrammarGreedyFastPath(vr, eff_params, out_tokens)
         else if (eff_params.temperature == 0.0 and !eff_params.hasPenalties() and
             self.gpu_sampler != null and verified_nodes <= self.gpu_sampler.?.workspace.spec.max_batch_slots)
             try self.verifyConstrainedGpuBatch(verified_nodes, eff_params, rng, out_tokens)
@@ -12015,4 +12205,206 @@ test "M9.23 R11 SpecEngine incremental prefill (DMTP DraftHead + DFlare): multi-
         oracle_t3[i] = try oracle.stepDecode(oracle_t3[i - 1], @intCast(turn3_branch.len + i - 1));
     }
     try std.testing.expectEqualSlices(u32, &oracle_t3, &t3_out);
+}
+
+test "M9.24 SpecEngine PcMaskCache routing, T=0 isTokenAllowed greedy bypass parity, and last_reused_prefix_tokens tracking" {
+    const allocator = std.testing.allocator;
+    var bundle = try graph.buildSynthLoopDenseBundle(allocator, .{
+        .hidden_size = 128,
+        .vocab_size = 64,
+        .num_layers = 2,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .intermediate_size = 256,
+        .start_layer = 0,
+        .end_layer = 2,
+        .mode = .native_recurrent,
+        .max_loops = 2,
+        .include_early_exit = false,
+        .include_steplora = false,
+    });
+    defer bundle.deinit(allocator);
+
+    const v: usize = bundle.cfg.vocab_size;
+    const vocab = try allocator.alloc(?[]const u8, v);
+    defer allocator.free(vocab);
+    @memset(vocab, "ok");
+    vocab[0] = null; // EOS
+    vocab[1] = "{";
+    vocab[2] = "\"";
+    vocab[3] = "a";
+    vocab[4] = "\":";
+    vocab[5] = "true";
+    vocab[6] = "}";
+    vocab[7] = "</think>";
+    const eos = [_]u32{0};
+
+    var vi = try grammar_mod.VocabIndex.initFromSlices(allocator, vocab, &eos);
+    defer vi.deinit(allocator);
+
+    var pc_cache = try grammar_mod.PcMaskCache.init(allocator, v, 16);
+    defer pc_cache.deinit(allocator);
+
+    // 1. Inside `<think>` (`already_in_think`), almost all tokens (including `"ok"`, `"a"`, etc.)
+    // are valid under grammar -> unconstrained greedy argmax MUST hit the T=0 bypass (`0` bitmasks
+    // built on bypass hits) and match unbypassed `sampleToken` bit-for-bit!
+    const prog_think = try allocator.create(grammar_mod.GrammarProgram);
+    defer allocator.destroy(prog_think);
+    try grammar_mod.compileJsonObjectWithEnvelope(prog_think, .{
+        .thinking_mode = .already_in_think,
+        .think_open = "<think>",
+        .think_close = "</think>",
+    });
+
+    var m_fast = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .startup_canary = false,
+    });
+    defer m_fast.deinit(allocator);
+
+    var m_ref = try graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 64,
+        .max_tree_nodes = 16,
+        .startup_canary = false,
+    });
+    defer m_ref.deinit(allocator);
+
+    var eng_fast = try SpecEngine.initWithGraph(allocator, &m_fast, null, .{
+        .mode = .self_recurrent,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 3,
+        .branch_width = 2,
+        .top_k_per_node = 2,
+        .enable_pruning = false,
+        .temperature = 0.0,
+        .enable_gpu_sampler = true,
+    });
+    defer eng_fast.deinit(allocator);
+
+    var eng_ref = try SpecEngine.initWithGraph(allocator, &m_ref, null, .{
+        .mode = .self_recurrent,
+        .max_tree_nodes = 8,
+        .max_draft_depth = 3,
+        .branch_width = 2,
+        .top_k_per_node = 2,
+        .enable_pruning = false,
+        .temperature = 0.0,
+        .enable_gpu_sampler = false,
+    });
+    defer eng_ref.deinit(allocator);
+
+    // No-grammar engines must keep a defined empty state: DSpark/DFlare/DFly2
+    // proposal paths snapshot this state even when constrained decoding is off.
+    try std.testing.expectEqual(@as(u8, 0), eng_fast.grammar_state.stack_count);
+    try std.testing.expectEqual(@as(u32, 0), eng_fast.grammar_state.dropped_stacks);
+    const empty_grammar_snapshot = eng_fast.grammar_state.snapshot();
+    try std.testing.expectEqual(@as(u8, 0), empty_grammar_snapshot.stack_count);
+
+    // Attach `pc_mask_cache` on `eng_fast`. For `eng_ref`, attach a zero-effect dummy `logit_bias`
+    // (`token 0: 0.0`) so `isUnconstrainedGreedy()` is false and it takes the unbypassed bitmask path!
+    const zero_bias = [_]sampling_mod.LogitBiasEntry{.{ .token_id = 0, .bias = 0.0 }};
+    eng_fast.setConstraints(.{
+        .grammar_program = prog_think,
+        .vocab_index = &vi,
+        .pc_mask_cache = &pc_cache,
+        .token_slices = vocab,
+        .eos_token_ids = &eos,
+        .sampling = .{ .temperature = 0.0 },
+    });
+    eng_ref.setConstraints(.{
+        .grammar_program = prog_think,
+        .vocab_index = &vi,
+        .token_slices = vocab,
+        .eos_token_ids = &eos,
+        .sampling = .{ .temperature = 0.0, .logit_bias = &zero_bias },
+    });
+
+    const prompt1 = [_]u32{ 10, 11, 12, 13, 14, 15 };
+    const f0 = try eng_fast.prefill(&prompt1, null);
+    const r0 = try eng_ref.prefill(&prompt1, null);
+    try std.testing.expectEqual(r0, f0);
+    try std.testing.expectEqual(@as(u32, 0), eng_fast.last_reused_prefix_tokens);
+
+    var fast_toks: [8]u32 = undefined;
+    var ref_toks: [8]u32 = undefined;
+    fast_toks[0] = f0;
+    ref_toks[0] = r0;
+    var fn_n: usize = 1;
+    while (fn_n < fast_toks.len) {
+        const rs = try eng_fast.stepRound(null, fast_toks[fn_n..]);
+        fn_n += rs.emitted_count;
+    }
+    var rn_n: usize = 1;
+    while (rn_n < ref_toks.len) {
+        const rs = try eng_ref.stepRound(null, ref_toks[rn_n..]);
+        rn_n += rs.emitted_count;
+    }
+    try std.testing.expectEqualSlices(u32, &ref_toks, &fast_toks);
+    try std.testing.expect(eng_fast.stats.grammar_greedy_bypass_hits > 0);
+
+    // 2. Strict JSON schema starting at `{`: unconstrained argmax (`"ok"`) is disallowed ->
+    // bypass misses cleanly, builds bitmask via `pc_mask_cache`, and stays 100% bit-exact with `eng_ref`!
+    const prog_schema = try allocator.create(grammar_mod.GrammarProgram);
+    defer allocator.destroy(prog_schema);
+    try grammar_mod.compileJsonSchema(
+        prog_schema,
+        "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"boolean\"}},\"required\":[\"a\"],\"additionalProperties\":false}",
+    );
+
+    pc_cache.reset();
+    eng_fast.setConstraints(.{
+        .grammar_program = prog_schema,
+        .vocab_index = &vi,
+        .pc_mask_cache = &pc_cache,
+        .token_slices = vocab,
+        .eos_token_ids = &eos,
+        .sampling = .{ .temperature = 0.0 },
+    });
+    eng_ref.setConstraints(.{
+        .grammar_program = prog_schema,
+        .vocab_index = &vi,
+        .token_slices = vocab,
+        .eos_token_ids = &eos,
+        .sampling = .{ .temperature = 0.0, .logit_bias = &zero_bias },
+    });
+
+    const sf0 = try eng_fast.prefill(&prompt1, null);
+    const sr0 = try eng_ref.prefill(&prompt1, null);
+    try std.testing.expectEqual(sr0, sf0);
+    try std.testing.expectEqual(@as(u32, 1), sf0); // must force `{`
+    try std.testing.expect(eng_fast.stats.grammar_greedy_bypass_misses > 0);
+    try std.testing.expect(pc_cache.misses > 0);
+
+    // Repeat identical schema prefill -> `pc_mask_cache` must register a warm hit!
+    const hits_before = pc_cache.hits;
+    const sf1 = try eng_fast.prefill(&prompt1, null);
+    try std.testing.expectEqual(sf0, sf1);
+    try std.testing.expect(pc_cache.hits > hits_before);
+
+    // 3. `last_reused_prefix_tokens` tracking across `prefillIncrementalWithOptions` & `prefill` & `reset`.
+    eng_fast.clearConstraints();
+    _ = try eng_fast.prefillIncrementalWithOptions(&prompt1, null, .{ .boundary_snapshot_pos = 4 });
+    try std.testing.expectEqual(@as(u32, 0), eng_fast.last_reused_prefix_tokens);
+
+    const prompt2 = [_]u32{ 10, 11, 12, 13, 14, 15, 20, 21 };
+    _ = try eng_fast.prefillIncrementalWithOptions(&prompt2, null, .{});
+    try std.testing.expectEqual(@as(u32, 6), eng_fast.last_reused_prefix_tokens);
+    try std.testing.expectEqual(@as(u64, 6), eng_fast.stats.prefix_reused_tokens);
+
+    // Branch rollback to boundary snapshot slot 0 (`pos = 4`).
+    const prompt3 = [_]u32{ 10, 11, 12, 13, 30, 31 };
+    _ = try eng_fast.prefillIncrementalWithOptions(&prompt3, null, .{});
+    try std.testing.expectEqual(@as(u32, 4), eng_fast.last_reused_prefix_tokens);
+
+    // Full `prefill` resets `last_reused_prefix_tokens` back to 0.
+    _ = try eng_fast.prefill(&prompt1, null);
+    try std.testing.expectEqual(@as(u32, 0), eng_fast.last_reused_prefix_tokens);
+
+    // `reset()` also resets `last_reused_prefix_tokens` to 0.
+    _ = try eng_fast.prefillIncrementalWithOptions(&prompt2, null, .{});
+    try std.testing.expect(eng_fast.last_reused_prefix_tokens > 0);
+    eng_fast.reset();
+    try std.testing.expectEqual(@as(u32, 0), eng_fast.last_reused_prefix_tokens);
 }
