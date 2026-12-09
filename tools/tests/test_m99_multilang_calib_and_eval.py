@@ -13,6 +13,8 @@ import random
 import shutil
 import stat
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -40,6 +42,34 @@ from aminfer_tools.gsq_rco import gsq_convert
 from aminfer_tools.heat import compute_expert_heat, write_heat_profile
 from aminfer_tools.qwen4_exp import pack_qwen4_checkpoint
 from aminfer_tools.synth import PRESETS, generate_qwen3_bundle
+
+
+def _require_bin_enabled() -> bool:
+    return os.environ.get("AMINFER_REQUIRE_BIN", "0").strip() == "1"
+
+
+def _has_macos_metal_compiler() -> bool:
+    if sys.platform != "darwin" or shutil.which("xcrun") is None:
+        return False
+    res = subprocess.run(
+        ["xcrun", "-sdk", "macosx", "--find", "metal"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+def _missing_multilang_compilers() -> list[str]:
+    missing: list[str] = []
+    for tool in ("python3", "bun", "rustc", "clang++", "go", "zig", "sqlite3"):
+        if shutil.which(tool) is None:
+            missing.append(tool)
+    if not pathlib.Path("/bin/zsh").is_file():
+        missing.append("/bin/zsh")
+    if not _has_macos_metal_compiler():
+        missing.append("xcrun metal (macOS Metal SDK)")
+    return missing
 
 
 def _write_safetensors(
@@ -491,35 +521,7 @@ class TestM99MultilangCalibAndEval(unittest.TestCase):
             self.assertEqual(len(vis_entries), 3)
             self.assertEqual(rdr.by_name["visual.patch_embed.proj.weight"].dtype, DType.BF16)
 
-    def test_eval_coding_suite_self_test_all_10_compilers_and_mock_aminfer(self) -> None:
-        # 1. Verify thinking stripping & code block extraction helpers.
-        raw_think = "<think>Plan: handle unary minus\nand precedence</think>\n```python\ndef expr_eval(s):\n    return 1.0\n```"
-        self.assertEqual(strip_thinking_blocks(raw_think), "```python\ndef expr_eval(s):\n    return 1.0\n```")
-        self.assertEqual(extract_code_block(raw_think, "python"), "def expr_eval(s):\n    return 1.0")
-        self.assertEqual(extract_code_block("reasoning...\n</think>\nSELECT 1;", "sql"), "SELECT 1;")
-        self.assertEqual(
-            extract_code_block("export function f() { return 1; }\n<|endoftext|>", "typescript"),
-            "export function f() { return 1; }",
-        )
-        self.assertEqual(
-            extract_code_block("fn main() {}\n<|im_end|><|endoftext|>\n", "rust"),
-            "fn main() {}",
-        )
-
-        # 2. Verify all 10 real local compilers/interpreters pass via CLI `--self-test` in < 15s!
-        self.assertEqual(len(MULTILANG_EVAL_TASKS), 10)
-        summary_json = self.tmp_dir / "self_test_summary.json"
-        out_buf = io.StringIO()
-        with redirect_stdout(out_buf):
-            rc = cli_main(["eval-coding-suite", "--self-test", "--output", str(summary_json)])
-        self.assertEqual(rc, 0, msg=out_buf.getvalue())
-        doc = json.loads(summary_json.read_text(encoding="utf-8"))
-        self.assertEqual(doc["total_tasks"], 10)
-        self.assertEqual(doc["passed_tasks"], 10)
-        self.assertTrue(doc["all_passed"])
-        self.assertLess(doc["elapsed_s"], 15.0)
-
-        # 3. Verify `eval-coding-suite` against fake `aminfer` binary with `--loop-cd --max-loops 3`.
+    def _make_fake_eval_aminfer(self) -> tuple[pathlib.Path, pathlib.Path]:
         sol_map = {t.prompt: t.reference_solution for t in MULTILANG_EVAL_TASKS}
         sol_file = self.tmp_dir / "ref_solutions.json"
         sol_file.write_text(json.dumps(sol_map), encoding="utf-8")
@@ -545,7 +547,89 @@ class TestM99MultilangCalibAndEval(unittest.TestCase):
 
         dummy_amf = self.tmp_dir / "dummy.amf"
         dummy_amf.write_bytes(b"AMF0")
+        return fake_bin, dummy_amf
 
+    def test_eval_coding_suite_helpers_and_python_mock_aminfer(self) -> None:
+        # 1. Verify thinking stripping & code block extraction helpers (cross-platform).
+        raw_think = "<think>Plan: handle unary minus\nand precedence</think>\n```python\ndef expr_eval(s):\n    return 1.0\n```"
+        self.assertEqual(strip_thinking_blocks(raw_think), "```python\ndef expr_eval(s):\n    return 1.0\n```")
+        self.assertEqual(extract_code_block(raw_think, "python"), "def expr_eval(s):\n    return 1.0")
+        self.assertEqual(extract_code_block("reasoning...\n</think>\nSELECT 1;", "sql"), "SELECT 1;")
+        self.assertEqual(
+            extract_code_block("export function f() { return 1; }\n<|endoftext|>", "typescript"),
+            "export function f() { return 1; }",
+        )
+        self.assertEqual(
+            extract_code_block("fn main() {}\n<|im_end|><|endoftext|>\n", "rust"),
+            "fn main() {}",
+        )
+
+        # 2. Verify Python tasks pass via CLI `--self-test --languages python` on all OSes.
+        self.assertEqual(len(MULTILANG_EVAL_TASKS), 10)
+        summary_json = self.tmp_dir / "self_test_python_summary.json"
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = cli_main([
+                "eval-coding-suite",
+                "--self-test",
+                "--languages", "python",
+                "--output", str(summary_json),
+            ])
+        self.assertEqual(rc, 0, msg=out_buf.getvalue())
+        doc = json.loads(summary_json.read_text(encoding="utf-8"))
+        self.assertEqual(doc["total_tasks"], 2)
+        self.assertEqual(doc["passed_tasks"], 2)
+        self.assertTrue(doc["all_passed"])
+
+        # 3. Verify mock `aminfer` invocation + zero-swap & non-zero-swap regression gate.
+        fake_bin, dummy_amf = self._make_fake_eval_aminfer()
+        rep = run_multilang_coding_suite(
+            aminfer_bin=fake_bin,
+            model_path=dummy_amf,
+            languages=("python",),
+            loop_cd=True,
+            max_loops=3,
+            max_tokens=256,
+        )
+        self.assertTrue(rep.all_passed)
+        self.assertEqual(rep.passed_tasks, 2)
+        self.assertEqual(rep.swapouts_delta, 0)
+        self.assertTrue(rep.no_swap_passed)
+
+        with mock.patch.dict(os.environ, {"FAKE_SWAPOUTS_DELTA": "2"}), redirect_stdout(io.StringIO()):
+            rc_fail = cli_main([
+                "eval-coding-suite",
+                "--aminfer-bin", str(fake_bin),
+                "-m", str(dummy_amf),
+                "--loop-cd",
+                "--max-loops", "3",
+                "--languages", "python",
+            ])
+        self.assertEqual(rc_fail, 1)
+
+    def test_eval_coding_suite_self_test_all_10_compilers_and_mock_aminfer(self) -> None:
+        missing = _missing_multilang_compilers()
+        if missing:
+            msg = f"missing external compiler toolchain(s) for 10-language eval self-test: {', '.join(missing)}"
+            if _require_bin_enabled():
+                self.fail(f"{msg} (AMINFER_REQUIRE_BIN=1)")
+            raise unittest.SkipTest(f"{msg} (set AMINFER_REQUIRE_BIN=1 to require)")
+
+        # 1. Verify all 10 real local compilers/interpreters pass via CLI `--self-test` in < 15s!
+        self.assertEqual(len(MULTILANG_EVAL_TASKS), 10)
+        summary_json = self.tmp_dir / "self_test_summary.json"
+        out_buf = io.StringIO()
+        with redirect_stdout(out_buf):
+            rc = cli_main(["eval-coding-suite", "--self-test", "--output", str(summary_json)])
+        self.assertEqual(rc, 0, msg=out_buf.getvalue())
+        doc = json.loads(summary_json.read_text(encoding="utf-8"))
+        self.assertEqual(doc["total_tasks"], 10)
+        self.assertEqual(doc["passed_tasks"], 10)
+        self.assertTrue(doc["all_passed"])
+        self.assertLess(doc["elapsed_s"], 15.0)
+
+        # 2. Verify all 10 tasks against fake `aminfer` binary with `--loop-cd --max-loops 3`.
+        fake_bin, dummy_amf = self._make_fake_eval_aminfer()
         rep = run_multilang_coding_suite(
             aminfer_bin=fake_bin,
             model_path=dummy_amf,
@@ -557,18 +641,6 @@ class TestM99MultilangCalibAndEval(unittest.TestCase):
         self.assertEqual(rep.passed_tasks, 10)
         self.assertEqual(rep.swapouts_delta, 0)
         self.assertTrue(rep.no_swap_passed)
-
-        # 4. Verify non-zero swapouts_delta fails the regression gate.
-        with mock.patch.dict(os.environ, {"FAKE_SWAPOUTS_DELTA": "2"}), redirect_stdout(io.StringIO()):
-            rc_fail = cli_main([
-                "eval-coding-suite",
-                "--aminfer-bin", str(fake_bin),
-                "-m", str(dummy_amf),
-                "--loop-cd",
-                "--max-loops", "3",
-                "--languages", "python",
-            ])
-        self.assertEqual(rc_fail, 1)
 
     def test_security_hygiene_no_shell_true_pickle_or_hardcoded_volumes(self) -> None:
         import ast
