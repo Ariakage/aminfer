@@ -9987,7 +9987,7 @@ Milestone `M9.22` (`e7f06ae` `R10` `L1`–`L3` hardening, `E1` SARIA selective a
 
 ## M9.24 (C35, C22, R11): Anthropic/Agent Serving Ergonomics and XGrammar Acceleration (2026-12-10)
 
-`M9.24` was implemented in the working tree on the `24 GB` M4 baseline. It combines structured context-limit errors, exact serial `R11` cache-read telemetry, and the `#56` XGrammar-style constrained-decoding acceleration.
+`M9.24` (`9b02717`) was implemented and verified on the `24 GB` M4 baseline. It combines structured context-limit errors, exact serial `R11` cache-read telemetry, and the `#56` XGrammar-style constrained-decoding acceleration.
 
 ### 1. Live HTTP Context-Limit Classification (`Qwen3-0.6B BF16`, `stream:false` / `stream:true`)
 

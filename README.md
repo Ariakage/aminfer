@@ -26,7 +26,7 @@ prices MoE draft trees by the expert bytes they make the GPU read. Beyond the
 initial `Qwen3-30B-A3B` / `Qwen3-14B` baselines, the tiered model roadmap
 targets **`Qwen3.8-Flash-Next`** (`qwen4_exp`: Gated DeltaNet + QSA + 512-expert
 MoE + 51B NVMe PLE), **`Qwen4-35B-A3B`** (`qwen4_moe`: 35B `3:1` GDN/QSA +
-256-expert MoE + 20.48B NVMe PLE, planned in `M9.11`), and
+256-expert MoE + 20.48B NVMe PLE), and
 **`DeepSeek-V4.1-Flash-1017`** (`deepseek41`: 552B Causal Encoder-Decoder MoE +
 196B Engram + CSA2/FP4 KV on 512 GB Ultra and Thunderbolt 5 RDMA clusters); see
 [docs/architecture/model-roadmap.md](docs/architecture/model-roadmap.md). The
