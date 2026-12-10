@@ -1652,6 +1652,17 @@ pub const DiskReloadResult = struct {
     has_gdn_snapshot: bool,
 };
 
+/// Zero-copy view into `DiskPrefixCache`'s `L1`-verified foreground staging
+/// buffers returned by `reloadWithStateBorrowed`. Slices remain valid until
+/// the next foreground `reload*` or `foreground*Scratch` write on this cache.
+pub const BorrowedDiskReload = struct {
+    header: DiskPrefixHeader,
+    kv_bytes: []const u8,
+    gdn_bytes: []const u8,
+    state_bytes: []const u8,
+    has_gdn_snapshot: bool,
+};
+
 pub const DiskPrefixStats = struct {
     spills_enqueued: u64 = 0,
     spills_completed: u64 = 0,
@@ -2328,6 +2339,26 @@ pub const DiskPrefixCache = struct {
         );
     }
 
+    /// Returns the foreground-only `16 KiB`-aligned KV staging buffer for
+    /// caller-side encoding prior to `spillAsync` (never touched by the async
+    /// writer thread, which exclusively accesses `state.slots`). Invalidated by
+    /// any subsequent `reload*` call.
+    pub fn foregroundKvScratch(self: *DiskPrefixCache) []u8 {
+        return self.reload_kv_staging;
+    }
+
+    /// Returns the foreground-only `16 KiB`-aligned GDN staging buffer (never
+    /// touched by the async writer thread).
+    pub fn foregroundGdnScratch(self: *DiskPrefixCache) []u8 {
+        return self.reload_gdn_staging;
+    }
+
+    /// Returns the foreground-only `16 KiB`-aligned v2 state staging buffer
+    /// (never touched by the async writer thread).
+    pub fn foregroundStateScratch(self: *DiskPrefixCache) []u8 {
+        return self.reload_state_staging;
+    }
+
     /// Reloads a persisted v1 or v2 prefix artifact from disk with `F_NOCACHE`
     /// and zero heap allocation. Verifies `.amf` header/directory CRC, format,
     /// quant tag, full header/ext/tokens/KV/GDN/state CRC-32s, and **exact
@@ -2344,6 +2375,68 @@ pub const DiskPrefixCache = struct {
         gdn_dst: ?[]u8,
         state_dst: ?[]u8,
     ) DiskPrefixError!?DiskReloadResult {
+        const borrowed = (try self.reloadIntoStaging(
+            prefix_hash,
+            expected_tokens,
+            expected_format,
+            expected_quant_profile,
+            kv_dst.len,
+            if (gdn_dst) |gd| gd.len else null,
+            if (state_dst) |sd| sd.len else null,
+        )) orelse return null;
+
+        if (borrowed.kv_bytes.len > 0) {
+            @memcpy(kv_dst[0..borrowed.kv_bytes.len], borrowed.kv_bytes);
+        }
+        if (borrowed.gdn_bytes.len > 0) {
+            @memcpy(gdn_dst.?[0..borrowed.gdn_bytes.len], borrowed.gdn_bytes);
+        }
+        if (borrowed.state_bytes.len > 0) {
+            @memcpy(state_dst.?[0..borrowed.state_bytes.len], borrowed.state_bytes);
+        }
+
+        return .{
+            .header = borrowed.header,
+            .kv_bytes_loaded = borrowed.kv_bytes.len,
+            .gdn_bytes_loaded = borrowed.gdn_bytes.len,
+            .state_bytes_loaded = borrowed.state_bytes.len,
+            .has_gdn_snapshot = borrowed.has_gdn_snapshot,
+        };
+    }
+
+    /// Zero-duplicate `L1`-verified reload returning borrowed slices directly
+    /// into `DiskPrefixCache`'s `16 KiB`-aligned staging buffers after full
+    /// header/token/KV/GDN/state CRC-32 validation. Avoids allocating a second
+    /// caller-side KV/state staging copy.
+    pub fn reloadWithStateBorrowed(
+        self: *DiskPrefixCache,
+        prefix_hash: u64,
+        expected_tokens: []const u32,
+        expected_format: DiskKvFormat,
+        expected_quant_profile: u16,
+        expect_state: bool,
+    ) DiskPrefixError!?BorrowedDiskReload {
+        return self.reloadIntoStaging(
+            prefix_hash,
+            expected_tokens,
+            expected_format,
+            expected_quant_profile,
+            self.reload_kv_staging.len,
+            if (self.reload_gdn_staging.len > 0) self.reload_gdn_staging.len else null,
+            if (expect_state) self.reload_state_staging.len else null,
+        );
+    }
+
+    fn reloadIntoStaging(
+        self: *DiskPrefixCache,
+        prefix_hash: u64,
+        expected_tokens: []const u32,
+        expected_format: DiskKvFormat,
+        expected_quant_profile: u16,
+        kv_dst_cap: usize,
+        gdn_dst_cap: ?usize,
+        state_dst_cap: ?usize,
+    ) DiskPrefixError!?BorrowedDiskReload {
         if (expected_tokens.len == 0 or expected_tokens.len > self.max_tokens) return error.InvalidConfig;
 
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -2529,7 +2622,7 @@ pub const DiskPrefixCache = struct {
             kv_blob_usize = std.math.cast(usize, hdr.kv_blob_bytes) orelse return error.BufferTooSmall;
             if (kv_blob_usize > self.reload_kv_staging.len) return error.BufferTooSmall;
             kv_len = @intCast(hdr.kv_data_bytes);
-            if (kv_len > kv_dst.len) return error.BufferTooSmall;
+            if (kv_len > kv_dst_cap) return error.BufferTooSmall;
         }
         var gdn_blob_usize: usize = 0;
         var gdn_len: usize = 0;
@@ -2537,20 +2630,20 @@ pub const DiskPrefixCache = struct {
             gdn_blob_usize = std.math.cast(usize, hdr.gdn_blob_bytes) orelse return error.BufferTooSmall;
             if (gdn_blob_usize > self.reload_gdn_staging.len) return error.BufferTooSmall;
             gdn_len = @intCast(hdr.gdn_state_bytes);
-            const gd = gdn_dst orelse return error.BufferTooSmall;
-            if (gdn_len > gd.len) return error.BufferTooSmall;
+            const gd_cap = gdn_dst_cap orelse return error.BufferTooSmall;
+            if (gdn_len > gd_cap) return error.BufferTooSmall;
         }
         var state_blob_usize: usize = 0;
         var state_len: usize = 0;
         if (hdr.version == DISK_PREFIX_VERSION_V2 and state_ext.state_data_bytes > 0) {
-            const sd = state_dst orelse {
+            const sd_cap = state_dst_cap orelse {
                 self.reloads_miss += 1;
                 return error.FormatMismatch;
             };
             state_blob_usize = std.math.cast(usize, state_ext.state_blob_bytes) orelse return error.BufferTooSmall;
             if (state_blob_usize > self.reload_state_staging.len) return error.BufferTooSmall;
             state_len = std.math.cast(usize, state_ext.state_data_bytes) orelse return error.BufferTooSmall;
-            if (state_len > sd.len) return error.BufferTooSmall;
+            if (state_len > sd_cap) return error.BufferTooSmall;
         }
 
         // 2. Read full token slice blob, verify CRC32, and verify exact token equality.
@@ -2604,23 +2697,14 @@ pub const DiskPrefixCache = struct {
             }
         }
 
-        // 4. All CRCs and exact token equality succeeded: commit staged payload to caller buffers.
-        if (kv_len > 0) {
-            @memcpy(kv_dst[0..kv_len], self.reload_kv_staging[0..kv_len]);
-        }
-        if (gdn_len > 0) {
-            @memcpy(gdn_dst.?[0..gdn_len], self.reload_gdn_staging[0..gdn_len]);
-        }
-        if (state_len > 0) {
-            @memcpy(state_dst.?[0..state_len], self.reload_state_staging[0..state_len]);
-        }
-
+        // 4. All CRCs and exact token equality succeeded: return borrowed slices
+        //    directly into the verified staging buffers.
         self.reloads_hit += 1;
         return .{
             .header = hdr,
-            .kv_bytes_loaded = kv_len,
-            .gdn_bytes_loaded = gdn_len,
-            .state_bytes_loaded = state_len,
+            .kv_bytes = if (kv_len > 0) self.reload_kv_staging[0..kv_len] else &.{},
+            .gdn_bytes = if (gdn_len > 0) self.reload_gdn_staging[0..gdn_len] else &.{},
+            .state_bytes = if (state_len > 0) self.reload_state_staging[0..state_len] else &.{},
             .has_gdn_snapshot = hdr.has_gdn_snapshot != 0,
         };
     }
@@ -5330,4 +5414,62 @@ test "M9.25 DiskPrefixCache.init FailingAllocator with max_state_bytes_per_artif
         .worker_qos = .unspecified,
         .enable_async_worker = true,
     }));
+}
+
+test "M9.25 DiskPrefixCache v2 reloadWithStateBorrowed avoids duplicate buffers and enforces L1 pre-CRC" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/v2_borrowed", .{tmp.sub_path});
+
+    var disk = try DiskPrefixCache.init(gpa, .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = 0x2468_ACE0,
+        .amf_dir_crc32 = 0x1357_9BDF,
+        .max_tokens_per_artifact = 16,
+        .max_kv_bytes_per_artifact = 512,
+        .max_gdn_bytes_per_artifact = 0,
+        .max_state_bytes_per_artifact = 256,
+        .max_pending_spills = 1,
+        .write_chunk_bytes = page.APPLE_PAGE_SIZE,
+        .enable_async_worker = false,
+        .saria = .{ .enabled = false },
+    });
+    defer disk.deinit(gpa);
+
+    const tokens = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    const p_hash = hashBlock(0, &tokens);
+    const kv_scratch = disk.foregroundKvScratch()[0..512];
+    const state_scratch = disk.foregroundStateScratch()[0..256];
+    for (kv_scratch, 0..) |*b, i| b.* = @intCast((i * 11 + 3) & 0xFF);
+    for (state_scratch, 0..) |*b, i| b.* = @intCast((i * 17 + 5) & 0xFF);
+
+    try disk.spillSync(.{
+        .prefix_hash = p_hash,
+        .parent_hash = 0,
+        .tokens = &tokens,
+        .num_kv_layers = 1,
+        .kv_format = .fp16_tile,
+        .quant_profile_tag = 7,
+        .kv_bytes_per_layer = 512,
+        .kv_bytes = kv_scratch,
+        .state_bytes = state_scratch,
+    });
+
+    // Clear foreground scratch before reload to verify reload populates it cleanly.
+    @memset(kv_scratch, 0);
+    @memset(state_scratch, 0);
+
+    const hit = (try disk.reloadWithStateBorrowed(p_hash, &tokens, .fp16_tile, 7, true)).?;
+    try std.testing.expectEqual(@as(usize, 512), hit.kv_bytes.len);
+    try std.testing.expectEqual(@as(usize, 256), hit.state_bytes.len);
+    for (hit.kv_bytes, 0..) |b, i| try std.testing.expectEqual(@as(u8, @intCast((i * 11 + 3) & 0xFF)), b);
+    for (hit.state_bytes, 0..) |b, i| try std.testing.expectEqual(@as(u8, @intCast((i * 17 + 5) & 0xFF)), b);
+    // Reject v2 state artifact when caller specifies `expect_state = false`.
+    try std.testing.expectError(
+        error.FormatMismatch,
+        disk.reloadWithStateBorrowed(p_hash, &tokens, .fp16_tile, 7, false),
+    );
 }

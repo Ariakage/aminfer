@@ -121,11 +121,11 @@ pub const SerialDiskCache = struct {
     kv_format: prefix_cache.DiskKvFormat,
     quant_profile_tag: u16,
     mrope_next_pos_fn: ?*const fn (boundary: u32) u32,
-    kv_buf: []align(page.APPLE_PAGE_SIZE) u8,
-    gdn_buf: []align(page.APPLE_PAGE_SIZE) u8,
+    max_kv_bytes: usize,
+    max_gdn_bytes: usize,
+    max_envelope_bytes: usize,
     target_state_buf: []u8,
     spec_state_buf: []u8,
-    envelope_buf: []u8,
     observed: [OBSERVED_CAPACITY]ObservedPrefix,
     observed_cursor: usize,
     deferred_slots: []DeferredBoundary,
@@ -159,18 +159,6 @@ pub const SerialDiskCache = struct {
         });
         errdefer disk.deinit(allocator);
 
-        const kv_buf = if (cfg.max_kv_bytes > 0)
-            try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), cfg.max_kv_bytes)
-        else
-            emptyPageAlignedSlice();
-        errdefer if (kv_buf.len > 0) allocator.free(kv_buf);
-
-        const gdn_buf = if (cfg.max_gdn_bytes > 0)
-            try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), cfg.max_gdn_bytes)
-        else
-            emptyPageAlignedSlice();
-        errdefer if (gdn_buf.len > 0) allocator.free(gdn_buf);
-
         const target_state_buf = try allocator.alloc(u8, cfg.max_target_state_bytes);
         errdefer allocator.free(target_state_buf);
 
@@ -179,9 +167,6 @@ pub const SerialDiskCache = struct {
         else
             emptySlice(u8);
         errdefer if (spec_state_buf.len > 0) allocator.free(spec_state_buf);
-
-        const envelope_buf = try allocator.alloc(u8, cfg.max_envelope_bytes);
-        errdefer allocator.free(envelope_buf);
 
         const deferred_slots = if (cfg.max_deferred_boundaries > 0)
             try allocator.alloc(DeferredBoundary, cfg.max_deferred_boundaries)
@@ -224,11 +209,11 @@ pub const SerialDiskCache = struct {
             .kv_format = cfg.kv_format,
             .quant_profile_tag = cfg.quant_profile_tag,
             .mrope_next_pos_fn = cfg.mrope_next_pos_fn,
-            .kv_buf = kv_buf,
-            .gdn_buf = gdn_buf,
+            .max_kv_bytes = cfg.max_kv_bytes,
+            .max_gdn_bytes = cfg.max_gdn_bytes,
+            .max_envelope_bytes = cfg.max_envelope_bytes,
             .target_state_buf = target_state_buf,
             .spec_state_buf = spec_state_buf,
-            .envelope_buf = envelope_buf,
             .observed = @splat(.{}),
             .observed_cursor = 0,
             .deferred_slots = deferred_slots,
@@ -256,11 +241,8 @@ pub const SerialDiskCache = struct {
             if (slot.state_buf.len > 0) self.allocator.free(slot.state_buf);
         }
         if (self.deferred_slots.len > 0) self.allocator.free(self.deferred_slots);
-        if (self.gdn_buf.len > 0) self.allocator.free(self.gdn_buf);
-        if (self.kv_buf.len > 0) self.allocator.free(self.kv_buf);
         self.allocator.free(self.target_state_buf);
         if (self.spec_state_buf.len > 0) self.allocator.free(self.spec_state_buf);
-        self.allocator.free(self.envelope_buf);
         self.* = undefined;
     }
 
@@ -447,14 +429,12 @@ pub const SerialDiskCache = struct {
             const end = off + BLOCK_TOKENS;
             const chunk = tokens[off..end];
             const prefix_hash = prefix_cache.hashBlock(parent, chunk);
-            const hit = self.disk.reloadWithState(
+            const hit = self.disk.reloadWithStateBorrowed(
                 prefix_hash,
                 chunk,
                 self.kv_format,
                 self.quant_profile_tag,
-                self.kv_buf,
-                if (self.gdn_buf.len > 0) self.gdn_buf[0..] else null,
-                self.envelope_buf,
+                true,
             ) catch |err| switch (err) {
                 error.CorruptHeader, error.ChecksumMismatch, error.FormatMismatch, error.ModelMismatch, error.BufferTooSmall => {
                     self.last_error = err;
@@ -462,7 +442,7 @@ pub const SerialDiskCache = struct {
                 },
                 else => return err,
             } orelse break;
-            if (hit.state_bytes_loaded == 0) break;
+            if (hit.state_bytes.len == 0) break;
 
             const boundary_u32: u32 = @intCast(end);
             const expected_mrope: u32 = if (media_digest == 0)
@@ -478,7 +458,7 @@ pub const SerialDiskCache = struct {
                 .media_digest = media_digest,
                 .adapter_identity = adapter_identity,
             };
-            const views = envelope_mod.decode(self.envelope_buf[0..hit.state_bytes_loaded], envelope_expected) catch |err| {
+            const views = envelope_mod.decode(hit.state_bytes, envelope_expected) catch |err| {
                 self.last_error = err;
                 break;
             };
@@ -500,7 +480,7 @@ pub const SerialDiskCache = struct {
                 .media_digest = media_digest,
                 .adapter_identity = adapter_identity,
             };
-            self.target.restore(self.target.ctx, self.kv_buf[0..hit.kv_bytes_loaded], views.target, target_expected) catch |err| {
+            self.target.restore(self.target.ctx, hit.kv_bytes, views.target, target_expected) catch |err| {
                 return err;
             };
             if (self.spec) |sc| sc.apply(sc.ctx, views.spec) catch |err| {
@@ -555,7 +535,7 @@ pub const SerialDiskCache = struct {
         const eff_hits = @max(hit_count, prev_seen_count);
         obs.seen_count +|= 1;
 
-        const est_bytes = estimateArtifactBytes(self.kv_buf.len, self.gdn_buf.len, self.envelope_buf.len);
+        const est_bytes = estimateArtifactBytes(self.max_kv_bytes, self.max_gdn_bytes, self.max_envelope_bytes);
         const decision = self.disk.shouldAdmitSpill(.{
             .hit_count = eff_hits,
             .prefix_tokens = boundary,
@@ -571,14 +551,17 @@ pub const SerialDiskCache = struct {
                 if (boundary > BLOCK_TOKENS and !self.isObservedSpilled(parent_hash)) {
                     return false;
                 }
+                const kv_scratch = self.disk.foregroundKvScratch()[0..self.max_kv_bytes];
+                const state_scratch = self.disk.foregroundStateScratch()[0..self.max_envelope_bytes];
+                const gdn_scratch = self.disk.foregroundGdnScratch()[0..self.max_gdn_bytes];
                 const encoded = try self.encodeBoundaryInto(
                     boundary,
                     lookahead_token,
                     resolved_mrope,
                     media_digest,
                     adapter_identity,
-                    self.kv_buf,
-                    self.envelope_buf,
+                    kv_scratch,
+                    state_scratch,
                 );
                 const enqueued = try self.disk.spillAsync(.{
                     .prefix_hash = prefix_hash,
@@ -588,8 +571,8 @@ pub const SerialDiskCache = struct {
                     .kv_format = self.kv_format,
                     .quant_profile_tag = self.quant_profile_tag,
                     .kv_bytes_per_layer = @intCast(encoded.kv_len),
-                    .kv_bytes = self.kv_buf[0..encoded.kv_len],
-                    .gdn_bytes = if (self.gdn_buf.len > 0) self.gdn_buf[0..] else null,
+                    .kv_bytes = kv_scratch[0..encoded.kv_len],
+                    .gdn_bytes = if (gdn_scratch.len > 0) gdn_scratch else null,
                     .state_bytes = encoded.state_bytes,
                 });
                 if (enqueued) {
@@ -662,10 +645,11 @@ pub const SerialDiskCache = struct {
                         .prefix_tokens = slot.boundary,
                         .evict_first = slot.evict_first,
                         .already_spilled = false,
-                        .estimated_bytes = estimateArtifactBytes(slot.kv_len, self.gdn_buf.len, slot.state_len),
+                        .estimated_bytes = estimateArtifactBytes(slot.kv_len, self.max_gdn_bytes, slot.state_len),
                     });
                     if (decision.isAdmitted()) {
-                        const enqueued = self.disk.spillAsync(.{
+                        const gdn_scratch = self.disk.foregroundGdnScratch()[0..self.max_gdn_bytes];
+                        const payload: prefix_cache.DiskSpillPayload = .{
                             .prefix_hash = slot.prefix_hash,
                             .parent_hash = slot.parent_hash,
                             .tokens = &slot.tokens,
@@ -674,13 +658,26 @@ pub const SerialDiskCache = struct {
                             .quant_profile_tag = self.quant_profile_tag,
                             .kv_bytes_per_layer = @intCast(slot.kv_len),
                             .kv_bytes = slot.kv_buf[0..slot.kv_len],
-                            .gdn_bytes = if (self.gdn_buf.len > 0) self.gdn_buf[0..] else null,
+                            .gdn_bytes = if (gdn_scratch.len > 0) gdn_scratch else null,
                             .state_bytes = slot.state_buf[0..slot.state_len],
-                        }) catch |err| {
+                        };
+                        var enqueued = self.disk.spillAsync(payload) catch |err| {
                             self.deferred_spill_errors +|= 1;
                             self.last_error = err;
                             break;
                         };
+                        // When RAM-saving 1-slot pending staging is momentarily
+                        // busy writing the preceding boundary, drain it once so
+                        // multi-boundary `[512, 1024, ...]` promotion succeeds
+                        // without allocating a second 65–107 MiB staging slot.
+                        if (!enqueued) {
+                            self.disk.flush();
+                            enqueued = self.disk.spillAsync(payload) catch |err| {
+                                self.deferred_spill_errors +|= 1;
+                                self.last_error = err;
+                                break;
+                            };
+                        }
                         if (enqueued) {
                             obs.spilled = true;
                             slot.valid = false;
@@ -976,7 +973,68 @@ test "M9.25 SerialDiskCache.init FailingAllocator unwinds cleanly without leak o
             try std.testing.expectEqual(error.OutOfMemory, err);
         }
     }
-    try std.testing.expect(fail_idx > 10 and fail_idx < 64);
+    try std.testing.expect(fail_idx >= 8 and fail_idx < 64);
+}
+
+test "M9.25 SerialDiskCache noteRamReuse drains 1-slot pending queue to promote multi-boundary async chain" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/single_slot_async", .{tmp.sub_path});
+
+    var tokens: [1025]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(12000 + i);
+
+    {
+        var target: TestTarget = .{ .state = 777 };
+        var cache = try SerialDiskCache.init(std.testing.allocator, .{
+            .cache_dir = dir,
+            .amf_header_crc32 = 71,
+            .amf_dir_crc32 = 72,
+            .namespace_seed = 73,
+            .kv_format = .fp16_tile,
+            .max_kv_bytes = 16,
+            .max_target_state_bytes = 8,
+            .max_spec_state_bytes = 0,
+            .max_envelope_bytes = 256,
+            .max_pending_spills = 1,
+            .max_deferred_boundaries = 2,
+            .enable_async_worker = true,
+            .saria = .{ .enabled = true, .min_hit_count = 1, .min_prefix_tokens = BLOCK_TOKENS },
+        }, .{ .ctx = &target, .encode = TestTarget.encode, .restore = TestTarget.restore }, null);
+        defer cache.deinit();
+
+        try std.testing.expect(!(try cache.spillBoundary(tokens[0..512], 512, tokens[512], 512, 0, 0, 0, false)));
+        try std.testing.expect(!(try cache.spillBoundary(tokens[0..1024], 1024, tokens[1024], 1024, 0, 0, 0, false)));
+        try std.testing.expectEqual(@as(u64, 0), cache.stats().spills_completed);
+
+        cache.noteRamReuse(&tokens, 0, 0);
+        cache.flush();
+        try std.testing.expectEqual(@as(u64, 2), cache.stats().spills_completed);
+        try std.testing.expectEqual(@as(u64, 0), cache.deferred_spill_errors);
+    }
+
+    {
+        var cold_target: TestTarget = .{ .state = 777 };
+        var cold_cache = try SerialDiskCache.init(std.testing.allocator, .{
+            .cache_dir = dir,
+            .amf_header_crc32 = 71,
+            .amf_dir_crc32 = 72,
+            .namespace_seed = 73,
+            .kv_format = .fp16_tile,
+            .max_kv_bytes = 16,
+            .max_target_state_bytes = 8,
+            .max_spec_state_bytes = 0,
+            .max_envelope_bytes = 256,
+            .enable_async_worker = false,
+            .saria = .{ .enabled = true, .min_hit_count = 1, .min_prefix_tokens = BLOCK_TOKENS },
+        }, .{ .ctx = &cold_target, .encode = TestTarget.encode, .restore = TestTarget.restore }, null);
+        defer cold_cache.deinit();
+
+        const restored = try cold_cache.restorePrefix(&tokens, 0, 0);
+        try std.testing.expectEqual(@as(u32, 1024), restored.restored_tokens);
+        try std.testing.expectEqual(@as(u32, 2), restored.reloads_hit);
+    }
 }
 
 test "M9.25 SerialDiskCache E1 SARIA preserves root-anchored deferred chain on prompts exceeding slot count" {
