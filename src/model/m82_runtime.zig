@@ -4251,6 +4251,11 @@ pub const M82Runtime = struct {
                 for (0..w0_len) |wi| {
                     win_metas[wi] = layer.experts[cold_list[wi].eid].cold;
                 }
+                if (model.serial_disk_cache) |sdc| sdc.enterDecodeCriticalRead();
+                var w0_critical_active = (model.serial_disk_cache != null);
+                defer if (w0_critical_active) {
+                    if (model.serial_disk_cache) |sdc| sdc.exitDecodeCriticalRead();
+                };
                 var w0_handle = cc.beginPrefetchWindow(win_metas[0..w0_len], win_binds[0..w0_len], &self.stats) catch return error.IoFailed;
 
                 // Encode hot experts and submit asynchronously while window 0 NVMe reads complete!
@@ -4269,6 +4274,10 @@ pub const M82Runtime = struct {
                 // Wait for window 0 NVMe reads (overlapping with GPU hot-expert execution above!),
                 // then ensure hot GPU scratch is complete before dispatching window 0 cold experts.
                 cc.finishPrefetchWindow(&w0_handle, &self.stats) catch return error.IoFailed;
+                if (w0_critical_active) {
+                    if (model.serial_disk_cache) |sdc| sdc.exitDecodeCriticalRead();
+                    w0_critical_active = false;
+                }
                 if (hot_sig_opt) |hsig| {
                     try model.compute.wait(hsig, model.timeout_ms);
                 }
@@ -4289,8 +4298,12 @@ pub const M82Runtime = struct {
                     for (0..w_len) |wi| {
                         win_metas[wi] = layer.experts[cold_list[w_start + wi].eid].cold;
                     }
-                    var wh = cc.beginPrefetchWindow(win_metas[0..w_len], win_binds[0..w_len], &self.stats) catch return error.IoFailed;
-                    cc.finishPrefetchWindow(&wh, &self.stats) catch return error.IoFailed;
+                    {
+                        if (model.serial_disk_cache) |sdc| sdc.enterDecodeCriticalRead();
+                        defer if (model.serial_disk_cache) |sdc| sdc.exitDecodeCriticalRead();
+                        var wh = cc.beginPrefetchWindow(win_metas[0..w_len], win_binds[0..w_len], &self.stats) catch return error.IoFailed;
+                        cc.finishPrefetchWindow(&wh, &self.stats) catch return error.IoFailed;
+                    }
                     const cf = try ensureFrame(model, frame_opt);
                     for (0..w_len) |wi| {
                         try encodeOneGrouped(self, model, cf, cold_list[w_start + wi], win_binds[wi], h, inter, x_row_bytes, m82c.mlp_gate_softcap, m82c.mlp_up_softcap, qf_ptr, tile_b, act_b);

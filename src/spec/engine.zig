@@ -1991,6 +1991,8 @@ pub const SpecEngine = struct {
     dh_valid_prefix_len: u32 = 0,
     dh_max_written_seq_len: u32 = 0,
     dh_last_shifted_token: u32 = 0,
+    // M9.25 (`R10`/`R11`, ADR-0035 Stage 2B) serial disk-prefix boundary capping active
+    serial_disk_active: bool = false,
     spec_gate_test_timing_ctx: ?*anyopaque = null,
     spec_gate_test_timing_fn: ?*const fn (ctx: ?*anyopaque, is_plain_step: bool, round_index: u64) TestTimingSample = null,
 
@@ -2410,6 +2412,7 @@ pub const SpecEngine = struct {
             .sampling_params = .{},
             .node_grammar_states = undefined,
             .node_grammar_valid = @splat(true),
+            .serial_disk_active = false,
             .next_pos = 0,
             .last_token = 0,
             .last_reused_prefix_tokens = 0,
@@ -3372,38 +3375,41 @@ pub const SpecEngine = struct {
         var start_pos: u32 = prep.start_pos;
 
         // Guard DraftHead KV continuity: never allow an unpopulated DraftKV gap `[dh_len .. start_pos)`.
-        if (self.draft_head) |dh| {
-            if (start_pos > 0 and !self.canDraftHeadReuseAt(dh, start_pos)) {
-                g.serial_prefix_stats.hits -|= 1;
-                g.serial_prefix_stats.reused_tokens -|= start_pos;
-                g.serial_prefix_stats.misses += 1;
-                g.resetKvCache();
-                g.setSerialPrefixMediaDigest(opts.media_digest);
-                start_pos = 0;
+        // When `prep.mode == .disk_restore`, `SerialDiskCache.restorePrefix` already atomically
+        // validated and applied DraftHead KV/hidden/root/idx_ring/hc_hidden and DFlare history state.
+        if (prep.mode != .disk_restore) {
+            if (self.draft_head) |dh| {
+                if (start_pos > 0 and !self.canDraftHeadReuseAt(dh, start_pos)) {
+                    g.serial_prefix_stats.hits -|= 1;
+                    g.serial_prefix_stats.reused_tokens -|= start_pos;
+                    g.serial_prefix_stats.misses += 1;
+                    g.resetKvCache();
+                    g.setSerialPrefixMediaDigest(opts.media_digest);
+                    start_pos = 0;
+                }
             }
         }
 
         if (start_pos > 0) {
             self.resetPerTurnState(true);
-            if (self.draft_head) |dh| {
-                dh.seq_len = start_pos;
-                self.dh_valid_prefix_len = start_pos;
-            }
-            if (self.dflare_proposer) |dfp| {
-                if (prep.mode == .snapshot_restore or dfp.ctx_cache_len > start_pos) {
-                    dfp.ctx_cache_len = 0;
-                    dfp.ctx_cache_epoch = 0;
+            if (prep.mode != .disk_restore) {
+                if (self.draft_head) |dh| {
+                    dh.seq_len = start_pos;
+                    self.dh_valid_prefix_len = start_pos;
                 }
-                dfp.base_logits_ready = false;
+                if (self.dflare_proposer) |dfp| {
+                    if (prep.mode == .snapshot_restore or dfp.ctx_cache_len > start_pos) {
+                        dfp.resetDerivedCaches();
+                    }
+                    dfp.base_logits_ready = false;
+                }
             }
         } else {
             self.resetPerTurnState(true);
             if (self.draft_head) |dh| dh.reset();
             if (self.small_draft) |sd| sd.reset();
             if (self.dflare_proposer) |dfp| {
-                dfp.ctx_cache_len = 0;
-                dfp.ctx_cache_epoch = 0;
-                dfp.base_logits_ready = false;
+                dfp.resetDerivedCaches();
             }
             self.dh_valid_prefix_len = 0;
             self.dh_max_written_seq_len = 0;
@@ -3467,18 +3473,34 @@ pub const SpecEngine = struct {
             var take: usize = @min(max_chunk, prompt_tokens.len - start);
             var hit_bndry = false;
             var hit_pre_last = false;
+            var hit_disk_bndry = false;
+            const disk_bndry_opt: ?usize = if (self.serial_disk_active and g.serial_disk_cache != null) blk_db: {
+                const next_b: usize = ((start / 512) + 1) * 512;
+                break :blk_db if (next_b < prompt_tokens.len) next_b else null;
+            } else null;
             if (bndry_pos_opt) |bp| {
                 if (bp > start and start + take >= bp) {
                     take = bp - start;
                     hit_bndry = true;
                 }
             }
-            if (!hit_bndry) {
-                if (pre_last_pos_opt) |pl| {
-                    if (pl > start and start + take >= pl) {
+            if (pre_last_pos_opt) |pl| {
+                if (pl > start and start + take >= pl) {
+                    if (start + take > pl) {
                         take = pl - start;
-                        hit_pre_last = true;
+                        hit_bndry = false;
                     }
+                    hit_pre_last = true;
+                }
+            }
+            if (disk_bndry_opt) |db| {
+                if (db > start and start + take >= db) {
+                    if (start + take > db) {
+                        take = db - start;
+                        hit_bndry = false;
+                        hit_pre_last = false;
+                    }
+                    hit_disk_bndry = true;
                 }
             }
             const is_last = (start + take == prompt_tokens.len);
@@ -3544,7 +3566,11 @@ pub const SpecEngine = struct {
                             first_tok;
                     }
                     const is_final_sub = is_last and (sub + sub_take == take);
-                    const top_k: u32 = if (is_final_sub) self.queryDraftTopK(dh.config.draft_vocab_size) else 0;
+                    const is_disk_bndry_sub = hit_disk_bndry and (sub + sub_take == take);
+                    const top_k: u32 = if (is_final_sub or is_disk_bndry_sub)
+                        self.queryDraftTopK(dh.config.draft_vocab_size)
+                    else
+                        0;
                     const sub_feat: metal.BufferBinding = .{
                         .buffer = feat_base.buffer,
                         .offset = feat_base.offset + @as(u64, sub) * feat_row_bytes,
@@ -3557,6 +3583,34 @@ pub const SpecEngine = struct {
                         top_k,
                     );
                     sub += sub_take;
+                }
+            }
+
+            if (hit_disk_bndry) {
+                const boundary: u32 = @intCast(start + take);
+                self.next_pos = boundary;
+                self.last_token = prompt_tokens[boundary];
+                if (self.draft_head != null) {
+                    self.dh_valid_prefix_len = boundary;
+                    self.dh_max_written_seq_len = @max(self.dh_max_written_seq_len, boundary);
+                    self.dh_last_shifted_token = prompt_tokens[boundary];
+                }
+                if (g.serial_disk_cache) |sdc| {
+                    const adapter_id = g.serialPrefixAdapterIdentity();
+                    if (adapter_id != std.math.maxInt(u64)) {
+                        if (sdc.spillBoundary(
+                            prompt_tokens,
+                            boundary,
+                            prompt_tokens[boundary],
+                            g.mrope_next_pos,
+                            opts.media_digest,
+                            adapter_id,
+                            0,
+                            false,
+                        )) |_| {} else |err| {
+                            g.serial_disk_last_error = err;
+                        }
+                    }
                 }
             }
 
@@ -7023,6 +7077,7 @@ test "M4.5 D11 SpecEngine Secure Enclave TRNG seeds replay bit-exact with explic
 
 test {
     _ = ngram_nvme;
+    _ = @import("serial_disk.zig");
 }
 
 test "M5 C6 SpecEngine with F_NOCACHE NvmeNgramTable produces seed hits and 100% bit-exact T=0 tokens" {
@@ -12407,4 +12462,821 @@ test "M9.24 SpecEngine PcMaskCache routing, T=0 isTokenAllowed greedy bypass par
     try std.testing.expect(eng_fast.last_reused_prefix_tokens > 0);
     eng_fast.reset();
     try std.testing.expectEqual(@as(u32, 0), eng_fast.last_reused_prefix_tokens);
+}
+
+test "M9.25 Stage 2B: GraphModel + 1L qwen4_exp_mtp (4-stream HC + idx ring) SARIA 2-turn disk spill and cold restart bit-exact parity" {
+    const synth_fixtures = @import("../model/graph/synth_fixtures.zig");
+    const runtime_disk = @import("../runtime/serial_disk_cache.zig");
+    const serial_disk = @import("serial_disk.zig");
+    const envelope = @import("../mem/serial_disk_envelope.zig");
+    const gpa = std.testing.allocator;
+
+    const tmp_dir = try graph.makeTestTempDir(gpa, "m925_s2b_qwen4_mtp_bundle");
+    defer {
+        graph.removeTestDir(gpa, tmp_dir);
+        gpa.free(tmp_dir);
+    }
+    const cache_dir = try graph.makeTestTempDir(gpa, "m925_s2b_qwen4_mtp_cache");
+    defer {
+        graph.removeTestDir(gpa, cache_dir);
+        gpa.free(cache_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthDmtpBundle(gpa, .{
+        .use_q4_dmtp = false,
+        .use_q4_codebooks = false,
+        .use_q4_target_experts = false,
+        .seed = 0x925B_0001,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(gpa);
+
+    const vocab = bundle.target.cfg.vocab_size;
+    const h: usize = bundle.target.cfg.hidden_size;
+    const mtp_cfg = try draft_mod.DraftConfig.fromJson(gpa, bundle.mtp_config_json);
+    try std.testing.expect(mtp_cfg.isQwen4ExpMtp());
+    try std.testing.expectEqual(@as(u32, 4), mtp_cfg.hc_count);
+    try std.testing.expect(mtp_cfg.indexer_head_dim > 0);
+
+    var prompt_a: [serial_disk.BLOCK_TOKENS + 12]u32 = undefined;
+    var prompt_b: [serial_disk.BLOCK_TOKENS + 12]u32 = undefined;
+    var prompt_c: [serial_disk.BLOCK_TOKENS + 12]u32 = undefined;
+    var prompt_wrong_la: [serial_disk.BLOCK_TOKENS + 12]u32 = undefined;
+    for (0..prompt_a.len) |i| {
+        const base: u32 = @intCast((i * 7 + 3) % vocab);
+        prompt_a[i] = base;
+        prompt_b[i] = if (i <= serial_disk.BLOCK_TOKENS) base else @intCast((i * 11 + 5) % vocab);
+        prompt_c[i] = if (i <= serial_disk.BLOCK_TOKENS) base else @intCast((i * 13 + 9) % vocab);
+        prompt_wrong_la[i] = if (i < serial_disk.BLOCK_TOKENS)
+            base
+        else if (i == serial_disk.BLOCK_TOKENS)
+            (base + 1) % vocab
+        else
+            @intCast((i * 17 + 1) % vocab);
+    }
+
+    // 1. Cold full-prefill reference decode for `prompt_c` and `prompt_wrong_la`.
+    const n_gen: usize = 12;
+    var ref_out_c: [n_gen]u32 = undefined;
+    var ref_wrong_la_first: u32 = 0;
+    {
+        var ref_model = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .wide,
+            .enable_feature_taps = false,
+            .enable_aux_taps = false,
+            .enable_dflare_taps = false,
+            .startup_canary = false,
+        });
+        defer ref_model.deinit(gpa);
+
+        const ref_cap: usize = @intCast(ref_model.prefillChunkCap());
+        var pos: usize = 0;
+        while (pos < prompt_c.len) {
+            const take = @min(ref_cap, prompt_c.len - pos);
+            const is_last = (pos + take == prompt_c.len);
+            const tok = try ref_model.prefillChunk(prompt_c[pos .. pos + take], @intCast(pos), is_last);
+            if (is_last) ref_out_c[0] = tok;
+            pos += take;
+        }
+        for (1..n_gen) |step| {
+            ref_out_c[step] = try ref_model.stepDecode(ref_out_c[step - 1], @intCast(prompt_c.len + step - 1));
+        }
+
+        ref_model.resetKvCache();
+        pos = 0;
+        while (pos < prompt_wrong_la.len) {
+            const take = @min(ref_cap, prompt_wrong_la.len - pos);
+            const is_last = (pos + take == prompt_wrong_la.len);
+            const tok = try ref_model.prefillChunk(prompt_wrong_la[pos .. pos + take], @intCast(pos), is_last);
+            if (is_last) ref_wrong_la_first = tok;
+            pos += take;
+        }
+    }
+
+    // 2. Writer session: SARIA 2-turn confirmation spills target + 1L qwen4_exp_mtp at 512 tokens.
+    {
+        var target1 = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .wide,
+            .enable_feature_taps = true,
+            .enable_aux_taps = false,
+            .enable_dflare_taps = false,
+            .startup_canary = false,
+        });
+        defer target1.deinit(gpa);
+
+        var dh1 = try draft_mod.DraftHead.loadFromFileForGraph(gpa, &target1, bundle.mtp_amf_path.?, mtp_cfg, .{
+            .placement = .gpu,
+            .max_seq_len = 576,
+            .max_tree_slots = 16,
+        });
+        defer dh1.deinitForGraph(gpa, &target1);
+
+        var eng1 = try SpecEngine.initWithGraph(gpa, &target1, &dh1, .{
+            .mode = .mtp,
+            .max_tree_nodes = 8,
+            .max_draft_depth = 3,
+            .branch_width = 2,
+            .top_k_per_node = 2,
+            .l1_max_draft = 0,
+            .enable_pruning = false,
+            .enable_spec_gate = false,
+            .temperature = 0.0,
+        });
+        defer eng1.deinit(gpa);
+
+        const layout = try graph.disk_prefix.graphTargetLayout(&target1);
+        const spec_bytes = try serial_disk.maxEncodedLen(&eng1, serial_disk.BLOCK_TOKENS);
+        const env_bytes = try envelope.encodedLen(layout.state_bytes, spec_bytes);
+        var cache1 = try runtime_disk.SerialDiskCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = target1.amf_header_crc32,
+            .amf_dir_crc32 = target1.amf_dir_crc32,
+            .namespace_seed = 0x925B_1001,
+            .kv_format = if (layout.num_kv_layers > 0) .fp16_tile else .none,
+            .quant_profile_tag = 0,
+            .max_kv_bytes = layout.kv_bytes,
+            .max_target_state_bytes = layout.state_bytes,
+            .max_spec_state_bytes = spec_bytes,
+            .max_envelope_bytes = env_bytes,
+            .enable_async_worker = true,
+            .saria = .{ .enabled = true, .min_hit_count = 1 },
+        }, graph.disk_prefix.targetCodec(&target1), serial_disk.codec(&eng1));
+        defer cache1.deinit();
+
+        graph.disk_prefix.attachSerialDiskCache(&target1, &cache1);
+        defer graph.disk_prefix.detachSerialDiskCache(&target1);
+        try serial_disk.attach(&eng1);
+        defer serial_disk.detach(&eng1);
+
+        // Turn 1: first sight of 512-token prefix -> SARIA rejects spill.
+        _ = try eng1.prefillIncrementalWithOptions(&prompt_a, null, .{});
+        cache1.flush();
+        try std.testing.expectEqual(@as(?anyerror, null), target1.serial_disk_last_error);
+        try std.testing.expectEqual(@as(u64, 0), cache1.stats().spills_completed);
+        try std.testing.expect(cache1.stats().spills_rejected_low_hits >= 1);
+
+        // Turn 2: repeated 512-token prefix -> SARIA 2-turn confirmation admits spill!
+        eng1.reset();
+        _ = try eng1.prefillIncrementalWithOptions(&prompt_b, null, .{});
+        cache1.flush();
+        try std.testing.expectEqual(@as(?anyerror, null), target1.serial_disk_last_error);
+        try std.testing.expect(cache1.stats().spills_completed >= 1);
+    }
+
+    // 3. Cold restart: brand-new GraphModel + DraftHead + SpecEngine + SerialDiskCache.
+    {
+        var target2 = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .wide,
+            .enable_feature_taps = true,
+            .enable_aux_taps = false,
+            .enable_dflare_taps = false,
+            .startup_canary = false,
+        });
+        defer target2.deinit(gpa);
+
+        var dh2 = try draft_mod.DraftHead.loadFromFileForGraph(gpa, &target2, bundle.mtp_amf_path.?, mtp_cfg, .{
+            .placement = .gpu,
+            .max_seq_len = 576,
+            .max_tree_slots = 16,
+        });
+        defer dh2.deinitForGraph(gpa, &target2);
+
+        var eng2 = try SpecEngine.initWithGraph(gpa, &target2, &dh2, .{
+            .mode = .mtp,
+            .max_tree_nodes = 8,
+            .max_draft_depth = 3,
+            .branch_width = 2,
+            .top_k_per_node = 2,
+            .l1_max_draft = 0,
+            .enable_pruning = false,
+            .enable_spec_gate = false,
+            .temperature = 0.0,
+        });
+        defer eng2.deinit(gpa);
+
+        const layout = try graph.disk_prefix.graphTargetLayout(&target2);
+        const spec_bytes = try serial_disk.maxEncodedLen(&eng2, serial_disk.BLOCK_TOKENS);
+        const env_bytes = try envelope.encodedLen(layout.state_bytes, spec_bytes);
+        var cache2 = try runtime_disk.SerialDiskCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = target2.amf_header_crc32,
+            .amf_dir_crc32 = target2.amf_dir_crc32,
+            .namespace_seed = 0x925B_1001,
+            .kv_format = if (layout.num_kv_layers > 0) .fp16_tile else .none,
+            .quant_profile_tag = 0,
+            .max_kv_bytes = layout.kv_bytes,
+            .max_target_state_bytes = layout.state_bytes,
+            .max_spec_state_bytes = spec_bytes,
+            .max_envelope_bytes = env_bytes,
+            .enable_async_worker = false,
+            .saria = .{ .enabled = true, .min_hit_count = 1 },
+        }, graph.disk_prefix.targetCodec(&target2), serial_disk.codec(&eng2));
+        defer cache2.deinit();
+
+        graph.disk_prefix.attachSerialDiskCache(&target2, &cache2);
+        defer graph.disk_prefix.detachSerialDiskCache(&target2);
+        try serial_disk.attach(&eng2);
+        defer serial_disk.detach(&eng2);
+
+        var spec_out: [n_gen]u32 = undefined;
+        spec_out[0] = try eng2.prefillIncrementalWithOptions(&prompt_c, null, .{});
+        try std.testing.expectEqual(@as(?anyerror, null), target2.serial_disk_last_error);
+        try std.testing.expect(cache2.stats().reloads_hit >= 1);
+        try std.testing.expectEqual(serial_disk.BLOCK_TOKENS, eng2.last_reused_prefix_tokens);
+        try std.testing.expectEqual(@as(u64, serial_disk.BLOCK_TOKENS), eng2.stats.prefix_reused_tokens);
+        try std.testing.expectEqual(@as(u64, prompt_c.len - serial_disk.BLOCK_TOKENS), eng2.stats.prefill_tokens);
+        try std.testing.expectEqual(@as(u32, prompt_c.len), dh2.seq_len);
+        try std.testing.expect(dh2.root_top_k_count > 0);
+
+        // Verify 4-stream HC root hidden pool is populated and finite after disk restore + suffix prefill.
+        const hc_elems: usize = @as(usize, dh2.config.hc_count) * h;
+        var any_hc_nonzero = false;
+        for (dh2.qwen4_hidden_pool_hc_host[0..hc_elems]) |val| {
+            const f: f32 = @floatCast(val);
+            try std.testing.expect(std.math.isFinite(f));
+            if (f != 0.0) any_hc_nonzero = true;
+        }
+        try std.testing.expect(any_hc_nonzero);
+
+        var produced: usize = 1;
+        while (produced < n_gen) {
+            const rs = try eng2.stepRound(null, spec_out[produced..n_gen]);
+            try std.testing.expect(rs.emitted_count >= 1);
+            produced += rs.emitted_count;
+        }
+        try std.testing.expect(eng2.stats.rounds >= 1);
+        try std.testing.expect(eng2.stats.drafted_nodes > eng2.stats.rounds);
+        try std.testing.expectEqualSlices(u32, &ref_out_c, &spec_out);
+
+        // Fail-closed lookahead mismatch guard: same [0..512), different prompt[512] -> must fall back cleanly.
+        eng2.reset();
+        const wrong_first = try eng2.prefillIncrementalWithOptions(&prompt_wrong_la, null, .{});
+        try std.testing.expectEqual(@as(u32, 0), eng2.last_reused_prefix_tokens);
+        try std.testing.expectEqual(ref_wrong_la_first, wrong_first);
+    }
+}
+
+test "M9.25 Stage 2B: GraphModel + DFlare circular ctx-history ring disk spill and cold restart bit-exact parity" {
+    const runtime_disk = @import("../runtime/serial_disk_cache.zig");
+    const serial_disk = @import("serial_disk.zig");
+    const envelope = @import("../mem/serial_disk_envelope.zig");
+    const gpa = std.testing.allocator;
+
+    const cache_dir = try graph.makeTestTempDir(gpa, "m925_s2b_dflare_cache");
+    defer {
+        graph.removeTestDir(gpa, cache_dir);
+        gpa.free(cache_dir);
+    }
+
+    const h: u32 = 64;
+    const v: u32 = 64;
+    const n_layers: u32 = 2;
+    const n_heads: u32 = 2;
+    const n_kv: u32 = 1;
+    const head_dim: u32 = 32;
+    const inter: u32 = 128;
+    const tap_layers = [_]u16{ 0, 1 };
+
+    var bundle = try graph.buildSynthLoopDenseBundle(gpa, .{
+        .hidden_size = h,
+        .vocab_size = v,
+        .num_layers = n_layers,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .intermediate_size = inter,
+        .start_layer = 0,
+        .end_layer = n_layers,
+        .mode = .single_pass,
+        .max_loops = 1,
+    });
+    defer bundle.deinit(gpa);
+
+    // Build shared synthetic 1L DFlare weights.
+    const fc = try gpa.alloc(f32, @as(usize, h) * 2 * h);
+    defer gpa.free(fc);
+    @memset(fc, 0.0);
+    for (0..h) |d| {
+        fc[d * (2 * h) + d] = 0.5;
+        fc[d * (2 * h) + h + d] = 0.5;
+    }
+    const norm_ones = try gpa.alloc(f32, h);
+    defer gpa.free(norm_ones);
+    @memset(norm_ones, 1.0);
+    const wq = try gpa.alloc(f32, @as(usize, n_heads * head_dim) * h);
+    defer gpa.free(wq);
+    @memset(wq, 0.02);
+    const wk = try gpa.alloc(f32, @as(usize, n_kv * head_dim) * h);
+    defer gpa.free(wk);
+    @memset(wk, 0.02);
+    const wv = try gpa.alloc(f32, @as(usize, n_kv * head_dim) * h);
+    defer gpa.free(wv);
+    @memset(wv, 0.02);
+    const wo = try gpa.alloc(f32, @as(usize, h) * (n_heads * head_dim));
+    defer gpa.free(wo);
+    @memset(wo, 0.02);
+    const wgate = try gpa.alloc(f32, @as(usize, inter) * h);
+    defer gpa.free(wgate);
+    @memset(wgate, 0.01);
+    const wup = try gpa.alloc(f32, @as(usize, inter) * h);
+    defer gpa.free(wup);
+    @memset(wup, 0.01);
+    const wdown = try gpa.alloc(f32, @as(usize, h) * inter);
+    defer gpa.free(wdown);
+    @memset(wdown, 0.01);
+    const layer_arr = [_]dflare_dfly.TransformerBlockWeights{.{
+        .in_norm_weight = norm_ones,
+        .q_proj = wq,
+        .k_proj = wk,
+        .v_proj = wv,
+        .o_proj = wo,
+        .post_norm_weight = norm_ones,
+        .mlp_gate_proj = wgate,
+        .mlp_up_proj = wup,
+        .mlp_down_proj = wdown,
+    }};
+    const tok_e = try gpa.alloc(f32, @as(usize, v) * h);
+    defer gpa.free(tok_e);
+    @memset(tok_e, 0.0);
+    for (0..v) |t| tok_e[t * h + (t % h)] = 0.5;
+    const mask_e = try gpa.alloc(f32, h);
+    defer gpa.free(mask_e);
+    @memset(mask_e, 0.1);
+    const lm_h = try gpa.alloc(f32, @as(usize, v) * h);
+    defer gpa.free(lm_h);
+    @memset(lm_h, 0.0);
+    for (0..v) |t| lm_h[t * h + (t % h)] = 1.0;
+
+    const df_cfg: dflare_dfly.DFlareConfig = .{
+        .variant = .dflash2,
+        .dflash_version = 2,
+        .num_layers = 1,
+        .block_size = 4,
+        .top_k_per_pos = 1,
+        .max_tree_nodes = 8,
+        .hidden_size = h,
+        .intermediate_size = inter,
+        .num_attention_heads = n_heads,
+        .num_key_value_heads = n_kv,
+        .head_dim = head_dim,
+        .vocab_size = v,
+        .markov_rank = 0,
+        .num_target_taps = 2,
+        .target_layer_ids = .{ 0, 1, 0, 0, 0, 0, 0, 0 },
+        .rms_eps = 1e-6,
+        .rope_theta = 10_000.0,
+        .sliding_window = 64,
+        .mask_token_id = 0,
+        .temperature = 1.0,
+    };
+
+    var prompt_a: [serial_disk.BLOCK_TOKENS + 10]u32 = undefined;
+    var prompt_c: [serial_disk.BLOCK_TOKENS + 10]u32 = undefined;
+    for (0..prompt_a.len) |i| {
+        const base: u32 = @intCast((i * 5 + 2) % v);
+        prompt_a[i] = base;
+        prompt_c[i] = if (i <= serial_disk.BLOCK_TOKENS) base else @intCast((i * 9 + 7) % v);
+    }
+
+    // 1. Cold full-prefill reference decode.
+    const n_gen: usize = 10;
+    var ref_out: [n_gen]u32 = undefined;
+    {
+        var ref_model = try graph.GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 8,
+            .startup_canary = false,
+        });
+        defer ref_model.deinit(gpa);
+
+        const ref_cap: usize = @intCast(ref_model.prefillChunkCap());
+        var pos: usize = 0;
+        while (pos < prompt_c.len) {
+            const take = @min(ref_cap, prompt_c.len - pos);
+            const is_last = (pos + take == prompt_c.len);
+            const tok = try ref_model.prefillChunk(prompt_c[pos .. pos + take], @intCast(pos), is_last);
+            if (is_last) ref_out[0] = tok;
+            pos += take;
+        }
+        for (1..n_gen) |step| {
+            ref_out[step] = try ref_model.stepDecode(ref_out[step - 1], @intCast(prompt_c.len + step - 1));
+        }
+    }
+
+    // 2. Writer session with circular ring cap 256 (< 512) to exercise ring wrap on spill!
+    {
+        var target1 = try graph.GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 8,
+            .dflare_target_layers = &tap_layers,
+            .dflare_ctx_hist_cap = 256,
+            .startup_canary = false,
+        });
+        defer target1.deinit(gpa);
+
+        var df_ws1 = try dflare_dfly.DFlareWorkspace.init(df_cfg, null);
+        defer df_ws1.deinit();
+        var dfp1 = try dflare_dfly.DFlareProposer.init(gpa, df_cfg, .{
+            .target_fusion_proj = fc,
+            .target_fusion_norm = norm_ones,
+            .final_norm = norm_ones,
+            .mask_embed = mask_e,
+            .tok_embed = tok_e,
+            .layers = &layer_arr,
+            .lm_head = .{ .dense_f32 = lm_h },
+        }, &df_ws1);
+        defer dfp1.deinit();
+        try dfp1.attachGpu(.{
+            .device = target1.device,
+            .library = target1.library,
+            .compute = &target1.compute,
+            .dequant_pipes = &target1.dequant_pipes,
+            .qf_pipes = if (target1.qf_pipes) |*qfp| qfp else null,
+            .target_lm_head = .{
+                .amf_dtype = target1.lm_head.amf_dtype,
+                .group_size = target1.lm_head.group_size,
+                .tensor_scale_per_row = target1.lm_head.tensor_scale_per_row,
+                .weight = target1.lm_head.weight,
+                .params = target1.lm_head.scale_bias,
+                .n = target1.lm_head.n,
+                .k = target1.lm_head.k,
+            },
+            .timeout_ms = target1.timeout_ms,
+        });
+        defer dfp1.detachGpu();
+
+        var eng1 = try SpecEngine.initWithDFlare(gpa, &target1, &dfp1, .{
+            .mode = .dflare,
+            .max_tree_nodes = 8,
+            .max_draft_depth = 4,
+            .temperature = 0.0,
+            .enable_pruning = false,
+            .enable_spec_gate = false,
+        });
+        defer eng1.deinit(gpa);
+
+        const layout = try graph.disk_prefix.graphTargetLayout(&target1);
+        const spec_bytes = try serial_disk.maxEncodedLen(&eng1, serial_disk.BLOCK_TOKENS);
+        const env_bytes = try envelope.encodedLen(layout.state_bytes, spec_bytes);
+        var cache1 = try runtime_disk.SerialDiskCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = target1.amf_header_crc32,
+            .amf_dir_crc32 = target1.amf_dir_crc32,
+            .namespace_seed = 0x925B_2002,
+            .kv_format = if (layout.num_kv_layers > 0) .fp16_tile else .none,
+            .quant_profile_tag = 0,
+            .max_kv_bytes = layout.kv_bytes,
+            .max_target_state_bytes = layout.state_bytes,
+            .max_spec_state_bytes = spec_bytes,
+            .max_envelope_bytes = env_bytes,
+            .enable_async_worker = false,
+            .saria = .{ .enabled = false },
+        }, graph.disk_prefix.targetCodec(&target1), serial_disk.codec(&eng1));
+        defer cache1.deinit();
+
+        graph.disk_prefix.attachSerialDiskCache(&target1, &cache1);
+        defer graph.disk_prefix.detachSerialDiskCache(&target1);
+        try serial_disk.attach(&eng1);
+        defer serial_disk.detach(&eng1);
+
+        _ = try eng1.prefillIncrementalWithOptions(&prompt_a, null, .{});
+        cache1.flush();
+        try std.testing.expectEqual(@as(?anyerror, null), target1.serial_disk_last_error);
+        try std.testing.expect(cache1.stats().spills_completed >= 1);
+    }
+
+    // 3. Cold restart: restore wrapped circular `dflare_ctx_hist` ring, rebuild derived KV cache, verify bit-exact parity.
+    {
+        var target2 = try graph.GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 8,
+            .dflare_target_layers = &tap_layers,
+            .dflare_ctx_hist_cap = 256,
+            .startup_canary = false,
+        });
+        defer target2.deinit(gpa);
+
+        var df_ws2 = try dflare_dfly.DFlareWorkspace.init(df_cfg, null);
+        defer df_ws2.deinit();
+        var dfp2 = try dflare_dfly.DFlareProposer.init(gpa, df_cfg, .{
+            .target_fusion_proj = fc,
+            .target_fusion_norm = norm_ones,
+            .final_norm = norm_ones,
+            .mask_embed = mask_e,
+            .tok_embed = tok_e,
+            .layers = &layer_arr,
+            .lm_head = .{ .dense_f32 = lm_h },
+        }, &df_ws2);
+        defer dfp2.deinit();
+        try dfp2.attachGpu(.{
+            .device = target2.device,
+            .library = target2.library,
+            .compute = &target2.compute,
+            .dequant_pipes = &target2.dequant_pipes,
+            .qf_pipes = if (target2.qf_pipes) |*qfp| qfp else null,
+            .target_lm_head = .{
+                .amf_dtype = target2.lm_head.amf_dtype,
+                .group_size = target2.lm_head.group_size,
+                .tensor_scale_per_row = target2.lm_head.tensor_scale_per_row,
+                .weight = target2.lm_head.weight,
+                .params = target2.lm_head.scale_bias,
+                .n = target2.lm_head.n,
+                .k = target2.lm_head.k,
+            },
+            .timeout_ms = target2.timeout_ms,
+        });
+        defer dfp2.detachGpu();
+
+        var eng2 = try SpecEngine.initWithDFlare(gpa, &target2, &dfp2, .{
+            .mode = .dflare,
+            .max_tree_nodes = 8,
+            .max_draft_depth = 4,
+            .temperature = 0.0,
+            .enable_pruning = false,
+            .enable_spec_gate = false,
+        });
+        defer eng2.deinit(gpa);
+
+        const layout = try graph.disk_prefix.graphTargetLayout(&target2);
+        const spec_bytes = try serial_disk.maxEncodedLen(&eng2, serial_disk.BLOCK_TOKENS);
+        const env_bytes = try envelope.encodedLen(layout.state_bytes, spec_bytes);
+        var cache2 = try runtime_disk.SerialDiskCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = target2.amf_header_crc32,
+            .amf_dir_crc32 = target2.amf_dir_crc32,
+            .namespace_seed = 0x925B_2002,
+            .kv_format = if (layout.num_kv_layers > 0) .fp16_tile else .none,
+            .quant_profile_tag = 0,
+            .max_kv_bytes = layout.kv_bytes,
+            .max_target_state_bytes = layout.state_bytes,
+            .max_spec_state_bytes = spec_bytes,
+            .max_envelope_bytes = env_bytes,
+            .enable_async_worker = false,
+            .saria = .{ .enabled = false },
+        }, graph.disk_prefix.targetCodec(&target2), serial_disk.codec(&eng2));
+        defer cache2.deinit();
+
+        graph.disk_prefix.attachSerialDiskCache(&target2, &cache2);
+        defer graph.disk_prefix.detachSerialDiskCache(&target2);
+        try serial_disk.attach(&eng2);
+        defer serial_disk.detach(&eng2);
+
+        var spec_out: [n_gen]u32 = undefined;
+        spec_out[0] = try eng2.prefillIncrementalWithOptions(&prompt_c, null, .{});
+        try std.testing.expectEqual(@as(?anyerror, null), target2.serial_disk_last_error);
+        try std.testing.expect(cache2.stats().reloads_hit >= 1);
+        try std.testing.expectEqual(serial_disk.BLOCK_TOKENS, eng2.last_reused_prefix_tokens);
+        try std.testing.expectEqual(@as(u32, prompt_c.len), target2.dflare_ctx_hist_len);
+        try std.testing.expect(target2.dflare_ctx_hist_epoch >= 1);
+        // Derived proposer caches remain invalidated until first `stepRound` rebuilds from the restored ring.
+        try std.testing.expectEqual(@as(u32, 0), dfp2.ctx_cache_len);
+
+        var produced: usize = 1;
+        while (produced < n_gen) {
+            const rs = try eng2.stepRound(null, spec_out[produced..n_gen]);
+            try std.testing.expect(rs.emitted_count >= 1);
+            produced += rs.emitted_count;
+        }
+        try std.testing.expect(eng2.stats.dflare_rounds >= 1);
+        try std.testing.expect(eng2.stats.dflare_inserted_nodes > 0);
+        try std.testing.expect(dfp2.ctx_cache_len >= prompt_c.len);
+        try std.testing.expectEqualSlices(u32, &ref_out, &spec_out);
+    }
+}
+
+test "M9.25 Stage 2B: GraphModel + DMTP (1L MTP + DFlash2-HC) disk spill and cold restart bit-exact parity" {
+    const synth_fixtures = @import("../model/graph/synth_fixtures.zig");
+    const runtime_disk = @import("../runtime/serial_disk_cache.zig");
+    const serial_disk = @import("serial_disk.zig");
+    const envelope = @import("../mem/serial_disk_envelope.zig");
+    const gpa = std.testing.allocator;
+
+    const tmp_dir = try graph.makeTestTempDir(gpa, "m925_s2b_dmtp_bundle");
+    defer {
+        graph.removeTestDir(gpa, tmp_dir);
+        gpa.free(tmp_dir);
+    }
+    const cache_dir = try graph.makeTestTempDir(gpa, "m925_s2b_dmtp_cache");
+    defer {
+        graph.removeTestDir(gpa, cache_dir);
+        gpa.free(cache_dir);
+    }
+
+    var bundle = try synth_fixtures.buildSynthDmtpBundle(gpa, .{
+        .use_q4_dmtp = false,
+        .use_q4_codebooks = false,
+        .use_q4_target_experts = false,
+        .seed = 0x925B_0003,
+        .tmp_dir = tmp_dir,
+    });
+    defer bundle.deinit(gpa);
+
+    const vocab = bundle.target.cfg.vocab_size;
+    const mtp_cfg = try draft_mod.DraftConfig.fromJson(gpa, bundle.mtp_config_json);
+
+    var prompt_a: [serial_disk.BLOCK_TOKENS + 10]u32 = undefined;
+    var prompt_c: [serial_disk.BLOCK_TOKENS + 10]u32 = undefined;
+    for (0..prompt_a.len) |i| {
+        const base: u32 = @intCast((i * 11 + 4) % vocab);
+        prompt_a[i] = base;
+        prompt_c[i] = if (i <= serial_disk.BLOCK_TOKENS) base else @intCast((i * 15 + 6) % vocab);
+    }
+
+    // 1. Cold full-prefill reference decode.
+    const n_gen: usize = 10;
+    var ref_out: [n_gen]u32 = undefined;
+    {
+        var ref_model = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .wide,
+            .enable_feature_taps = false,
+            .enable_aux_taps = false,
+            .enable_dflare_taps = false,
+            .startup_canary = false,
+        });
+        defer ref_model.deinit(gpa);
+
+        const ref_cap: usize = @intCast(ref_model.prefillChunkCap());
+        var pos: usize = 0;
+        while (pos < prompt_c.len) {
+            const take = @min(ref_cap, prompt_c.len - pos);
+            const is_last = (pos + take == prompt_c.len);
+            const tok = try ref_model.prefillChunk(prompt_c[pos .. pos + take], @intCast(pos), is_last);
+            if (is_last) ref_out[0] = tok;
+            pos += take;
+        }
+        for (1..n_gen) |step| {
+            ref_out[step] = try ref_model.stepDecode(ref_out[step - 1], @intCast(prompt_c.len + step - 1));
+        }
+    }
+
+    // 2. Writer session: spill target + 1L qwen4_exp_mtp + DFlash2-HC `dflare_ctx_hist` at 512 tokens.
+    {
+        var target1 = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .wide,
+            .enable_feature_taps = true,
+            .enable_aux_taps = false,
+            .enable_dflare_taps = true,
+            .dflare_target_layers = &bundle.target_layer_ids,
+            .startup_canary = false,
+        });
+        defer target1.deinit(gpa);
+
+        var dh1 = try draft_mod.DraftHead.loadFromFileForGraph(gpa, &target1, bundle.mtp_amf_path.?, mtp_cfg, .{
+            .placement = .gpu,
+            .max_seq_len = 576,
+            .max_tree_slots = 16,
+        });
+        defer dh1.deinitForGraph(gpa, &target1);
+
+        const dmtp1 = try LoadedDFlareProposer.loadFromFile(
+            gpa,
+            &target1,
+            bundle.dmtp_amf_path.?,
+            bundle.dmtp_config_json,
+            null,
+            null,
+        );
+        defer dmtp1.deinit(gpa);
+
+        var eng1 = try SpecEngine.initWithDmtp(gpa, &target1, &dh1, dmtp1.proposer(), .{
+            .mode = .dmtp,
+            .max_tree_nodes = 8,
+            .max_draft_depth = 7,
+            .top_k_per_node = 1,
+            .temperature = 0.0,
+            .enable_pruning = false,
+            .enable_spec_gate = false,
+        });
+        defer eng1.deinit(gpa);
+
+        const layout = try graph.disk_prefix.graphTargetLayout(&target1);
+        const spec_bytes = try serial_disk.maxEncodedLen(&eng1, serial_disk.BLOCK_TOKENS);
+        const env_bytes = try envelope.encodedLen(layout.state_bytes, spec_bytes);
+        var cache1 = try runtime_disk.SerialDiskCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = target1.amf_header_crc32,
+            .amf_dir_crc32 = target1.amf_dir_crc32,
+            .namespace_seed = 0x925B_3003,
+            .kv_format = if (layout.num_kv_layers > 0) .fp16_tile else .none,
+            .quant_profile_tag = 0,
+            .max_kv_bytes = layout.kv_bytes,
+            .max_target_state_bytes = layout.state_bytes,
+            .max_spec_state_bytes = spec_bytes,
+            .max_envelope_bytes = env_bytes,
+            .enable_async_worker = false,
+            .saria = .{ .enabled = false },
+        }, graph.disk_prefix.targetCodec(&target1), serial_disk.codec(&eng1));
+        defer cache1.deinit();
+
+        graph.disk_prefix.attachSerialDiskCache(&target1, &cache1);
+        defer graph.disk_prefix.detachSerialDiskCache(&target1);
+        try serial_disk.attach(&eng1);
+        defer serial_disk.detach(&eng1);
+
+        _ = try eng1.prefillIncrementalWithOptions(&prompt_a, null, .{});
+        cache1.flush();
+        try std.testing.expectEqual(@as(?anyerror, null), target1.serial_disk_last_error);
+        try std.testing.expect(cache1.stats().spills_completed >= 1);
+    }
+
+    // 3. Cold restart: restore target + 1L MTP + DFlash2-HC history ring, verify lockstep and bit-exact parity.
+    {
+        var target2 = try graph.GraphModel.loadFromBytes(gpa, bundle.target.amf_bytes, bundle.target.cfg, .{
+            .max_seq_len = 576,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .wide,
+            .enable_feature_taps = true,
+            .enable_aux_taps = false,
+            .enable_dflare_taps = true,
+            .dflare_target_layers = &bundle.target_layer_ids,
+            .startup_canary = false,
+        });
+        defer target2.deinit(gpa);
+
+        var dh2 = try draft_mod.DraftHead.loadFromFileForGraph(gpa, &target2, bundle.mtp_amf_path.?, mtp_cfg, .{
+            .placement = .gpu,
+            .max_seq_len = 576,
+            .max_tree_slots = 16,
+        });
+        defer dh2.deinitForGraph(gpa, &target2);
+
+        const dmtp2 = try LoadedDFlareProposer.loadFromFile(
+            gpa,
+            &target2,
+            bundle.dmtp_amf_path.?,
+            bundle.dmtp_config_json,
+            null,
+            null,
+        );
+        defer dmtp2.deinit(gpa);
+        const dfp2 = dmtp2.proposer();
+
+        var eng2 = try SpecEngine.initWithDmtp(gpa, &target2, &dh2, dfp2, .{
+            .mode = .dmtp,
+            .max_tree_nodes = 8,
+            .max_draft_depth = 7,
+            .top_k_per_node = 1,
+            .temperature = 0.0,
+            .enable_pruning = false,
+            .enable_spec_gate = false,
+        });
+        defer eng2.deinit(gpa);
+
+        const layout = try graph.disk_prefix.graphTargetLayout(&target2);
+        const spec_bytes = try serial_disk.maxEncodedLen(&eng2, serial_disk.BLOCK_TOKENS);
+        const env_bytes = try envelope.encodedLen(layout.state_bytes, spec_bytes);
+        var cache2 = try runtime_disk.SerialDiskCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = target2.amf_header_crc32,
+            .amf_dir_crc32 = target2.amf_dir_crc32,
+            .namespace_seed = 0x925B_3003,
+            .kv_format = if (layout.num_kv_layers > 0) .fp16_tile else .none,
+            .quant_profile_tag = 0,
+            .max_kv_bytes = layout.kv_bytes,
+            .max_target_state_bytes = layout.state_bytes,
+            .max_spec_state_bytes = spec_bytes,
+            .max_envelope_bytes = env_bytes,
+            .enable_async_worker = false,
+            .saria = .{ .enabled = false },
+        }, graph.disk_prefix.targetCodec(&target2), serial_disk.codec(&eng2));
+        defer cache2.deinit();
+
+        graph.disk_prefix.attachSerialDiskCache(&target2, &cache2);
+        defer graph.disk_prefix.detachSerialDiskCache(&target2);
+        try serial_disk.attach(&eng2);
+        defer serial_disk.detach(&eng2);
+
+        var spec_out: [n_gen]u32 = undefined;
+        spec_out[0] = try eng2.prefillIncrementalWithOptions(&prompt_c, null, .{});
+        try std.testing.expectEqual(@as(?anyerror, null), target2.serial_disk_last_error);
+        try std.testing.expect(cache2.stats().reloads_hit >= 1);
+        try std.testing.expectEqual(serial_disk.BLOCK_TOKENS, eng2.last_reused_prefix_tokens);
+        try std.testing.expectEqual(@as(u32, prompt_c.len), dh2.seq_len);
+        try std.testing.expectEqual(@as(u32, prompt_c.len), target2.dflare_ctx_hist_len);
+        try std.testing.expect(target2.dflare_ctx_hist_epoch >= 1);
+        try std.testing.expectEqual(@as(u32, 0), dfp2.ctx_cache_len);
+
+        var produced: usize = 1;
+        while (produced < n_gen) {
+            const rs = try eng2.stepRound(null, spec_out[produced..n_gen]);
+            try std.testing.expect(rs.emitted_count >= 1);
+            produced += rs.emitted_count;
+            try std.testing.expectEqual(eng2.next_pos, dh2.seq_len);
+            try std.testing.expectEqual(eng2.next_pos, target2.dflare_ctx_hist_len);
+        }
+        try std.testing.expect(eng2.stats.dmtp_rounds >= 1);
+        try std.testing.expect(eng2.stats.dmtp_inserted_nodes > 0);
+        try std.testing.expect(dfp2.ctx_cache_len >= prompt_c.len);
+        try std.testing.expectEqualSlices(u32, &ref_out, &spec_out);
+    }
 }

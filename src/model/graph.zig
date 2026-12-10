@@ -12,6 +12,7 @@ const exec_core = @import("graph/exec_core.zig");
 const hybrid_families = @import("graph/hybrid_families.zig");
 const batch_runtime = @import("graph/batch_runtime.zig");
 const synth_fixtures = @import("graph/synth_fixtures.zig");
+pub const disk_prefix = @import("graph/disk_prefix.zig");
 
 // Architecture operator enums & config (`graph/config.zig`)
 pub const BackboneKind = config.BackboneKind;
@@ -80,6 +81,7 @@ test {
         _ = hybrid_families;
         _ = batch_runtime;
         _ = synth_fixtures;
+        _ = disk_prefix;
         _ = @import("graph/predictor.zig");
         _ = @import("graph/tests_core.zig");
         _ = @import("graph/tests_families.zig");

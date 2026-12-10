@@ -1430,6 +1430,8 @@ pub const PrefixCache = struct {
 
 pub const DISK_PREFIX_MAGIC: [8]u8 = .{ 'A', 'M', 'K', 'V', 'P', 'C', '0', '1' };
 pub const DISK_PREFIX_VERSION: u32 = 1;
+pub const DISK_PREFIX_VERSION_V1: u32 = DISK_PREFIX_VERSION;
+pub const DISK_PREFIX_VERSION_V2: u32 = 2;
 
 pub const DiskKvFormat = enum(u8) {
     none = 0,
@@ -1489,6 +1491,8 @@ pub const SpillAdmissionCandidate = struct {
     estimated_bytes: u64 = 0,
 };
 
+pub const SpillCandidate = SpillAdmissionCandidate;
+
 pub const AdmissionDecision = enum(u8) {
     admit = 0,
     reject_already_spilled = 1,
@@ -1547,6 +1551,32 @@ comptime {
     if (@sizeOf(DiskPrefixHeader) != 144) @compileError("DiskPrefixHeader must be 144 bytes");
 }
 
+/// 32-byte v2 extension header placed at page-0 bytes `[144..176)` when
+/// `DiskPrefixHeader.version == DISK_PREFIX_VERSION_V2`. Leaves the v1 144-byte
+/// `DiskPrefixHeader` bit-identical.
+pub const DiskPrefixV2Ext = extern struct {
+    state_offset: u64,
+    state_data_bytes: u64,
+    state_blob_bytes: u64,
+    state_crc32: u32,
+    ext_crc32: u32,
+
+    pub fn computeCrc32(self: *const DiskPrefixV2Ext) u32 {
+        var copy = self.*;
+        copy.ext_crc32 = 0;
+        return amf.crc32(std.mem.asBytes(&copy));
+    }
+};
+
+comptime {
+    if (@sizeOf(DiskPrefixV2Ext) != 32) @compileError("DiskPrefixV2Ext must be 32 bytes");
+    var sum: usize = 0;
+    for (@typeInfo(DiskPrefixV2Ext).@"struct".field_types) |T| {
+        sum += @sizeOf(T);
+    }
+    if (sum != @sizeOf(DiskPrefixV2Ext)) @compileError("DiskPrefixV2Ext must have zero implicit padding");
+}
+
 pub const DiskPrefixError = qos.Error || std.Thread.SpawnError || error{
     Overflow,
     InvalidConfig,
@@ -1581,6 +1611,8 @@ pub const DiskPrefixCacheConfig = struct {
     max_kv_bytes_per_artifact: usize,
     /// Maximum `GDN` recurrent state + `conv1d` snapshot bytes per artifact (`0` if non-GDN).
     max_gdn_bytes_per_artifact: usize = 0,
+    /// Maximum opaque v2 state-envelope bytes per artifact (`0` for v1-only caches).
+    max_state_bytes_per_artifact: usize = 0,
     /// Preallocated 16 KiB-aligned staging slots for async background spills (`1..32`).
     max_pending_spills: u32 = 4,
     /// Chunk granularity (multiple of 16 KiB) between cooperative yields to decode-critical cold reads.
@@ -1609,12 +1641,14 @@ pub const DiskSpillPayload = struct {
     kv_bytes_per_layer: u32,
     kv_bytes: []const u8,
     gdn_bytes: ?[]const u8 = null,
+    state_bytes: ?[]const u8 = null,
 };
 
 pub const DiskReloadResult = struct {
     header: DiskPrefixHeader,
     kv_bytes_loaded: usize,
     gdn_bytes_loaded: usize,
+    state_bytes_loaded: usize = 0,
     has_gdn_snapshot: bool,
 };
 
@@ -1767,10 +1801,12 @@ pub const DiskPrefixCache = struct {
     max_tokens: u32,
     max_kv_bytes: usize,
     max_gdn_bytes: usize,
+    max_state_bytes: usize,
     slot_capacity_bytes: usize,
     reload_scratch: []align(page.APPLE_PAGE_SIZE) u8,
     reload_kv_staging: []align(page.APPLE_PAGE_SIZE) u8,
     reload_gdn_staging: []align(page.APPLE_PAGE_SIZE) u8,
+    reload_state_staging: []align(page.APPLE_PAGE_SIZE) u8,
     orphans_cleaned: u64,
     reloads_hit: u64,
     reloads_miss: u64,
@@ -1861,7 +1897,14 @@ pub const DiskPrefixCache = struct {
             try page.alignUp(cfg.max_gdn_bytes_per_artifact)
         else
             0;
-        const slot_cap = page.APPLE_PAGE_SIZE + max_tok_bytes + max_kv_aligned + max_gdn_aligned;
+        const max_state_aligned = if (cfg.max_state_bytes_per_artifact > 0)
+            try page.alignUp(cfg.max_state_bytes_per_artifact)
+        else
+            0;
+        const slot_cap_1 = std.math.add(usize, page.APPLE_PAGE_SIZE, max_tok_bytes) catch return error.Overflow;
+        const slot_cap_2 = std.math.add(usize, slot_cap_1, max_kv_aligned) catch return error.Overflow;
+        const slot_cap_3 = std.math.add(usize, slot_cap_2, max_gdn_aligned) catch return error.Overflow;
+        const slot_cap = std.math.add(usize, slot_cap_3, max_state_aligned) catch return error.Overflow;
         const reload_scratch_len = @max(page.APPLE_PAGE_SIZE, max_tok_bytes);
 
         const state = try allocator.create(SharedState);
@@ -1892,6 +1935,12 @@ pub const DiskPrefixCache = struct {
         else
             emptyPageAlignedSlice();
         errdefer if (reload_gdn_staging.len > 0) allocator.free(reload_gdn_staging);
+
+        const reload_state_staging = if (max_state_aligned > 0)
+            try allocator.alignedAlloc(u8, .fromByteUnits(page.APPLE_PAGE_SIZE), max_state_aligned)
+        else
+            emptyPageAlignedSlice();
+        errdefer if (reload_state_staging.len > 0) allocator.free(reload_state_staging);
 
         const init_hour = SharedState.monotonicHourIndex();
         state.* = .{
@@ -1945,10 +1994,12 @@ pub const DiskPrefixCache = struct {
             .max_tokens = cfg.max_tokens_per_artifact,
             .max_kv_bytes = cfg.max_kv_bytes_per_artifact,
             .max_gdn_bytes = cfg.max_gdn_bytes_per_artifact,
+            .max_state_bytes = cfg.max_state_bytes_per_artifact,
             .slot_capacity_bytes = slot_cap,
             .reload_scratch = reload_scratch,
             .reload_kv_staging = reload_kv_staging,
             .reload_gdn_staging = reload_gdn_staging,
+            .reload_state_staging = reload_state_staging,
             .orphans_cleaned = 0,
             .reloads_hit = 0,
             .reloads_miss = 0,
@@ -1996,6 +2047,7 @@ pub const DiskPrefixCache = struct {
         const st = self.state;
         self.stopWorkersAndDestroySync();
 
+        if (self.reload_state_staging.len > 0) allocator.free(self.reload_state_staging);
         if (self.reload_gdn_staging.len > 0) allocator.free(self.reload_gdn_staging);
         if (self.reload_kv_staging.len > 0) allocator.free(self.reload_kv_staging);
         allocator.free(self.reload_scratch);
@@ -2255,6 +2307,7 @@ pub const DiskPrefixCache = struct {
     /// heap allocation. Verifies `.amf` header/directory CRC, format, quant tag,
     /// full header/tokens/KV/GDN CRC-32s, and **exact token-slice equality**
     /// (`0` hash-collision risk). Returns `null` on miss or collision rejection.
+    /// Rejects v2 state-bearing artifacts with `error.FormatMismatch`.
     pub fn reload(
         self: *DiskPrefixCache,
         prefix_hash: u64,
@@ -2263,6 +2316,33 @@ pub const DiskPrefixCache = struct {
         expected_quant_profile: u16,
         kv_dst: []u8,
         gdn_dst: ?[]u8,
+    ) DiskPrefixError!?DiskReloadResult {
+        return self.reloadWithState(
+            prefix_hash,
+            expected_tokens,
+            expected_format,
+            expected_quant_profile,
+            kv_dst,
+            gdn_dst,
+            null,
+        );
+    }
+
+    /// Reloads a persisted v1 or v2 prefix artifact from disk with `F_NOCACHE`
+    /// and zero heap allocation. Verifies `.amf` header/directory CRC, format,
+    /// quant tag, full header/ext/tokens/KV/GDN/state CRC-32s, and **exact
+    /// token-slice equality** (`0` hash-collision risk) BEFORE touching caller
+    /// `kv_dst`, `gdn_dst`, or `state_dst` (`L1`). Returns `null` on miss or
+    /// collision rejection.
+    pub fn reloadWithState(
+        self: *DiskPrefixCache,
+        prefix_hash: u64,
+        expected_tokens: []const u32,
+        expected_format: DiskKvFormat,
+        expected_quant_profile: u16,
+        kv_dst: []u8,
+        gdn_dst: ?[]u8,
+        state_dst: ?[]u8,
     ) DiskPrefixError!?DiskReloadResult {
         if (expected_tokens.len == 0 or expected_tokens.len > self.max_tokens) return error.InvalidConfig;
 
@@ -2300,7 +2380,7 @@ pub const DiskPrefixCache = struct {
             return error.CorruptHeader;
         }
 
-        // 1. Read and validate page 0 header.
+        // 1. Read and validate page 0 header (and v2 extension record if present).
         const page0 = self.reload_scratch[0..page.APPLE_PAGE_SIZE];
         try diskPreadExact(fd, page0, 0);
         self.bytes_read += page.APPLE_PAGE_SIZE;
@@ -2309,7 +2389,7 @@ pub const DiskPrefixCache = struct {
         @memcpy(std.mem.asBytes(&hdr), page0[0..@sizeOf(DiskPrefixHeader)]);
 
         if (!std.mem.eql(u8, &hdr.magic, &DISK_PREFIX_MAGIC) or
-            hdr.version != DISK_PREFIX_VERSION or
+            (hdr.version != DISK_PREFIX_VERSION_V1 and hdr.version != DISK_PREFIX_VERSION_V2) or
             hdr.page_size != page.APPLE_PAGE_SIZE)
         {
             self.reloads_rejected_corrupt += 1;
@@ -2342,21 +2422,40 @@ pub const DiskPrefixCache = struct {
             return null;
         }
 
+        var state_ext: DiskPrefixV2Ext = std.mem.zeroes(DiskPrefixV2Ext);
+        if (hdr.version == DISK_PREFIX_VERSION_V2) {
+            const ext_start = @sizeOf(DiskPrefixHeader);
+            @memcpy(std.mem.asBytes(&state_ext), page0[ext_start .. ext_start + @sizeOf(DiskPrefixV2Ext)]);
+            if (state_ext.computeCrc32() != state_ext.ext_crc32) {
+                self.reloads_rejected_corrupt += 1;
+                return error.ChecksumMismatch;
+            }
+        }
+
         // Validate aligned section geometry without u64 wrap-around.
         const tok_raw_bytes: u64 = @as(u64, hdr.token_count) * @sizeOf(u32);
-        const expected_tok_blob: u64 = page.alignUp(@intCast(tok_raw_bytes)) catch {
+        const expected_tok_blob: u64 = page.alignUp(std.math.cast(usize, tok_raw_bytes) orelse {
+            self.reloads_rejected_corrupt += 1;
+            return error.CorruptHeader;
+        }) catch {
             self.reloads_rejected_corrupt += 1;
             return error.CorruptHeader;
         };
         const expected_kv_blob: u64 = if (hdr.kv_data_bytes > 0)
-            page.alignUp(@intCast(hdr.kv_data_bytes)) catch {
+            page.alignUp(std.math.cast(usize, hdr.kv_data_bytes) orelse {
+                self.reloads_rejected_corrupt += 1;
+                return error.CorruptHeader;
+            }) catch {
                 self.reloads_rejected_corrupt += 1;
                 return error.CorruptHeader;
             }
         else
             0;
         const expected_gdn_blob: u64 = if (hdr.has_gdn_snapshot != 0 and hdr.gdn_state_bytes > 0)
-            page.alignUp(@intCast(hdr.gdn_state_bytes)) catch {
+            page.alignUp(std.math.cast(usize, hdr.gdn_state_bytes) orelse {
+                self.reloads_rejected_corrupt += 1;
+                return error.CorruptHeader;
+            }) catch {
                 self.reloads_rejected_corrupt += 1;
                 return error.CorruptHeader;
             }
@@ -2370,6 +2469,10 @@ pub const DiskPrefixCache = struct {
             self.reloads_rejected_corrupt += 1;
             return error.CorruptHeader;
         };
+        const expected_state_offset = std.math.add(u64, expected_gdn_offset, hdr.gdn_blob_bytes) catch {
+            self.reloads_rejected_corrupt += 1;
+            return error.CorruptHeader;
+        };
         const sum_tok = std.math.add(u64, page.APPLE_PAGE_SIZE, hdr.tokens_blob_bytes) catch {
             self.reloads_rejected_corrupt += 1;
             return error.CorruptHeader;
@@ -2378,10 +2481,36 @@ pub const DiskPrefixCache = struct {
             self.reloads_rejected_corrupt += 1;
             return error.CorruptHeader;
         };
-        const expected_file_size = std.math.add(u64, sum_kv, hdr.gdn_blob_bytes) catch {
+        const sum_gdn = std.math.add(u64, sum_kv, hdr.gdn_blob_bytes) catch {
             self.reloads_rejected_corrupt += 1;
             return error.CorruptHeader;
         };
+
+        var expected_file_size: u64 = sum_gdn;
+        if (hdr.version == DISK_PREFIX_VERSION_V2) {
+            const expected_state_blob: u64 = if (state_ext.state_data_bytes > 0)
+                page.alignUp(std.math.cast(usize, state_ext.state_data_bytes) orelse {
+                    self.reloads_rejected_corrupt += 1;
+                    return error.CorruptHeader;
+                }) catch {
+                    self.reloads_rejected_corrupt += 1;
+                    return error.CorruptHeader;
+                }
+            else
+                0;
+            if (state_ext.state_offset != expected_state_offset or
+                state_ext.state_blob_bytes != expected_state_blob or
+                (state_ext.state_data_bytes == 0 and state_ext.state_crc32 != 0))
+            {
+                self.reloads_rejected_corrupt += 1;
+                return error.CorruptHeader;
+            }
+            expected_file_size = std.math.add(u64, sum_gdn, state_ext.state_blob_bytes) catch {
+                self.reloads_rejected_corrupt += 1;
+                return error.CorruptHeader;
+            };
+        }
+
         if (hdr.tokens_offset != page.APPLE_PAGE_SIZE or
             hdr.tokens_blob_bytes != expected_tok_blob or
             hdr.kv_offset != expected_kv_offset or
@@ -2411,6 +2540,18 @@ pub const DiskPrefixCache = struct {
             const gd = gdn_dst orelse return error.BufferTooSmall;
             if (gdn_len > gd.len) return error.BufferTooSmall;
         }
+        var state_blob_usize: usize = 0;
+        var state_len: usize = 0;
+        if (hdr.version == DISK_PREFIX_VERSION_V2 and state_ext.state_data_bytes > 0) {
+            const sd = state_dst orelse {
+                self.reloads_miss += 1;
+                return error.FormatMismatch;
+            };
+            state_blob_usize = std.math.cast(usize, state_ext.state_blob_bytes) orelse return error.BufferTooSmall;
+            if (state_blob_usize > self.reload_state_staging.len) return error.BufferTooSmall;
+            state_len = std.math.cast(usize, state_ext.state_data_bytes) orelse return error.BufferTooSmall;
+            if (state_len > sd.len) return error.BufferTooSmall;
+        }
 
         // 2. Read full token slice blob, verify CRC32, and verify exact token equality.
         const tok_blob_usize: usize = @intCast(hdr.tokens_blob_bytes);
@@ -2429,9 +2570,10 @@ pub const DiskPrefixCache = struct {
             return null;
         }
 
-        // 3. L1 hardening: stream KV & GDN blobs into 16 KiB-aligned staging buffers
-        //    and validate BOTH CRC-32s with ARMv8 HW `amf.crc32` BEFORE touching caller
-        //    `kv_dst` / `gdn_dst` (prevents silent corruption on `ChecksumMismatch`).
+        // 3. L1 hardening: stream KV, GDN, AND v2 state blobs into 16 KiB-aligned
+        //    staging buffers and validate ALL THREE CRC-32s with ARMv8 HW
+        //    `amf.crc32` BEFORE touching caller `kv_dst` / `gdn_dst` / `state_dst`
+        //    (prevents silent corruption on `ChecksumMismatch`).
         if (kv_blob_usize > 0) {
             const kv_stage = self.reload_kv_staging[0..kv_blob_usize];
             try diskPreadExact(fd, kv_stage, hdr.kv_offset);
@@ -2452,6 +2594,16 @@ pub const DiskPrefixCache = struct {
             }
         }
 
+        if (state_blob_usize > 0) {
+            const state_stage = self.reload_state_staging[0..state_blob_usize];
+            try diskPreadExact(fd, state_stage, state_ext.state_offset);
+            self.bytes_read += state_blob_usize;
+            if (amf.crc32(state_stage) != state_ext.state_crc32) {
+                self.reloads_rejected_corrupt += 1;
+                return error.ChecksumMismatch;
+            }
+        }
+
         // 4. All CRCs and exact token equality succeeded: commit staged payload to caller buffers.
         if (kv_len > 0) {
             @memcpy(kv_dst[0..kv_len], self.reload_kv_staging[0..kv_len]);
@@ -2459,12 +2611,16 @@ pub const DiskPrefixCache = struct {
         if (gdn_len > 0) {
             @memcpy(gdn_dst.?[0..gdn_len], self.reload_gdn_staging[0..gdn_len]);
         }
+        if (state_len > 0) {
+            @memcpy(state_dst.?[0..state_len], self.reload_state_staging[0..state_len]);
+        }
 
         self.reloads_hit += 1;
         return .{
             .header = hdr,
             .kv_bytes_loaded = kv_len,
             .gdn_bytes_loaded = gdn_len,
+            .state_bytes_loaded = state_len,
             .has_gdn_snapshot = hdr.has_gdn_snapshot != 0,
         };
     }
@@ -2509,9 +2665,12 @@ pub const DiskPrefixCache = struct {
         const kv_blob_bytes = if (payload.kv_bytes.len > 0) try page.alignUp(payload.kv_bytes.len) else 0;
         const gdn_slice = payload.gdn_bytes orelse &.{};
         const gdn_blob_bytes = if (gdn_slice.len > 0) try page.alignUp(gdn_slice.len) else 0;
+        const state_slice = payload.state_bytes orelse &.{};
+        const state_blob_bytes = if (state_slice.len > 0) try page.alignUp(state_slice.len) else 0;
         const sum1 = std.math.add(usize, page.APPLE_PAGE_SIZE, tok_blob_bytes) catch return error.PayloadTooLarge;
         const sum2 = std.math.add(usize, sum1, kv_blob_bytes) catch return error.PayloadTooLarge;
-        return std.math.add(usize, sum2, gdn_blob_bytes) catch return error.PayloadTooLarge;
+        const sum3 = std.math.add(usize, sum2, gdn_blob_bytes) catch return error.PayloadTooLarge;
+        return std.math.add(usize, sum3, state_blob_bytes) catch return error.PayloadTooLarge;
     }
 
     fn validatePayload(self: *const DiskPrefixCache, payload: DiskSpillPayload) DiskPrefixError!void {
@@ -2521,6 +2680,9 @@ pub const DiskPrefixCache = struct {
         if (payload.kv_bytes.len > self.max_kv_bytes) return error.PayloadTooLarge;
         if (payload.gdn_bytes) |gb| {
             if (gb.len > self.max_gdn_bytes) return error.PayloadTooLarge;
+        }
+        if (payload.state_bytes) |sb| {
+            if (sb.len > self.max_state_bytes) return error.PayloadTooLarge;
         }
     }
 
@@ -2536,11 +2698,16 @@ pub const DiskPrefixCache = struct {
         const gdn_slice = payload.gdn_bytes orelse &.{};
         const has_gdn: u8 = if (gdn_slice.len > 0) 1 else 0;
         const gdn_blob_bytes = if (gdn_slice.len > 0) try page.alignUp(gdn_slice.len) else 0;
+        const state_slice = payload.state_bytes orelse &.{};
+        const has_state = state_slice.len > 0;
+        const state_blob_bytes = if (has_state) try page.alignUp(state_slice.len) else 0;
 
         const tokens_offset: usize = page.APPLE_PAGE_SIZE;
-        const kv_offset: usize = tokens_offset + tok_blob_bytes;
-        const gdn_offset: usize = if (has_gdn != 0) kv_offset + kv_blob_bytes else 0;
-        const total_bytes: usize = kv_offset + kv_blob_bytes + gdn_blob_bytes;
+        const kv_offset: usize = std.math.add(usize, tokens_offset, tok_blob_bytes) catch return error.PayloadTooLarge;
+        const gdn_base_offset: usize = std.math.add(usize, kv_offset, kv_blob_bytes) catch return error.PayloadTooLarge;
+        const gdn_offset: usize = if (has_gdn != 0) gdn_base_offset else 0;
+        const state_base_offset: usize = std.math.add(usize, gdn_base_offset, gdn_blob_bytes) catch return error.PayloadTooLarge;
+        const total_bytes: usize = std.math.add(usize, state_base_offset, state_blob_bytes) catch return error.PayloadTooLarge;
         if (total_bytes > buf.len) return error.PayloadTooLarge;
 
         @memset(buf[0..total_bytes], 0);
@@ -2560,9 +2727,15 @@ pub const DiskPrefixCache = struct {
             gdn_crc = amf.crc32(buf[gdn_offset .. gdn_offset + gdn_blob_bytes]);
         }
 
+        var state_crc: u32 = 0;
+        if (has_state) {
+            @memcpy(buf[state_base_offset .. state_base_offset + state_slice.len], state_slice);
+            state_crc = amf.crc32(buf[state_base_offset .. state_base_offset + state_blob_bytes]);
+        }
+
         var hdr: DiskPrefixHeader = .{
             .magic = DISK_PREFIX_MAGIC,
-            .version = DISK_PREFIX_VERSION,
+            .version = if (has_state) DISK_PREFIX_VERSION_V2 else DISK_PREFIX_VERSION_V1,
             .page_size = page.APPLE_PAGE_SIZE,
             .amf_header_crc32 = amf_header_crc32,
             .amf_dir_crc32 = amf_dir_crc32,
@@ -2590,6 +2763,20 @@ pub const DiskPrefixCache = struct {
         };
         hdr.header_crc32 = hdr.computeCrc32();
         @memcpy(buf[0..@sizeOf(DiskPrefixHeader)], std.mem.asBytes(&hdr));
+
+        if (has_state) {
+            var ext: DiskPrefixV2Ext = .{
+                .state_offset = state_base_offset,
+                .state_data_bytes = state_slice.len,
+                .state_blob_bytes = state_blob_bytes,
+                .state_crc32 = state_crc,
+                .ext_crc32 = 0,
+            };
+            ext.ext_crc32 = ext.computeCrc32();
+            const ext_start = @sizeOf(DiskPrefixHeader);
+            @memcpy(buf[ext_start .. ext_start + @sizeOf(DiskPrefixV2Ext)], std.mem.asBytes(&ext));
+        }
+
         return total_bytes;
     }
 
@@ -4793,4 +4980,354 @@ test "R10 DiskKvFormat.fp16_tile lossless round-trip parity and R5 q8 vs fp16_ti
     try std.testing.expectEqual(total_kv_bytes, hit.kv_bytes_loaded);
     try std.testing.expectEqual(DiskKvFormat.fp16_tile, hit.header.kvFormat().?);
     try std.testing.expectEqualSlices(u8, kv_src, kv_dst);
+}
+
+test "M9.25 DiskPrefixCache v2 state section round-trip, zero-KV state-only, and v1 backward compat" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/v2_roundtrip", .{tmp.sub_path});
+
+    const amf_hdr_crc: u32 = 0x3141_5926;
+    const amf_dir_crc: u32 = 0x2718_2818;
+    const tokens_v1 = [_]u32{ 11, 12, 13, 14, 15, 16, 17, 18 };
+    const tokens_v2 = [_]u32{ 21, 22, 23, 24, 25, 26, 27, 28 };
+    const tokens_nokv = [_]u32{ 31, 32, 33, 34, 35, 36, 37, 38 };
+    const hash_v1 = hashPrefix(&tokens_v1, 8);
+    const hash_v2 = hashPrefix(&tokens_v2, 8);
+    const hash_nokv = hashPrefix(&tokens_nokv, 8);
+
+    const kv_len: usize = 4096;
+    const gdn_len: usize = 1024;
+    const state_len: usize = 2500;
+
+    const kv_src = try gpa.alloc(u8, kv_len);
+    defer gpa.free(kv_src);
+    for (kv_src, 0..) |*b, i| b.* = @truncate((i * 19 + 7) & 0xFF);
+
+    const gdn_src = try gpa.alloc(u8, gdn_len);
+    defer gpa.free(gdn_src);
+    for (gdn_src, 0..) |*b, i| b.* = @truncate((i * 23 + 3) & 0xFF);
+
+    const state_src = try gpa.alloc(u8, state_len);
+    defer gpa.free(state_src);
+    for (state_src, 0..) |*b, i| b.* = @truncate((i * 41 + 13) & 0xFF);
+
+    // 1. Spill v1 (empty state_bytes), v2 (KV + GDN + state), and v2 state-only (num_kv_layers == 0, kv_format == .none).
+    {
+        var disk = try DiskPrefixCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = amf_hdr_crc,
+            .amf_dir_crc32 = amf_dir_crc,
+            .max_tokens_per_artifact = 16,
+            .max_kv_bytes_per_artifact = kv_len,
+            .max_gdn_bytes_per_artifact = gdn_len,
+            .max_state_bytes_per_artifact = state_len,
+            .enable_async_worker = false,
+        });
+        defer disk.deinit(gpa);
+
+        // Empty state_bytes slice MUST emit exact v1 artifact.
+        try disk.spillSync(.{
+            .prefix_hash = hash_v1,
+            .tokens = &tokens_v1,
+            .num_kv_layers = 1,
+            .kv_format = .fp16_tile,
+            .quant_profile_tag = 0,
+            .kv_bytes_per_layer = kv_len,
+            .kv_bytes = kv_src,
+            .gdn_bytes = null,
+            .state_bytes = &.{},
+        });
+
+        // Non-empty state_bytes emits v2 artifact with KV + GDN + state.
+        try disk.spillSync(.{
+            .prefix_hash = hash_v2,
+            .tokens = &tokens_v2,
+            .num_kv_layers = 1,
+            .kv_format = .fp16_tile,
+            .quant_profile_tag = 7,
+            .kv_bytes_per_layer = kv_len,
+            .kv_bytes = kv_src,
+            .gdn_bytes = gdn_src,
+            .state_bytes = state_src,
+        });
+
+        // Zero-KV (`num_kv_layers == 0`, `kv_bytes.len == 0`) with v2 state_bytes.
+        try disk.spillSync(.{
+            .prefix_hash = hash_nokv,
+            .tokens = &tokens_nokv,
+            .num_kv_layers = 0,
+            .kv_format = .none,
+            .quant_profile_tag = 0,
+            .kv_bytes_per_layer = 0,
+            .kv_bytes = &.{},
+            .gdn_bytes = null,
+            .state_bytes = state_src,
+        });
+    }
+
+    // 2. Cold restart: verify v1 reloads via both `reload` and `reloadWithState`,
+    //    and v2 reloads all sections bit-identically.
+    {
+        var cold = try DiskPrefixCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = amf_hdr_crc,
+            .amf_dir_crc32 = amf_dir_crc,
+            .max_tokens_per_artifact = 16,
+            .max_kv_bytes_per_artifact = kv_len,
+            .max_gdn_bytes_per_artifact = gdn_len,
+            .max_state_bytes_per_artifact = state_len,
+            .enable_async_worker = false,
+        });
+        defer cold.deinit(gpa);
+
+        const kv_dst = try gpa.alloc(u8, kv_len);
+        defer gpa.free(kv_dst);
+        const gdn_dst = try gpa.alloc(u8, gdn_len);
+        defer gpa.free(gdn_dst);
+        const state_dst = try gpa.alloc(u8, state_len);
+        defer gpa.free(state_dst);
+
+        @memset(kv_dst, 0);
+        const hit_v1 = (try cold.reload(hash_v1, &tokens_v1, .fp16_tile, 0, kv_dst, null)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(DISK_PREFIX_VERSION_V1, hit_v1.header.version);
+        try std.testing.expectEqual(kv_len, hit_v1.kv_bytes_loaded);
+        try std.testing.expectEqual(@as(usize, 0), hit_v1.state_bytes_loaded);
+        try std.testing.expectEqualSlices(u8, kv_src, kv_dst);
+
+        // v1 artifact also reloads cleanly through `reloadWithState`.
+        @memset(kv_dst, 0);
+        const hit_v1_ws = (try cold.reloadWithState(hash_v1, &tokens_v1, .fp16_tile, 0, kv_dst, null, state_dst)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(DISK_PREFIX_VERSION_V1, hit_v1_ws.header.version);
+        try std.testing.expectEqual(@as(usize, 0), hit_v1_ws.state_bytes_loaded);
+        try std.testing.expectEqualSlices(u8, kv_src, kv_dst);
+
+        // v2 artifact reloads KV + GDN + state bit-identically.
+        @memset(kv_dst, 0);
+        @memset(gdn_dst, 0);
+        @memset(state_dst, 0);
+        const hit_v2 = (try cold.reloadWithState(hash_v2, &tokens_v2, .fp16_tile, 7, kv_dst, gdn_dst, state_dst)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(DISK_PREFIX_VERSION_V2, hit_v2.header.version);
+        try std.testing.expectEqual(kv_len, hit_v2.kv_bytes_loaded);
+        try std.testing.expectEqual(gdn_len, hit_v2.gdn_bytes_loaded);
+        try std.testing.expectEqual(state_len, hit_v2.state_bytes_loaded);
+        try std.testing.expect(hit_v2.has_gdn_snapshot);
+        try std.testing.expectEqualSlices(u8, kv_src, kv_dst);
+        try std.testing.expectEqualSlices(u8, gdn_src, gdn_dst);
+        try std.testing.expectEqualSlices(u8, state_src, state_dst);
+
+        // Zero-KV v2 artifact reloads with empty `kv_dst` slice.
+        @memset(state_dst, 0);
+        var empty_kv: [0]u8 = .{};
+        const hit_nokv = (try cold.reloadWithState(hash_nokv, &tokens_nokv, .none, 0, &empty_kv, null, state_dst)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(DISK_PREFIX_VERSION_V2, hit_nokv.header.version);
+        try std.testing.expectEqual(@as(usize, 0), hit_nokv.kv_bytes_loaded);
+        try std.testing.expectEqual(state_len, hit_nokv.state_bytes_loaded);
+        try std.testing.expectEqualSlices(u8, state_src, state_dst);
+    }
+}
+
+test "M9.25 DiskPrefixCache v2 L1 pre-CRC state corruption leaves dst buffers untouched and reload without state_dst fails closed" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/v2_l1", .{tmp.sub_path});
+
+    const amf_hdr_crc: u32 = 0x4455_6677;
+    const amf_dir_crc: u32 = 0x8899_AABB;
+    const tokens = [_]u32{ 100, 101, 102, 103, 104, 105, 106, 107 };
+    const p_hash = hashPrefix(&tokens, 8);
+    const kv_len: usize = 4096;
+    const gdn_len: usize = 2048;
+    const state_len: usize = 1536;
+
+    const kv_src = try gpa.alloc(u8, kv_len);
+    defer gpa.free(kv_src);
+    @memset(kv_src, 0x33);
+    const gdn_src = try gpa.alloc(u8, gdn_len);
+    defer gpa.free(gdn_src);
+    @memset(gdn_src, 0x44);
+    const state_src = try gpa.alloc(u8, state_len);
+    defer gpa.free(state_src);
+    @memset(state_src, 0x55);
+
+    var disk = try DiskPrefixCache.init(gpa, .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = amf_hdr_crc,
+        .amf_dir_crc32 = amf_dir_crc,
+        .max_tokens_per_artifact = 16,
+        .max_kv_bytes_per_artifact = kv_len,
+        .max_gdn_bytes_per_artifact = gdn_len,
+        .max_state_bytes_per_artifact = state_len,
+        .enable_async_worker = false,
+    });
+    defer disk.deinit(gpa);
+
+    try disk.spillSync(.{
+        .prefix_hash = p_hash,
+        .tokens = &tokens,
+        .num_kv_layers = 1,
+        .kv_format = .fp16_tile,
+        .quant_profile_tag = 3,
+        .kv_bytes_per_layer = kv_len,
+        .kv_bytes = kv_src,
+        .gdn_bytes = gdn_src,
+        .state_bytes = state_src,
+    });
+
+    const kv_dst = try gpa.alloc(u8, kv_len);
+    defer gpa.free(kv_dst);
+    const gdn_dst = try gpa.alloc(u8, gdn_len);
+    defer gpa.free(gdn_dst);
+    const state_dst = try gpa.alloc(u8, state_len);
+    defer gpa.free(state_dst);
+
+    // 1. `reload(...)` (without state_dst) MUST fail closed with `error.FormatMismatch`
+    //    both on a v2-capable cache and on a v1-only cache (`max_state_bytes_per_artifact == 0`).
+    @memset(kv_dst, 0xA5);
+    @memset(gdn_dst, 0xA5);
+    try std.testing.expectError(
+        error.FormatMismatch,
+        disk.reload(p_hash, &tokens, .fp16_tile, 3, kv_dst, gdn_dst),
+    );
+    try std.testing.expect(std.mem.allEqual(u8, kv_dst, 0xA5));
+    try std.testing.expect(std.mem.allEqual(u8, gdn_dst, 0xA5));
+
+    {
+        var v1_only = try DiskPrefixCache.init(gpa, .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = amf_hdr_crc,
+            .amf_dir_crc32 = amf_dir_crc,
+            .max_tokens_per_artifact = 16,
+            .max_kv_bytes_per_artifact = kv_len,
+            .max_gdn_bytes_per_artifact = gdn_len,
+            .max_state_bytes_per_artifact = 0,
+            .enable_async_worker = false,
+        });
+        defer v1_only.deinit(gpa);
+        try std.testing.expectError(
+            error.FormatMismatch,
+            v1_only.reload(p_hash, &tokens, .fp16_tile, 3, kv_dst, gdn_dst),
+        );
+    }
+
+    // Too-small `state_dst` fails with `error.BufferTooSmall` leaving buffers untouched.
+    try std.testing.expectError(
+        error.BufferTooSmall,
+        disk.reloadWithState(p_hash, &tokens, .fp16_tile, 3, kv_dst, gdn_dst, state_dst[0 .. state_len - 1]),
+    );
+
+    // 2. Corrupt 1 byte inside the v2 `state` blob -> ChecksumMismatch AND ALL THREE
+    //    `0xA5` sentinel destination buffers (kv, gdn, state) MUST remain byte-for-byte untouched!
+    var art_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const art_z = try DiskPrefixCache.formatArtifactPath(cache_dir, amf_hdr_crc, amf_dir_crc, p_hash, &art_buf);
+    var page0: [page.APPLE_PAGE_SIZE]u8 = undefined;
+    {
+        const rfd = std.c.open(art_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        try std.testing.expect(rfd >= 0);
+        defer _ = std.c.close(rfd);
+        try DiskPrefixCache.diskPreadExact(rfd, &page0, 0);
+    }
+    var ext: DiskPrefixV2Ext = undefined;
+    @memcpy(
+        std.mem.asBytes(&ext),
+        page0[@sizeOf(DiskPrefixHeader) .. @sizeOf(DiskPrefixHeader) + @sizeOf(DiskPrefixV2Ext)],
+    );
+    {
+        const wfd = std.c.open(art_z.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+        try std.testing.expect(wfd >= 0);
+        defer _ = std.c.close(wfd);
+        var b: [1]u8 = undefined;
+        try DiskPrefixCache.diskPreadExact(wfd, &b, ext.state_offset + 19);
+        b[0] ^= 0x40;
+        try DiskPrefixCache.diskPwriteExact(wfd, &b, ext.state_offset + 19);
+    }
+    @memset(kv_dst, 0xA5);
+    @memset(gdn_dst, 0xA5);
+    @memset(state_dst, 0xA5);
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        disk.reloadWithState(p_hash, &tokens, .fp16_tile, 3, kv_dst, gdn_dst, state_dst),
+    );
+    try std.testing.expect(std.mem.allEqual(u8, kv_dst, 0xA5));
+    try std.testing.expect(std.mem.allEqual(u8, gdn_dst, 0xA5));
+    try std.testing.expect(std.mem.allEqual(u8, state_dst, 0xA5));
+
+    // 3. Corrupt 1 byte inside DiskPrefixV2Ext on page 0 -> ChecksumMismatch immediately.
+    {
+        const wfd = std.c.open(art_z.ptr, .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+        try std.testing.expect(wfd >= 0);
+        defer _ = std.c.close(wfd);
+        var b: [1]u8 = undefined;
+        try DiskPrefixCache.diskPreadExact(wfd, &b, @sizeOf(DiskPrefixHeader) + 4);
+        b[0] ^= 0x01;
+        try DiskPrefixCache.diskPwriteExact(wfd, &b, @sizeOf(DiskPrefixHeader) + 4);
+    }
+    try std.testing.expectError(
+        error.ChecksumMismatch,
+        disk.reloadWithState(p_hash, &tokens, .fp16_tile, 3, kv_dst, gdn_dst, state_dst),
+    );
+}
+
+test "M9.25 DiskPrefixCache.init FailingAllocator with max_state_bytes_per_artifact unwinds without leak" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/v2_oom", .{tmp.sub_path});
+
+    // 8 allocations: SharedState, slots slice, slot[0], slot[1],
+    // reload_scratch, reload_kv_staging, reload_gdn_staging, reload_state_staging.
+    for (0..8) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_idx });
+        try std.testing.expectError(error.OutOfMemory, DiskPrefixCache.init(fa.allocator(), .{
+            .cache_dir = cache_dir,
+            .amf_header_crc32 = 0x1122_3344,
+            .amf_dir_crc32 = 0x5566_7788,
+            .max_tokens_per_artifact = 16,
+            .max_kv_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+            .max_gdn_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+            .max_state_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+            .max_pending_spills = 2,
+            .write_chunk_bytes = page.APPLE_PAGE_SIZE,
+            .enable_async_worker = true,
+        }));
+    }
+
+    // Confirm init succeeds once all 8 allocations are permitted and deinit frees all memory.
+    var fa_ok = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 8 });
+    var ok_disk = try DiskPrefixCache.init(fa_ok.allocator(), .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = 0x1122_3344,
+        .amf_dir_crc32 = 0x5566_7788,
+        .max_tokens_per_artifact = 16,
+        .max_kv_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+        .max_gdn_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+        .max_state_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+        .max_pending_spills = 2,
+        .write_chunk_bytes = page.APPLE_PAGE_SIZE,
+        .enable_async_worker = true,
+    });
+    ok_disk.deinit(fa_ok.allocator());
+
+    // Also verify post-spawn worker QoS failure with state staging cleans up cleanly without double-free/leak.
+    try std.testing.expectError(error.InvalidArgument, DiskPrefixCache.init(gpa, .{
+        .cache_dir = cache_dir,
+        .amf_header_crc32 = 0x1122_3344,
+        .amf_dir_crc32 = 0x5566_7788,
+        .max_tokens_per_artifact = 16,
+        .max_kv_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+        .max_gdn_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+        .max_state_bytes_per_artifact = page.APPLE_PAGE_SIZE,
+        .max_pending_spills = 2,
+        .write_chunk_bytes = page.APPLE_PAGE_SIZE,
+        .worker_qos = .unspecified,
+        .enable_async_worker = true,
+    }));
 }

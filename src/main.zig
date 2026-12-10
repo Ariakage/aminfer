@@ -198,7 +198,7 @@ const usage =
     \\                    [--allow-public-no-auth] [--allow-any-host] [--cors-allow-origin <origin|none>] [--max-media-bytes N]
     \\                    [--max-request-bytes N] [--max-prompt-bytes N]
     \\                    [--tls-cert <path>] [--tls-key <path>] [--tls-key-passphrase <secret>] [--tls-passphrase-env <ENV>]
-    \\                    [--model-id <id>] [-L|--lora <name>=<path.amlora>] [-D|--disk-prefix-cache <dir> (continuous batching)]
+    \\                    [--model-id <id>] [-L|--lora <name>=<path.amlora>] [-D|--disk-prefix-cache <dir> (continuous batching or serial GraphModel/M82Runtime/SpecEngine)]
     \\                    [--vision-sidecar <path.amf>]
     \\                    [--max-seq-len N] [--max-conns N] [--max-active-requests N]
     \\                    [--max-response-bytes N] [--http-read-timeout-ms N]
@@ -1011,10 +1011,12 @@ fn validateNonGraphAneFlags(ane_admit_ranks_explicit: bool, ane_policy_explicit:
     if (ane_policy_explicit) return error.UnsupportedAnePolicy;
 }
 
-/// H2 fail-closed guard (`M9.18.1` / `M9.22`): `R10` `DiskPrefixCache` is wired
-/// into continuous-batching `serve` (`Qwen3BatchRuntime` / `GraphBatchRuntime`).
-/// Refuse `--disk-prefix-cache` / `-D` upfront for `chat` and serial `serve`
-/// rather than silently ignoring it.
+/// H2 fail-closed guard (`M9.18.1` / `M9.22` / `M9.25`): `R10` `DiskPrefixCache`
+/// is wired into continuous-batching `serve` (`Qwen3BatchRuntime` /
+/// `GraphBatchRuntime`), `Qwen3 chat`, and serial `GraphModel` / `M82Runtime` /
+/// `SpecEngine` `serve` / `chat`. Refuse `--disk-prefix-cache` / `-D` upfront
+/// for the remaining unwired serial `Qwen3Model` `serve` path rather than
+/// silently ignoring it.
 fn validateDiskPrefixCacheFlag(disk_prefix_cache_dir: ?[]const u8) error{DiskPrefixCacheNotWired}!void {
     if (disk_prefix_cache_dir != null) {
         if (!@import("builtin").is_test) {
@@ -8006,6 +8008,41 @@ fn hashServeMediaSha256(items: []const aminfer.server.MediaAttachment) [32]u8 {
 
 const GRAMMAR_PC_CACHE_SLOTS: usize = 64;
 
+/// Advances serial `GraphModel` prefill from `seg_start` to `seg_end`, capping
+/// every chunk on exact 512-token boundaries when a non-spec serial disk cache
+/// is attached so `M9.25` disk spills land cleanly mid-segment. Returns the
+/// last chunk's first-token prediction (`0` for an empty segment).
+fn prefillGraphSegmentWithDiskBoundaries(
+    g: *aminfer.graph.GraphModel,
+    prompt_ids: []const u32,
+    seg_start: usize,
+    seg_end: usize,
+    compute_logits: bool,
+) !u32 {
+    if (seg_start >= seg_end) return 0;
+    const boundary_tokens: usize = aminfer.graph.disk_prefix.BOUNDARY_TOKENS;
+    const chunk_cap: usize = @max(@as(usize, 1), @as(usize, g.prefillChunkCap()));
+    const spill_disk = (g.serial_disk_cache != null and !g.serial_disk_cache.?.hasSpecCodec());
+    var pos: usize = seg_start;
+    var tok: u32 = 0;
+    while (pos < seg_end) {
+        var end = @min(seg_end, pos + chunk_cap);
+        if (spill_disk) {
+            const next_boundary = ((pos / boundary_tokens) + 1) * boundary_tokens;
+            if (next_boundary < prompt_ids.len and next_boundary < end) {
+                end = next_boundary;
+            }
+        }
+        const is_last = (end == seg_end);
+        tok = try g.prefillChunk(prompt_ids[pos..end], @intCast(pos), is_last and compute_logits);
+        if (spill_disk and end % boundary_tokens == 0 and end < prompt_ids.len) {
+            aminfer.graph.disk_prefix.maybeSpillSerialDiskBoundary(g, prompt_ids[end]);
+        }
+        pos = end;
+    }
+    return tok;
+}
+
 const ServeRunner = struct {
     allocator: std.mem.Allocator,
     target: ServeTarget,
@@ -8864,6 +8901,7 @@ const ServeRunner = struct {
             job.sampling.min_p > 0.0;
 
         if (job.media_count > 0) {
+            if (self.spec_engine) |eng| eng.reset();
             self.generateMultimodal(job, stream, use_constrained);
             return;
         }
@@ -9147,6 +9185,7 @@ const ServeRunner = struct {
                 };
             },
             .graph => |g| blk: {
+                if (self.spec_engine) |eng| eng.reset();
                 const boundary_tok = resolveVerifiedBoundaryToken(
                     self.tok,
                     &self.encode_scratch,
@@ -9156,7 +9195,7 @@ const ServeRunner = struct {
                     prompt_ids,
                     self.boundary_verify_buf,
                 );
-                const prep = g.prepareSerialPrefix(prompt_ids, 0) catch {
+                const prep = g.prepareSerialPrefixEx(prompt_ids, 0, false) catch {
                     stream.fail("graph prefix prepare failed");
                     return;
                 };
@@ -9176,7 +9215,7 @@ const ServeRunner = struct {
                     const b_usize: usize = b_tok;
                     const slot0_snap = g.serial_prefix_snapshots[0];
                     if (b_usize > cur_pos and b_usize < prompt_ids.len and (!slot0_snap.valid or b_usize <= slot0_snap.seq_len)) {
-                        _ = g.prefillChunk(prompt_ids[cur_pos..b_usize], @intCast(cur_pos), false) catch {
+                        _ = prefillGraphSegmentWithDiskBoundaries(g, prompt_ids, cur_pos, b_usize, false) catch {
                             stream.fail("graph prefill failed");
                             return;
                         };
@@ -9200,7 +9239,7 @@ const ServeRunner = struct {
                 if (pre_think_tok) |t_tok| {
                     const t_usize: usize = t_tok;
                     if (t_usize > cur_pos and t_usize < prompt_ids.len) {
-                        _ = g.prefillChunk(prompt_ids[cur_pos..t_usize], @intCast(cur_pos), false) catch {
+                        _ = prefillGraphSegmentWithDiskBoundaries(g, prompt_ids, cur_pos, t_usize, false) catch {
                             stream.fail("graph prefill failed");
                             return;
                         };
@@ -9212,7 +9251,7 @@ const ServeRunner = struct {
                         saved_pre_think_slot1 = true;
                     }
                 }
-                const tok0 = g.prefillChunk(prompt_ids[cur_pos..], @intCast(cur_pos), true) catch {
+                const tok0 = prefillGraphSegmentWithDiskBoundaries(g, prompt_ids, cur_pos, prompt_ids.len, true) catch {
                     stream.fail("graph prefill failed");
                     return;
                 };
@@ -10702,9 +10741,6 @@ fn runServeGraph(
     tok_bytes: []const u8,
     out: *Io.Writer,
 ) !void {
-    if (cli.batch_mode == .serial) {
-        try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
-    }
     var gcfg = try aminfer.graph.GraphConfig.fromJson(allocator, cfg_bytes);
     defer gcfg.deinit(allocator);
 
@@ -10740,9 +10776,6 @@ fn runServeGraph(
         use_spec,
         cli.max_active_requests,
     );
-    if (!use_continuous) {
-        try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
-    }
     const eff_prefix_cache_chunks: u32 = if (use_continuous and cli.disk_prefix_cache_dir != null and cli.prefix_cache_chunks == 0)
         8
     else
@@ -11090,6 +11123,17 @@ fn runServeGraph(
         spec_eng_ptr = &spec_eng_storage;
     }
 
+    var serial_disk_ptr: ?*aminfer.serial_disk_cache.SerialDiskCache = null;
+    defer if (serial_disk_ptr) |sdc| aminfer.serial_disk_bindings.destroyGraphCache(allocator, &model, spec_eng_ptr, sdc);
+    if (!use_continuous) {
+        if (cli.disk_prefix_cache_dir) |dpc_dir| {
+            serial_disk_ptr = aminfer.serial_disk_bindings.createGraphCache(allocator, &model, spec_eng_ptr, .{
+                .cache_dir = dpc_dir,
+                .namespace_seed = 0x5345_5249_414c_3932,
+            }) catch |err| return aminfer.serial_disk_bindings.mapUnsupportedToNotWired(err);
+        }
+    }
+
     var batch_rt_storage: aminfer.graph.GraphBatchRuntime = undefined;
     var batch_rt_ptr: ?*aminfer.graph.GraphBatchRuntime = null;
     defer if (batch_rt_ptr) |br| br.deinit(allocator);
@@ -11338,6 +11382,7 @@ fn runServeGraph(
     );
     const steady_hd = if (batch_runner_ptr) |br| br.steadyHeapDelta() else runner_ptr.?.steadyHeapDelta();
     if (batch_rt_ptr) |br| br.flushDiskPrefixCache();
+    aminfer.graph.disk_prefix.flushSerialDiskCache(&model);
     const batch_stats_opt: ?aminfer.graph.GraphBatchStats = if (batch_rt_ptr) |br| br.stats() else null;
     try out.print(
         \\serve.status                     stopped
@@ -11395,6 +11440,7 @@ fn runServeGraph(
         try out.print(
             \\serve.serial_prefix_hits         {d} (misses={d}, reused_tokens={d})
             \\serve.serial_prefix_snapshots    slots={d} (saves={d}, restores={d})
+            \\serve.serial_prefix_disk_restores  {d} (failures={d})
             \\
         , .{
             sps.hits,
@@ -11403,6 +11449,8 @@ fn runServeGraph(
             model.serial_prefix_snapshot_slots,
             sps.snapshot_saves,
             sps.snapshot_restores,
+            sps.disk_restores,
+            sps.disk_restore_failures,
         });
         if (model.visionEmbedCacheStats()) |vcs| {
             try out.print(
@@ -11420,6 +11468,9 @@ fn runServeGraph(
     }
     if (batch_stats_opt) |bs| {
         try writeServeDiskPrefixStats(out, bs.disk_prefix_stats);
+    }
+    if (!use_continuous) {
+        try writeServeDiskPrefixStats(out, aminfer.graph.disk_prefix.serialDiskCacheStats(&model));
     }
     try out.flush();
     try aminfer.vmstat.checkNoSwap(vm_before, vm_after);
@@ -11445,9 +11496,6 @@ fn validateServeBindPolicy(host_ipv4: [4]u8, cli: ServeCliArgs) !void {
 
 fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
     const cli = try parseServeArgs(raw_args);
-    if (cli.batch_mode == .serial) {
-        try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
-    }
     const host_ipv4 = try aminfer.server.parseIpv4(cli.host);
     try validateServeBindPolicy(host_ipv4, cli);
 
@@ -11460,6 +11508,9 @@ fn runServe(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *
         (if (cli.dmtp_amf_path != null or cli.dmtp_config_path != null) aminfer.draft.DraftMode.dmtp else null);
     if (shouldUseGraphModel(cfg_bytes, cli.m6, .{}, eff_srv_draft_mode)) {
         return runServeGraph(allocator, cli, host_ipv4, cfg_bytes, tok_bytes, out);
+    }
+    if (cli.batch_mode == .serial) {
+        try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
     }
     try validateNonGraphAneFlags(cli.ane_admit_ranks_explicit, cli.ane_policy_explicit);
     const cfg = try aminfer.qwen3.ModelConfig.fromJson(allocator, cfg_bytes);
@@ -12724,6 +12775,7 @@ const ChatEngineRunner = struct {
 
     fn onClearCallback(ctx: *anyopaque) void {
         const self: *ChatEngineRunner = @ptrCast(@alignCast(ctx));
+        self.batch_rt.flushDiskPrefixCache();
         if (self.batch_rt.prefix_cache) |*pc| {
             pc.reset();
         }
@@ -12738,6 +12790,7 @@ const ChatEngineRunner = struct {
         if (try handleChatLoraCommand(self.model.lora_registry, &self.active_lora_slot, arg, info_sink)) {
             self.model.setActiveLoraSlot(self.active_lora_slot);
             self.batch_rt.setSlotLora(0, self.active_lora_slot) catch return error.BackendFailed;
+            self.batch_rt.flushDiskPrefixCache();
             if (self.batch_rt.prefix_cache) |*pc| {
                 pc.reset();
             }
@@ -13104,6 +13157,7 @@ const GraphChatEngineRunner = struct {
 
     fn onClearCallback(ctx: *anyopaque) void {
         const self: *GraphChatEngineRunner = @ptrCast(@alignCast(ctx));
+        aminfer.graph.disk_prefix.flushSerialDiskCache(self.model);
         if (self.spec_eng) |eng| {
             eng.reset();
         } else {
@@ -13310,6 +13364,7 @@ const GraphChatEngineRunner = struct {
         const self: *GraphChatEngineRunner = @ptrCast(@alignCast(ctx));
         if (try handleChatLoraCommand(self.model.lora_registry, &self.active_lora_slot, arg, info_sink)) {
             self.model.setActiveLoraSlot(self.active_lora_slot);
+            aminfer.graph.disk_prefix.flushSerialDiskCache(self.model);
             if (self.spec_eng) |eng| {
                 eng.reset();
             } else {
@@ -13352,6 +13407,7 @@ const GraphChatEngineRunner = struct {
         }
         const has_vision_attachments = (active_atts.len > 0);
         if (has_vision_attachments) {
+            if (self.spec_eng) |eng| eng.reset();
             const media_sha256 = self.hashChatMediaSha256(active_atts) catch return error.BackendFailed;
 
             const split = ServeRunner.splitVisionPrompt(req.chatml_prompt, &self.chat_template);
@@ -13582,7 +13638,7 @@ const GraphChatEngineRunner = struct {
                     .boundary_snapshot_pos = boundary_tok,
                     .save_pre_last_snapshot_slot = 1,
                 }) catch return error.BackendFailed;
-                prefix_hit_tokens = @intCast(eng.stats.prefix_reused_tokens);
+                prefix_hit_tokens = eng.last_reused_prefix_tokens;
                 if (max_gen > 0 and !self.isStopToken(first_tok)) {
                     const p0 = self.tok.tokenBytes(first_tok) catch "";
                     if (!self.tok.isSpecialToken(first_tok) or self.chat_template.isStructuralControlToken(p0)) {
@@ -13610,10 +13666,9 @@ const GraphChatEngineRunner = struct {
                     }
                 }
             } else {
-                const prep = self.model.prepareSerialPrefix(prompt_ids, 0) catch return error.BackendFailed;
+                const prep = self.model.prepareSerialPrefixEx(prompt_ids, 0, false) catch return error.BackendFailed;
                 prefix_hit_tokens = prep.start_pos;
                 self.model.seedLoopCdStartInThink(req.starts_in_think);
-                const chunk_cap: usize = @max(@as(usize, 1), @as(usize, self.model.prefillChunkCap()));
                 const bndry_pos_opt: ?usize = if (boundary_tok) |bt|
                     (if (bt > prep.start_pos and bt < prompt_ids.len) @as(usize, bt) else null)
                 else
@@ -13625,35 +13680,13 @@ const GraphChatEngineRunner = struct {
                     }
                     break :blk_pl null;
                 } else null;
-                var p_pos: usize = prep.start_pos;
-                var cur_tok: u32 = 0;
-                while (p_pos < prompt_ids.len) {
-                    var p_end = @min(prompt_ids.len, p_pos + chunk_cap);
-                    var hit_bndry = false;
-                    var hit_pre_last = false;
-                    if (bndry_pos_opt) |bp| {
-                        if (bp > p_pos and p_end >= bp) {
-                            p_end = bp;
-                            hit_bndry = true;
-                        }
-                    }
-                    if (!hit_bndry) {
-                        if (pre_last_pos_opt) |pl| {
-                            if (pl > p_pos and p_end >= pl) {
-                                p_end = pl;
-                                hit_pre_last = true;
-                            }
-                        }
-                    }
-                    const is_last = (p_end == prompt_ids.len);
-                    cur_tok = self.model.prefillChunk(prompt_ids[p_pos..p_end], @intCast(p_pos), is_last) catch return error.BackendFailed;
-                    if (hit_bndry) {
-                        _ = self.model.saveSerialPrefixSnapshot(0) catch return error.BackendFailed;
-                    } else if (hit_pre_last) {
-                        _ = self.model.saveSerialPrefixSnapshot(1) catch return error.BackendFailed;
-                    }
-                    p_pos = p_end;
-                }
+                var cur_tok: u32 = self.model.prefillWithSerialDiskBoundaries(
+                    prompt_ids,
+                    prep.start_pos,
+                    true,
+                    bndry_pos_opt,
+                    if (pre_last_pos_opt != null) @as(?u8, 1) else null,
+                ) catch return error.BackendFailed;
                 const v_size: usize = @min(@as(usize, self.model.config.vocab_size), self.p_res.len);
                 if (use_constrained) {
                     const raw_lg = self.model.readLastLogitsF16();
@@ -13717,7 +13750,6 @@ fn runChatGraph(
     cfg_bytes: []const u8,
     tok_bytes: []const u8,
 ) !void {
-    try validateDiskPrefixCacheFlag(cli.disk_prefix_cache_dir);
     var gcfg = try aminfer.graph.GraphConfig.fromJson(allocator, cfg_bytes);
     defer gcfg.deinit(allocator);
 
@@ -13997,6 +14029,15 @@ fn runChatGraph(
         }
     }
 
+    var serial_disk_ptr: ?*aminfer.serial_disk_cache.SerialDiskCache = null;
+    defer if (serial_disk_ptr) |sdc| aminfer.serial_disk_bindings.destroyGraphCache(allocator, &model, spec_eng_ptr, sdc);
+    if (cli.disk_prefix_cache_dir) |dpc_dir| {
+        serial_disk_ptr = aminfer.serial_disk_bindings.createGraphCache(allocator, &model, spec_eng_ptr, .{
+            .cache_dir = dpc_dir,
+            .namespace_seed = 0x5345_5249_414c_3932,
+        }) catch |err| return aminfer.serial_disk_bindings.mapUnsupportedToNotWired(err);
+    }
+
     const chat_tpl = try resolveChatTemplateForAmf(allocator, amf_path, &tok);
     if (spec_eng_ptr) |se| {
         try se.setLoopCdConfig(chat_init_loop_cd);
@@ -14024,6 +14065,9 @@ fn runChat(allocator: std.mem.Allocator, raw_args: []const [:0]const u8) !void {
         (if (cli.dmtp_amf_path != null or cli.dmtp_config_path != null) aminfer.draft.DraftMode.dmtp else null);
     if (shouldUseGraphModel(meta.config.bytes, cli.m6, .{}, eff_chat_draft_mode)) {
         return runChatGraph(allocator, cli, amf_path, meta.config.bytes, meta.tokenizer.bytes);
+    }
+    if (cli.disk_prefix_cache_dir != null and cli.lora_spec_count > 0) {
+        return error.DiskPrefixCacheNotWired;
     }
     const cfg = try aminfer.qwen3.ModelConfig.fromJson(allocator, meta.config.bytes);
 
@@ -18419,7 +18463,7 @@ test "M9.15 --no-two-stage-moe, --no-g18-fusion CLI parsing, wiring, and two-sta
     }
 }
 
-test "M9.18.1 / M9.22 H2 chat and serial serve fail closed on --disk-prefix-cache across qwen3 and graph paths" {
+test "M9.18.1 / M9.22 / M9.25 H2 --disk-prefix-cache wiring across qwen3 and graph paths" {
     const alloc = std.testing.allocator;
     try validateDiskPrefixCacheFlag(null);
     try std.testing.expectError(error.DiskPrefixCacheNotWired, validateDiskPrefixCacheFlag("/tmp/aminfer_dpc"));
@@ -18427,18 +18471,18 @@ test "M9.18.1 / M9.22 H2 chat and serial serve fail closed on --disk-prefix-cach
     var sink_aw: Io.Writer.Allocating = .init(alloc);
     defer sink_aw.deinit();
 
-    // Serial `serve`, Graph `chat`, and direct Graph entrypoints fail closed.
+    // `M9.25`: serial Graph `serve` / `chat` are now wired, so the blanket
+    // fail-closed guard no longer fires upfront there; these calls now fail
+    // later (config/model open on nonexistent inputs) instead of returning
+    // `DiskPrefixCacheNotWired`. Serial `Qwen3Model` `serve` still fails
+    // closed via `validateDiskPrefixCacheFlag` once a real model is resolved.
+    const serve_serial_res = runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "--disk-prefix-cache", "/tmp/aminfer_dpc" }, &sink_aw.writer);
+    if (serve_serial_res) {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err != error.DiskPrefixCacheNotWired);
+    }
     // Qwen3 `chat -D` passes the guard and reaches model open (`OpenFailed` here).
-    try std.testing.expectError(
-        error.DiskPrefixCacheNotWired,
-        runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "--disk-prefix-cache", "/tmp/aminfer_dpc" }, &sink_aw.writer),
-    );
-    try std.testing.expectError(
-        error.DiskPrefixCacheNotWired,
-        runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "-D", "/tmp/aminfer_dpc" }, &sink_aw.writer),
-    );
-    // Qwen3 `chat -D` now passes the guard and reaches model open; Graph chat and
-    // serial serve remain fail-closed until M9.25 Stage 2A/2B integration.
     try std.testing.expectError(
         error.OpenFailed,
         runChat(alloc, &.{ "-m", "nonexistent.amf", "--disk-prefix-cache", "/tmp/aminfer_dpc" }),
@@ -18448,23 +18492,284 @@ test "M9.18.1 / M9.22 H2 chat and serial serve fail closed on --disk-prefix-cach
         runChat(alloc, &.{ "-m", "nonexistent.amf", "-D", "/tmp/aminfer_dpc" }),
     );
 
-    // Direct `runServeGraph` (serial) and `runChatGraph` entrypoints also fail closed.
+    // Direct `runServeGraph` (serial) and `runChatGraph` entrypoints proceed
+    // past the removed blanket guard and fail on config/model open instead.
     const srv_cli = try parseServeArgs(&.{ "-m", "nonexistent.amf", "--batch-mode", "serial", "--disk-prefix-cache", "/tmp/aminfer_dpc" });
-    try std.testing.expectError(
-        error.DiskPrefixCacheNotWired,
-        runServeGraph(alloc, srv_cli, .{ 127, 0, 0, 1 }, "{}", "{}", &sink_aw.writer),
-    );
+    const srv_graph_res = runServeGraph(alloc, srv_cli, .{ 127, 0, 0, 1 }, "{}", "{}", &sink_aw.writer);
+    if (srv_graph_res) {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err != error.DiskPrefixCacheNotWired);
+    }
     const chat_cli = try parseChatCliArgs(&.{ "-m", "nonexistent.amf", "-D", "/tmp/aminfer_dpc" });
-    try std.testing.expectError(
-        error.DiskPrefixCacheNotWired,
-        runChatGraph(alloc, chat_cli, "nonexistent.amf", "{}", "{}"),
-    );
+    const chat_graph_res = runChatGraph(alloc, chat_cli, "nonexistent.amf", "{}", "{}");
+    if (chat_graph_res) {
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expect(err != error.DiskPrefixCacheNotWired);
+    }
 
     // Continuous `serve` accepts `-D` without failing closed (`OpenFailed` on nonexistent `.amf`).
     try std.testing.expectError(
         error.OpenFailed,
         runServe(alloc, &.{ "-m", "nonexistent.amf", "--batch-mode", "continuous", "-D", "/tmp/aminfer_dpc" }, &sink_aw.writer),
     );
+
+    // Explicit Qwen3 fail-closed regressions: serial `Qwen3Model` `serve -D` and
+    // `Qwen3 chat -L <lora> -D` must both fail closed with `DiskPrefixCacheNotWired`.
+    var tmp_fc = std.testing.tmpDir(.{});
+    defer tmp_fc.cleanup();
+    const fc_cfg: aminfer.qwen3.ModelConfig = .{
+        .arch = .qwen3_dense,
+        .quant_bits = .q4,
+        .group_size = 64,
+        .vocab_size = 64,
+        .hidden_size = 64,
+        .num_hidden_layers = 1,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 32,
+        .intermediate_size = 128,
+        .tie_word_embeddings = false,
+    };
+    const fc_img = try aminfer.qwen3.buildSyntheticAmfImageWithSpec(alloc, fc_cfg, .{
+        .linear_dtype = .q4_affine,
+        .embed_dtype = .f16,
+        .norm_dtype = .f16,
+    }, 0x925_FC01);
+    defer alloc.free(fc_img);
+    const q3_cfg_json =
+        \\{"model_type":"qwen3","vocab_size":64,"hidden_size":64,"intermediate_size":128,"num_hidden_layers":1,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"max_position_embeddings":1024}
+    ;
+    try tmp_fc.dir.writeFile(std.testing.io, .{ .sub_path = "qwen3_fc.amf", .data = fc_img });
+    try tmp_fc.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = q3_cfg_json });
+    try tmp_fc.dir.writeFile(std.testing.io, .{ .sub_path = "tokenizer.json", .data = "{}" });
+    var amf_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cfg_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var tok_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const amf_raw = try std.fmt.bufPrint(amf_path_buf[0 .. amf_path_buf.len - 1], ".zig-cache/tmp/{s}/qwen3_fc.amf", .{tmp_fc.sub_path});
+    amf_path_buf[amf_raw.len] = 0;
+    const amf_path: [:0]const u8 = amf_path_buf[0..amf_raw.len :0];
+    const cfg_raw = try std.fmt.bufPrint(cfg_path_buf[0 .. cfg_path_buf.len - 1], ".zig-cache/tmp/{s}/config.json", .{tmp_fc.sub_path});
+    cfg_path_buf[cfg_raw.len] = 0;
+    const cfg_path: [:0]const u8 = cfg_path_buf[0..cfg_raw.len :0];
+    const tok_raw = try std.fmt.bufPrint(tok_path_buf[0 .. tok_path_buf.len - 1], ".zig-cache/tmp/{s}/tokenizer.json", .{tmp_fc.sub_path});
+    tok_path_buf[tok_raw.len] = 0;
+    const tok_path: [:0]const u8 = tok_path_buf[0..tok_raw.len :0];
+    try std.testing.expectError(
+        error.DiskPrefixCacheNotWired,
+        runServe(alloc, &.{ "-m", amf_path, "-c", cfg_path, "-k", tok_path, "--batch-mode", "serial", "-D", "/tmp/aminfer_dpc" }, &sink_aw.writer),
+    );
+    try std.testing.expectError(
+        error.DiskPrefixCacheNotWired,
+        runChat(alloc, &.{ "-m", amf_path, "-c", cfg_path, "-k", tok_path, "-L", "sql=nonexistent.amlora", "-D", "/tmp/aminfer_dpc" }),
+    );
+}
+
+test "M9.25 Qwen3 chat Qwen3BatchRuntime(max_slots=1, disk_prefix_cache_dir) restart parity + flush before reset" {
+    const gpa = std.testing.allocator;
+
+    const cfg: aminfer.qwen3.ModelConfig = .{
+        .arch = .qwen3_moe,
+        .quant_bits = .q4,
+        .group_size = 64,
+        .vocab_size = 128,
+        .hidden_size = 128,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .moe_intermediate_size = 128,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .norm_topk_prob = true,
+        .tie_word_embeddings = false,
+    };
+    const img = try aminfer.qwen3.buildSyntheticAmfImageWithSpec(gpa, cfg, .{
+        .linear_dtype = .q4_affine,
+        .embed_dtype = .f16,
+        .norm_dtype = .f16,
+    }, 0x922_2501);
+    defer gpa.free(img);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/qwen3_chat_dpc", .{tmp.sub_path});
+
+    var prompt: [520]u32 = undefined;
+    for (&prompt, 0..) |*t, i| {
+        t.* = @intCast((i * 13 + 7) % cfg.vocab_size);
+    }
+    const gen_len: usize = 5;
+
+    const Helper = struct {
+        fn runGreedy(
+            alloc: std.mem.Allocator,
+            rt: *aminfer.qwen3.Qwen3BatchRuntime,
+            pr: []const u32,
+            out_tokens: *[gen_len]u32,
+            out_logits_bits: []u16,
+        ) !void {
+            var sched = try aminfer.batch_scheduler.BatchScheduler.init(alloc, .{
+                .max_batch_size = 1,
+                .max_prefill_chunk_tokens = 1024,
+                .max_prompt_tokens = 1024,
+            });
+            defer sched.deinit(alloc);
+
+            const Ctx = struct {
+                tokens: *[gen_len]u32,
+                count: usize = 0,
+                fn onToken(ctx_ptr: *anyopaque, _: u16, _: u64, tid: u32, _: u32) bool {
+                    const self_c: *@This() = @ptrCast(@alignCast(ctx_ptr));
+                    if (self_c.count < gen_len) {
+                        self_c.tokens[self_c.count] = tid;
+                        self_c.count += 1;
+                    }
+                    return true;
+                }
+            };
+            var ctx: Ctx = .{ .tokens = out_tokens };
+            const obs: aminfer.batch_scheduler.StepObserver = .{
+                .ctx = &ctx,
+                .onTokenFn = Ctx.onToken,
+            };
+            _ = try sched.enqueue(pr, .{
+                .request_id = 1,
+                .user_tag = 0,
+                .max_tokens = gen_len,
+                .ignore_eos = true,
+            });
+            while (sched.activeSlotCount() > 0) {
+                _ = sched.step(rt.batchBackend(), obs);
+            }
+            try std.testing.expectEqual(gen_len, ctx.count);
+            const row = rt.model.logits_host[0..rt.model.config.vocab_size];
+            for (row, 0..) |v, idx| {
+                out_logits_bits[idx] = @bitCast(v);
+            }
+        }
+    };
+
+    const load_opts: aminfer.qwen3.LoadOptions = .{
+        .max_seq_len = 1024,
+        .chunk_tokens = aminfer.prefix_cache.DEFAULT_BLOCK_TOKENS,
+        .max_tree_nodes = 16,
+    };
+
+    var cold_tokens: [gen_len]u32 = undefined;
+    var cold_logits: [cfg.vocab_size]u16 = undefined;
+    {
+        var cold_m = try aminfer.qwen3.Qwen3Model.loadFromBytes(gpa, img, cfg, load_opts);
+        defer cold_m.deinit(gpa);
+        var cold_rt = try aminfer.qwen3.Qwen3BatchRuntime.init(gpa, &cold_m, .{
+            .max_slots = 1,
+            .prefix_cache_chunks = 0,
+        });
+        defer cold_rt.deinit(gpa);
+        try Helper.runGreedy(gpa, &cold_rt, &prompt, &cold_tokens, &cold_logits);
+    }
+
+    // Chat-shaped runtime 1: prefill the >=512-token prompt twice so SARIA
+    // admits and persists to SSD, then mirror `ChatEngineRunner.onClearCallback`
+    // (flush disk before RAM `pc.reset()`) and confirm disk reload parity.
+    {
+        var m1 = try aminfer.qwen3.Qwen3Model.loadFromBytes(gpa, img, cfg, load_opts);
+        defer m1.deinit(gpa);
+        var rt1 = try aminfer.qwen3.Qwen3BatchRuntime.init(gpa, &m1, .{
+            .max_slots = 1,
+            .prefix_cache_chunks = 8,
+            .disk_prefix_cache_dir = cache_dir,
+        });
+        defer rt1.deinit(gpa);
+        try std.testing.expect(rt1.disk_prefix_cache != null);
+
+        var t1: [gen_len]u32 = undefined;
+        var l1: [cfg.vocab_size]u16 = undefined;
+        try Helper.runGreedy(gpa, &rt1, &prompt, &t1, &l1);
+        try Helper.runGreedy(gpa, &rt1, &prompt, &t1, &l1);
+        try std.testing.expectEqualSlices(u32, &cold_tokens, &t1);
+        try std.testing.expect(rt1.stats().disk_prefix_stats.?.spills_completed >= 1);
+
+        rt1.flushDiskPrefixCache();
+        if (rt1.prefix_cache) |*pc| {
+            pc.reset();
+        }
+        try Helper.runGreedy(gpa, &rt1, &prompt, &t1, &l1);
+        try std.testing.expectEqualSlices(u32, &cold_tokens, &t1);
+        try std.testing.expect(rt1.stats().disk_prefix_stats.?.reloads_hit >= 1);
+    }
+
+    // Fresh chat-shaped runtime 2 on the same temp dir reloads with bit-exact parity.
+    {
+        var m2 = try aminfer.qwen3.Qwen3Model.loadFromBytes(gpa, img, cfg, load_opts);
+        defer m2.deinit(gpa);
+        var rt2 = try aminfer.qwen3.Qwen3BatchRuntime.init(gpa, &m2, .{
+            .max_slots = 1,
+            .prefix_cache_chunks = 8,
+            .disk_prefix_cache_dir = cache_dir,
+        });
+        defer rt2.deinit(gpa);
+
+        var t2: [gen_len]u32 = undefined;
+        var l2: [cfg.vocab_size]u16 = undefined;
+        try Helper.runGreedy(gpa, &rt2, &prompt, &t2, &l2);
+        try std.testing.expect(rt2.stats().disk_prefix_stats.?.reloads_hit >= 1);
+        try std.testing.expectEqualSlices(u32, &cold_tokens, &t2);
+        try std.testing.expectEqualSlices(u16, &cold_logits, &l2);
+    }
+}
+
+test "M9.25 prefillGraphSegmentWithDiskBoundaries spills 512-token boundaries cleanly" {
+    const allocator = std.testing.allocator;
+    var bundle = try aminfer.graph.buildSynthLoopDenseBundle(allocator, .{
+        .hidden_size = 64,
+        .vocab_size = 64,
+        .num_layers = 2,
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .intermediate_size = 64,
+        .start_layer = 0,
+        .end_layer = 2,
+        .mode = .single_pass,
+        .max_loops = 1,
+    });
+    defer bundle.deinit(allocator);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}/serve_seg_pc", .{tmp.sub_path});
+
+    var model = try aminfer.graph.GraphModel.loadFromBytes(allocator, bundle.amf_bytes, bundle.cfg, .{
+        .max_seq_len = 1100,
+        .max_tree_nodes = 16,
+        .wide_prefill_chunk_tokens = 512,
+        .startup_canary = false,
+    });
+    defer model.deinit(allocator);
+
+    const cache = try aminfer.serial_disk_bindings.createGraphCache(allocator, &model, null, .{
+        .cache_dir = cache_dir,
+        .namespace_seed = 0x5345_5256_4539_3235,
+        .enable_async_worker = false,
+        .saria = .{ .enabled = false },
+    });
+    defer aminfer.serial_disk_bindings.destroyGraphCache(allocator, &model, null, cache);
+
+    var prompt: [1040]u32 = undefined;
+    for (&prompt, 0..) |*t, i| {
+        t.* = @intCast((i * 37 + 11) % 63 + 1);
+    }
+
+    _ = try prefillGraphSegmentWithDiskBoundaries(&model, &prompt, 0, 520, false);
+    _ = try prefillGraphSegmentWithDiskBoundaries(&model, &prompt, 520, prompt.len, true);
+    try std.testing.expectEqual(@as(u32, 1040), model.seq_len);
+
+    aminfer.graph.disk_prefix.flushSerialDiskCache(&model);
+    try std.testing.expectEqual(@as(u64, 2), cache.stats().spills_completed);
 }
 
 fn fillCliTestDeterministicBf16(

@@ -37,6 +37,8 @@ const graph_predictor_mod = @import("../model/graph/predictor.zig");
 const xlp_mod = @import("../model/graph/xlp.zig");
 const tokenizer = @import("../model/tokenizer.zig");
 const prefix_cache = @import("../mem/prefix_cache.zig");
+const serial_disk_cache = @import("../runtime/serial_disk_cache.zig");
+const serial_disk_envelope = @import("../mem/serial_disk_envelope.zig");
 const dspark = @import("../spec/dspark.zig");
 const transport = @import("../cluster/transport.zig");
 const expert_parallel = @import("../cluster/expert_parallel.zig");
@@ -15486,6 +15488,14 @@ pub const M75Report = struct {
     r10_m5_sweep: [9]M75R10M5Point = @splat(.{}),
     r10_m5_count: usize = 0,
 
+    // M9.25: SerialDiskCache v2 SARIA deferred spill & cold reload (R10/R11, ADR-0035)
+    m925_serial_spill_us: f64 = 0.0,
+    m925_serial_reload_us: f64 = 0.0,
+    m925_saria_deferred_ok: bool = false,
+    m925_media_isolated: bool = false,
+    m925_parity_ok: bool = false,
+    m925_malloc_delta: i64 = 0,
+
     // C17: C-ABI `libaminfer` create/destroy loop (`0` leaked wired pages, `0` swapouts) + optional real checkpoints
     c17_dylib_loaded: bool,
     c17_cycles: u32,
@@ -15622,6 +15632,17 @@ pub const M75Report = struct {
                 },
             );
         }
+        try out.print(
+            "bench.m75.m925.serial_disk_cache  spill_us={d:.2} reload_us={d:.2} saria_deferred={s} media_isolated={s} parity={s} malloc_delta={d}\n",
+            .{
+                self.m925_serial_spill_us,
+                self.m925_serial_reload_us,
+                if (self.m925_saria_deferred_ok) "yes" else "no",
+                if (self.m925_media_isolated) "yes" else "no",
+                if (self.m925_parity_ok) "yes" else "no",
+                self.m925_malloc_delta,
+            },
+        );
         try out.print(
             \\bench.m75.c17.c_abi_lifecycle    dylib_dlopen={s} cycles={d} mean_cycle_ms={d:.3} leaked_wired_pages={d}
             \\bench.m75.real.qwen3_0_6b        status={s} wired_MiB={d} prefill_ms={d:.3} decode_ms_per_tok={d:.3} decode_tok_s={d:.2}
@@ -16001,6 +16022,96 @@ fn runM75C22ScalePoint(
         .heap_delta = vmstat.heapDelta(hb, ha),
     };
 }
+
+fn m925SyntheticByte(seed: u64, tag: u64, boundary: u32, extra: u32, index: usize) u8 {
+    var x: u64 = seed ^ tag;
+    x ^= @as(u64, boundary) *% 0x9E37_79B9_7F4A_7C15;
+    x ^= @as(u64, extra) *% 0xC2B2_AE3D_27D4_EB4F;
+    x ^= @as(u64, @intCast(index)) *% 0x1656_67B1_9E37_79F9;
+    x ^= x >> 29;
+    x *%= 0xBF58_476D_1CE4_E5B9;
+    x ^= x >> 32;
+    return @truncate(x);
+}
+
+const M925SyntheticTarget = struct {
+    seed: u64,
+    restore_ok: bool = false,
+    last_boundary: u32 = 0,
+    last_mrope_next_pos: u32 = 0,
+
+    const kv_len: usize = 64 * 1024;
+    const state_len: usize = 4 * 1024;
+
+    fn encode(
+        ctx: *anyopaque,
+        boundary: u32,
+        mrope_next_pos: u32,
+        kv_out: []u8,
+        state_out: []u8,
+    ) anyerror!serial_disk_cache.EncodedSizes {
+        const self: *M925SyntheticTarget = @ptrCast(@alignCast(ctx));
+        if (kv_out.len < kv_len or state_out.len < state_len) return error.BufferTooSmall;
+        for (kv_out[0..kv_len], 0..) |*byte, i| {
+            byte.* = m925SyntheticByte(self.seed, 0x4B56, boundary, mrope_next_pos, i);
+        }
+        for (state_out[0..state_len], 0..) |*byte, i| {
+            byte.* = m925SyntheticByte(self.seed, 0x5354, boundary, mrope_next_pos, i);
+        }
+        return .{ .kv_bytes = kv_len, .state_bytes = state_len };
+    }
+
+    fn restore(
+        ctx: *anyopaque,
+        kv_in: []const u8,
+        state_in: []const u8,
+        expected: serial_disk_envelope.Expected,
+    ) anyerror!void {
+        const self: *M925SyntheticTarget = @ptrCast(@alignCast(ctx));
+        if (kv_in.len != kv_len or state_in.len != state_len) return error.InvalidData;
+        for (kv_in, 0..) |byte, i| {
+            if (byte != m925SyntheticByte(self.seed, 0x4B56, expected.boundary_seq_len, expected.mrope_next_pos, i)) return error.InvalidData;
+        }
+        for (state_in, 0..) |byte, i| {
+            if (byte != m925SyntheticByte(self.seed, 0x5354, expected.boundary_seq_len, expected.mrope_next_pos, i)) return error.InvalidData;
+        }
+        self.restore_ok = true;
+        self.last_boundary = expected.boundary_seq_len;
+        self.last_mrope_next_pos = expected.mrope_next_pos;
+    }
+};
+
+const M925SyntheticSpec = struct {
+    seed: u64,
+    validate_ok: bool = false,
+    apply_ok: bool = false,
+
+    const state_len: usize = 1024;
+
+    fn encode(ctx: *anyopaque, boundary: u32, lookahead_token: u32, out: []u8) anyerror![]const u8 {
+        const self: *M925SyntheticSpec = @ptrCast(@alignCast(ctx));
+        if (out.len < state_len) return error.BufferTooSmall;
+        for (out[0..state_len], 0..) |*byte, i| {
+            byte.* = m925SyntheticByte(self.seed, 0x5350, boundary, lookahead_token, i);
+        }
+        return out[0..state_len];
+    }
+
+    fn validate(ctx: *anyopaque, bytes: []const u8, expected: serial_disk_cache.SpecExpected) anyerror!void {
+        const self: *M925SyntheticSpec = @ptrCast(@alignCast(ctx));
+        if (bytes.len != state_len) return error.InvalidData;
+        for (bytes, 0..) |byte, i| {
+            if (byte != m925SyntheticByte(self.seed, 0x5350, expected.boundary_seq_len, expected.lookahead_token, i)) return error.InvalidData;
+        }
+        self.validate_ok = true;
+    }
+
+    fn apply(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+        const self: *M925SyntheticSpec = @ptrCast(@alignCast(ctx));
+        if (bytes.len != state_len) return error.InvalidData;
+        self.apply_ok = true;
+    }
+};
 
 pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report {
     const vm_before = try vmstat.Snapshot.capture();
@@ -16744,6 +16855,107 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
     }
 
     // -----------------------------------------------------------------------
+    // 6c. M9.25: `SerialDiskCache` v2 SARIA deferred spill & cold reload (R10/R11, ADR-0035)
+    // -----------------------------------------------------------------------
+    var m925_serial_spill_us: f64 = 0.0;
+    var m925_serial_reload_us: f64 = 0.0;
+    var m925_saria_deferred_ok = false;
+    var m925_media_isolated = false;
+    var m925_parity_ok = false;
+    var m925_malloc_delta: i64 = 0;
+    {
+        var m925_dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const m925_dir_raw = try std.fmt.bufPrint(m925_dir_buf[0 .. m925_dir_buf.len - 1], "{s}/aminfer_m75_m925_{d}_{d}", .{ tmp_root, pid, stamp });
+        m925_dir_buf[m925_dir_raw.len] = 0;
+        const m925_dir: [:0]const u8 = m925_dir_buf[0..m925_dir_raw.len :0];
+        defer removeDirRecursiveBestEffort(allocator, m925_dir);
+
+        var tokens_520: [520]u32 = undefined;
+        for (&tokens_520, 0..) |*t, i| t.* = @intCast(i + 1);
+
+        const m925_cfg = serial_disk_cache.Config{
+            .cache_dir = m925_dir,
+            .amf_header_crc32 = first_info.header_crc32,
+            .amf_dir_crc32 = first_info.directory_crc32,
+            .namespace_seed = 0x4D39_3235_0000_0001,
+            .kv_format = .fp16_tile,
+            .max_kv_bytes = 64 * 1024,
+            .max_target_state_bytes = 4 * 1024,
+            .max_spec_state_bytes = 1024,
+            .max_envelope_bytes = 32 * 1024,
+            .max_deferred_boundaries = 2,
+            .write_chunk_bytes = 64 * 1024,
+            .enable_async_worker = false,
+            .saria = .{ .enabled = true, .min_hit_count = 1, .min_prefix_tokens = 512 },
+        };
+
+        {
+            var writer_target: M925SyntheticTarget = .{ .seed = 0x4D39_3235_5447_5431 };
+            var writer_spec: M925SyntheticSpec = .{ .seed = 0x4D39_3235_5350_4331 };
+            var cache_writer = try serial_disk_cache.SerialDiskCache.init(allocator, m925_cfg, .{
+                .ctx = &writer_target,
+                .encode = M925SyntheticTarget.encode,
+                .restore = M925SyntheticTarget.restore,
+            }, .{
+                .ctx = &writer_spec,
+                .encode = M925SyntheticSpec.encode,
+                .validate = M925SyntheticSpec.validate,
+                .apply = M925SyntheticSpec.apply,
+            });
+            defer cache_writer.deinit();
+
+            // Turn 1 (single-shot): SARIA defers the boundary in RAM (zero SSD writes).
+            const turn1_spilled = try cache_writer.spillBoundary(&tokens_520, 512, tokens_520[512], 512, 0, 0, 0, false);
+            const after_turn1 = cache_writer.stats();
+            const turn1_deferred = !turn1_spilled and after_turn1.spills_completed == 0 and after_turn1.spills_rejected_low_hits >= 1;
+
+            // Turn 2 (RAM reuse confirmation): promote the deferred boundary to an SSD spill.
+            const spill_t0 = try vmstat.nowNs();
+            cache_writer.noteRamReuse(tokens_520[0..512], 0, 0);
+            cache_writer.flush();
+            const spill_t1 = try vmstat.nowNs();
+            m925_serial_spill_us = @as(f64, @floatFromInt(spill_t1 -| spill_t0)) / 1000.0;
+            const after_turn2 = cache_writer.stats();
+            m925_saria_deferred_ok = turn1_deferred and after_turn2.spills_completed == 1;
+        }
+
+        // Cold restart in a brand-new instance: exact target + spec payload parity.
+        {
+            var cold_target: M925SyntheticTarget = .{ .seed = 0x4D39_3235_5447_5431 };
+            var cold_spec: M925SyntheticSpec = .{ .seed = 0x4D39_3235_5350_4331 };
+            var cold_cache = try serial_disk_cache.SerialDiskCache.init(allocator, m925_cfg, .{
+                .ctx = &cold_target,
+                .encode = M925SyntheticTarget.encode,
+                .restore = M925SyntheticTarget.restore,
+            }, .{
+                .ctx = &cold_spec,
+                .encode = M925SyntheticSpec.encode,
+                .validate = M925SyntheticSpec.validate,
+                .apply = M925SyntheticSpec.apply,
+            });
+            defer cold_cache.deinit();
+
+            // Warm up lazy one-time init outside the measured malloc window.
+            _ = try cold_cache.restorePrefix(&tokens_520, 0, 0);
+
+            const heap_before = try vmstat.Snapshot.capture();
+            const reload_t0 = try vmstat.nowNs();
+            const res = try cold_cache.restorePrefix(&tokens_520, 0, 0);
+            const reload_t1 = try vmstat.nowNs();
+            const heap_after = try vmstat.Snapshot.capture();
+            m925_serial_reload_us = @as(f64, @floatFromInt(reload_t1 -| reload_t0)) / 1000.0;
+            m925_malloc_delta = vmstat.heapDelta(heap_before, heap_after).blocks_in_use;
+            m925_parity_ok = res.restored_tokens == 512 and res.reloads_hit == 1 and
+                cold_target.restore_ok and cold_spec.validate_ok and cold_spec.apply_ok and
+                cold_target.last_boundary == 512 and cold_target.last_mrope_next_pos == 512;
+
+            // Multimodal `media_digest` collision isolation on the same tokens.
+            const mm_res = try cold_cache.restorePrefix(&tokens_520, 0xCAFE_BABE_0000_0001, 0);
+            m925_media_isolated = mm_res.restored_tokens == 0 and mm_res.reloads_hit == 0;
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 7. C17: C-ABI `libaminfer` create/destroy loop (`0` leaked wired pages)
     // -----------------------------------------------------------------------
     const sdk_cycles = @max(@as(u32, 1), cfg.sdk_create_destroy_iters);
@@ -16950,6 +17162,12 @@ pub fn runM75WithConfig(allocator: std.mem.Allocator, cfg: M75Config) !M75Report
         .r10_collision_rejected = r10_collision_rejected,
         .r10_m5_sweep = m5_sweep,
         .r10_m5_count = m5_count,
+        .m925_serial_spill_us = m925_serial_spill_us,
+        .m925_serial_reload_us = m925_serial_reload_us,
+        .m925_saria_deferred_ok = m925_saria_deferred_ok,
+        .m925_media_isolated = m925_media_isolated,
+        .m925_parity_ok = m925_parity_ok,
+        .m925_malloc_delta = m925_malloc_delta,
         .c17_dylib_loaded = dylib_loaded,
         .c17_cycles = sdk_cycles,
         .c17_cycle_ms = c17_cycle_ms,
@@ -17009,6 +17227,9 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
         try std.testing.expect(pt.verified);
         try std.testing.expect(pt.io_yields_for_cold_reads >= 1);
     }
+    try std.testing.expect(report.m925_saria_deferred_ok);
+    try std.testing.expect(report.m925_media_isolated);
+    try std.testing.expect(report.m925_parity_ok);
     try std.testing.expectEqual(@as(i64, 0), report.c17_leaked_wired_pages);
     try vmstat.checkProcessNoSwap(report.vm_before, report.vm_after);
 
@@ -17021,6 +17242,7 @@ test "runM75WithConfig verifies W18 single-file AMF, W19 multi-LoRA, C22 grammar
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.disk_prefix_cache") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.m5_sweep") != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.r10.m5_summary") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rendered, "bench.m75.m925.serial_disk_cache") != null);
 }
 
 // ===========================================================================

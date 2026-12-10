@@ -2738,6 +2738,13 @@ pub const DFlareProposer = struct {
         return self.gpu_ctx != null;
     }
 
+    pub fn resetDerivedCaches(self: *DFlareProposer) void {
+        self.ctx_cache_len = 0;
+        self.ctx_cache_start = 0;
+        self.ctx_cache_epoch = 0;
+        self.base_logits_ready = false;
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         config: DFlareConfig,

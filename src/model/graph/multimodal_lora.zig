@@ -20,6 +20,7 @@ const vmstat = @import("../../platform/vmstat.zig");
 
 const model_types_mod = @import("model_types.zig");
 const exec_wide_mod = @import("exec_wide.zig");
+const disk_prefix = @import("disk_prefix.zig");
 
 const GraphLoadError = model_types_mod.GraphLoadError;
 const WeightShard = model_types_mod.WeightShard;
@@ -539,7 +540,7 @@ fn computeMropeNextPosAt(
     if (split_pos == 0) return 0;
     if (split_pos >= all_pos3d.len) return final_next_mrope_pos;
     if (split_pos <= prefix_u32) return split_pos;
-    if (split_pos >= prefix_u32 + total_vis_tokens) return all_pos3d[split_pos - 1].t + 1;
+    if (split_pos > prefix_u32 + total_vis_tokens) return all_pos3d[split_pos - 1].t + 1;
     var max_coord: u32 = 0;
     for (all_pos3d[0..split_pos]) |p| {
         max_coord = @max(max_coord, @max(p.t, @max(p.h, p.w)));
@@ -1048,7 +1049,7 @@ fn executeMultimodalPrefillWithEmbeddings(
     var reset_kv = true;
     var reused_prefix_tokens: u32 = 0;
     if (opts.enable_serial_prefix_reuse) {
-        const prep = try self.prepareSerialPrefix(full_toks, eff_media_digest);
+        const prep = try self.prepareSerialPrefixEx(full_toks, eff_media_digest, false);
         start_offset = prep.start_pos;
         // `prepareSerialPrefix` already called `resetKvCache()` and stamped
         // `serial_prefix_media_digest = eff_media_digest` on `.full_reset`.
@@ -1282,6 +1283,9 @@ fn runMultimodalPrefillChunksInternal(
     if (reset_kv) {
         self.resetKvCache();
     }
+    const spill_disk = (self.serial_disk_cache != null and
+        !self.serial_disk_cache.?.hasSpecCodec() and
+        (total_vis_tokens == 0 or self.serial_prefix_media_digest != 0));
     const use_wide = self.usesWideGpuPrefill() and !self.config.isCausalEncDec() and !self.is_ds_v41_attn;
     const chunk_cap: usize = if (use_wide)
         @max(@as(usize, 1), @as(usize, self.prefillChunkCap()))
@@ -1297,26 +1301,30 @@ fn runMultimodalPrefillChunksInternal(
 
     while (offset < total_tokens) {
         var take: usize = @min(chunk_cap, total_tokens - offset);
-        var hit_bndry = false;
-        var hit_pre_last = false;
         if (bndry_pos_opt) |bp| {
             const bp_us: usize = bp;
-            if (bp_us > offset and offset + take >= bp_us) {
+            if (bp_us > offset and offset + take > bp_us) {
                 take = bp_us - offset;
-                hit_bndry = true;
             }
         }
-        if (!hit_bndry) {
-            if (pre_last_pos_opt) |pl| {
-                const pl_us: usize = pl;
-                if (pl_us > offset and offset + take >= pl_us) {
-                    take = pl_us - offset;
-                    hit_pre_last = true;
-                }
+        if (pre_last_pos_opt) |pl| {
+            const pl_us: usize = pl;
+            if (pl_us > offset and offset + take > pl_us) {
+                take = pl_us - offset;
             }
         }
+        if (spill_disk) {
+            const next_disk_bndry: usize = ((offset / disk_prefix.BOUNDARY_TOKENS) + 1) * disk_prefix.BOUNDARY_TOKENS;
+            if (next_disk_bndry < total_tokens and offset + take > next_disk_bndry) {
+                take = next_disk_bndry - offset;
+            }
+        }
+        const end_offset: usize = offset + take;
+        const hit_bndry = (bndry_pos_opt != null and end_offset == @as(usize, bndry_pos_opt.?));
+        const hit_pre_last = (!hit_bndry and pre_last_pos_opt != null and end_offset == @as(usize, pre_last_pos_opt.?));
+        const hit_disk_bndry = (spill_disk and (end_offset % disk_prefix.BOUNDARY_TOKENS) == 0 and end_offset < total_tokens);
         const cur_base: u32 = @intCast(offset);
-        const is_last_chunk = (offset + take == total_tokens);
+        const is_last_chunk = (end_offset == total_tokens);
 
         // Determine overlap of `[offset, offset + take)` with visual token range `[vis_start, vis_end)`.
         const ov_lo = @max(offset, vis_start);
@@ -1378,14 +1386,19 @@ fn runMultimodalPrefillChunksInternal(
                 first_tok = vr.argmax_tokens[take - 1];
             }
         }
-        offset += take;
-        if (hit_bndry) {
+        offset = end_offset;
+        if (hit_bndry or hit_pre_last or hit_disk_bndry) {
             self.mrope_next_pos = computeMropeNextPosAt(all_pos3d, prefix_u32, total_vis_tokens, @intCast(offset), next_mrope_pos);
+        }
+        if (hit_bndry) {
             _ = try self.saveSerialPrefixSnapshot(0);
         } else if (hit_pre_last) {
-            self.mrope_next_pos = computeMropeNextPosAt(all_pos3d, prefix_u32, total_vis_tokens, @intCast(offset), next_mrope_pos);
             const pre_slot: u8 = if (self.serial_prefix_snapshot_slots >= 2) 1 else 0;
             _ = try self.saveSerialPrefixSnapshot(pre_slot);
+        }
+        if (hit_disk_bndry) {
+            std.debug.assert(self.seq_len == @as(u32, @intCast(offset)));
+            disk_prefix.maybeSpillSerialDiskBoundary(self, full_toks[offset]);
         }
     }
     self.mrope_next_pos = next_mrope_pos;

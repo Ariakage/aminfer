@@ -22,6 +22,7 @@ const config_mod = @import("config.zig");
 const loader_mod = @import("loader.zig");
 const graph_predictor = @import("predictor.zig");
 const model_types_mod = @import("model_types.zig");
+const disk_prefix = @import("disk_prefix.zig");
 
 const AdapterProjKind = config_mod.AdapterProjKind;
 const M7Stats = model_types_mod.M7Stats;
@@ -745,11 +746,18 @@ pub fn restoreSerialPrefixSnapshot(
                         if (qsa.real_idx_qk_proj != null) continue;
                         if (qsa.kv_ring.window_size == 0 and (snap.seq_len % blk_tok) == 0) continue;
                         const f = try self.ensureFrame(&frame_opt);
-                        const start_block: u32 = if (qsa.kv_ring.window_size > 0) 0 else (snap.seq_len / blk_tok);
-                        const num_blocks: u32 = if (qsa.kv_ring.window_size > 0)
-                            (@min(snap.seq_len, qsa.kv_ring.window_size) + blk_tok - 1) / blk_tok
+                        const win_start: u32 = if (qsa.kv_ring.window_size > 0 and snap.seq_len > qsa.kv_ring.window_size)
+                            (snap.seq_len - qsa.kv_ring.window_size)
+                        else
+                            0;
+                        const start_block: u32 = if (qsa.kv_ring.window_size > 0) (win_start / blk_tok) else (snap.seq_len / blk_tok);
+                        const end_block: u32 = (snap.seq_len + blk_tok - 1) / blk_tok;
+                        const raw_blocks: u32 = if (qsa.kv_ring.window_size > 0)
+                            (if (end_block > start_block) (end_block - start_block) else 1)
                         else
                             1;
+                        const ring_blocks: u32 = if (qsa.kv_ring.ring_capacity > 0) @max(@as(u32, 1), qsa.kv_ring.ring_capacity / blk_tok) else raw_blocks;
+                        const num_blocks: u32 = @min(raw_blocks, ring_blocks);
                         const summary_kv_tiles: metal.BufferBinding = if (qsa.supports_retire_q8 and self.retired_kv_pool != null)
                             .{ .buffer = self.scratch_buf, .offset = qsa.full_tile_table_off }
                         else
@@ -818,26 +826,87 @@ pub fn restoreSerialPrefixSnapshot(
     return snap.seq_len;
 }
 
+/// Returns a deterministic 64-bit identity for the active LoRA adapter used to
+/// isolate persistent `M9.25` serial disk-prefix artifacts across adapter switches.
+/// Returns `0` for plain base model (`NO_ADAPTER`), `maxInt(u64)` if adapter state
+/// is dirty or unresolved, and a non-zero non-sentinel Wyhash otherwise.
+pub fn serialPrefixAdapterIdentity(self: *const GraphModel) u64 {
+    if (self.serial_prefix_lora_dirty) return std.math.maxInt(u64);
+    if (self.active_lora_slot == lora.NO_ADAPTER) return 0;
+    const reg = self.lora_registry orelse return std.math.maxInt(u64);
+    const adp = reg.adapterAt(self.active_lora_slot) orelse return std.math.maxInt(u64);
+
+    var h = std.hash.Wyhash.init(0x4144_4150_5445_5231);
+    var meta_buf: [28]u8 = undefined;
+    std.mem.writeInt(u32, meta_buf[0..4], self.active_lora_slot, .little);
+    std.mem.writeInt(u32, meta_buf[4..8], adp.rank, .little);
+    std.mem.writeInt(u32, meta_buf[8..12], @bitCast(adp.scale), .little);
+    std.mem.writeInt(u64, meta_buf[12..20], @intCast(adp.wired_bytes), .little);
+    std.mem.writeInt(u32, meta_buf[20..24], adp.target_mask, .little);
+    std.mem.writeInt(u32, meta_buf[24..28], @intFromBool(adp.use_dora), .little);
+    h.update(&meta_buf);
+    h.update(adp.nameSlice());
+    const digest = h.final();
+    if (digest == 0 or digest == std.math.maxInt(u64)) return 1;
+    return digest;
+}
+
 /// Unified serial prefix preparation helper for `GraphChatEngineRunner`, `ServeRunner`,
 /// and `SpecEngine`:
 /// 1. Tier 1: monotonic LCP continuation (`lcp == self.seq_len` and `lcp < tokens.len`),
 /// 2. Tier 2: deepest valid boundary snapshot restore (`snap.seq_len < tokens.len`),
-/// 3. Miss: full `resetKvCache()`, stamping `media_digest` and active LoRA slot.
+/// 3. Tier 3 (`M9.25`): persistent 512-token boundary chain restore from `serial_disk_cache`,
+/// 4. Miss: full `resetKvCache()`, stamping `media_digest` and active LoRA slot.
 pub fn prepareSerialPrefix(
     self: *GraphModel,
     tokens: []const u32,
     media_digest: u64,
 ) GraphStepError!GraphModel.SerialPrefixPrepareResult {
+    return self.prepareSerialPrefixEx(tokens, media_digest, true);
+}
+
+pub fn prepareSerialPrefixEx(
+    self: *GraphModel,
+    tokens: []const u32,
+    media_digest: u64,
+    allow_spec_disk: bool,
+) GraphStepError!GraphModel.SerialPrefixPrepareResult {
     const lcp = self.matchSerialPrefixLcp(tokens, media_digest);
     if (lcp > 0 and lcp == self.seq_len and lcp < tokens.len) {
         self.serial_prefix_stats.hits += 1;
         self.serial_prefix_stats.reused_tokens += lcp;
+        if (self.serial_disk_cache) |cache| {
+            if (lcp >= disk_prefix.BOUNDARY_TOKENS) {
+                const adapter_id = self.serialPrefixAdapterIdentity();
+                if (adapter_id != std.math.maxInt(u64)) {
+                    cache.noteRamReuse(tokens[0..lcp], media_digest, adapter_id);
+                }
+            }
+        }
         return .{ .start_pos = lcp, .mode = .lcp_continuation };
     }
     if (try self.restoreSerialPrefixSnapshot(tokens, media_digest)) |snap_len| {
         self.serial_prefix_stats.hits += 1;
         self.serial_prefix_stats.reused_tokens += snap_len;
+        if (self.serial_disk_cache) |cache| {
+            if (snap_len >= disk_prefix.BOUNDARY_TOKENS) {
+                const adapter_id = self.serialPrefixAdapterIdentity();
+                if (adapter_id != std.math.maxInt(u64)) {
+                    cache.noteRamReuse(tokens[0..snap_len], media_digest, adapter_id);
+                }
+            }
+        }
         return .{ .start_pos = snap_len, .mode = .snapshot_restore };
+    }
+    if (self.serial_disk_cache) |cache| {
+        const spec_ok = allow_spec_disk or !cache.hasSpecCodec();
+        if (spec_ok and serialPrefixSupported(self) and tokens.len > disk_prefix.BOUNDARY_TOKENS) {
+            if (disk_prefix.restoreSerialDiskPrefix(self, tokens, media_digest)) |restored| {
+                self.serial_prefix_stats.hits += 1;
+                self.serial_prefix_stats.reused_tokens += restored;
+                return .{ .start_pos = restored, .mode = .disk_restore };
+            }
+        }
     }
     self.resetKvCache();
     self.serial_prefix_media_digest = media_digest;
@@ -845,6 +914,81 @@ pub fn prepareSerialPrefix(
     self.serial_prefix_lora_dirty = false;
     self.serial_prefix_stats.misses += 1;
     return .{ .start_pos = 0, .mode = .full_reset };
+}
+
+/// Zero-allocation incremental prompt prefill helper that lands cleanly on
+/// optional Tier 2 snapshot boundaries (`boundary_snapshot_pos`, `pre_last_snapshot_slot`)
+/// and, when non-spec `serial_disk_cache` is attached, on every exact 512-token
+/// boundary `< prompt_tokens.len` to enqueue SARIA-gated persistent disk spills.
+pub fn prefillWithSerialDiskBoundaries(
+    self: *GraphModel,
+    prompt_tokens: []const u32,
+    start_pos: usize,
+    compute_final_logits: bool,
+    boundary_snapshot_pos: ?usize,
+    pre_last_snapshot_slot: ?u8,
+) GraphStepError!u32 {
+    if (prompt_tokens.len == 0 or start_pos > prompt_tokens.len) return error.InvalidBatchSize;
+    if (prompt_tokens.len > self.max_seq_len) return error.SequenceFull;
+    if (start_pos == prompt_tokens.len) {
+        return if (compute_final_logits and self.last_logits_row < self.out_token_ids_host.len)
+            self.out_token_ids_host[self.last_logits_row]
+        else
+            0;
+    }
+
+    const chunk_cap: usize = @max(@as(usize, 1), @as(usize, self.prefillChunkCap()));
+    const spill_disk = (self.serial_disk_cache != null and !self.serial_disk_cache.?.hasSpecCodec());
+    const pre_last_pos: ?usize = if (pre_last_snapshot_slot != null and prompt_tokens.len >= 2)
+        prompt_tokens.len - 1
+    else
+        null;
+
+    var p_pos: usize = start_pos;
+    var first_tok: u32 = 0;
+    while (p_pos < prompt_tokens.len) {
+        var p_end: usize = @min(prompt_tokens.len, p_pos + chunk_cap);
+        if (boundary_snapshot_pos) |b_pos| {
+            if (b_pos > p_pos and b_pos < p_end) {
+                p_end = b_pos;
+            }
+        }
+        if (pre_last_pos) |pl_pos| {
+            if (pl_pos > p_pos and pl_pos < p_end) {
+                p_end = pl_pos;
+            }
+        }
+        if (spill_disk) {
+            const next_disk_bndry: usize = ((p_pos / disk_prefix.BOUNDARY_TOKENS) + 1) * disk_prefix.BOUNDARY_TOKENS;
+            if (next_disk_bndry < prompt_tokens.len and next_disk_bndry < p_end) {
+                p_end = next_disk_bndry;
+            }
+        }
+        const is_last = (p_end == prompt_tokens.len);
+        first_tok = try self.prefillChunk(
+            prompt_tokens[p_pos..p_end],
+            @intCast(p_pos),
+            is_last and compute_final_logits,
+        );
+
+        if (boundary_snapshot_pos) |b_pos| {
+            if (p_end == b_pos and b_pos < prompt_tokens.len) {
+                _ = try self.saveSerialPrefixSnapshot(0);
+            }
+        }
+        if (pre_last_snapshot_slot) |slot| {
+            if (pre_last_pos) |pl_pos| {
+                if (p_end == pl_pos and (boundary_snapshot_pos == null or pl_pos != boundary_snapshot_pos.? or slot != 0)) {
+                    _ = try self.saveSerialPrefixSnapshot(slot);
+                }
+            }
+        }
+        if (spill_disk and (p_end % disk_prefix.BOUNDARY_TOKENS) == 0 and p_end < prompt_tokens.len) {
+            disk_prefix.maybeSpillSerialDiskBoundary(self, prompt_tokens[p_end]);
+        }
+        p_pos = p_end;
+    }
+    return first_tok;
 }
 
 pub fn kvRetireEnabled(self: *const GraphModel) bool {
@@ -4787,6 +4931,8 @@ pub fn execMoeFfn(
             if (self.pending_async_frame_sig != 0) {
                 try self.flushFrame(frame_opt);
             }
+            if (self.serial_disk_cache) |disk_cache| disk_cache.enterDecodeCriticalRead();
+            defer if (self.serial_disk_cache) |disk_cache| disk_cache.exitDecodeCriticalRead();
             const begin_t0 = monotonicNowNs();
             var batch = try crt.expert_cache.beginAcquireLayerBatch(
                 @intCast(l),
@@ -6071,12 +6217,15 @@ pub fn encodeQsaCommitAccepted(
         // Refresh touched micro-block key summaries for `ami_qsa_index_blocks`.
         const new_kv_len: u32 = base_pos + @as(u32, @intCast(accepted_nodes.len));
         const blk_tok = self.config.qsa_block_size;
-        const start_block: u32 = if (qsa.kv_ring.window_size > 0) 0 else (base_pos / blk_tok);
-        const total_blocks: u32 = if (qsa.kv_ring.window_size > 0)
-            (@min(new_kv_len, qsa.kv_ring.window_size) + blk_tok - 1) / blk_tok
+        const win_start: u32 = if (qsa.kv_ring.window_size > 0 and new_kv_len > qsa.kv_ring.window_size)
+            (new_kv_len - qsa.kv_ring.window_size)
         else
-            (new_kv_len + blk_tok - 1) / blk_tok;
-        const num_blocks: u32 = if (total_blocks > start_block) (total_blocks - start_block) else 1;
+            0;
+        const start_block: u32 = if (qsa.kv_ring.window_size > 0) (win_start / blk_tok) else (base_pos / blk_tok);
+        const end_block: u32 = (new_kv_len + blk_tok - 1) / blk_tok;
+        const raw_blocks: u32 = if (end_block > start_block) (end_block - start_block) else 1;
+        const ring_blocks: u32 = if (qsa.kv_ring.ring_capacity > 0) @max(@as(u32, 1), qsa.kv_ring.ring_capacity / blk_tok) else raw_blocks;
+        const num_blocks: u32 = @min(raw_blocks, ring_blocks);
         const summary_kv_tiles: metal.BufferBinding = if (qsa.supports_retire_q8 and self.retired_kv_pool != null)
             .{ .buffer = self.scratch_buf, .offset = qsa.full_tile_table_off }
         else

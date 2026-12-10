@@ -37,6 +37,7 @@ const tree_mod = @import("../../spec/tree.zig");
 const predictor_mod = @import("../../ane/predictor.zig");
 const xlp_mod = @import("xlp.zig");
 const m82_rt = @import("../m82_runtime.zig");
+const runtime_disk = @import("../../runtime/serial_disk_cache.zig");
 
 const config_mod = @import("config.zig");
 const loader_mod = @import("loader.zig");
@@ -1492,16 +1493,22 @@ pub const GraphModel = struct {
     serial_qwen4_ple_snap_slot_bytes: usize = 0,
     serial_qwen4_ple_snap_slots: u8 = 0,
 
+    // M9.25 (`R10`/`R11`, ADR-0035 Stage 2A) Optional persistent serial disk prefix cache hook
+    serial_disk_cache: ?*runtime_disk.SerialDiskCache = null,
+    serial_disk_last_error: ?anyerror = null,
+
     pub const SERIAL_PREFIX_MAX_SNAPSHOTS: usize = 2;
 
     /// Zero-alloc telemetry counters for `M9.23` (`R11`, ADR-0033) serial multi-turn
-    /// prefix reuse and boundary snapshot checkpointing.
+    /// prefix reuse, boundary snapshot checkpointing, and `M9.25` (`R10`) disk restore.
     pub const SerialPrefixStats = struct {
         hits: u64 = 0,
         misses: u64 = 0,
         reused_tokens: u64 = 0,
         snapshot_saves: u64 = 0,
         snapshot_restores: u64 = 0,
+        disk_restores: u64 = 0,
+        disk_restore_failures: u64 = 0,
     };
 
     /// Startup-preallocated metadata for a single Tier 2 boundary state snapshot
@@ -1525,6 +1532,8 @@ pub const GraphModel = struct {
         lcp_continuation,
         /// Tier 2: restored a deeper valid boundary state snapshot (`0` KV tile recompute).
         snapshot_restore,
+        /// Tier 3 (`M9.25`): restored contiguous 512-token boundary chain from persistent disk cache.
+        disk_restore,
         /// Full reset (`resetKvCache()`); caller prefills from `start_pos = 0`.
         full_reset,
     };
@@ -2030,7 +2039,10 @@ pub const GraphModel = struct {
     pub const invalidateSerialPrefixSnapshots = exec_core_mod.invalidateSerialPrefixSnapshots;
     pub const invalidateSerialPrefixSnapshotsFrom = exec_core_mod.invalidateSerialPrefixSnapshotsFrom;
     pub const recordSerialPrefixCommitRange = exec_core_mod.recordSerialPrefixCommitRange;
+    pub const serialPrefixAdapterIdentity = exec_core_mod.serialPrefixAdapterIdentity;
     pub const prepareSerialPrefix = exec_core_mod.prepareSerialPrefix;
+    pub const prepareSerialPrefixEx = exec_core_mod.prepareSerialPrefixEx;
+    pub const prefillWithSerialDiskBoundaries = exec_core_mod.prefillWithSerialDiskBoundaries;
     pub const hashSerialPrefixTokens = exec_core_mod.hashSerialPrefixTokens;
     pub const kvRetireEnabled = exec_core_mod.kvRetireEnabled;
     pub const retiredKvChunks = exec_core_mod.retiredKvChunks;

@@ -1556,7 +1556,14 @@ fn execLayerWideImpl(
                         .chunk_tokens = qsa.kv_ring.chunk_tokens,
                         .ring_capacity = qsa.kv_ring.ring_capacity,
                     }, true);
-                    const tot_blocks: u32 = (@min(kv_len_after, qsa.kv_ring.window_size) + blk_tok - 1) / blk_tok;
+                    const win_start: u32 = if (qsa.kv_ring.window_size > 0 and kv_len_after > qsa.kv_ring.window_size)
+                        (kv_len_after - qsa.kv_ring.window_size)
+                    else
+                        0;
+                    const start_block: u32 = win_start / blk_tok;
+                    const end_block: u32 = (kv_len_after + blk_tok - 1) / blk_tok;
+                    const raw_blocks: u32 = if (end_block > start_block) (end_block - start_block) else 1;
+                    const ring_blocks: u32 = if (qsa.kv_ring.ring_capacity > 0) @max(@as(u32, 1), qsa.kv_ring.ring_capacity / blk_tok) else raw_blocks;
                     try self.hybrid_pipes.encodeQsaUpdateBlockSummary(frame, .{
                         .kv_tiles = write_kv_tiles,
                         .block_keys = .{ .buffer = self.scratch_buf, .offset = qsa.block_keys_off },
@@ -1567,8 +1574,8 @@ fn execLayerWideImpl(
                         .ring_capacity = qsa.kv_ring.ring_capacity,
                         .chunk_tokens = qsa.kv_ring.chunk_tokens,
                         .block_tokens = blk_tok,
-                        .start_block = 0,
-                        .num_blocks = @max(tot_blocks, 1),
+                        .start_block = start_block,
+                        .num_blocks = @min(raw_blocks, ring_blocks),
                     }, true);
                 }
                 if (skip_last_rest) return;
