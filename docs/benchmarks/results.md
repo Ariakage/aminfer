@@ -10019,6 +10019,51 @@ Both modes returned a real HTTP `400 Bad Request` before any SSE `200 OK` preamb
 - `tools/tests`: **`264` tests, `OK (skipped=9)`**; `python/tests`: **`16/16` OK**.
 - Regression coverage includes no-grammar `GrammarState` snapshots, structured overflow failures, serial cache telemetry, `VocabIndex` / `PcMaskCache` bit-exact parity, and zero-hot-path-allocation checks.
 
+## M9.25 (R10, R11): Serial R10 -> R11 and Qwen3 Chat Persistent Disk Prefix Cache (2026-12-11)
+
+`M9.25` (`d4006b3`, [ADR-0035](../decisions/0035-post-m923-serving-ergonomics-grammar-serial-disk-and-offline-quant.md)) extends `R10` (`DiskPrefixCache` + `E1` SARIA + `L1`–`L3`) from continuous `serve` (`M9.22`) to `Qwen3 chat`, non-spec serial `GraphModel` / `M82Runtime` (Stage `2A`), and serial `SpecEngine` (Stage `2B`), all using constant `O(512)` chained boundary deltas, zero-padding CRC headers, and zero hot-path heap allocations.
+
+### 1. `bench-m75` `SerialDiskCache` Microbenchmark (`ReleaseFast`, `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`)
+
+| Metric | Measured (`24 GB` M4) | Gate |
+| --- | ---: | --- |
+| `spill_us` (64 KiB KV + 4 KiB target + 2 KiB spec v2 envelope) | `247.46 us` | PASS |
+| `reload_us` (cold v2 `L1` pre-CRC staging + envelope + codec verify) | `174.08 us` | PASS |
+| `saria_deferred` (Turn 1 single-shot 0 writes -> Turn 2 `noteRamReuse` promote) | `yes` | PASS |
+| `media_isolated` (text vs multimodal `media_digest` collision isolation) | `yes` | PASS |
+| `parity` / `malloc_delta` / `swapouts_delta` / Metal validation errors | `yes` / `0` / `0` / `0` | PASS |
+
+### 2. Live `24 GB` M4 `ReleaseFast` Cold-Restart E2E Benchmarks (`temperature=0.0`, `max_seq_len=2048`)
+
+Protocol: Process 1 runs Turn 1 (`Q1`, ~`1,176–1,179` prompt tokens crossing boundaries `512` and `1024`) and verifies **`0` `.amkvc` artifacts written on single-shot** (`E1` SARIA); Turn 2 (`Q2`, sharing the `1,151`-token system prefix) promotes the deferred chain to NVMe; Process 1 exits cleanly (`SIGTERM`/`/exit`, flushing async writes); Process 2 starts cold against the same `-D` cache dir, executes `Q1` and `Q2`, and checks **100% exact greedy text parity** against Process 1.
+
+| Target / Mode | Path | Single-shot writes | Persisted `.amkvc` (MiB) | Cold Turn 1 TTFT | RAM Turn 2 TTFT | Restart Disk Turn 1 TTFT | Restart speedup | Greedy parity (`Q1`/`Q2`) | `swapouts_delta` |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `Qwen3-0.6B BF16` | `chat -D` (`Qwen3BatchRuntime(1)`) | `0` | `2` (`112.06`) | `2,637.7 ms`* | — | `4,247.2 ms`* | n/a* | `EXACT` | **`0`** |
+| `MiMo-V2.6-Distill-Qwen-9B` (`qwen3_5`, GDN+GQA) | serial `serve -D` (Stage 2A) | `0` | `2` (`130.34`, `1024 tok`) | `7,575.0 ms` | `460.0 ms` | **`1,242.9 ms`** | **`6.09x`** | `EXACT` / `EXACT` | **`0`** |
+| `Inkling-2-Mini GSQ-RCO v2` (`inkling2_loop`, 48-step) | serial `serve -D` (Stage 2A) | `0` | `2` (`195.81`, `1024 tok`) | `23,688.0 ms` | `24,451.9 ms`** | **`3,810.6 ms`** | **`6.22x`** | `EXACT` / `EXACT` | **`0`** |
+| `Inkling-2-Mini + DFlare` (`dflare_ctx_hist`) | serial `serve -D` (Stage 2B) | `0` | `2` (`213.81`, `1024 tok`) | `36,173.8 ms` | `34,747.1 ms`** | **`4,818.6 ms`** | **`7.51x`** | `EXACT` / `EXACT` | `37,204`*** |
+| `Qwen4-35B-A3B` (`qwen4_moe`, GDN/QSA+PLE+cold) | serial `serve -D` (Stage 2A) | `0` | `2` (`148.38`, `1024 tok`) | `52,244.5 ms` | `3,317.8 ms` | **`11,691.1 ms`** | **`4.47x`** | `EXACT` / `EXACT` | **`0`** |
+| `Qwen4-35B-A3B + DFlash2` (`dflare_ctx_hist`) | serial `serve -D` (Stage 2B) | `0` | `2` (`168.38`, `1024 tok`) | `55,572.0 ms` | `4,328.6 ms` | **`13,043.1 ms`** | **`4.26x`** | `EXACT` / `EXACT` | `764`*** (1-blk run: `0`) |
+| `Qwen4-35B-A3B + MTP` (1-block `512 tok` run) | serial `serve -D` (Stage 2B) | `0` | `1` (`75.33`, `512 tok`) | `154,136.1 ms` | `2,757.2 ms` | `153,735.7 ms` | `1.00x` | `EXACT` / `EXACT` | **`0`** |
+| `Qwen4-35B-A3B + DMTP` (1-block `512 tok` run) | serial `serve -D` (Stage 2B) | `0` | `1` (`85.33`, `512 tok`) | `184,668.8 ms` | `3,511.4 ms` | `111,465.1 ms` | `1.66x` | `EXACT` / `EXACT` | **`0`** |
+
+Notes:
+- `*` `Qwen3-0.6B` `chat` measures full process wall-clock (including `1.1 GiB` BF16 model load + `112 MiB` cold SSD reload vs sub-second 0.6B prefill); verified `2` artifacts created after Turn 2 and exact greedy output parity across restart.
+- `**` `Inkling-2-Mini` has `SWA window == ring_capacity == 1024`, so sibling turns diverging after `1024` cannot roll back via Tier 2 RAM snapshots; once persisted, Tier 3 disk reload accelerates **both** restarts and sibling turns (`reloads_hit = 4`, `failures = 0`).
+- `***` Active-desktop `24 GB` M4 (`~11.8 GiB` live reclaimable RAM): `Inkling-2-Mini` (`10.8 GiB` wired) + `DFlare` (`607 MiB` wired) + `214 MiB` cache staging slightly exceeds live desktop headroom; non-spec `Inkling-2-Mini`, `MiMo-9B`, `Qwen4-35B-A3B`, `Qwen4 + MTP`, `Qwen4 + DMTP`, and `Qwen3-0.6B chat` all completed with `swapouts_delta = 0`.
+- CLI fail-closed check: `Qwen3-0.6B` `serve --batch-mode serial -D` exits `1` with `error.DiskPrefixCacheNotWired`.
+
+### 3. Unified Verification Gate (`d4006b3`)
+
+- `just fmt-check` PASS; zero-SDK `ci/typecheck` **`10/10`**; `zig build` Debug & `ReleaseFast` PASS.
+- Debug & `ReleaseSafe` `zig build test -j1`: **`891/891` non-ANE tests passed** (`root` `819/833` + `main` `46/46` + `c_api` `26/26`; `8` skipped; `6` unmodified pre-existing CoreML ANE tests failed because the host macOS `ANECompilerService[63412]` daemon returned `com.apple.appleneuralengine.compiler Code=1 / underlying Code=22` to both `aminfer` and Apple's `duetexpertd`).
+- AGX register/spill check: **`94/94` ALL PASS, `0 B` spill** (`applegpu_g16g`, `applegpu_g13g`).
+- `tools/tests` (`AMINFER_REQUIRE_BIN=1`): **`264` tests, `OK (skipped=9)`**; `python/tests` (`AMINFER_REQUIRE_BIN=1`): **`16/16` OK**.
+- `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` `bench-m75`: `0` Metal validation errors, `swapouts_delta = 0`.
+- Dedicated acceptance audit (`gemini-4-neon#xhigh`): **`VERDICT: PASS`** (`0` blockers, `0` `catch {}`, all 5 invariant areas verified).
+
+
 
 
 

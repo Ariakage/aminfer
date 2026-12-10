@@ -52,7 +52,7 @@ items. ADRs record decisions, not capability status — that lives in
 | [0032](0032-m920-followup-perf-optimization-and-scheduling.md) | Post-`M9.20` performance optimization adoption, rejections, and accelerated milestone schedule (`M9.20.1`–`M9.22`) | Accepted | 2026-12-08 |
 | [0033](0033-cross-report-audit-serial-prefix-reuse-and-eval-additions.md) | Cross-report optimization audit: serial `GraphModel` prefix reuse (`M9.23`), evaluation additions, and standalone Spikes (`S10`–`S11`) | Accepted | 2026-12-08 |
 | [0034](0034-spec-gate-draft-head-cooldown-batch-catchup.md) | Zero-alloc batched `DraftHead` KV catch-up on `B3` speculative gate cooldown exit | Accepted | 2026-12-08 |
-| [0035](0035-post-m923-serving-ergonomics-grammar-serial-disk-and-offline-quant.md) | Post-`M9.23` serving ergonomics (`400` context-limit & `R11` cache-read telemetry), `#56` XGrammar, serial `R10 -> R11` disk cache, and offline `imatrix`/Dual-AWQ (`M9.24`–`M9.27`) | Accepted (M9.24); Proposed (M9.25–M9.27) | 2026-12-10 |
+| [0035](0035-post-m923-serving-ergonomics-grammar-serial-disk-and-offline-quant.md) | Post-`M9.23` serving ergonomics (`400` context-limit & `R11` cache-read telemetry), `#56` XGrammar, serial `R10 -> R11` disk cache, and offline `imatrix`/Dual-AWQ (`M9.24`–`M9.27`) | Accepted (M9.24–M9.25); Proposed (M9.26–M9.27) | 2026-12-11 |
 
 ## Template
 

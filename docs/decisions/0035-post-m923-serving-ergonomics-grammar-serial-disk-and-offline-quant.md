@@ -1,7 +1,7 @@
 # ADR-0035: Post-M9.23 serving ergonomics, XGrammar acceleration, serial disk prefix cache, and offline quantization
 
-- Status: Accepted for M9.24; Proposed for M9.25–M9.27
-- Date: 2026-12-10
+- Status: Accepted for M9.24–M9.25; Proposed for M9.26–M9.27
+- Date: 2026-12-10 (updated 2026-12-11 for M9.25)
 - Source: 2026-12-09/10 audit of the 93-point General LLM optimization report against local `main` (`302e1f2..a2d58a2`), live LAN Anthropic / Claude Code serving sessions on `24 GB` M4, and user direction to record both high-UX serving polish items alongside the post-`M9.23` optimization roadmap as milestones
 
 ## Context
@@ -77,17 +77,18 @@ Record `M9.23.1` as completed serving/CI hardening and propose four staged post-
 - **Immediate LAN / Claude Code usability**: `M9.24` resolves the two most visible agent-serving regressions (`500/502` retry loops on context overflow instead of `400` auto-compact, and `0` reported `cache_read_input_tokens` on `R11` serial cache hits) while delivering `>= 5x` faster strict JSON/tool-schema constrained decoding (`#56`) at `0` hot-path heap allocations.
 - **Persistent serial cold-start relief**: `M9.25` extends `M9.22`'s `3.37x–14.62x` restart TTFT acceleration from continuous `serve` to serial `Qwen4-35B-A3B` / `Inkling-2` / `MiMo-9B` `serve` and `chat`.
 - **Higher 3-bit quality at zero runtime overhead**: `M9.26` targets closing `Qwen4-35B-A3B mixed-3bit`'s `6/10 -> 8/10` coding gap while preserving `mixed-3bit`'s `14.76–18.91 tok/s` throughput and `0` kernel/format changes.
-- **Status discipline**: `M9.23.1` and `M9.24` are recorded as `Implemented` / `Completed`; `M9.25`–`M9.27` remain `Proposed` / `Draft` until the user separately approves each milestone.
+- **Status discipline**: `M9.23.1`, `M9.24`, and `M9.25` are recorded as `Implemented` / `Completed`; `M9.26`–`M9.27` remain `Proposed` / `Draft` until the user separately approves each milestone.
 
 ## Evidence
 
 - Completed `M9.23.1` commits on local `main`: `b7865e3` (`test_m99_multilang_calib_and_eval.py` Linux CI guard, `264` `tools/tests` + `16/16` `python/tests` OK), `10b86c6` (`src/server/http/access_log.zig` zero-alloc access/error logging, `855/863` Debug & `ReleaseSafe`), and `a2d58a2` (`computeServePayloadBudgets` startup `413` auto-scaling + 64-tool / 1024-span ceilings, `856/864` Debug & `ReleaseSafe`, live `105,254 B` + `24`-tool `/v1/messages/count_tokens` `200 OK` in `2.1 ms`).
 - Source audit for `M9.24` `C35`: `src/main.zig:8780, 8861, 8875, 8894, 8972, 9233` and `src/server/http/codecs_sse.zig:2590, 3457, 4064, 4296-4327`.
 - `M9.24` implementation evidence (`9b02717`): Debug & ReleaseSafe `864/872` passed (`8` skipped), `94/94` AGX `0 B` spill, `264` tools tests (`9` skipped), `16/16` Python SDK, `ci/typecheck` `10/10`; live HTTP `400 context_length_exceeded` for streaming and non-streaming overflow; live `Inkling-2-Mini` OpenAI `cached_tokens 0 -> 30` and Anthropic `cache_read_input_tokens 19 -> 30`; `bench-m75` Qwen3-151K `379.30x` cold / Qwen4-248K `577.77x` cold mask speedup with bit-exact parity and zero hot-path malloc delta.
+- `M9.25` implementation evidence (`d4006b3`): `DiskPrefixCache` v2 (`DiskPrefixV2Ext` 32B at page-0 `[144..176)`, backward-compatible with v1), zero-padding `AMSDISK0` CRC envelope (`src/mem/serial_disk_envelope.zig`), zero-alloc root-anchored `E1` SARIA `SerialDiskCache` (`src/runtime/serial_disk_cache.zig`), Stage `2A` `GraphModel`/`M82Runtime` 512-token delta target codec (`src/model/graph/disk_prefix.zig`, incl. windowed-QSA `start_block` fix & `M82Runtime` cold-read preemption), Stage `2B` `SpecEngine` 512-token delta codec (`src/spec/serial_disk.zig`, `src/spec/engine.zig`), `Qwen3 chat` (`Qwen3BatchRuntime(max_slots=1)`), and `bench.m75.m925.serial_disk_cache` (`spill_us=247.46`, `reload_us=174.08`, `saria_deferred=yes`, `media_isolated=yes`, `parity=yes`, `malloc_delta=0`, `swapouts_delta=0` under `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1`). Verified `just fmt-check`, zero-SDK `ci/typecheck` `10/10`, `94/94` AGX `0 B` spill, `264` `tools/tests` (`9` skipped), `16/16` Python SDK, Debug & `ReleaseSafe` `891/891` non-ANE tests (`root` `819/833` + `main` `46/46` + `c_api` `26/26`; 6 unmodified CoreML ANE tests blocked by host `ANECompilerService` Code=22), and live `24 GB` M4 cold-restart `100%` exact greedy parity with single-shot `0` SSD writes (`Qwen3-0.6B chat` `swapouts_delta=0`, `MiMo-9B` **`6.09x`** `swapouts_delta=0`, `Inkling-2-Mini` **`6.22x`** `swapouts_delta=0`, `Inkling-2-Mini + DFlare` **`7.51x`**, `Qwen4-35B-A3B` **`4.47x`** `swapouts_delta=0`, `Qwen4-35B-A3B + DFlash2` **`4.26x`**, plus `Qwen4-35B-A3B + MTP` & `+ DMTP` `swapouts_delta=0`).
 - Hardware counter-evidence for nonlinear GPU quantization and baseline speed/quality numbers: [benchmarks/results.md](../benchmarks/results.md).
 
 ## Open items
 
-1. Resolved for `M9.24`: the user explicitly requested completion on 2026-12-10; `M9.24` is implemented, verified, and committed on `main` (`9b02717`). `M9.25`–`M9.27` still require separate user selection.
+1. Resolved for `M9.24` (`9b02717`) and `M9.25` (`d4006b3`): both milestones are implemented, verified, and committed on `main`. `M9.26`–`M9.27` still require separate user selection.
 2. Gate `M9.26` Stage `3B` (`Spike S11` `SignRound` + `#33` GPTQ) strictly on empirical `M9.26` Stage `3A` (`Dual-AWQ`) `M9.9` coding & `W24` KL results.
 3. Confirm whether optional `M9.27` (`Qwen3` GPU LoRA+DoRA parity + `Spike S10`) should run after `M9.26` or stay deferred.
