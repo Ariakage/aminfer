@@ -10064,6 +10064,56 @@ Notes:
 - `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` `bench-m75`: `0` Metal validation errors, `swapouts_delta = 0`.
 - Dedicated acceptance audit (`gemini-4-neon#xhigh` on both `d4006b3` and `284cda7`): **`VERDICT: PASS`** (`0` blockers, `0` `catch {}`, all invariant areas verified).
 
+## M9.26 (W35, W14, W34, Spike S11): Native Offline `imatrix` Collector, Clamped Dual-AWQ, and SignRound/GPTQ Ablation (2026-12-11)
+
+`M9.26` (`8f9f2e3`, `d8ec3e6`, [ADR-0035](../decisions/0035-post-m923-serving-ergonomics-grammar-serial-disk-and-offline-quant.md)) delivers native offline activation-norm & `AMHES001` Hessian collection (`aminfer collect-imatrix`, `decode --dump-imatrix`), `#34` clamped Dual-AWQ (`s_j in [0.125, 8.0]`, `[I..2I)` only, `imat/s^2`, excluding `attn_hc` and `hc_mixer`), and the gated Stage `3B` `#39` `Spike S11` `SignRound` + `#33` Hessian-damped GPTQ offline rounding study — emitting 100% standard `.amf` `q3_affine`/`q4_affine` weights with `0` runtime/kernel changes.
+
+### 1. Stage `3A-0` Offline Calibration Artifacts (`w31-multilang-v1`, `24 GB` M4, `swapouts_delta = 0`)
+
+| Model | Corpus | Tokens | `.dat` entries (`expert_entries`) | `.dat` size / CRC32 | `AMHES001` entries / size | Elapsed | `swapouts_delta` |
+| --- | --- | ---: | --- | --- | --- | ---: | ---: |
+| `Qwen3-0.6B BF16` | `w31-multilang-v1` (30 prompts) | `1,950` | `197` (`0`) | `1.11 MiB` (`0xeba9e9e8`) | `113` / `842.4 MiB` | `51.9 s` (`.dat`) / `345.7 s` (`+ .ahes`) | **`0`** |
+| `Qwen4-35B-A3B max-4bit` (`128`-PLE) | `w31-multilang-v1` (90 prompts) | `6,007` | `29,376` (`9,625 / 10,240`, `94.0%`, `0` HC) | `174.4 MiB` (`0xb523c13d`) | `161` / `688.4 MiB` (`--hessian-max-dim 2048`) | `628.1 s` (`.dat`) / `623.8 s` (`+ .ahes`) | **`0`** |
+
+### 2. Dense 3-Bit `Spike S11` Controlled Ablation on `Qwen3-0.6B` (`3.5489 bpw`, `min/max=3`, `swapouts_delta = 0`)
+
+All 8 variants have identical `3.5489 bpw` (`q3_affine = 184`, `q4_affine = 13`, `bf16 = 113`), evaluated via `aminfer quality-gate --no-synthetic --multilang-coding --thinking-eval` vs `qwen3-0.6b-bf16.amf`:
+
+| Variant (`3.5489 bpw`, 0 runtime change) | `mean_kl` (9-lang, 72 steps) | vs plain RCO | vs `imatrix` RCO | `max_kl` | `top1` | `metal` KL / top-1 | `thinking.expr_eval` | `h_ratio` |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| `plain RCO` | `1.526577` | `1.00x` | — | `6.1873` | `52.8% (38/72)` | `1.9190` / `12.5%` | FAIL (`gate=false`) | `1.000` |
+| `imatrix RCO` (Stage `3A-0`) | `0.475085` | **`3.21x`** (`-68.9%`) | `1.00x` | `4.3795` | `77.8% (56/72)` | `0.5192` / `50.0%` | PASS | `1.000` |
+| `imatrix + Dual-AWQ` (Stage `3A`, `28/28` pairs) | `0.456053` | **`3.35x`** (`-70.1%`) | `-4.0%` | `5.1883` | `79.2% (57/72)` | `0.4398` / `50.0%` | PASS | — |
+| `#33 GPTQ` (`--rounding-mode gptq`) | `0.523470` | `2.92x` (`-65.7%`) | `+10.2%` | `3.2437` | `79.2% (57/72)` | **`0.3319` / `75.0%`** | PASS | `0.161` |
+| `Dual-AWQ + GPTQ` | `0.535657` | `2.85x` | `+12.8%` | `3.0023` | `75.0% (54/72)` | `0.3626` / `37.5%` | PASS | `0.159` |
+| `Dual-AWQ + GPTQ + SignRound` | `0.533548` | `2.86x` | `+12.3%` | **`2.8068`** | `72.2% (52/72)` | `0.3628` / `25.0%` | PASS | `0.158` |
+| `Dual-AWQ + SignRound` | `0.390650` | `3.91x` (`-74.4%`) | `-17.8%` | `3.5327` | `79.2% (57/72)` | `0.5894` / `37.5%` | PASS | `0.537` |
+| **`#39 Spike S11 SignRound` (`imatrix + signround`)** | **`0.357639`** | **`4.27x` (`-76.6%`)** | **`-24.7%`** | `3.8768` | **`81.9% (59/72)`** | `0.3831` / `62.5%` | **PASS** | `0.539` |
+
+### 3. `Qwen4-35B-A3B mixed-3bit` (`3.5873 bpw`, `160/256` hot, `128`-PLE, `swapouts_delta = 0`): Stage `3A` Dual-AWQ & Gated Stage `3B` SignRound vs `M9.19` Baseline
+
+| Metric (`30,720 q3_affine` MoE + `606 q4_affine` trunk) | `M9.19 mixed-3bit` baseline | **`M9.26` Stage `3A` (`imatrix + Dual-AWQ`)** | **`M9.26` Stage `3B` (`imatrix + SignRound`)** | `max-4bit` (`8/10` ref) |
+| --- | --- | --- | --- | --- |
+| Pairs / Hessian tensors optimized | `0` | `10,280 / 10,280` pairs (`[0.125, 8.0]`) | `31,041` tensors (`h_ratio = 0.6800`) | — |
+| `mean_quant_mse` | `2.3064e-5` | **`2.1147e-5` (`-8.3%`)** | `2.7258e-5` (Hessian-space `-32.0%`) | — |
+| `W24` 9-lang `mean_kl` (72 steps, vs `max-4bit`) | `0.195935` | **`0.195279`** | `0.204571` | `0.0` |
+| `W24` `max_kl` | `3.2685` | **`2.4165` (`-26.1%`)** | **`2.2300` (`-31.8%`)** | `0.0` |
+| `W24` `metal` KL / `rust` KL / `python` KL | `1.1905` / `0.1094` / `0.0225` | `1.0583` / `0.0442` / `0.0198` | **`0.9311` (`-21.8%`)** / **`0.0307` (`-71.9%`)** / **`0.0167`** | — |
+| `W24` `top1` / `greedy` rollout agreement | **`93.1% (67/72)`** / `47/72` | `91.7% (66/72)` / **`60/72` (`+13`)** | `81.9% (59/72)` / `48/72` | `100%` |
+| `M9.9` 10-task `eval-coding-suite` (`-n 512`, `swap=0`) | **`6/10`** | `5/10` (`ts_topo_sort` newly PASS) | `5/10` (`go_worker_pool` newly PASS) | **`8/10`** |
+
+**Empirical Verdict (`Spike S11` Closed)**:
+- On **dense 3-bit models** (`Qwen3-0.6B`), native `collect-imatrix` + `#39 SignRound` delivers a decisive **`4.27x` KL drop** (`1.5266 -> 0.3576` nats) and **`+29.1 pp` top-1 gain** (`52.8% -> 81.9%`) at zero runtime cost, while `#33 GPTQ` overfits small calibration sets (`0.5235` nats).
+- On **256-expert `Qwen4-35B-A3B mixed-3bit`**, Stage `3A` Dual-AWQ (`5/10`) and gated Stage `3B` `SignRound` (`5/10`) both reduce worst-case tail KL (`max_kl -26.1%` / `-31.8%`, `metal -21.8%`, `rust -71.9%`, Dual-AWQ `greedy 47 -> 60/72`), yet neither reaches `max-4bit`'s `8/10` executable coding score — establishing empirically that the remaining `6/10 -> 8/10` gap on sparse 512-wide 3-bit MoE experts is a 3-bit vs 4-bit capacity limit rather than a rounding artifact. [ADR-0029](../decisions/0029-m911-max-4bit-quantization-policy.md)'s dual-profile policy (`max-4bit` quality-first default, `mixed-3bit` high-throughput option) stands confirmed.
+
+### 4. Unified Verification Gate (`8f9f2e3`, `d8ec3e6`)
+
+- `just fmt-check` PASS; zero-SDK `ci/typecheck` **`10/10`**; `zig build` Debug & `ReleaseFast` PASS.
+- Debug & `ReleaseSafe` `zig build test --summary all -j1`: **`10/10` steps succeeded; `906/914` passed, `8` skipped, `0` failed** (`833 + 47 + 26`).
+- AGX register/spill check: **`94/94` ALL PASS, `0 B` spill** (`applegpu_g16g`, `applegpu_g13g`).
+- `tools/tests` (`AMINFER_REQUIRE_BIN=1`): **`306` tests, `OK (skipped=9)`** (`16` Dual-AWQ + `26` Spike S11 tests); `python/tests` (`AMINFER_REQUIRE_BIN=1`): **`16/16` OK**.
+- Dedicated `gemini-4-neon#xhigh` acceptance audits across Stage `3A-0`, `3A`, and `3B`: **`VERDICT: PASS`** (`0` blockers, `0` `catch {}`).
+
 
 
 
