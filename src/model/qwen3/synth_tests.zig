@@ -3466,3 +3466,174 @@ test "F12.3 F14 L6 F22 Qwen3Model rejects NaN config, OOB token IDs, u32 positio
     try std.testing.expectEqual(@as(u32, 0), reg.slotPinCount(lslot));
     try reg.unloadAdapter(gpa, "pin-test");
 }
+
+test "M9.26 W35 Qwen3Model.collectImatrixPrompt E2E: synthetic dense (qDim != hidden_size) + MoE with exact greedy parity" {
+    const imatrix_mod = @import("../../quant/imatrix.zig");
+    const gpa = std.testing.allocator;
+
+    const assertPositiveFinite = struct {
+        fn check(vals: []const f32) !void {
+            try std.testing.expect(vals.len > 0);
+            var sum: f64 = 0.0;
+            for (vals) |v| {
+                try std.testing.expect(std.math.isFinite(v));
+                try std.testing.expect(v >= 0.0);
+                sum += @as(f64, v);
+            }
+            try std.testing.expect(sum > 0.0);
+        }
+    }.check;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Part A: Synthetic Qwen3-Dense (`qDim = 128 != hidden_size = 64`).
+    {
+        const cfg: ModelConfig = .{
+            .arch = .qwen3_dense,
+            .quant_bits = .q4,
+            .group_size = 64,
+            .vocab_size = 64,
+            .hidden_size = 64,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 2,
+            .num_key_value_heads = 1,
+            .head_dim = 64,
+            .intermediate_size = 128,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 1_000_000.0,
+            .max_position_embeddings = 128,
+            .tie_word_embeddings = false,
+        };
+        const img = try buildSyntheticAmfImage(gpa, cfg, true, 0x35A0_DE01);
+        defer gpa.free(img);
+
+        var model = try Qwen3Model.loadFromBytes(gpa, img, cfg, .{
+            .max_seq_len = 64,
+            .chunk_tokens = 32,
+            .max_tree_nodes = 8,
+            .startup_canary = false,
+        });
+        defer model.deinit(gpa);
+
+        const prompt = [_]u32{ 1, 5, 11, 19, 27 };
+        model.resetKvCache();
+        var base_tok: u32 = 0;
+        for (prompt, 0..) |tid, pos| {
+            base_tok = try model.stepDecode(tid, @intCast(pos));
+        }
+
+        var ic = try model.initImatrixCollector(gpa);
+        defer ic.deinit(gpa);
+        model.imatrix_collector = &ic;
+        defer model.imatrix_collector = null;
+
+        try model.collectImatrixPrompt(&prompt);
+        try std.testing.expectEqual(base_tok, model.out_token_id_host.*);
+
+        const dat_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/qwen3_dense.dat", .{tmp.sub_path});
+        defer gpa.free(dat_path);
+        const summary = try ic.writeDatFile(gpa, dat_path);
+        try std.testing.expectEqual(@as(u64, 1), summary.prompts_processed);
+        try std.testing.expectEqual(@as(u64, prompt.len), summary.tokens_processed);
+        // 2 layers * 7 projections + lm_head = 15 entries.
+        try std.testing.expectEqual(@as(u32, 15), summary.entries_written);
+
+        const parsed = try imatrix_mod.parseDatFile(gpa, dat_path);
+        defer imatrix_mod.freeParsedDatEntries(gpa, parsed);
+        try std.testing.expectEqual(@as(usize, 15), parsed.len);
+
+        var checked_o = false;
+        var checked_down = false;
+        var checked_lm = false;
+        for (parsed) |e| {
+            try std.testing.expectEqual(@as(i32, @intCast(prompt.len)), e.ncall);
+            try assertPositiveFinite(e.values);
+            if (std.mem.eql(u8, e.name, "layers.0.self_attn.o_proj.weight")) {
+                try std.testing.expectEqual(@as(usize, 128), e.values.len); // qDim != hidden_size
+                checked_o = true;
+            } else if (std.mem.eql(u8, e.name, "layers.1.mlp.down_proj.weight")) {
+                try std.testing.expectEqual(@as(usize, 128), e.values.len);
+                checked_down = true;
+            } else if (std.mem.eql(u8, e.name, "lm_head.weight")) {
+                try std.testing.expectEqual(@as(usize, 64), e.values.len);
+                checked_lm = true;
+            }
+        }
+        try std.testing.expect(checked_o and checked_down and checked_lm);
+    }
+
+    // Part B: Synthetic Qwen3-MoE (`num_experts = 8`, `top_k = 2`).
+    {
+        const cfg: ModelConfig = .{
+            .arch = .qwen3_moe,
+            .quant_bits = .q3,
+            .group_size = 64,
+            .vocab_size = 64,
+            .hidden_size = 64,
+            .num_hidden_layers = 2,
+            .num_attention_heads = 2,
+            .num_key_value_heads = 1,
+            .head_dim = 64,
+            .moe_intermediate_size = 64,
+            .num_experts = 8,
+            .num_experts_per_tok = 2,
+            .norm_topk_prob = true,
+            .rms_norm_eps = 1e-6,
+            .rope_theta = 1_000_000.0,
+            .max_position_embeddings = 128,
+            .tie_word_embeddings = false,
+        };
+        const img = try buildSyntheticAmfImage(gpa, cfg, true, 0x35A0_AE02);
+        defer gpa.free(img);
+
+        var model = try Qwen3Model.loadFromBytes(gpa, img, cfg, .{
+            .max_seq_len = 64,
+            .chunk_tokens = 32,
+            .max_tree_nodes = 8,
+            .startup_canary = false,
+        });
+        defer model.deinit(gpa);
+
+        const prompt = [_]u32{ 2, 7, 13, 21, 33, 47 };
+        model.resetKvCache();
+        var base_tok: u32 = 0;
+        for (prompt, 0..) |tid, pos| {
+            base_tok = try model.stepDecode(tid, @intCast(pos));
+        }
+
+        var ic = try model.initImatrixCollector(gpa);
+        defer ic.deinit(gpa);
+        model.imatrix_collector = &ic;
+        defer model.imatrix_collector = null;
+
+        try model.collectImatrixPrompt(&prompt);
+        try std.testing.expectEqual(base_tok, model.out_token_id_host.*);
+
+        const dat_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/qwen3_moe.dat", .{tmp.sub_path});
+        defer gpa.free(dat_path);
+        const summary = try ic.writeDatFile(gpa, dat_path);
+        try std.testing.expectEqual(@as(u64, 1), summary.prompts_processed);
+        try std.testing.expectEqual(@as(u64, prompt.len), summary.tokens_processed);
+        try std.testing.expectEqual(@as(u64, 2 * 8), summary.total_experts);
+        try std.testing.expect(summary.expert_entries_written > 0);
+
+        const parsed = try imatrix_mod.parseDatFile(gpa, dat_path);
+        defer imatrix_mod.freeParsedDatEntries(gpa, parsed);
+
+        var found_gate = false;
+        var found_pooled_down = false;
+        var found_exp_gate = false;
+        var found_exp_down = false;
+        var found_lm = false;
+        for (parsed) |e| {
+            try assertPositiveFinite(e.values);
+            if (std.mem.eql(u8, e.name, "layers.0.mlp.gate.weight")) found_gate = true;
+            if (std.mem.eql(u8, e.name, "layers.1.ffn_down_exps.weight")) found_pooled_down = true;
+            if (std.mem.indexOf(u8, e.name, ".mlp.experts.") != null and std.mem.endsWith(u8, e.name, ".gate_proj.weight")) found_exp_gate = true;
+            if (std.mem.indexOf(u8, e.name, ".mlp.experts.") != null and std.mem.endsWith(u8, e.name, ".down_proj.weight")) found_exp_down = true;
+            if (std.mem.eql(u8, e.name, "lm_head.weight")) found_lm = true;
+        }
+        try std.testing.expect(found_gate and found_pooled_down and found_exp_gate and found_exp_down and found_lm);
+    }
+}

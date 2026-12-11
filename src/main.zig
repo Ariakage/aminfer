@@ -12,6 +12,7 @@ const usage =
     \\                    [-L name=path.amlora] [-n tokens] [-s prompt] [-t temp] [-W mib]
     \\       aminfer decode [-AEehlNRSV] -m path.amf -p prompt [-c config.json] [-k tok.json]
     \\                      [-n tokens] [-t temp] [-W mib] [options]
+    \\       aminfer collect-imatrix -m path.amf -o out.dat [--corpus-jsonl calib.jsonl | -p prompt] [options]
     \\       aminfer spec-decode [-AEehlNPRSV] -m path.amf -p prompt [-c config.json]
     \\                           [-d draft.amf] [-k tok.json] [-M mode] [-n tokens] [-t temp] [options]
     \\       aminfer serve [-ABEhMNPSV] -m path.amf [-a key] [-c config.json] [-D dir]
@@ -164,9 +165,17 @@ const usage =
     \\                    [--prefill-matmul-backend auto|simdgroup|nax] [-N|--strict-nax] [--bus-bandwidth-gbs F]
     \\                    [--act-quant <none|emulate|mxfp8_g32|fp8_g128|nvfp4_g16|fouroversix_mae>]
     \\                    [--reasoning-effort <none|no_think|minimal|low|medium|high|xhigh|max|0.0..0.99>]
-    \\                    [--dump-router-trace <path.jsonl>]
+    \\                    [--dump-router-trace <path.jsonl>] [--dump-imatrix <path.dat>]
     \\                    [-S|--strict-live-ram] [--ane-predictor <path>] [--ane-admit-ranks <1..3>] [--ane-policy auto|always|off]
     \\                    [--no-two-stage-moe] [--no-g18-fusion] [-A|--no-ane-predictor] [-V|--no-verify-crc]
+    \\  collect-imatrix   run the native offline W35 imatrix collector over a calibration corpus -> llama.cpp .dat
+    \\                    [-hV] -m|--amf <path.amf> -o|--output <path.dat> [-c|--config <path>] [-k|--tokenizer <path>]
+    \\                    [--corpus-jsonl <path.jsonl> | -p|--prompt <text>] [--raw-prompt]
+    \\                    [--ple-amf <path>] [--ple-dir <dir>] [--cold-media <sidecar.cold.amf>] [--cold-slots N]
+    \\                    [--io-backend auto|ecore-pread|aio-kqueue] [--chunk-size N] [--max-prompts N]
+    \\                    [--max-tokens-per-prompt N] [--max-seq-len N] [--shrinkage-prior F]
+    \\                    [--no-per-expert-ffn-in] [--dump-hessian <path.ahes>] [--hessian-max-dim N]
+    \\                    [--summary-json <path.json>] [-W|--wired-cap-mib N] [-V|--no-verify-crc]
     \\  spec-decode       run speculative decoding (L1 SAM + C6 N-gram + EAGLE/MTP/Small/Self-Recurrent/DSpark/DFlare/DFly2/DMTP)
     \\                    [-AEehlNPRSV] -m|--amf <path> [-c|--config <path>] [-k|--tokenizer <path>] -p|--prompt <text>
     \\                    [-d|--draft-amf <path> --draft-config <path>] [--dmtp-amf <path> --dmtp-config <path>]
@@ -286,6 +295,12 @@ pub fn main(init: std.process.Init) !void {
             try out.writeAll(usage);
         } else {
             try runQualityGate(arena, args[2..], out);
+        }
+    } else if (args.len >= 2 and std.mem.eql(u8, args[1], "collect-imatrix")) {
+        if (hasHelpFlag(args[2..])) {
+            try out.writeAll(usage);
+        } else {
+            try runCollectImatrix(arena, args[2..], out);
         }
     } else if (args.len == 2 and std.mem.eql(u8, args[1], "bench")) {
         try runBenchAll(arena, out);
@@ -469,8 +484,8 @@ pub fn main(init: std.process.Init) !void {
 
 fn parseIoBackend(str: []const u8) error{InvalidIoBackend}!aminfer.aio.IoBackend {
     if (std.mem.eql(u8, str, "auto")) return .auto;
-    if (std.mem.eql(u8, str, "aio") or std.mem.eql(u8, str, "kqueue_aio")) return .kqueue_aio;
-    if (std.mem.eql(u8, str, "pread") or std.mem.eql(u8, str, "ecore_pread")) return .ecore_pread;
+    if (std.mem.eql(u8, str, "aio") or std.mem.eql(u8, str, "kqueue_aio") or std.mem.eql(u8, str, "aio-kqueue")) return .kqueue_aio;
+    if (std.mem.eql(u8, str, "pread") or std.mem.eql(u8, str, "ecore_pread") or std.mem.eql(u8, str, "ecore-pread")) return .ecore_pread;
     return error.InvalidIoBackend;
 }
 
@@ -3345,6 +3360,7 @@ const DecodeCliArgs = struct {
     image_path: ?[:0]const u8 = null,
     vt_test_video: ?aminfer.metal.VtCodec = null,
     dump_router_trace_path: ?[:0]const u8 = null,
+    dump_imatrix_path: ?[:0]const u8 = null,
     use_sme2_controllers: bool = false,
     draft_mode: ?aminfer.draft.DraftMode = null,
     draft_amf_path: ?[:0]const u8 = null,
@@ -3391,6 +3407,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
     var image_path: ?[:0]const u8 = null;
     var vt_test_video: ?aminfer.metal.VtCodec = null;
     var dump_router_trace_path: ?[:0]const u8 = null;
+    var dump_imatrix_path: ?[:0]const u8 = null;
     var use_sme2_controllers = false;
     var draft_mode: ?aminfer.draft.DraftMode = null;
     var draft_amf_path: ?[:0]const u8 = null;
@@ -3535,6 +3552,15 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
             const val: [:0]const u8 = flag["--dump-router-trace=".len..];
             if (val.len == 0) return error.InvalidFlagValue;
             dump_router_trace_path = val;
+        } else if (std.mem.eql(u8, flag, "--dump-imatrix")) {
+            i += 1;
+            if (i >= args.len) return error.MissingFlagValue;
+            if (args[i].len == 0) return error.InvalidFlagValue;
+            dump_imatrix_path = args[i];
+        } else if (std.mem.startsWith(u8, flag, "--dump-imatrix=")) {
+            const val: [:0]const u8 = flag["--dump-imatrix=".len..];
+            if (val.len == 0) return error.InvalidFlagValue;
+            dump_imatrix_path = val;
         } else if (std.mem.eql(u8, flag, "--sme2-controllers")) {
             use_sme2_controllers = true;
         } else if (std.mem.eql(u8, flag, "--no-spec-gate")) {
@@ -3593,6 +3619,7 @@ fn parseDecodeArgs(args: []const [:0]const u8) !DecodeCliArgs {
         .image_path = image_path,
         .vt_test_video = vt_test_video,
         .dump_router_trace_path = dump_router_trace_path,
+        .dump_imatrix_path = dump_imatrix_path,
         .use_sme2_controllers = use_sme2_controllers,
         .draft_mode = draft_mode,
         .draft_amf_path = draft_amf_path,
@@ -4190,6 +4217,22 @@ fn runDecodeGraph(
     defer model.deinit(allocator);
     applyM6GraphRuntimeFlags(&model, cli.m6);
 
+    // Offline imatrix calibration only (`W35`): stays `null` (zero overhead) unless
+    // `--dump-imatrix` was passed; prompt activations are captured via
+    // `collectImatrixPrompt` (`exec_core`) below and decode steps via `stepDecode`.
+    var dump_ic_storage: aminfer.imatrix.ImatrixCollector = undefined;
+    var dump_ic_active = false;
+    defer if (dump_ic_active) {
+        model.imatrix_collector = null;
+        dump_ic_storage.deinit(allocator);
+    };
+    if (cli.dump_imatrix_path != null) {
+        model.enable_two_stage_moe_overlap = false;
+        dump_ic_storage = try model.initImatrixCollectorWithOptions(allocator, true, 4.0);
+        dump_ic_active = true;
+        model.imatrix_collector = &dump_ic_storage;
+    }
+
     const lcd_cfg = loopCdConfigFromCli(cli.loop_cd, cli.m6.max_loops);
     try model.setLoopCdConfig(lcd_cfg);
     if (prompt_starts_in_think) |sit| {
@@ -4304,6 +4347,12 @@ fn runDecodeGraph(
             next_tok = try model.stepDecode(ptid, @intCast(pidx));
             try writeGraphTraceStep(trace_fd, &model);
         }
+    } else if (dump_ic_active) {
+        // Wide prefill is not hooked for imatrix recording; route the prompt
+        // through `exec_core` chunks so prompt activations are captured too
+        // (decode steps below hit the same hooks via `stepDecode`).
+        try model.collectImatrixPrompt(prompt_ids, if (cli.gpu_prefill_mode == .tree64) 64 else 16);
+        next_tok = model.out_token_ids_host[model.last_logits_row];
     } else {
         next_tok = try model.prefillChunk(prompt_ids, 0, true);
     }
@@ -4351,6 +4400,11 @@ fn runDecodeGraph(
 
     const vm_after = try aminfer.vmstat.Snapshot.capture();
     try aminfer.vmstat.checkNoSwap(vm_before, vm_after);
+
+    var imatrix_summary: ?aminfer.imatrix.WriteSummary = null;
+    if (dump_ic_active) {
+        imatrix_summary = try dump_ic_storage.writeDatFile(allocator, cli.dump_imatrix_path.?);
+    }
 
     const decoded_text = try tok.decodeAlloc(allocator, generated[0..gen_count]);
     defer allocator.free(decoded_text);
@@ -4411,6 +4465,13 @@ fn runDecodeGraph(
         decode_heap_delta.size_in_use,
         aminfer.vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
     });
+    if (imatrix_summary) |s| {
+        try out.print(
+            \\decode.imatrix_entries            {d}
+            \\decode.imatrix_crc32              {d}
+            \\
+        , .{ s.entries_written, s.crc32 });
+    }
     try writeLoopIsolationStats("decode", model.loopIsolationStats(), out);
     if (cli.loop_cd.enabled or (cli.m6.max_loops orelse 0) > 0) {
         try out.print(
@@ -4578,6 +4639,9 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
     const eff_dec_draft_mode = cli.draft_mode orelse
         (if (cli.dmtp_amf_path != null or cli.dmtp_config_path != null) aminfer.draft.DraftMode.dmtp else null);
     if (cli.draft_mode != null or cli.draft_amf_path != null or cli.draft_config_path != null or cli.dmtp_amf_path != null or cli.dmtp_config_path != null) {
+        // `--dump-imatrix` is wired on the plain `decode` paths only; fail
+        // closed instead of silently dropping the requested calibration dump.
+        if (cli.dump_imatrix_path != null) return error.InvalidFlagCombination;
         const spec_cli: SpecDecodeCliArgs = .{
             .amf_path = cli.amf_path,
             .config_path = cli.config_path,
@@ -4680,6 +4744,21 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
     });
     defer model.deinit(allocator);
 
+    // Offline imatrix calibration only (`W35`): stays `null` (zero overhead) unless
+    // `--dump-imatrix` was passed; prompt activations are captured via
+    // `collectImatrixPrompt` below and decode steps via `stepDecode`.
+    var dump_ic_storage: aminfer.imatrix.ImatrixCollector = undefined;
+    var dump_ic_active = false;
+    defer if (dump_ic_active) {
+        model.imatrix_collector = null;
+        dump_ic_storage.deinit(allocator);
+    };
+    if (cli.dump_imatrix_path != null) {
+        dump_ic_storage = try model.initImatrixCollectorWithOptions(allocator, true, 4.0);
+        dump_ic_active = true;
+        model.imatrix_collector = &dump_ic_storage;
+    }
+
     var trace_fd: std.c.fd_t = -1;
     defer if (trace_fd >= 0) {
         _ = std.c.close(trace_fd);
@@ -4748,6 +4827,12 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
             next_tok = try model.stepDecode(ptid, @intCast(pidx));
             try writeTraceStep(trace_fd, &model, cfg.num_hidden_layers);
         }
+    } else if (dump_ic_active) {
+        // Wide/hybrid prefill is not hooked for imatrix recording; route the
+        // prompt token-by-token so prompt activations are captured too
+        // (decode steps below hit the same hooks via `stepDecode`).
+        try model.collectImatrixPrompt(prompt_ids);
+        next_tok = model.out_token_id_host.*;
     } else {
         next_tok = try model.prefillPrompt(prompt_ids, true);
     }
@@ -4789,6 +4874,11 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
 
     const vm_after = try aminfer.vmstat.Snapshot.capture();
     try aminfer.vmstat.checkNoSwap(vm_before, vm_after);
+
+    var imatrix_summary: ?aminfer.imatrix.WriteSummary = null;
+    if (dump_ic_active) {
+        imatrix_summary = try dump_ic_storage.writeDatFile(allocator, cli.dump_imatrix_path.?);
+    }
 
     const decoded_text = try tok.decodeAlloc(allocator, generated[0..gen_count]);
     defer allocator.free(decoded_text);
@@ -4852,6 +4942,13 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
         decode_heap_delta.size_in_use,
         aminfer.vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
     });
+    if (imatrix_summary) |s| {
+        try out.print(
+            \\decode.imatrix_entries            {d}
+            \\decode.imatrix_crc32              {d}
+            \\
+        , .{ s.entries_written, s.crc32 });
+    }
     if (model.hasSme2Weights()) {
         try out.writeAll("decode.sme2_weights              yes\n");
     }
@@ -4877,6 +4974,455 @@ fn runDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: 
         try out.print("{d}", .{tid});
     }
     try out.print("]\ndecode.text                      {s}\n", .{decoded_text});
+}
+
+// ===========================================================================
+// `aminfer collect-imatrix` (`W35`, `M9.26` Stage `3A-0`): native offline
+// imatrix activation-norm collector over a calibration corpus, writing a
+// `llama.cpp`-compatible `.dat` file for offline `GSQ-RCO` / Dual-AWQ.
+// ===========================================================================
+
+const CollectPromptInput = struct {
+    text: []u8,
+    think: bool,
+};
+
+const CollectImatrixCliArgs = struct {
+    amf_path: [:0]const u8,
+    output_path: [:0]const u8,
+    config_path: ?[:0]const u8 = null,
+    tokenizer_path: ?[:0]const u8 = null,
+    corpus_jsonl_path: ?[:0]const u8 = null,
+    prompt: ?[]const u8 = null,
+    raw_prompt: bool = false,
+    m6: M6GraphCliFlags = .{},
+    cold_media_path: ?[:0]const u8 = null,
+    cold_slots: u32 = 128,
+    io_backend: aminfer.aio.IoBackend = .auto,
+    chunk_size: u32 = 16,
+    max_prompts: u32 = 0,
+    max_tokens_per_prompt: u32 = 512,
+    max_seq_len: u32 = 1024,
+    shrinkage_prior: f64 = 4.0,
+    collect_per_expert_ffn_in: bool = true,
+    dump_hessian_path: ?[:0]const u8 = null,
+    hessian_max_dim: u32 = aminfer.imatrix.DEFAULT_HESSIAN_MAX_DIM,
+    summary_json_path: ?[:0]const u8 = null,
+    wired_cap_mib: ?u64 = null,
+    verify_crcs: bool = true,
+};
+
+fn collectImatrixFlagValue(args: []const [:0]const u8, i: *usize, inline_val: ?[:0]const u8) ![:0]const u8 {
+    if (inline_val) |v| {
+        if (v.len == 0) return error.InvalidFlagValue;
+        return v;
+    }
+    i.* += 1;
+    if (i.* >= args.len) return error.MissingFlagValue;
+    return args[i.*];
+}
+
+fn parseCollectU32Flag(raw: []const u8) !u32 {
+    return std.fmt.parseInt(u32, raw, 10) catch return error.InvalidFlagValue;
+}
+
+fn parseCollectU64Flag(raw: []const u8) !u64 {
+    return std.fmt.parseInt(u64, raw, 10) catch return error.InvalidFlagValue;
+}
+
+fn parseCollectImatrixArgs(args: []const [:0]const u8) !CollectImatrixCliArgs {
+    var amf_path: ?[:0]const u8 = null;
+    var output_path: ?[:0]const u8 = null;
+    var config_path: ?[:0]const u8 = null;
+    var tokenizer_path: ?[:0]const u8 = null;
+    var corpus_jsonl_path: ?[:0]const u8 = null;
+    var prompt: ?[]const u8 = null;
+    var raw_prompt = false;
+    var m6: M6GraphCliFlags = .{};
+    var cold_media_path: ?[:0]const u8 = null;
+    var cold_slots: u32 = 128;
+    var io_backend: aminfer.aio.IoBackend = .auto;
+    var chunk_size: u32 = 16;
+    var max_prompts: u32 = 0;
+    var max_tokens_per_prompt: u32 = 512;
+    var max_seq_len: u32 = 1024;
+    var shrinkage_prior: f64 = 4.0;
+    var collect_per_expert_ffn_in = true;
+    var dump_hessian_path: ?[:0]const u8 = null;
+    var hessian_max_dim: u32 = aminfer.imatrix.DEFAULT_HESSIAN_MAX_DIM;
+    var summary_json_path: ?[:0]const u8 = null;
+    var wired_cap_mib: ?u64 = null;
+    var verify_crcs = true;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (try m6.tryParseFlag(args, &i)) continue;
+        const flag = args[i];
+        var name: []const u8 = flag;
+        var inline_val: ?[:0]const u8 = null;
+        if (std.mem.startsWith(u8, flag, "--")) {
+            if (std.mem.indexOfScalar(u8, flag, '=')) |eq| {
+                name = flag[0..eq];
+                inline_val = flag[eq + 1 ..];
+            }
+        }
+        if (std.mem.eql(u8, name, "--amf") or std.mem.eql(u8, name, "--model") or std.mem.eql(u8, name, "-m")) {
+            amf_path = try collectImatrixFlagValue(args, &i, inline_val);
+        } else if (std.mem.eql(u8, name, "--output") or std.mem.eql(u8, name, "-o")) {
+            output_path = try collectImatrixFlagValue(args, &i, inline_val);
+        } else if (std.mem.eql(u8, name, "--config") or std.mem.eql(u8, name, "-c")) {
+            config_path = try collectImatrixFlagValue(args, &i, inline_val);
+        } else if (std.mem.eql(u8, name, "--tokenizer") or std.mem.eql(u8, name, "-k")) {
+            tokenizer_path = try collectImatrixFlagValue(args, &i, inline_val);
+        } else if (std.mem.eql(u8, name, "--corpus-jsonl")) {
+            corpus_jsonl_path = try collectImatrixFlagValue(args, &i, inline_val);
+        } else if (std.mem.eql(u8, name, "--prompt") or std.mem.eql(u8, name, "-p")) {
+            prompt = try collectImatrixFlagValue(args, &i, inline_val);
+        } else if (std.mem.eql(u8, name, "--cold-media")) {
+            cold_media_path = try collectImatrixFlagValue(args, &i, inline_val);
+        } else if (std.mem.eql(u8, name, "--cold-slots")) {
+            cold_slots = try parseCollectU32Flag(try collectImatrixFlagValue(args, &i, inline_val));
+        } else if (std.mem.eql(u8, name, "--io-backend")) {
+            io_backend = try parseIoBackend(try collectImatrixFlagValue(args, &i, inline_val));
+        } else if (std.mem.eql(u8, name, "--chunk-size")) {
+            chunk_size = try parseCollectU32Flag(try collectImatrixFlagValue(args, &i, inline_val));
+            if (chunk_size < 1 or chunk_size > 64) return error.InvalidFlagValue;
+        } else if (std.mem.eql(u8, name, "--max-prompts")) {
+            max_prompts = try parseCollectU32Flag(try collectImatrixFlagValue(args, &i, inline_val));
+        } else if (std.mem.eql(u8, name, "--max-tokens-per-prompt")) {
+            max_tokens_per_prompt = try parseCollectU32Flag(try collectImatrixFlagValue(args, &i, inline_val));
+            if (max_tokens_per_prompt == 0) return error.InvalidFlagValue;
+        } else if (std.mem.eql(u8, name, "--max-seq-len")) {
+            max_seq_len = try parseCollectU32Flag(try collectImatrixFlagValue(args, &i, inline_val));
+            if (max_seq_len == 0) return error.InvalidFlagValue;
+        } else if (std.mem.eql(u8, name, "--shrinkage-prior")) {
+            const raw = try collectImatrixFlagValue(args, &i, inline_val);
+            shrinkage_prior = std.fmt.parseFloat(f64, raw) catch return error.InvalidFlagValue;
+            if (!std.math.isFinite(shrinkage_prior) or shrinkage_prior < 0.0) return error.InvalidFlagValue;
+        } else if (std.mem.eql(u8, name, "--dump-hessian")) {
+            const raw = try collectImatrixFlagValue(args, &i, inline_val);
+            if (raw.len == 0) return error.InvalidFlagValue;
+            dump_hessian_path = raw;
+        } else if (std.mem.eql(u8, name, "--hessian-max-dim")) {
+            hessian_max_dim = try parseCollectU32Flag(try collectImatrixFlagValue(args, &i, inline_val));
+            if (hessian_max_dim == 0) return error.InvalidFlagValue;
+        } else if (std.mem.eql(u8, name, "--summary-json")) {
+            summary_json_path = try collectImatrixFlagValue(args, &i, inline_val);
+        } else if (std.mem.eql(u8, name, "--wired-cap-mib") or std.mem.eql(u8, name, "-W")) {
+            wired_cap_mib = try parseCollectU64Flag(try collectImatrixFlagValue(args, &i, inline_val));
+        } else if (std.mem.eql(u8, name, "--raw-prompt")) {
+            if (inline_val != null) return error.InvalidFlagValue;
+            raw_prompt = true;
+        } else if (std.mem.eql(u8, name, "--no-per-expert-ffn-in")) {
+            if (inline_val != null) return error.InvalidFlagValue;
+            collect_per_expert_ffn_in = false;
+        } else if (std.mem.eql(u8, name, "--no-verify-crc")) {
+            if (inline_val != null) return error.InvalidFlagValue;
+            verify_crcs = false;
+        } else if (std.mem.eql(u8, name, "--help")) {
+            if (inline_val != null) return error.InvalidFlagValue;
+        } else if (flag.len >= 2 and flag[0] == '-' and flag[1] != '-') {
+            for (flag[1..]) |ch| {
+                switch (ch) {
+                    'h' => {},
+                    'V' => verify_crcs = false,
+                    else => return error.UnknownFlag,
+                }
+            }
+        } else {
+            return error.UnknownFlag;
+        }
+    }
+
+    if (corpus_jsonl_path == null and prompt == null) return error.MissingRequiredFlag;
+    return .{
+        .amf_path = amf_path orelse return error.MissingRequiredFlag,
+        .output_path = output_path orelse return error.MissingRequiredFlag,
+        .config_path = config_path,
+        .tokenizer_path = tokenizer_path,
+        .corpus_jsonl_path = corpus_jsonl_path,
+        .prompt = prompt,
+        .raw_prompt = raw_prompt,
+        .m6 = m6,
+        .cold_media_path = cold_media_path,
+        .cold_slots = cold_slots,
+        .io_backend = io_backend,
+        .chunk_size = chunk_size,
+        .max_prompts = max_prompts,
+        .max_tokens_per_prompt = max_tokens_per_prompt,
+        .max_seq_len = max_seq_len,
+        .shrinkage_prior = shrinkage_prior,
+        .collect_per_expert_ffn_in = collect_per_expert_ffn_in,
+        .dump_hessian_path = dump_hessian_path,
+        .hessian_max_dim = hessian_max_dim,
+        .summary_json_path = summary_json_path,
+        .wired_cap_mib = wired_cap_mib,
+        .verify_crcs = verify_crcs,
+    };
+}
+
+/// Parses a calibration corpus JSONL file (one JSON object per line with a
+/// `"prompt"` string and optional `"mode"` string `"direct"`/`"think"`),
+/// matching `aminfer-tools export-calib-corpus` output. Empty lines are skipped.
+fn parseCollectCorpusJsonlAlloc(allocator: std.mem.Allocator, path: [:0]const u8, max_prompts: u32) ![]CollectPromptInput {
+    const raw = try readFileAllocPosix(allocator, path, 64 * 1024 * 1024);
+    defer allocator.free(raw);
+    var list: std.ArrayListUnmanaged(CollectPromptInput) = .empty;
+    errdefer {
+        for (list.items) |p| allocator.free(p.text);
+        list.deinit(allocator);
+    }
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (max_prompts > 0 and list.items.len >= max_prompts) break;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return error.InvalidCorpusLine;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidCorpusLine;
+        const obj = parsed.value.object;
+        const pv = obj.get("prompt") orelse return error.InvalidCorpusLine;
+        if (pv != .string) return error.InvalidCorpusLine;
+        if (pv.string.len == 0) continue;
+        var think = false;
+        if (obj.get("mode")) |mv| {
+            if (mv != .string) return error.InvalidCorpusLine;
+            if (std.mem.eql(u8, mv.string, "think")) {
+                think = true;
+            } else if (std.mem.eql(u8, mv.string, "direct")) {
+                think = false;
+            } else {
+                return error.InvalidCorpusLine;
+            }
+        }
+        const text = try allocator.dupe(u8, pv.string);
+        list.append(allocator, .{ .text = text, .think = think }) catch |err| {
+            allocator.free(text);
+            return err;
+        };
+    }
+    return list.toOwnedSlice(allocator);
+}
+
+fn freeCollectPromptInputs(allocator: std.mem.Allocator, prompts: []CollectPromptInput) void {
+    for (prompts) |p| allocator.free(p.text);
+    allocator.free(prompts);
+}
+
+fn tokenizeCollectPromptAlloc(
+    allocator: std.mem.Allocator,
+    tok: *const aminfer.tokenizer.Tokenizer,
+    tpl: ?aminfer.chat_template.ChatTemplate,
+    input: CollectPromptInput,
+    raw_prompt: bool,
+) ![]u32 {
+    if (raw_prompt) return tok.encodeAlloc(allocator, input.text);
+    if (tpl) |t| {
+        const effort: aminfer.chat_template.ReasoningEffort = if (input.think) .high else .no_think;
+        return renderAndTokenizePromptWithTemplateAlloc(allocator, &t, tok, input.text, effort);
+    }
+    return tok.encodeAlloc(allocator, input.text);
+}
+
+const CollectImatrixRunSummary = struct {
+    dat: aminfer.imatrix.WriteSummary,
+    hessian: ?aminfer.imatrix.HessianWriteSummary = null,
+};
+
+fn runCollectImatrixGraph(
+    allocator: std.mem.Allocator,
+    cli: CollectImatrixCliArgs,
+    cfg_bytes: []const u8,
+    prompts: []const CollectPromptInput,
+    tok: *const aminfer.tokenizer.Tokenizer,
+    tpl: ?aminfer.chat_template.ChatTemplate,
+) !CollectImatrixRunSummary {
+    var gcfg = try aminfer.graph.GraphConfig.fromJson(allocator, cfg_bytes);
+    defer gcfg.deinit(allocator);
+    const ple_paths = try resolvePlePathsAlloc(allocator, &cli.m6, cli.config_path, cli.amf_path, &gcfg);
+    defer freePlePaths(allocator, ple_paths);
+    const budget_override = try buildBudgetOverride(cli.wired_cap_mib);
+    const desired_seq: u32 = @max(cli.max_seq_len, cli.max_tokens_per_prompt +| 16);
+    const max_seq_len: u32 = if (gcfg.max_position_embeddings > 0)
+        @min(gcfg.max_position_embeddings, desired_seq)
+    else
+        desired_seq;
+    var model = try aminfer.graph.GraphModel.loadFromFile(allocator, cli.amf_path, gcfg, .{
+        .max_seq_len = max_seq_len,
+        .max_tree_nodes = @max(@as(u32, 16), cli.chunk_size),
+        .wired_budget_override = budget_override,
+        .ple_paths = ple_paths,
+        .cold_slot_count = cli.cold_slots,
+        .cold_media_path = cli.cold_media_path,
+        .io_backend = cli.io_backend,
+        .verify_crcs = cli.verify_crcs,
+    });
+    defer model.deinit(allocator);
+    // Offline calibration never overlaps MoE stages.
+    model.enable_two_stage_moe_overlap = false;
+    var ic = try model.initImatrixCollectorWithOptions(allocator, cli.collect_per_expert_ffn_in, cli.shrinkage_prior);
+    defer {
+        model.imatrix_collector = null;
+        ic.deinit(allocator);
+    }
+    if (cli.dump_hessian_path != null) {
+        try ic.enableHessian(allocator, cli.hessian_max_dim);
+    }
+    model.imatrix_collector = &ic;
+
+    const token_cap: usize = @min(@as(usize, cli.max_tokens_per_prompt), @as(usize, model.max_seq_len));
+    var collected: u64 = 0;
+    for (prompts) |input| {
+        const ids = try tokenizeCollectPromptAlloc(allocator, tok, tpl, input, cli.raw_prompt);
+        defer allocator.free(ids);
+        const n = @min(ids.len, token_cap);
+        if (n == 0) continue;
+        try model.collectImatrixPrompt(ids[0..n], cli.chunk_size);
+        collected += 1;
+    }
+    if (collected == 0) return error.InvalidFlagValue;
+    const summary = try ic.writeDatFile(allocator, cli.output_path);
+    const hessian_summary: ?aminfer.imatrix.HessianWriteSummary = if (cli.dump_hessian_path) |h_path|
+        try ic.writeHessianFile(allocator, h_path)
+    else
+        null;
+    if (cli.summary_json_path) |sp| {
+        try ic.writeSummaryJson(allocator, sp, summary);
+    }
+    return .{ .dat = summary, .hessian = hessian_summary };
+}
+
+fn runCollectImatrixQwen3(
+    allocator: std.mem.Allocator,
+    cli: CollectImatrixCliArgs,
+    cfg_bytes: []const u8,
+    prompts: []const CollectPromptInput,
+    tok: *const aminfer.tokenizer.Tokenizer,
+    tpl: ?aminfer.chat_template.ChatTemplate,
+) !CollectImatrixRunSummary {
+    const cfg = try aminfer.qwen3.ModelConfig.fromJson(allocator, cfg_bytes);
+    const budget_override = try buildBudgetOverride(cli.wired_cap_mib);
+    const desired_seq: u32 = @max(cli.max_seq_len, cli.max_tokens_per_prompt +| 16);
+    const max_seq_len: u32 = if (cfg.max_position_embeddings > 0)
+        @min(cfg.max_position_embeddings, desired_seq)
+    else
+        desired_seq;
+    // `--cold-media` is a `GraphModel`-only sidecar (matching `runDecode`, whose
+    // `Qwen3Model` loader has no cold-media option); it is ignored on this path.
+    var model = try aminfer.qwen3.Qwen3Model.loadFromFile(allocator, cli.amf_path, cfg, .{
+        .max_seq_len = max_seq_len,
+        .max_tree_nodes = 1,
+        .verify_crcs = cli.verify_crcs,
+        .budget_override = budget_override,
+        .cold_slot_count = cli.cold_slots,
+        .io_backend = cli.io_backend,
+    });
+    defer model.deinit(allocator);
+    var ic = try model.initImatrixCollectorWithOptions(allocator, cli.collect_per_expert_ffn_in, cli.shrinkage_prior);
+    defer {
+        model.imatrix_collector = null;
+        ic.deinit(allocator);
+    }
+    if (cli.dump_hessian_path != null) {
+        try ic.enableHessian(allocator, cli.hessian_max_dim);
+    }
+    model.imatrix_collector = &ic;
+
+    const token_cap: usize = @min(@as(usize, cli.max_tokens_per_prompt), @as(usize, model.max_seq_len));
+    var collected: u64 = 0;
+    for (prompts) |input| {
+        const ids = try tokenizeCollectPromptAlloc(allocator, tok, tpl, input, cli.raw_prompt);
+        defer allocator.free(ids);
+        const n = @min(ids.len, token_cap);
+        if (n == 0) continue;
+        try model.collectImatrixPrompt(ids[0..n]);
+        collected += 1;
+    }
+    if (collected == 0) return error.InvalidFlagValue;
+    const summary = try ic.writeDatFile(allocator, cli.output_path);
+    const hessian_summary: ?aminfer.imatrix.HessianWriteSummary = if (cli.dump_hessian_path) |h_path|
+        try ic.writeHessianFile(allocator, h_path)
+    else
+        null;
+    if (cli.summary_json_path) |sp| {
+        try ic.writeSummaryJson(allocator, sp, summary);
+    }
+    return .{ .dat = summary, .hessian = hessian_summary };
+}
+
+fn runCollectImatrix(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
+    const cli = try parseCollectImatrixArgs(raw_args);
+    const vm_before = try aminfer.vmstat.Snapshot.capture();
+    const t0 = try aminfer.vmstat.nowNs();
+
+    var meta = try resolveConfigAndTokenizerAlloc(allocator, cli.amf_path, cli.config_path, cli.tokenizer_path);
+    defer meta.deinit(allocator);
+    var tok = try aminfer.tokenizer.Tokenizer.fromHuggingFaceJson(allocator, meta.tokenizer.bytes);
+    defer tok.deinit(allocator);
+
+    var tpl_opt: ?aminfer.chat_template.ChatTemplate = null;
+    if (!cli.raw_prompt) {
+        tpl_opt = try resolveChatTemplateForAmf(allocator, cli.amf_path, &tok);
+    }
+
+    const prompts: []CollectPromptInput = if (cli.corpus_jsonl_path) |cp|
+        try parseCollectCorpusJsonlAlloc(allocator, cp, cli.max_prompts)
+    else blk: {
+        const ptxt = cli.prompt orelse return error.MissingRequiredFlag;
+        const text = try allocator.dupe(u8, ptxt);
+        errdefer allocator.free(text);
+        const arr = try allocator.alloc(CollectPromptInput, 1);
+        arr[0] = .{ .text = text, .think = false };
+        break :blk arr;
+    };
+    defer freeCollectPromptInputs(allocator, prompts);
+    if (prompts.len == 0) return error.InvalidFlagValue;
+
+    const run_summary = if (shouldUseGraphModel(meta.config.bytes, cli.m6, .{}, null))
+        try runCollectImatrixGraph(allocator, cli, meta.config.bytes, prompts, &tok, tpl_opt)
+    else
+        try runCollectImatrixQwen3(allocator, cli, meta.config.bytes, prompts, &tok, tpl_opt);
+    const summary = run_summary.dat;
+
+    const vm_after = try aminfer.vmstat.Snapshot.capture();
+    const t1 = try aminfer.vmstat.nowNs();
+    const elapsed_ms = @as(f64, @floatFromInt(t1 - t0)) / 1_000_000.0;
+    try out.print(
+        \\collect_imatrix.output          {s}
+        \\collect_imatrix.prompts         {d}
+        \\collect_imatrix.tokens          {d}
+        \\collect_imatrix.entries         {d}
+        \\collect_imatrix.expert_entries  {d}
+        \\collect_imatrix.bytes           {d}
+        \\collect_imatrix.crc32           {d}
+        \\collect_imatrix.elapsed_ms      {d:.3}
+        \\collect_imatrix.swapouts_delta  {d}
+        \\
+    , .{
+        cli.output_path,
+        summary.prompts_processed,
+        summary.tokens_processed,
+        summary.entries_written,
+        summary.expert_entries_written,
+        summary.bytes_written,
+        summary.crc32,
+        elapsed_ms,
+        aminfer.vmstat.Snapshot.swapoutDelta(vm_before, vm_after),
+    });
+    if (run_summary.hessian) |hsum| {
+        try out.print(
+            \\collect_imatrix.hessian_output  {s}
+            \\collect_imatrix.hessian_entries {d}
+            \\collect_imatrix.hessian_bytes   {d}
+            \\collect_imatrix.hessian_crc32   {d}
+            \\
+        , .{
+            cli.dump_hessian_path.?,
+            hsum.entries_written,
+            hsum.bytes_written,
+            hsum.payload_crc32,
+        });
+    }
 }
 
 fn runBenchDecode(allocator: std.mem.Allocator, raw_args: []const [:0]const u8, out: *Io.Writer) !void {
@@ -20097,4 +20643,270 @@ test "M9.23 R11 serial ServeRunner and GraphChatEngineRunner multi-turn prefix r
         try std.testing.expect(!gm.serial_prefix_snapshots[0].valid);
         try std.testing.expect(!gm.serial_prefix_snapshots[1].valid);
     }
+}
+
+test "M9.26 W35 collect-imatrix and decode --dump-imatrix CLI parsing and synthetic E2E" {
+    const alloc = std.testing.allocator;
+
+    // --- `parseCollectImatrixArgs`: valid flags, corpus, PLE, chunk, shrinkage.
+    const ok = try parseCollectImatrixArgs(&.{
+        "-m",                "m.amf",
+        "-o",                "out.dat",
+        "--corpus-jsonl",    "calib.jsonl",
+        "--chunk-size",      "8",
+        "--shrinkage-prior", "2.5",
+        "--ple-dir",         "/tmp/ple",
+        "-V",                "-W",
+        "8192",
+    });
+    try std.testing.expectEqualStrings("m.amf", ok.amf_path);
+    try std.testing.expectEqualStrings("out.dat", ok.output_path);
+    try std.testing.expectEqualStrings("calib.jsonl", ok.corpus_jsonl_path.?);
+    try std.testing.expectEqual(@as(u32, 8), ok.chunk_size);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), ok.shrinkage_prior, 1e-12);
+    try std.testing.expectEqualStrings("/tmp/ple", ok.m6.ple_dir.?);
+    try std.testing.expectEqual(@as(u32, 128), ok.cold_slots);
+    try std.testing.expectEqual(@as(u32, 512), ok.max_tokens_per_prompt);
+    try std.testing.expectEqual(@as(u32, 1024), ok.max_seq_len);
+    try std.testing.expect(ok.collect_per_expert_ffn_in);
+    try std.testing.expect(!ok.verify_crcs);
+    try std.testing.expectEqual(@as(?u64, 8192), ok.wired_cap_mib);
+    try std.testing.expect(ok.dump_hessian_path == null);
+    try std.testing.expectEqual(@as(u32, aminfer.imatrix.DEFAULT_HESSIAN_MAX_DIM), ok.hessian_max_dim);
+
+    const ok2 = try parseCollectImatrixArgs(&.{
+        "--amf",                   "m.amf",
+        "--output",                "o.dat",
+        "-p",                      "hello",
+        "--raw-prompt",            "--no-per-expert-ffn-in",
+        "--cold-slots",            "0",
+        "--io-backend",            "ecore-pread",
+        "--cold-media",            "c.cold.amf",
+        "--dump-hessian",          "h.ahes",
+        "--hessian-max-dim",       "2048",
+        "--summary-json",          "s.json",
+        "--max-prompts",           "3",
+        "--max-tokens-per-prompt", "64",
+        "--max-seq-len",           "256",
+    });
+    try std.testing.expectEqualStrings("hello", ok2.prompt.?);
+    try std.testing.expect(ok2.raw_prompt);
+    try std.testing.expect(!ok2.collect_per_expert_ffn_in);
+    try std.testing.expectEqual(@as(u32, 0), ok2.cold_slots);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.ecore_pread, ok2.io_backend);
+    try std.testing.expectEqualStrings("c.cold.amf", ok2.cold_media_path.?);
+    try std.testing.expectEqualStrings("h.ahes", ok2.dump_hessian_path.?);
+    try std.testing.expectEqual(@as(u32, 2048), ok2.hessian_max_dim);
+    try std.testing.expectEqualStrings("s.json", ok2.summary_json_path.?);
+    try std.testing.expectEqual(@as(u32, 3), ok2.max_prompts);
+    try std.testing.expectEqual(@as(u32, 64), ok2.max_tokens_per_prompt);
+    try std.testing.expectEqual(@as(u32, 256), ok2.max_seq_len);
+    try std.testing.expectEqual(@as(f64, 4.0), ok2.shrinkage_prior);
+    try std.testing.expect(ok2.verify_crcs);
+
+    const ok3 = try parseCollectImatrixArgs(&.{
+        "--model",               "m.amf",
+        "--output=o.dat",        "--prompt=hi",
+        "--dump-hessian=h.ahes", "--hessian-max-dim=4096",
+        "--ple-amf",             "p0.amf",
+        "--io-backend",          "aio-kqueue",
+        "-h",
+    });
+    try std.testing.expectEqual(@as(usize, 1), ok3.m6.ple_amf_count);
+    try std.testing.expectEqual(aminfer.aio.IoBackend.kqueue_aio, ok3.io_backend);
+    try std.testing.expectEqualStrings("h.ahes", ok3.dump_hessian_path.?);
+    try std.testing.expectEqual(@as(u32, 4096), ok3.hessian_max_dim);
+
+    // Help flags are tolerated by the parser (dispatched to usage in `main`).
+    _ = try parseCollectImatrixArgs(&.{ "--amf", "m.amf", "--output", "o.dat", "-p", "x", "--help" });
+    try std.testing.expectError(
+        error.MissingRequiredFlag,
+        parseCollectImatrixArgs(&.{"--help"}),
+    );
+
+    // Missing / invalid flag errors.
+    try std.testing.expectError(error.MissingRequiredFlag, parseCollectImatrixArgs(&.{ "-o", "o.dat", "-p", "x" }));
+    try std.testing.expectError(error.MissingRequiredFlag, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-p", "x" }));
+    try std.testing.expectError(error.MissingRequiredFlag, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat" }));
+    try std.testing.expectError(error.MissingFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o" }));
+    try std.testing.expectError(error.UnknownFlag, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--bogus" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--chunk-size", "0" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--chunk-size", "65" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--chunk-size", "abc" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--shrinkage-prior", "-1" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--shrinkage-prior", "nan" }));
+    try std.testing.expectError(error.MissingFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--dump-hessian" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--dump-hessian=" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--dump-hessian", "" }));
+    try std.testing.expectError(error.MissingFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--hessian-max-dim" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--hessian-max-dim", "0" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--hessian-max-dim", "abc" }));
+    try std.testing.expectError(error.InvalidIoBackend, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--io-backend", "uring" }));
+    try std.testing.expectError(error.InvalidFlagCombination, parseCollectImatrixArgs(&.{ "-m", "m.amf", "-o", "o.dat", "-p", "x", "--ple-dir", "/tmp/ple", "--ple-amf", "p0.amf" }));
+
+    // --- `parseDecodeArgs`: `--dump-imatrix` (space and `=` forms, errors).
+    const dec = try parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--dump-imatrix", "/tmp/im.dat" });
+    try std.testing.expectEqualStrings("/tmp/im.dat", dec.dump_imatrix_path.?);
+    const dec_eq = try parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--dump-imatrix=/tmp/im.dat" });
+    try std.testing.expectEqualStrings("/tmp/im.dat", dec_eq.dump_imatrix_path.?);
+    const dec_none = try parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi" });
+    try std.testing.expect(dec_none.dump_imatrix_path == null);
+    try std.testing.expectError(error.MissingFlagValue, parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--dump-imatrix" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--dump-imatrix=" }));
+    try std.testing.expectError(error.InvalidFlagValue, parseDecodeArgs(&.{ "-m", "m.amf", "-p", "hi", "--dump-imatrix", "" }));
+
+    // --- Synthetic Qwen3 E2E: `runCollectImatrix` over a tiny JSONL corpus.
+    const tmp_dir = try aminfer.graph.makeTestTempDir(alloc, "m926w35cli");
+    defer {
+        aminfer.graph.removeTestDir(alloc, tmp_dir);
+        alloc.free(tmp_dir);
+    }
+    const writeBytes = struct {
+        fn call(path_z: [:0]const u8, body: []const u8) !void {
+            const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) return error.FileCreateFailed;
+            defer _ = std.c.close(fd);
+            var off: usize = 0;
+            while (off < body.len) {
+                const rc = std.c.write(fd, body.ptr + off, body.len - off);
+                if (rc <= 0) return error.WriteFailed;
+                off += @intCast(rc);
+            }
+        }
+    }.call;
+
+    const tok_json = try buildH3TestBpeTokenizerJson(alloc, true, false);
+    defer alloc.free(tok_json);
+    const tok_path = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "tokenizer.json" });
+    defer alloc.free(tok_path);
+    try writeBytes(tok_path, tok_json);
+
+    const q3_cfg: aminfer.qwen3.ModelConfig = .{
+        .arch = .qwen3_dense,
+        .quant_bits = .q4,
+        .group_size = 64,
+        .vocab_size = 260,
+        .hidden_size = 64,
+        .num_hidden_layers = 2,
+        .num_attention_heads = 1,
+        .num_key_value_heads = 1,
+        .head_dim = 64,
+        .intermediate_size = 128,
+        .max_position_embeddings = 1024,
+        .tie_word_embeddings = false,
+    };
+    const img = try aminfer.qwen3.buildSyntheticAmfImageWithSpec(alloc, q3_cfg, .{
+        .linear_dtype = .q4_affine,
+        .embed_dtype = .f16,
+        .norm_dtype = .f16,
+    }, 0x926_3501);
+    defer alloc.free(img);
+    const amf_path = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "model.amf" });
+    defer alloc.free(amf_path);
+    try writeBytes(amf_path, img);
+
+    const cfg_path = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "config.json" });
+    defer alloc.free(cfg_path);
+    try writeBytes(cfg_path,
+        \\{"model_type":"qwen3","vocab_size":260,"hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":1,"num_key_value_heads":1,"head_dim":64,"max_position_embeddings":1024}
+    );
+
+    const corpus_path = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "calib.jsonl" });
+    defer alloc.free(corpus_path);
+    try writeBytes(corpus_path,
+        \\{"prompt":"hello world from zig","mode":"direct"}
+        \\
+        \\{"prompt":"explain recursion briefly","mode":"think"}
+        \\
+    );
+
+    const dat_path = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "imatrix.dat" });
+    defer alloc.free(dat_path);
+    const ahes_path = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "hessian.ahes" });
+    defer alloc.free(ahes_path);
+    const summary_path = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "imatrix.meta.json" });
+    defer alloc.free(summary_path);
+
+    var aw: Io.Writer.Allocating = .init(alloc);
+    defer aw.deinit();
+    try runCollectImatrix(alloc, &.{
+        "-m",                      amf_path,
+        "-o",                      dat_path,
+        "-c",                      cfg_path,
+        "-k",                      tok_path,
+        "--corpus-jsonl",          corpus_path,
+        "--dump-hessian",          ahes_path,
+        "--hessian-max-dim",       "256",
+        "--summary-json",          summary_path,
+        "--chunk-size",            "4",
+        "--max-tokens-per-prompt", "64",
+        "--max-seq-len",           "256",
+    }, &aw.writer);
+    const out_text = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, out_text, "collect_imatrix.entries") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_text, "collect_imatrix.prompts") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_text, "collect_imatrix.crc32") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_text, "collect_imatrix.hessian_output") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_text, "collect_imatrix.hessian_entries") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_text, "collect_imatrix.hessian_bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_text, "collect_imatrix.hessian_crc32") != null);
+
+    const parsed = try aminfer.imatrix.parseDatFile(alloc, dat_path);
+    defer aminfer.imatrix.freeParsedDatEntries(alloc, parsed);
+    try std.testing.expect(parsed.len > 0);
+    var any_positive = false;
+    for (parsed) |e| {
+        try std.testing.expect(e.values.len > 0);
+        for (e.values) |v| {
+            try std.testing.expect(std.math.isFinite(v));
+            try std.testing.expect(v >= 0.0);
+            if (v > 0.0) any_positive = true;
+        }
+    }
+    try std.testing.expect(any_positive);
+
+    // Verify AMHES001 Hessian file written alongside `.dat`: 2 dense layers x 4 + lm_head = 9 entries,
+    // and every diagonal `H[j, j]` matches `.dat` `E[x_j^2] = values[j] / ncall`.
+    const parsed_hes = try aminfer.imatrix.parseHessianFile(alloc, ahes_path);
+    defer aminfer.imatrix.freeParsedHessianEntries(alloc, parsed_hes);
+    try std.testing.expectEqual(@as(usize, 9), parsed_hes.len);
+    for (parsed_hes) |he| {
+        var matched = false;
+        for (parsed) |de| {
+            if (std.mem.eql(u8, de.name, he.name)) {
+                matched = true;
+                try std.testing.expectEqual(@as(u64, @intCast(de.ncall)), he.ncall);
+                try std.testing.expectEqual(@as(usize, he.dim), de.values.len);
+                const inv_n: f32 = 1.0 / @as(f32, @floatFromInt(de.ncall));
+                for (0..he.dim) |j| {
+                    try std.testing.expectApproxEqAbs(de.values[j] * inv_n, he.at(j, j), 1e-4);
+                }
+                break;
+            }
+        }
+        try std.testing.expect(matched);
+    }
+
+    const summary_json = try readFileAllocPosix(alloc, summary_path, 1024 * 1024);
+    defer alloc.free(summary_json);
+    try std.testing.expect(std.mem.indexOf(u8, summary_json, "\"entries_written\"") != null);
+
+    // `decode --dump-imatrix` E2E on the same synthetic Qwen3 bundle: prompt
+    // activations (via `collectImatrixPrompt`) plus decode-step activations.
+    const dec_dat_path = try std.fs.path.joinZ(alloc, &.{ tmp_dir, "decode_imatrix.dat" });
+    defer alloc.free(dec_dat_path);
+    var dec_aw: Io.Writer.Allocating = .init(alloc);
+    defer dec_aw.deinit();
+    try runDecode(alloc, &.{
+        "-m",             amf_path,
+        "-c",             cfg_path,
+        "-k",             tok_path,
+        "-p",             "hi",
+        "-n",             "2",
+        "--dump-imatrix", dec_dat_path,
+    }, &dec_aw.writer);
+    try std.testing.expect(std.mem.indexOf(u8, dec_aw.written(), "decode.imatrix_entries") != null);
+    const dec_parsed = try aminfer.imatrix.parseDatFile(alloc, dec_dat_path);
+    defer aminfer.imatrix.freeParsedDatEntries(alloc, dec_parsed);
+    try std.testing.expect(dec_parsed.len > 0);
 }

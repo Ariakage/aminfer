@@ -4,6 +4,7 @@ const std = @import("std");
 const metal = @import("../../bridge/metal.zig");
 const vmstat = @import("../../platform/vmstat.zig");
 const quant = @import("../../quant/spec.zig");
+const imatrix_mod = @import("../../quant/imatrix.zig");
 const dequant = @import("../../gpu/dequant.zig");
 const quant_formats = @import("../../gpu/quant_formats.zig");
 const attention = @import("../../gpu/attention.zig");
@@ -2115,6 +2116,133 @@ pub fn stepDecode(self: *GraphModel, token_id: u32, pos: u32) GraphStepError!u32
     return vr.argmax_tokens[0];
 }
 
+/// Builds an offline `ImatrixCollector` sized to this `GraphModel`'s exact per-layer
+/// attention, FFN, shared-expert, and MoE dimensions (`W35`, ADR-0035 Stage `3A-0`).
+/// Allocated strictly in normal heap RAM (never wired).
+pub fn initImatrixCollector(
+    self: *const GraphModel,
+    allocator: std.mem.Allocator,
+) imatrix_mod.Error!imatrix_mod.ImatrixCollector {
+    return initImatrixCollectorWithOptions(self, allocator, true, 4.0);
+}
+
+pub fn initImatrixCollectorWithOptions(
+    self: *const GraphModel,
+    allocator: std.mem.Allocator,
+    collect_per_expert_ffn_in: bool,
+    expert_shrinkage_prior: f64,
+) imatrix_mod.Error!imatrix_mod.ImatrixCollector {
+    if (self.m82 != null or self.layers.len == 0) return error.InvalidConfig;
+    const specs = try allocator.alloc(imatrix_mod.LayerSpec, self.layers.len);
+    defer allocator.free(specs);
+
+    for (self.layers, 0..) |layer, l| {
+        const attn_kind: imatrix_mod.AttnKind = switch (layer.attn) {
+            .gqa => .gqa,
+            .swa => .swa,
+            .qsa => .qsa,
+            .gdn => .gdn,
+            .kda => .kda,
+            .mla_csa2, .mla_dsa, .ds_v41_mla => .mla_other,
+        };
+        const attn_o_in_dim: u32 = switch (layer.attn) {
+            .gqa => |gqa| gqa.o_proj.k,
+            .swa => |swa| swa.o_proj.k,
+            .qsa => |qsa| qsa.o_proj.k,
+            .gdn => |gdn| gdn.o_proj.k,
+            .kda => |kda| kda.o_proj.k,
+            .mla_csa2 => |mla| mla.o_proj.k,
+            .mla_dsa => |mla| mla.o_proj.k,
+            .ds_v41_mla => 0,
+        };
+        const has_q_gate_proj: bool = switch (layer.attn) {
+            .gqa => |gqa| gqa.q_gate_proj != null,
+            .qsa => |qsa| qsa.q_gate_proj != null,
+            else => false,
+        };
+        const is_moe = (self.config.layerFfnKind(l) == .moe_swiglu);
+        const shared_i: u32 = if (is_moe and layer.shared_expert != null)
+            (if (self.config.shared_expert_intermediate_size > 0) self.config.shared_expert_intermediate_size else self.config.moe_intermediate_size)
+        else
+            0;
+        specs[l] = .{
+            .attn_kind = attn_kind,
+            .attn_o_in_dim = attn_o_in_dim,
+            .has_q_gate_proj = has_q_gate_proj,
+            .has_gdn_ab_proj = (layer.attn == .gdn),
+            .is_moe = is_moe,
+            .num_experts = if (is_moe) self.config.num_experts else 0,
+            .moe_intermediate_size = if (is_moe) self.config.moe_intermediate_size else 0,
+            .dense_intermediate_size = if (!is_moe) self.config.intermediate_size else 0,
+            .shared_intermediate_size = shared_i,
+        };
+    }
+
+    return imatrix_mod.ImatrixCollector.init(allocator, .{
+        .hidden_size = self.config.hidden_size,
+        .layers = specs,
+        .collect_per_expert_ffn_in = collect_per_expert_ffn_in,
+        .expert_shrinkage_prior = expert_shrinkage_prior,
+    });
+}
+
+/// Runs one calibration prompt through `execLayerEx` in causal chunks of
+/// `m <= min(chunk_tokens, max_tree_nodes, 64)` with `commit_state_on_final = true`
+/// and `compute_logits = true` so every token's attention, FFN/MoE, shared-expert,
+/// and `lm_head` input norms are accumulated into `self.imatrix_collector` (`W35`).
+pub fn collectImatrixPrompt(
+    self: *GraphModel,
+    prompt_tokens: []const u32,
+    chunk_tokens: u32,
+) GraphStepError!void {
+    const ic = self.imatrix_collector orelse return error.InvalidArgument;
+    if (self.m82 != null or self.layers.len == 0) return error.InvalidArgument;
+    if (prompt_tokens.len == 0) return;
+    if (prompt_tokens.len > self.max_seq_len) return error.SequenceFull;
+    for (prompt_tokens) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
+
+    self.resetKvCache();
+    const req_chunk: u32 = if (chunk_tokens == 0) self.max_tree_nodes else chunk_tokens;
+    const eff_chunk: u32 = @max(@as(u32, 1), @min(req_chunk, @min(self.max_tree_nodes, @as(u32, hybrid.MAX_TREE_NODES))));
+
+    var positions: [hybrid.MAX_TREE_NODES]u32 = undefined;
+    var masks: [hybrid.MAX_TREE_NODES]u64 = undefined;
+
+    var pos: u32 = 0;
+    while (pos < prompt_tokens.len) {
+        const take: u32 = @intCast(@min(@as(usize, eff_chunk), prompt_tokens.len - pos));
+        for (0..take) |i| {
+            positions[i] = pos + @as(u32, @intCast(i));
+            masks[i] = if (i + 1 >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(i + 1)) - 1;
+        }
+        try self.retireBeforeCommitRange(pos, take);
+        _ = try self.runForwardInternal(
+            prompt_tokens[pos .. pos + take],
+            positions[0..take],
+            masks[0..take],
+            pos,
+            self.effective_max_loops,
+            true,
+            0,
+            null,
+            true,
+            null,
+            null,
+        );
+        for (0..take) |i| {
+            self.token_history[pos + @as(u32, @intCast(i))] = prompt_tokens[pos + i];
+        }
+        pos += take;
+        self.seq_len = pos;
+        self.mrope_next_pos = pos;
+        try self.retireExcessCompletedChunks();
+    }
+
+    ic.notePrompt(prompt_tokens.len);
+}
+
 /// Single-token verify-and-commit fast path (`P5.4`):
 /// evaluates `token_id` at `pos` with `commit_state_on_final = true` so KV tiles,
 /// GDN state (in-place when `m == 1`), Qwen4 PLE conv state, and DFlare context
@@ -3159,6 +3287,15 @@ pub fn runForwardInternalEx(
     self.active_ane_drain_allow_admit = false;
     try self.flushFrame(&frame_opt);
     self.releasePendingColdPins();
+    if (compute_logits) {
+        if (self.imatrix_collector) |ic| {
+            const lm_head_in_host: []const f16 = if (self.qwen4_hc_mixer != null)
+                self.x_host
+            else
+                self.x_norm_host;
+            ic.recordLmHeadIn(lm_head_in_host, m);
+        }
+    }
     if (compute_logits and run_loop_cd and !did_early_exit) {
         self.contrastLoopCdLogits(m, loop_cd_row_mask);
     }
@@ -3457,6 +3594,14 @@ pub fn execLayerEx(
         },
     }
 
+    if (self.imatrix_collector) |ic| {
+        try self.flushFrame(frame_opt);
+        ic.recordAttnIn(l, self.x_norm_host, m);
+        if (layer.attn != .ds_v41_mla) {
+            ic.recordAttnOIn(l, self.attn_out_host, m);
+        }
+    }
+
     // Residual update after attention + Post-attention RMSNorm (`M9.4` Qwen3.8 HC, `G10` Mega-mHC, `G27` 20-step Sinkhorn mHC, 4-branch GR, or single-stream).
     if (self.has_qwen4_hc) {
         const f = try self.ensureFrame(frame_opt);
@@ -3556,6 +3701,11 @@ pub fn execLayerEx(
                     _ = try self.encodeLoraSingle(f, l, .down_proj, self.dense_act_bind, self.proj_out_bind, m, layer.dense_down.k, layer.dense_down.n, true);
                 }
                 try self.applyFfnResidual(frame_opt, l, m, h);
+            }
+            if (self.imatrix_collector) |ic| {
+                try self.flushFrame(frame_opt);
+                ic.recordFfnIn(l, self.x_norm_host, m);
+                ic.recordDenseDownIn(l, self.dense_act_host, m);
             }
         },
         .moe_swiglu => {
@@ -4626,6 +4776,10 @@ pub fn execMoeFfn(
             layer_top_k,
             needs_proj_out,
         );
+        if (self.imatrix_collector) |ic| {
+            try self.flushFrame(frame_opt);
+            ic.recordFfnIn(l, self.x_norm_host, m);
+        }
         if (needs_proj_out) {
             try self.applyFfnResidual(frame_opt, l, m, h);
         }
@@ -4805,6 +4959,9 @@ pub fn execMoeFfn(
             }
         }
         try self.flushFrame(frame_opt);
+        if (self.imatrix_collector) |ic| {
+            ic.recordFfnIn(l, self.x_norm_host, m);
+        }
 
         // `A2` ANE cross-layer expert predictor (ADR-0030 pending item 2):
         // at this point `x_norm_host` row 0 — this layer's exact MoE router
@@ -4927,6 +5084,7 @@ pub fn execMoeFfn(
 
         var executed_two_stage = false;
         var acquired_cold_pins = false;
+        var handled_imatrix_subwindows = false;
         if (num_unique > 0) {
             if (self.pending_async_frame_sig != 0) {
                 try self.flushFrame(frame_opt);
@@ -4934,162 +5092,187 @@ pub fn execMoeFfn(
             if (self.serial_disk_cache) |disk_cache| disk_cache.enterDecodeCriticalRead();
             defer if (self.serial_disk_cache) |disk_cache| disk_cache.exitDecodeCriticalRead();
             const begin_t0 = monotonicNowNs();
-            var batch = try crt.expert_cache.beginAcquireLayerBatch(
+            const batch_opt = crt.expert_cache.beginAcquireLayerBatch(
                 @intCast(l),
                 layer_ws.unique_experts[0..num_unique],
                 layer_ws.expert_token_offsets[0 .. num_unique + 1],
                 layer.expert_table_host,
-            );
-            // CRITICAL SAFETY #2: arm `pending_frame_pins` BEFORE Stage 1 encodes
-            // or `finishAcquireLayerBatch` runs so `runForwardInternalEx`'s `errdefer`
-            // always runs `waitIdleBestEffort()` first and `releasePendingColdPins()` second.
-            crt.pending_frame_pins = true;
-            acquired_cold_pins = true;
-            var acq_elapsed_ns: u64 = 0;
-            if (begin_t0) |s| {
-                if (monotonicNowNs()) |e| {
-                    acq_elapsed_ns += (e -| s);
+            ) catch |err| blk_acq: {
+                if (err == error.NoEvictableSlot and self.imatrix_collector != null and num_unique > 1) {
+                    try execColdMoeSubWindowsForImatrix(
+                        self,
+                        frame_opt,
+                        l,
+                        layer,
+                        &layer_ws,
+                        moe_args,
+                        m,
+                        layer_top_k,
+                        num_unique,
+                        use_bkt,
+                        ed_opt,
+                        self.imatrix_collector.?,
+                    );
+                    handled_imatrix_subwindows = true;
+                    break :blk_acq null;
                 }
-            }
-
-            // `M9.15` (`G31`, `C5`) profitability & safety gate: enter two-stage
-            // async MoE overlap iff enabled, r=0, pending cold reads exist and
-            // were all submitted (`expert_table_host` is read-only across
-            // `finishAcquireLayerBatch`), at least 1 expert is already resident,
-            // and `partitionTwoStageCpu` succeeds without touching `layer_sched_hdr_raw[l]`.
-            const can_try_two_stage = self.enable_two_stage_moe_overlap and
-                loop_step == 0 and
-                batch.hasPending() and
-                batch.allSubmitted() and
-                batch.resident_count > 0 and
-                (!use_bkt or ed_opt != null);
-
-            const part_opt: ?moe.TwoStagePartition = if (can_try_two_stage)
-                layer_ws.partitionTwoStageCpu(batch.resident_mask[0..n_exp], ed_opt)
-            else
-                null;
-
-            if (part_opt) |part_val| {
-                var part = part_val;
-                const qf_ptr: ?*const quant_formats.QuantFormatPipelines = if (self.qf_pipes) |*qfp| qfp else null;
-                const act_b: ?metal.BufferBinding = if (self.act_quant_buf) |ab| .{ .buffer = ab, .offset = 0 } else null;
-                var multi_args: moe.MoELayerMultiFormatArgs = .{
-                    .base = moe_args,
-                    .is_heterogeneous = use_bkt,
-                    .expert_schemes = if (use_bkt) layer.expert_dtypes_binding else null,
-                    .scheme_counts = layer.expert_scheme_counts,
-                    .scheme_descs = layer.expert_scheme_descs,
-                    .qf_pipes = qf_ptr,
-                    .act_quant_policy = self.act_quant_policy,
-                    .act_scratch = act_b,
-                    .act_scratch_bytes = self.act_quant_bytes,
-                    .shared_expert_amf_dtype = layer.shared_expert_amf_dtype,
-                    .shared_expert_group_size = layer.shared_expert_group_size,
-                    .shared_expert_tensor_scale_per_row = layer.shared_expert_tensor_scale_per_row,
-                    .shared_expert_up_amf_dtype = layer.shared_expert_up_amf_dtype,
-                    .shared_expert_up_group_size = layer.shared_expert_up_group_size,
-                    .shared_expert_up_tensor_scale_per_row = layer.shared_expert_up_tensor_scale_per_row,
-                    .shared_expert_down_amf_dtype = layer.shared_expert_down_amf_dtype,
-                    .shared_expert_down_group_size = layer.shared_expert_down_group_size,
-                    .shared_expert_down_tensor_scale_per_row = layer.shared_expert_down_tensor_scale_per_row,
-                };
-                const se_needs_qf = moe.MoePipelines.sharedExpertNeedsQuantFormats(multi_args);
-                const default_shared_dt: quant.WeightDType = if (layer.uses_quant_formats_moe or
-                    self.act_quant_policy.isEnabled() or
-                    se_needs_qf or
-                    self.config.moe_scoring_sigmoid or
-                    self.config.moe_scoring_sqrtsoftplus or
-                    layer.router_bias != null)
-                    dequant.legacyWeightDTypeForAmf(layer.expert_scheme_descs[0].gate_up_dtype)
-                else if (layer.is_hetero_moe)
-                    .q4_affine
-                else
-                    layer.expert_weight_dtype;
-
-                var stage1_args = moe_args;
-                stage1_args.workspace = &part.stage1_ws;
-                const do_shared_pre = moe.MoePipelines.canSplitSharedExpertPreReduce(stage1_args, se_needs_qf);
-
-                // Stage 1 (open Metal 4 frame slot 0): optional 0-ULP shared-expert
-                // pre-reduce + resident routed GateUp/DownProj, then async non-blocking
-                // commit so Stage-1 GPU executes concurrently with Stage-2 NVMe I/O.
-                {
-                    const f1 = try self.ensureFrame(frame_opt);
-                    self.open_frame_has_cold_pins = true;
-                    if (do_shared_pre) {
-                        try self.moe_pipes.encodeSharedExpertPreReduce(f1, stage1_args, default_shared_dt, false);
-                    }
-                    try self.encodeMoERoutedDownOnlyDispatch(f1, layer, stage1_args, false);
-                }
-                try commitAsyncFrame(self, frame_opt);
-
-                // Overlap window (CPU / NVMe parallel with Stage-1 GPU):
-                // Do NOT call `drainPendingAne` before `finishAcquireLayerBatch`
-                // (prevents `ExpertCache` re-entrancy and E-core contention with
-                // Layer `l` critical-path demand reads).
-                const fin_t0 = monotonicNowNs();
-                try crt.expert_cache.finishAcquireLayerBatch(&batch, layer.expert_table_host);
-                var fin_elapsed_ns: u64 = 0;
-                if (fin_t0) |s| {
+                return err;
+            };
+            if (batch_opt) |batch_val| {
+                var batch = batch_val;
+                // CRITICAL SAFETY #2: arm `pending_frame_pins` BEFORE Stage 1 encodes
+                // or `finishAcquireLayerBatch` runs so `runForwardInternalEx`'s `errdefer`
+                // always runs `waitIdleBestEffort()` first and `releasePendingColdPins()` second.
+                crt.pending_frame_pins = true;
+                acquired_cold_pins = true;
+                var acq_elapsed_ns: u64 = 0;
+                if (begin_t0) |s| {
                     if (monotonicNowNs()) |e| {
-                        fin_elapsed_ns = e -| s;
-                    }
-                }
-                acq_elapsed_ns += fin_elapsed_ns;
-                self.decode_phase_timings.acquire_cold_ns += acq_elapsed_ns;
-                self.decode_phase_timings.acquire_cold_count += 1;
-                self.decode_phase_timings.two_stage_moe_overlaps += 1;
-                self.decode_phase_timings.two_stage_moe_wait_ns += fin_elapsed_ns;
-
-                // `M9.13.1` (`A4`): deterministic `AneAutoGate` delta observation and
-                // non-blocking `tryPollAsync` after `finishAcquireLayerBatch`.
-                if (observe_ane_layer) {
-                    const after_layer_hits = crt.expert_cache.stats.cache_hits + crt.expert_cache.stats.prefetch_hits;
-                    const d_hits = after_layer_hits -| before_layer_hits;
-                    const d_misses = crt.expert_cache.stats.sync_misses -| before_layer_misses;
-                    if (crt.ane_gate.observeLayerDelta(d_hits, d_misses)) {
-                        self.decode_phase_timings.ane_bypass_transitions += 1;
-                    }
-                    if (crt.ane_inflight) {
-                        try drainPendingAne(self, true, false, @intCast(l + 1), true);
+                        acq_elapsed_ns += (e -| s);
                     }
                 }
 
-                // Stage 2 (open Metal 4 frame slot 1 with automatic `needs_queue_barrier`):
-                // newly loaded pending experts -> FP32 reduce -> optional shared down accum.
-                // Leaves slot 1 open into `applyFfnResidual` (`HcPost`) and Layer `l + 1`!
-                var stage2_args = moe_args;
-                stage2_args.workspace = &part.stage2_ws;
-                {
-                    const f2 = try self.ensureFrame(frame_opt);
-                    self.open_frame_has_cold_pins = true;
-                    try self.encodeMoERoutedDownOnlyDispatch(f2, layer, stage2_args, false);
-                    if (moe_args.shared_expert != null and se_needs_qf) {
-                        multi_args.base = stage2_args;
-                        try self.moe_pipes.encodeReduceAndOptionalSharedMultiFormat(f2, multi_args, false, true);
-                    } else {
-                        try self.moe_pipes.encodeReduceAndOptionalSharedPost(f2, stage2_args, default_shared_dt, do_shared_pre, true);
+                // `M9.15` (`G31`, `C5`) profitability & safety gate: enter two-stage
+                // async MoE overlap iff enabled, r=0, pending cold reads exist and
+                // were all submitted (`expert_table_host` is read-only across
+                // `finishAcquireLayerBatch`), at least 1 expert is already resident,
+                // and `partitionTwoStageCpu` succeeds without touching `layer_sched_hdr_raw[l]`.
+                // Disabled during offline `imatrix` collection so all routed experts stay in one CSR view.
+                const can_try_two_stage = self.enable_two_stage_moe_overlap and
+                    self.imatrix_collector == null and
+                    loop_step == 0 and
+                    batch.hasPending() and
+                    batch.allSubmitted() and
+                    batch.resident_count > 0 and
+                    (!use_bkt or ed_opt != null);
+
+                const part_opt: ?moe.TwoStagePartition = if (can_try_two_stage)
+                    layer_ws.partitionTwoStageCpu(batch.resident_mask[0..n_exp], ed_opt)
+                else
+                    null;
+
+                if (part_opt) |part_val| {
+                    var part = part_val;
+                    const qf_ptr: ?*const quant_formats.QuantFormatPipelines = if (self.qf_pipes) |*qfp| qfp else null;
+                    const act_b: ?metal.BufferBinding = if (self.act_quant_buf) |ab| .{ .buffer = ab, .offset = 0 } else null;
+                    var multi_args: moe.MoELayerMultiFormatArgs = .{
+                        .base = moe_args,
+                        .is_heterogeneous = use_bkt,
+                        .expert_schemes = if (use_bkt) layer.expert_dtypes_binding else null,
+                        .scheme_counts = layer.expert_scheme_counts,
+                        .scheme_descs = layer.expert_scheme_descs,
+                        .qf_pipes = qf_ptr,
+                        .act_quant_policy = self.act_quant_policy,
+                        .act_scratch = act_b,
+                        .act_scratch_bytes = self.act_quant_bytes,
+                        .shared_expert_amf_dtype = layer.shared_expert_amf_dtype,
+                        .shared_expert_group_size = layer.shared_expert_group_size,
+                        .shared_expert_tensor_scale_per_row = layer.shared_expert_tensor_scale_per_row,
+                        .shared_expert_up_amf_dtype = layer.shared_expert_up_amf_dtype,
+                        .shared_expert_up_group_size = layer.shared_expert_up_group_size,
+                        .shared_expert_up_tensor_scale_per_row = layer.shared_expert_up_tensor_scale_per_row,
+                        .shared_expert_down_amf_dtype = layer.shared_expert_down_amf_dtype,
+                        .shared_expert_down_group_size = layer.shared_expert_down_group_size,
+                        .shared_expert_down_tensor_scale_per_row = layer.shared_expert_down_tensor_scale_per_row,
+                    };
+                    const se_needs_qf = moe.MoePipelines.sharedExpertNeedsQuantFormats(multi_args);
+                    const default_shared_dt: quant.WeightDType = if (layer.uses_quant_formats_moe or
+                        self.act_quant_policy.isEnabled() or
+                        se_needs_qf or
+                        self.config.moe_scoring_sigmoid or
+                        self.config.moe_scoring_sqrtsoftplus or
+                        layer.router_bias != null)
+                        dequant.legacyWeightDTypeForAmf(layer.expert_scheme_descs[0].gate_up_dtype)
+                    else if (layer.is_hetero_moe)
+                        .q4_affine
+                    else
+                        layer.expert_weight_dtype;
+
+                    var stage1_args = moe_args;
+                    stage1_args.workspace = &part.stage1_ws;
+                    const do_shared_pre = moe.MoePipelines.canSplitSharedExpertPreReduce(stage1_args, se_needs_qf);
+
+                    // Stage 1 (open Metal 4 frame slot 0): optional 0-ULP shared-expert
+                    // pre-reduce + resident routed GateUp/DownProj, then async non-blocking
+                    // commit so Stage-1 GPU executes concurrently with Stage-2 NVMe I/O.
+                    {
+                        const f1 = try self.ensureFrame(frame_opt);
+                        self.open_frame_has_cold_pins = true;
+                        if (do_shared_pre) {
+                            try self.moe_pipes.encodeSharedExpertPreReduce(f1, stage1_args, default_shared_dt, false);
+                        }
+                        try self.encodeMoERoutedDownOnlyDispatch(f1, layer, stage1_args, false);
                     }
-                }
-                executed_two_stage = true;
-            } else {
-                // Single-stage fallback (all-resident fast path, `!allSubmitted()`,
-                // `resident_count == 0`, `loop_step >= 1`, disabled, or partition ineligible).
-                if (batch.hasPending()) {
+                    try commitAsyncFrame(self, frame_opt);
+
+                    // Overlap window (CPU / NVMe parallel with Stage-1 GPU):
+                    // Do NOT call `drainPendingAne` before `finishAcquireLayerBatch`
+                    // (prevents `ExpertCache` re-entrancy and E-core contention with
+                    // Layer `l` critical-path demand reads).
                     const fin_t0 = monotonicNowNs();
                     try crt.expert_cache.finishAcquireLayerBatch(&batch, layer.expert_table_host);
+                    var fin_elapsed_ns: u64 = 0;
                     if (fin_t0) |s| {
                         if (monotonicNowNs()) |e| {
-                            acq_elapsed_ns += (e -| s);
+                            fin_elapsed_ns = e -| s;
                         }
                     }
+                    acq_elapsed_ns += fin_elapsed_ns;
+                    self.decode_phase_timings.acquire_cold_ns += acq_elapsed_ns;
+                    self.decode_phase_timings.acquire_cold_count += 1;
+                    self.decode_phase_timings.two_stage_moe_overlaps += 1;
+                    self.decode_phase_timings.two_stage_moe_wait_ns += fin_elapsed_ns;
+
+                    // `M9.13.1` (`A4`): deterministic `AneAutoGate` delta observation and
+                    // non-blocking `tryPollAsync` after `finishAcquireLayerBatch`.
+                    if (observe_ane_layer) {
+                        const after_layer_hits = crt.expert_cache.stats.cache_hits + crt.expert_cache.stats.prefetch_hits;
+                        const d_hits = after_layer_hits -| before_layer_hits;
+                        const d_misses = crt.expert_cache.stats.sync_misses -| before_layer_misses;
+                        if (crt.ane_gate.observeLayerDelta(d_hits, d_misses)) {
+                            self.decode_phase_timings.ane_bypass_transitions += 1;
+                        }
+                        if (crt.ane_inflight) {
+                            try drainPendingAne(self, true, false, @intCast(l + 1), true);
+                        }
+                    }
+
+                    // Stage 2 (open Metal 4 frame slot 1 with automatic `needs_queue_barrier`):
+                    // newly loaded pending experts -> FP32 reduce -> optional shared down accum.
+                    // Leaves slot 1 open into `applyFfnResidual` (`HcPost`) and Layer `l + 1`!
+                    var stage2_args = moe_args;
+                    stage2_args.workspace = &part.stage2_ws;
+                    {
+                        const f2 = try self.ensureFrame(frame_opt);
+                        self.open_frame_has_cold_pins = true;
+                        try self.encodeMoERoutedDownOnlyDispatch(f2, layer, stage2_args, false);
+                        if (moe_args.shared_expert != null and se_needs_qf) {
+                            multi_args.base = stage2_args;
+                            try self.moe_pipes.encodeReduceAndOptionalSharedMultiFormat(f2, multi_args, false, true);
+                        } else {
+                            try self.moe_pipes.encodeReduceAndOptionalSharedPost(f2, stage2_args, default_shared_dt, do_shared_pre, true);
+                        }
+                    }
+                    executed_two_stage = true;
+                } else {
+                    // Single-stage fallback (all-resident fast path, `!allSubmitted()`,
+                    // `resident_count == 0`, `loop_step >= 1`, disabled, or partition ineligible).
+                    if (batch.hasPending()) {
+                        const fin_t0 = monotonicNowNs();
+                        try crt.expert_cache.finishAcquireLayerBatch(&batch, layer.expert_table_host);
+                        if (fin_t0) |s| {
+                            if (monotonicNowNs()) |e| {
+                                acq_elapsed_ns += (e -| s);
+                            }
+                        }
+                    }
+                    self.decode_phase_timings.acquire_cold_ns += acq_elapsed_ns;
+                    self.decode_phase_timings.acquire_cold_count += 1;
                 }
-                self.decode_phase_timings.acquire_cold_ns += acq_elapsed_ns;
-                self.decode_phase_timings.acquire_cold_count += 1;
             }
         }
 
-        if (!executed_two_stage) {
+        if (!executed_two_stage and !handled_imatrix_subwindows) {
             // `M9.13.1` (`A4`): update deterministic hit-rate auto-bypass gate using exact
             // per-layer `(d_hits, d_misses)` deltas from cold acquire (isolated from `m > 1`
             // prefill/tree passes and `loop_step >= 1` pinned re-routes), and opportunistically
@@ -5122,6 +5305,26 @@ pub fn execMoeFfn(
                     self.open_frame_has_cold_pins = true;
                 }
                 try self.encodeMoEFfnOnlyDispatch(f, layer, moe_args, false);
+            }
+            if (self.imatrix_collector) |ic| {
+                try self.flushFrame(frame_opt);
+                if (num_unique > 0) {
+                    ic.recordMoeRouted(
+                        l,
+                        self.x_norm_host,
+                        m,
+                        layer_ws.unique_experts[0..num_unique],
+                        layer_ws.expert_token_offsets[0 .. num_unique + 1],
+                        layer_ws.token_indices,
+                        layer_ws.inter,
+                    );
+                }
+                if (layer.shared_expert != null and self.config.shared_expert_intermediate_size > 0 and
+                    layer_ws.shared_inter_off != layer_ws.inter_off and
+                    layer_ws.shared_inter.len >= @as(usize, m) * self.config.shared_expert_intermediate_size)
+                {
+                    ic.recordSharedDownIn(l, layer_ws.shared_inter, m);
+                }
             }
         }
 
@@ -5161,11 +5364,143 @@ pub fn execMoeFfn(
             .shared_swiglu_limit = self.config.layerSharedSwigluLimit(l),
         };
         try self.encodeMoELayerDispatch(f, layer, moe_args, true);
+        if (self.imatrix_collector) |ic| {
+            try self.flushFrame(frame_opt);
+            ic.recordFfnIn(l, self.x_norm_host, m);
+            const num_u: usize = layer_ws.schedule_header.num_unique_experts;
+            if (num_u > 0) {
+                ic.recordMoeRouted(
+                    l,
+                    self.x_norm_host,
+                    m,
+                    layer_ws.unique_experts[0..num_u],
+                    layer_ws.expert_token_offsets[0 .. num_u + 1],
+                    layer_ws.token_indices,
+                    layer_ws.inter,
+                );
+            }
+            if (layer.shared_expert != null and self.config.shared_expert_intermediate_size > 0 and
+                layer_ws.shared_inter_off != layer_ws.inter_off and
+                layer_ws.shared_inter.len >= @as(usize, m) * self.config.shared_expert_intermediate_size)
+            {
+                ic.recordSharedDownIn(l, layer_ws.shared_inter, m);
+            }
+        }
     }
 
     if (needs_proj_out) {
         try self.applyFfnResidual(frame_opt, l, m, h);
     }
+}
+
+fn execColdMoeSubWindowsForImatrix(
+    self: *GraphModel,
+    frame_opt: *?metal.Compute.Frame,
+    l: usize,
+    layer: *GraphLayerWeights,
+    ws_ptr: *moe.MoeWorkspace,
+    moe_args: moe.MoELayerArgs,
+    m: u32,
+    layer_top_k: u32,
+    orig_num_u: usize,
+    use_bkt: bool,
+    ed_opt: ?[]const quant.WeightDType,
+    ic: *imatrix_mod.ImatrixCollector,
+) GraphStepError!void {
+    const crt = self.cold_rt.?;
+    std.debug.assert(orig_num_u <= moe.MAX_EXPERTS);
+    var orig_u: [moe.MAX_EXPERTS]u32 = undefined;
+    var orig_off: [moe.MAX_EXPERTS + 1]u32 = undefined;
+    @memcpy(orig_u[0..orig_num_u], ws_ptr.unique_experts[0..orig_num_u]);
+    @memcpy(orig_off[0 .. orig_num_u + 1], ws_ptr.expert_token_offsets[0 .. orig_num_u + 1]);
+    const use_bkt_host = use_bkt and ed_opt != null;
+
+    var u_start: usize = 0;
+    while (u_start < orig_num_u) {
+        var u_end: usize = orig_num_u;
+        while (true) {
+            const win_u = orig_u[u_start..u_end];
+            const win_off = orig_off[u_start .. u_end + 1];
+            crt.expert_cache.acquireLayerBatchPinned(@intCast(l), win_u, win_off, layer.expert_table_host) catch |err| {
+                if (err == error.NoEvictableSlot and (u_end - u_start) > 1) {
+                    u_end = u_start + (u_end - u_start) / 2;
+                    continue;
+                }
+                return err;
+            };
+            break;
+        }
+        crt.pending_frame_pins = true;
+
+        const win_len: usize = u_end - u_start;
+        @memcpy(ws_ptr.unique_experts[0..win_len], orig_u[u_start..u_end]);
+        @memcpy(ws_ptr.expert_token_offsets[0 .. win_len + 1], orig_off[u_start .. u_end + 1]);
+        ws_ptr.schedule_header.* = .{
+            .num_unique_experts = @intCast(win_len),
+            .total_assignments = orig_off[u_end] - orig_off[u_start],
+            .m = m,
+            .top_k = layer_top_k,
+        };
+        if (use_bkt_host) {
+            const ed = ed_opt.?;
+            for (0..moe.NUM_SCHEME_BUCKETS) |s_idx| {
+                const scheme: quant.WeightDType = @fromBackingInt(@intCast(s_idx));
+                const u_base: usize = s_idx * ws_ptr.bucket_unique_stride_u32;
+                const o_base: usize = s_idx * ws_ptr.bucket_offsets_stride_u32;
+                var u_s: u32 = 0;
+                var a_s: u32 = 0;
+                var last_end: u32 = 0;
+                for (u_start..u_end) |u| {
+                    const eid = orig_u[u];
+                    if (ed[eid] != scheme) continue;
+                    ws_ptr.bucket_unique_experts[u_base + u_s] = eid;
+                    ws_ptr.bucket_expert_token_offsets[o_base + u_s] = orig_off[u];
+                    last_end = orig_off[u + 1];
+                    a_s += (orig_off[u + 1] - orig_off[u]);
+                    u_s += 1;
+                }
+                ws_ptr.bucket_expert_token_offsets[o_base + u_s] = last_end;
+                ws_ptr.bucketHeaderMut(scheme).* = .{
+                    .num_unique_experts = u_s,
+                    .total_assignments = a_s,
+                    .m = m,
+                    .top_k = layer_top_k,
+                };
+            }
+        }
+
+        {
+            const f = try self.ensureFrame(frame_opt);
+            self.open_frame_has_cold_pins = true;
+            if (u_end < orig_num_u) {
+                try self.encodeMoERoutedDownOnlyDispatch(f, layer, moe_args, false);
+            } else {
+                try self.encodeMoEFfnOnlyDispatch(f, layer, moe_args, false);
+            }
+        }
+        try self.flushFrame(frame_opt);
+
+        ic.recordMoeRouted(
+            l,
+            self.x_norm_host,
+            m,
+            orig_u[u_start..u_end],
+            orig_off[u_start .. u_end + 1],
+            ws_ptr.token_indices,
+            ws_ptr.inter,
+        );
+        u_start = u_end;
+    }
+
+    if (layer.shared_expert != null and self.config.shared_expert_intermediate_size > 0 and
+        ws_ptr.shared_inter_off != ws_ptr.inter_off and
+        ws_ptr.shared_inter.len >= @as(usize, m) * self.config.shared_expert_intermediate_size)
+    {
+        ic.recordSharedDownIn(l, ws_ptr.shared_inter, m);
+    }
+
+    ws_ptr.schedule_header.num_unique_experts = @intCast(orig_num_u);
+    ws_ptr.schedule_header.total_assignments = orig_off[orig_num_u];
 }
 
 pub fn encodeMoELayerDispatch(
@@ -6774,4 +7109,283 @@ test "M9.23 R11 GraphModel serial prefix reuse: Tier 1 LCP, Tier 2 snapshots (/r
 
     // Zero hot-path heap allocations across all Tier 1 & Tier 2 prefix operations!
     try std.testing.expectEqual(allocs_before, hot_counter.ops);
+}
+
+test "M9.26 W35 GraphModel.collectImatrixPrompt E2E: synthetic dense + qwen4_exp MoE (incl. tight-slot cold sub-windows) and zero HC entries" {
+    const synth_fixtures = @import("synth_fixtures.zig");
+    const gpa = std.testing.allocator;
+
+    const assertPositiveFinite = struct {
+        fn check(vals: []const f32) !void {
+            try std.testing.expect(vals.len > 0);
+            var sum: f64 = 0.0;
+            for (vals) |v| {
+                try std.testing.expect(std.math.isFinite(v));
+                try std.testing.expect(v >= 0.0);
+                sum += @as(f64, v);
+            }
+            try std.testing.expect(sum > 0.0);
+        }
+    }.check;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Part A: Synthetic Dense GraphModel (`gqa_full` + `dense_swiglu`).
+    {
+        var bundle = try synth_fixtures.buildSynthLoopDenseTestBundle(gpa, .single_pass, 1, false, false);
+        defer bundle.deinit(gpa);
+
+        var model = try GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .tree64,
+            .startup_canary = false,
+        });
+        defer model.deinit(gpa);
+
+        // Baseline greedy logits with `imatrix_collector == null`.
+        const prompt = [_]u32{ 1, 5, 9, 17, 23, 31, 42 };
+        model.resetKvCache();
+        const base_next = try model.prefillChunk(&prompt, 0, true);
+
+        // Attach offline collector and run multi-chunk `collectImatrixPrompt` (`chunk_tokens = 3`).
+        var ic = try model.initImatrixCollector(gpa);
+        defer ic.deinit(gpa);
+        model.imatrix_collector = &ic;
+        defer model.imatrix_collector = null;
+
+        try model.collectImatrixPrompt(&prompt, 3);
+        const imat_next = model.out_token_ids_host[model.last_logits_row];
+        try std.testing.expectEqual(base_next, imat_next);
+
+        const dat_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/graph_dense.dat", .{tmp.sub_path});
+        defer gpa.free(dat_path);
+        const summary = try ic.writeDatFile(gpa, dat_path);
+        try std.testing.expectEqual(@as(u64, 1), summary.prompts_processed);
+        try std.testing.expectEqual(@as(u64, prompt.len), summary.tokens_processed);
+        try std.testing.expectEqual(@as(u64, 0), summary.total_experts);
+
+        const parsed = try imatrix_mod.parseDatFile(gpa, dat_path);
+        defer imatrix_mod.freeParsedDatEntries(gpa, parsed);
+        // 4 layers * (q,k,v,o + gate,up,down = 7) + lm_head = 29 entries.
+        try std.testing.expectEqual(@as(usize, 29), parsed.len);
+
+        var found_q = false;
+        var found_o = false;
+        var found_down = false;
+        var found_lm = false;
+        for (parsed) |e| {
+            try std.testing.expect(std.mem.indexOf(u8, e.name, "attn_hc") == null);
+            try std.testing.expect(std.mem.indexOf(u8, e.name, "hc_mixer") == null);
+            try std.testing.expectEqual(@as(i32, @intCast(prompt.len)), e.ncall);
+            try assertPositiveFinite(e.values);
+            if (std.mem.eql(u8, e.name, "layers.0.self_attn.q_proj.weight")) found_q = true;
+            if (std.mem.eql(u8, e.name, "layers.3.self_attn.o_proj.weight")) found_o = true;
+            if (std.mem.eql(u8, e.name, "layers.2.mlp.down_proj.weight")) found_down = true;
+            if (std.mem.eql(u8, e.name, "lm_head.weight")) found_lm = true;
+        }
+        try std.testing.expect(found_q and found_o and found_down and found_lm);
+    }
+
+    // Part B: Synthetic `qwen4_exp` MoE (4-stream HC + GDN L0..L2 + QSA L3 + shared_expert + routed experts).
+    {
+        var bundle = try synth_fixtures.buildSynthQwen4Bundle(gpa, .{
+            .hidden_size = 64,
+            .vocab_size = 128,
+            .moe_inter = 64,
+            .shared_inter = 64,
+            .num_experts = 8,
+            .top_k = 2,
+            .cold_experts_per_layer = 0,
+            .max_loops = 1,
+            .use_qwen4_hc = true,
+            .hc_lowrank = 16,
+        });
+        defer bundle.deinit(gpa);
+
+        var model = try GraphModel.loadFromBytes(gpa, bundle.amf_bytes, bundle.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .tree64,
+            .startup_canary = false,
+        });
+        defer model.deinit(gpa);
+
+        const prompt = [_]u32{ 2, 7, 13, 29, 41, 53, 61, 79 };
+        model.resetKvCache();
+        const base_next = try model.prefillChunk(&prompt, 0, true);
+
+        var ic = try model.initImatrixCollector(gpa);
+        defer ic.deinit(gpa);
+        model.imatrix_collector = &ic;
+        defer model.imatrix_collector = null;
+
+        try model.collectImatrixPrompt(&prompt, 4);
+        const imat_next = model.out_token_ids_host[model.last_logits_row];
+        try std.testing.expectEqual(base_next, imat_next);
+
+        const dat_path = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/graph_qwen4_moe.dat", .{tmp.sub_path});
+        defer gpa.free(dat_path);
+        const summary = try ic.writeDatFile(gpa, dat_path);
+        try std.testing.expectEqual(@as(u64, 1), summary.prompts_processed);
+        try std.testing.expectEqual(@as(u64, prompt.len), summary.tokens_processed);
+        try std.testing.expectEqual(@as(u64, 4 * 8), summary.total_experts);
+        try std.testing.expect(summary.expert_entries_written > 0);
+
+        const parsed = try imatrix_mod.parseDatFile(gpa, dat_path);
+        defer imatrix_mod.freeParsedDatEntries(gpa, parsed);
+
+        var found_gdn_q = false;
+        var found_gdn_a = false;
+        var found_gdn_o = false;
+        var found_qsa_q = false;
+        var found_qsa_o = false;
+        var found_gate = false;
+        var found_sh_up = false;
+        var found_sh_down = false;
+        var found_ffn_down_exps = false;
+        var found_exp_gate = false;
+        var found_exp_up = false;
+        var found_exp_down = false;
+        var found_lm_head = false;
+
+        for (parsed) |e| {
+            // ADR-0035: explicitly ZERO `attn_hc`, `mlp_hc`, or `hc_mixer` entries!
+            try std.testing.expect(std.mem.indexOf(u8, e.name, "attn_hc") == null);
+            try std.testing.expect(std.mem.indexOf(u8, e.name, "mlp_hc") == null);
+            try std.testing.expect(std.mem.indexOf(u8, e.name, "hc_mixer") == null);
+            try assertPositiveFinite(e.values);
+
+            if (std.mem.eql(u8, e.name, "layers.0.linear_attn.q_proj.weight")) found_gdn_q = true;
+            if (std.mem.eql(u8, e.name, "layers.0.linear_attn.a_proj.weight")) found_gdn_a = true;
+            if (std.mem.eql(u8, e.name, "layers.0.linear_attn.o_proj.weight")) found_gdn_o = true;
+            if (std.mem.eql(u8, e.name, "layers.3.self_attn.q_proj.weight")) found_qsa_q = true;
+            if (std.mem.eql(u8, e.name, "layers.3.self_attn.o_proj.weight")) found_qsa_o = true;
+            if (std.mem.eql(u8, e.name, "layers.0.mlp.gate.weight")) found_gate = true;
+            if (std.mem.eql(u8, e.name, "layers.0.mlp.shared_expert.up_proj.weight")) found_sh_up = true;
+            if (std.mem.eql(u8, e.name, "layers.0.mlp.shared_expert.down_proj.weight")) found_sh_down = true;
+            if (std.mem.eql(u8, e.name, "layers.0.ffn_down_exps.weight")) found_ffn_down_exps = true;
+            if (std.mem.indexOf(u8, e.name, ".mlp.experts.") != null and std.mem.endsWith(u8, e.name, ".gate_proj.weight")) found_exp_gate = true;
+            if (std.mem.indexOf(u8, e.name, ".mlp.experts.") != null and std.mem.endsWith(u8, e.name, ".up_proj.weight")) found_exp_up = true;
+            if (std.mem.indexOf(u8, e.name, ".mlp.experts.") != null and std.mem.endsWith(u8, e.name, ".down_proj.weight")) found_exp_down = true;
+            if (std.mem.eql(u8, e.name, "lm_head.weight")) found_lm_head = true;
+        }
+
+        try std.testing.expect(found_gdn_q);
+        try std.testing.expect(found_gdn_a);
+        try std.testing.expect(found_gdn_o);
+        try std.testing.expect(found_qsa_q);
+        try std.testing.expect(found_qsa_o);
+        try std.testing.expect(found_gate);
+        try std.testing.expect(found_sh_up);
+        try std.testing.expect(found_sh_down);
+        try std.testing.expect(found_ffn_down_exps);
+        try std.testing.expect(found_exp_gate);
+        try std.testing.expect(found_exp_up);
+        try std.testing.expect(found_exp_down);
+        try std.testing.expect(found_lm_head);
+    }
+
+    // Part C: Cold-expert `qwen4_exp` MoE with tight cold slot pool (`cold_slot_count = 4` < `num_experts = 12`, `top_k = 4`)
+    // exercising synchronous single-stage and tight-slot sub-windowing fallback in `execMoeFfn`,
+    // verified bit-exact (`summary.crc32`) against the identical all-hot model!
+    {
+        const cold_dir = try synth_fixtures.makeTestTempDir(gpa, "w35_cold_imatrix");
+        defer {
+            synth_fixtures.removeTestDir(gpa, cold_dir);
+            gpa.free(cold_dir);
+        }
+        var bundle_hot = try synth_fixtures.buildSynthQwen4Bundle(gpa, .{
+            .hidden_size = 64,
+            .vocab_size = 128,
+            .moe_inter = 64,
+            .shared_inter = 64,
+            .num_experts = 12,
+            .top_k = 4,
+            .cold_experts_per_layer = 0,
+            .max_loops = 1,
+            .use_q4_experts = true,
+            .use_qwen4_hc = true,
+            .hc_lowrank = 16,
+        });
+        defer bundle_hot.deinit(gpa);
+
+        var bundle_cold = try synth_fixtures.buildSynthQwen4Bundle(gpa, .{
+            .hidden_size = 64,
+            .vocab_size = 128,
+            .moe_inter = 64,
+            .shared_inter = 64,
+            .num_experts = 12,
+            .top_k = 4,
+            .cold_experts_per_layer = 10,
+            .max_loops = 1,
+            .use_q4_experts = true,
+            .use_qwen4_hc = true,
+            .hc_lowrank = 16,
+            .tmp_dir = cold_dir,
+        });
+        defer {
+            if (bundle_cold.amf_file_path) |p| synth_fixtures.removeTestFile(p);
+            bundle_cold.deinit(gpa);
+        }
+
+        var m_hot = try GraphModel.loadFromBytes(gpa, bundle_hot.amf_bytes, bundle_hot.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .tree64,
+            .startup_canary = false,
+        });
+        defer m_hot.deinit(gpa);
+
+        var m_cold = try GraphModel.loadFromFile(gpa, bundle_cold.amf_file_path.?, bundle_cold.cfg, .{
+            .max_seq_len = 64,
+            .max_tree_nodes = 16,
+            .gpu_prefill_mode = .tree64,
+            .cold_slot_count = 4,
+            .enable_ane_predictor = false,
+            .startup_canary = false,
+        });
+        defer m_cold.deinit(gpa);
+
+        const prompt = [_]u32{ 3, 11, 19, 27, 35, 43, 51, 59 };
+
+        var ic_hot = try m_hot.initImatrixCollector(gpa);
+        defer ic_hot.deinit(gpa);
+        m_hot.imatrix_collector = &ic_hot;
+        defer m_hot.imatrix_collector = null;
+        try m_hot.collectImatrixPrompt(&prompt, 8);
+
+        var ic_cold = try m_cold.initImatrixCollector(gpa);
+        defer ic_cold.deinit(gpa);
+        m_cold.imatrix_collector = &ic_cold;
+        defer m_cold.imatrix_collector = null;
+        try m_cold.collectImatrixPrompt(&prompt, 8);
+
+        try std.testing.expectEqual(
+            m_hot.out_token_ids_host[m_hot.last_logits_row],
+            m_cold.out_token_ids_host[m_cold.last_logits_row],
+        );
+
+        const hot_dat = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/graph_qwen4_hot_ref.dat", .{tmp.sub_path});
+        defer gpa.free(hot_dat);
+        const cold_dat = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/{s}/graph_qwen4_cold.dat", .{tmp.sub_path});
+        defer gpa.free(cold_dat);
+
+        const sum_hot = try ic_hot.writeDatFile(gpa, hot_dat);
+        const sum_cold = try ic_cold.writeDatFile(gpa, cold_dat);
+        try std.testing.expect(sum_cold.expert_entries_written >= 4 * 4);
+        try std.testing.expectEqual(sum_hot.entries_written, sum_cold.entries_written);
+        try std.testing.expectEqual(sum_hot.expert_entries_written, sum_cold.expert_entries_written);
+        try std.testing.expectEqual(sum_hot.bytes_written, sum_cold.bytes_written);
+        try std.testing.expectEqual(sum_hot.crc32, sum_cold.crc32);
+
+        const parsed = try imatrix_mod.parseDatFile(gpa, cold_dat);
+        defer imatrix_mod.freeParsedDatEntries(gpa, parsed);
+        for (parsed) |e| {
+            try std.testing.expect(std.mem.indexOf(u8, e.name, "attn_hc") == null);
+            try std.testing.expect(std.mem.indexOf(u8, e.name, "hc_mixer") == null);
+            try assertPositiveFinite(e.values);
+        }
+    }
 }

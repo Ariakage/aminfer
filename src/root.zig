@@ -14,6 +14,7 @@ pub const vision_cache = @import("mem/vision_cache.zig");
 pub const quant = @import("quant/spec.zig");
 pub const quant_ref = @import("quant/formats.zig");
 pub const quant_rco = @import("quant/rco.zig");
+pub const imatrix = @import("quant/imatrix.zig");
 pub const amf = @import("format/amf.zig");
 pub const dequant = @import("gpu/dequant.zig");
 pub const quant_formats = @import("gpu/quant_formats.zig");
@@ -98,6 +99,7 @@ test {
     _ = quant;
     _ = quant_ref;
     _ = quant_rco;
+    _ = imatrix;
     _ = amf;
     _ = dequant;
     _ = quant_formats;

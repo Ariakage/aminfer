@@ -8,6 +8,7 @@ const page = @import("../../mem/page.zig");
 const budget_mod = @import("../../mem/budget.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const quant = @import("../../quant/spec.zig");
+const imatrix_mod = @import("../../quant/imatrix.zig");
 const amf = @import("../../format/amf.zig");
 const dequant = @import("../../gpu/dequant.zig");
 const quant_formats = @import("../../gpu/quant_formats.zig");
@@ -44,6 +45,69 @@ pub fn prefillToken(self: *Qwen3Model, token_id: u32, pos: u32) StepError!void {
 /// returns the argmax next token ID.
 pub fn stepDecode(self: *Qwen3Model, token_id: u32, pos: u32) StepError!u32 {
     return runStep(self, token_id, pos, false);
+}
+
+/// Builds an offline `ImatrixCollector` sized to this `Qwen3Model`'s exact per-layer
+/// attention (`o_proj.k == qDim()`) and FFN/MoE dimensions (`W35`, ADR-0035 Stage `3A-0`).
+/// Allocated strictly in normal heap RAM (never wired).
+pub fn initImatrixCollector(
+    self: *const Qwen3Model,
+    allocator: std.mem.Allocator,
+) imatrix_mod.Error!imatrix_mod.ImatrixCollector {
+    return initImatrixCollectorWithOptions(self, allocator, true, 4.0);
+}
+
+pub fn initImatrixCollectorWithOptions(
+    self: *const Qwen3Model,
+    allocator: std.mem.Allocator,
+    collect_per_expert_ffn_in: bool,
+    expert_shrinkage_prior: f64,
+) imatrix_mod.Error!imatrix_mod.ImatrixCollector {
+    if (self.layers.len == 0) return error.InvalidConfig;
+    const specs = try allocator.alloc(imatrix_mod.LayerSpec, self.layers.len);
+    defer allocator.free(specs);
+
+    const is_moe = (self.config.arch == .qwen3_moe);
+    for (self.layers, 0..) |layer, l| {
+        specs[l] = .{
+            .attn_kind = .gqa,
+            .attn_o_in_dim = layer.o_proj.k,
+            .has_q_gate_proj = false,
+            .has_gdn_ab_proj = false,
+            .is_moe = is_moe,
+            .num_experts = if (is_moe) self.config.num_experts else 0,
+            .moe_intermediate_size = if (is_moe) self.config.moe_intermediate_size else 0,
+            .dense_intermediate_size = if (!is_moe) self.config.intermediate_size else 0,
+            .shared_intermediate_size = 0,
+        };
+    }
+
+    return imatrix_mod.ImatrixCollector.init(allocator, .{
+        .hidden_size = self.config.hidden_size,
+        .layers = specs,
+        .collect_per_expert_ffn_in = collect_per_expert_ffn_in,
+        .expert_shrinkage_prior = expert_shrinkage_prior,
+    });
+}
+
+/// Runs one calibration prompt token-by-token via `stepDecode` with
+/// `self.imatrix_collector` attached, recording `attn_in`, `attn_o_in`,
+/// `ffn_in`, `dense_down_in` or per-expert MoE routed activations, and
+/// `lm_head_in` for every token in `prompt_tokens` (`W35`).
+pub fn collectImatrixPrompt(self: *Qwen3Model, prompt_tokens: []const u32) StepError!void {
+    const ic = self.imatrix_collector orelse return error.InvalidArgument;
+    if (self.has_sme2_weights or self.hasActiveLora()) return error.InvalidArgument;
+    if (prompt_tokens.len == 0) return;
+    if (prompt_tokens.len > self.max_seq_len) return error.PositionOutOfRange;
+    for (prompt_tokens) |tid| {
+        if (tid >= self.config.vocab_size) return error.TokenOutOfRange;
+    }
+
+    self.resetKvCache();
+    for (prompt_tokens, 0..) |tid, pos| {
+        _ = try stepDecode(self, tid, @intCast(pos));
+    }
+    ic.notePrompt(prompt_tokens.len);
 }
 
 pub fn stepDecodeVision(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head: bool) StepError!u32 {
@@ -920,6 +984,9 @@ fn runStep(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head: bool) StepE
     if (self.has_sme2_weights) {
         return sme2_lora.runStepHeterogeneous(self, token_id, pos, skip_lm_head);
     }
+    if (self.imatrix_collector) |ic| {
+        return runStepImatrix(self, ic, token_id, pos, skip_lm_head);
+    }
     if (self.cold_rt != null) {
         return runStepCold(self, token_id, pos, skip_lm_head);
     }
@@ -1045,6 +1112,247 @@ fn runStep(self: *Qwen3Model, token_id: u32, pos: u32, skip_lm_head: bool) StepE
 
     const sig = try frame.commit();
     try self.compute.wait(sig, self.timeout_ms);
+    self.seq_len = cur_seq_len;
+    if (!skip_lm_head) self.last_logits_row = 0;
+    return if (skip_lm_head) 0 else self.out_token_id_host.*;
+}
+
+/// Offline `W35` calibration single-token forward pass for `Qwen3Model` (both dense
+/// and MoE, all-wired or cold-expert). Preserves exact numerical parity with `runStep`
+/// while synchronizing at per-sublayer boundaries to record `attn_in`, `attn_o_in`,
+/// `ffn_in`, `dense_down_in` / MoE routed activations, and `lm_head_in`.
+fn runStepImatrix(
+    self: *Qwen3Model,
+    ic: *imatrix_mod.ImatrixCollector,
+    token_id: u32,
+    pos: u32,
+    skip_lm_head: bool,
+) StepError!u32 {
+    const cur_seq_len: u32 = pos + 1;
+    const chunk_idx: usize = @intCast(pos / self.chunk_tokens);
+    const h = self.config.hidden_size;
+
+    defer if (self.cold_rt) |crt| crt.expert_cache.releasePins();
+
+    for (self.layers, 0..) |layer, l| {
+        // 1. Embed (layer 0) + input_layernorm + QKV + QK-Norm/RoPE/KV-write + GQA decode.
+        {
+            var frame = try self.compute.beginFrame(self.timeout_ms);
+            errdefer frame.abort();
+            if (l == 0) {
+                try encodeStepInitialInput(self, &frame, token_id, false);
+            }
+            try self.attn_pipes.encodeRmsNorm(&frame, .{
+                .x = self.x_bind,
+                .w = layer.input_layernorm.binding,
+                .y = self.x_norm_bind,
+                .num_rows = 1,
+                .hidden_dim = h,
+                .eps = self.config.rms_norm_eps,
+                .w_dtype = layer.input_layernorm.dtype,
+            }, l == 0);
+            try self.encodeQkvProj(&frame, layer.q_proj, layer.k_proj, layer.v_proj, self.x_norm_bind, self.q_bind, self.k_bind, self.v_bind, 1, .batched_gemv, true);
+            try encodeStepQkNormRopeKvWrite(self, &frame, layer, l, chunk_idx, pos, true);
+            try encodeLayerGqaDecode(self, &frame, l, cur_seq_len, true);
+            const sig = try frame.commit();
+            try self.compute.wait(sig, self.timeout_ms);
+        }
+        ic.recordAttnIn(l, self.x_norm_host, 1);
+        ic.recordAttnOIn(l, self.attn_out_host, 1);
+
+        // 2. o_proj + residual + post_attention_layernorm + FFN / MoE.
+        switch (self.config.arch) {
+            .qwen3_dense => {
+                {
+                    var frame = try self.compute.beginFrame(self.timeout_ms);
+                    errdefer frame.abort();
+                    try encodeProjResidualAndPostNorm(
+                        self,
+                        &frame,
+                        layer.o_proj,
+                        layer.post_attention_layernorm,
+                        self.attn_out_bind,
+                        self.x_bind,
+                        self.proj_out_bind,
+                        self.x_norm_bind,
+                        1,
+                        .batched_gemv,
+                        false,
+                    );
+                    try encodeDenseGateUpAct(
+                        self,
+                        &frame,
+                        layer,
+                        self.x_norm_bind,
+                        self.dense_gate_bind,
+                        self.dense_up_bind,
+                        self.dense_act_bind,
+                        1,
+                        .batched_gemv,
+                        true,
+                    );
+                    try encodeDownResidual(
+                        self,
+                        &frame,
+                        layer.dense_down,
+                        self.dense_act_bind,
+                        self.x_bind,
+                        self.proj_out_bind,
+                        1,
+                        .batched_gemv,
+                        true,
+                    );
+                    try encodeAuxTapIfMatched(self, &frame, l, 1);
+                    const sig = try frame.commit();
+                    try self.compute.wait(sig, self.timeout_ms);
+                }
+                ic.recordFfnIn(l, self.x_norm_host, 1);
+                ic.recordDenseDownIn(l, self.dense_act_host, 1);
+            },
+            .qwen3_moe => {
+                if (self.cold_rt) |crt| {
+                    const ws = &(self.moe_ws.?);
+                    {
+                        var frame = try self.compute.beginFrame(self.timeout_ms);
+                        errdefer frame.abort();
+                        try encodeProjResidualAndPostNorm(
+                            self,
+                            &frame,
+                            layer.o_proj,
+                            layer.post_attention_layernorm,
+                            self.attn_out_bind,
+                            self.x_bind,
+                            self.proj_out_bind,
+                            self.x_norm_bind,
+                            1,
+                            .batched_gemv,
+                            false,
+                        );
+                        try encodeLayerRouter(self, &frame, l, ws, self.scratch_buf, self.x_norm_bind, 1, true);
+                        const sig = try frame.commit();
+                        try self.compute.wait(sig, self.timeout_ms);
+                    }
+                    ic.recordFfnIn(l, self.x_norm_host, 1);
+
+                    // `prepareColdLayerExperts` also records Pass 1 routed experts if multi-shard mixed hot+cold.
+                    const prep = try prepareColdLayerExperts(self, crt, l, ws, self.scratch_buf, self.x_norm_bind, 1);
+                    if (self.router_trace_enabled) {
+                        const tk: usize = self.config.num_experts_per_tok;
+                        @memcpy(self.router_trace_host[l * moe.MAX_TOP_K ..][0..tk], ws.scratch_topk_experts[0..tk]);
+                    }
+                    {
+                        var frame = try self.compute.beginFrame(self.timeout_ms);
+                        errdefer frame.abort();
+                        try encodeMoEGateUpDown(self, &frame, l, prep.weights_buf, ws, self.scratch_buf, self.x_norm_bind, 1, false);
+                        try self.moe_pipes.encodeReduce(&frame, .{
+                            .workspace = ws,
+                            .workspace_buf = self.scratch_buf,
+                            .residual = self.x_bind,
+                            .out = self.x_bind,
+                            .m = 1,
+                            .hidden_size = h,
+                            .top_k = self.config.num_experts_per_tok,
+                        }, true);
+                        try encodeAuxTapIfMatched(self, &frame, l, 1);
+                        const sig = try frame.commit();
+                        try self.compute.wait(sig, self.timeout_ms);
+                    }
+                    crt.expert_cache.releasePins();
+                    const num_u: usize = ws.schedule_header.num_unique_experts;
+                    if (num_u > 0) {
+                        ic.recordMoeRouted(
+                            l,
+                            self.x_norm_host,
+                            1,
+                            ws.unique_experts[0..num_u],
+                            ws.expert_token_offsets[0 .. num_u + 1],
+                            ws.token_indices,
+                            ws.inter,
+                        );
+                    }
+                } else {
+                    var layer_ws = self.moe_ws.?;
+                    if (self.router_trace_enabled) {
+                        layer_ws.scratch_topk_experts_off = self.router_trace_base_off + @as(u64, l) * 64;
+                    }
+                    {
+                        var frame = try self.compute.beginFrame(self.timeout_ms);
+                        errdefer frame.abort();
+                        try encodeProjResidualAndPostNorm(
+                            self,
+                            &frame,
+                            layer.o_proj,
+                            layer.post_attention_layernorm,
+                            self.attn_out_bind,
+                            self.x_bind,
+                            self.proj_out_bind,
+                            self.x_norm_bind,
+                            1,
+                            .batched_gemv,
+                            false,
+                        );
+                        const moe_args: moe.MoELayerArgs = .{
+                            .x = self.x_norm_bind,
+                            .router = layer.router,
+                            .weights_base = .{ .buffer = layer.expert_weights_buf, .offset = 0 },
+                            .expert_table = layer.expert_table,
+                            .workspace = &layer_ws,
+                            .workspace_buf = self.scratch_buf,
+                            .residual = self.x_bind,
+                            .out = self.x_bind,
+                            .m = 1,
+                            .num_experts = self.config.num_experts,
+                            .top_k = self.config.num_experts_per_tok,
+                            .hidden_size = h,
+                            .intermediate_size = self.config.moe_intermediate_size,
+                            .norm_topk_prob = self.config.norm_topk_prob,
+                        };
+                        try self.encodeMoELayerDispatch(&frame, layer, moe_args, true);
+                        try encodeAuxTapIfMatched(self, &frame, l, 1);
+                        const sig = try frame.commit();
+                        try self.compute.wait(sig, self.timeout_ms);
+                    }
+                    ic.recordFfnIn(l, self.x_norm_host, 1);
+                    const num_u: usize = layer_ws.schedule_header.num_unique_experts;
+                    if (num_u > 0) {
+                        ic.recordMoeRouted(
+                            l,
+                            self.x_norm_host,
+                            1,
+                            layer_ws.unique_experts[0..num_u],
+                            layer_ws.expert_token_offsets[0 .. num_u + 1],
+                            layer_ws.token_indices,
+                            layer_ws.inter,
+                        );
+                    }
+                }
+            },
+        }
+    }
+
+    if (!skip_lm_head) {
+        var frame = try self.compute.beginFrame(self.timeout_ms);
+        errdefer frame.abort();
+        try self.attn_pipes.encodeRmsNorm(&frame, .{
+            .x = self.x_bind,
+            .w = self.final_norm.binding,
+            .y = self.x_norm_bind,
+            .num_rows = 1,
+            .hidden_dim = h,
+            .eps = self.config.rms_norm_eps,
+            .w_dtype = self.final_norm.dtype,
+        }, false);
+        try self.encodeLinearGemv(&frame, self.lm_head, self.x_norm_bind, self.logits_bind, true);
+        try self.moe_pipes.encodeArgmax(&frame, .{
+            .logits = self.logits_bind,
+            .out_token_id = self.out_token_id_bind,
+            .vocab_size = self.config.vocab_size,
+        }, true);
+        const sig = try frame.commit();
+        try self.compute.wait(sig, self.timeout_ms);
+        ic.recordLmHeadIn(self.x_norm_host, 1);
+    }
+
     self.seq_len = cur_seq_len;
     if (!skip_lm_head) self.last_logits_row = 0;
     return if (skip_lm_head) 0 else self.out_token_id_host.*;
@@ -2446,6 +2754,20 @@ fn prepareColdLayerExperts(
     try encodeMoEGateUpDown(self, &hot_frame, l, layer.expert_weights_buf, ws, ws_buf, x_norm, m, false);
     const hot_sig = try hot_frame.commit();
     try self.compute.wait(hot_sig, self.timeout_ms);
+    if (self.imatrix_collector) |ic| {
+        const actual_hot_u: usize = ws.schedule_header.num_unique_experts;
+        if (actual_hot_u > 0) {
+            ic.recordMoeRouted(
+                l,
+                self.x_norm_host,
+                m,
+                ws.unique_experts[0..actual_hot_u],
+                ws.expert_token_offsets[0 .. actual_hot_u + 1],
+                ws.token_indices,
+                ws.inter,
+            );
+        }
+    }
 
     // Pass 2: cold-only CSR left in `ws` for caller's frame on `pool_buf`
     var cold_u: u32 = 0;

@@ -8,6 +8,7 @@ const budget_mod = @import("../../mem/budget.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const vision_cache_mod = @import("../../mem/vision_cache.zig");
 const quant = @import("../../quant/spec.zig");
+const imatrix_mod = @import("../../quant/imatrix.zig");
 const amf = @import("../../format/amf.zig");
 const dequant = @import("../../gpu/dequant.zig");
 const quant_formats = @import("../../gpu/quant_formats.zig");
@@ -1497,6 +1498,10 @@ pub const GraphModel = struct {
     serial_disk_cache: ?*runtime_disk.SerialDiskCache = null,
     serial_disk_last_error: ?anyerror = null,
 
+    // M9.26 (`W35`, ADR-0035 Stage 3A-0) Optional offline imatrix activation-norm collector
+    // (`null` on all serving/decode hot paths -> zero allocation, single pointer check).
+    imatrix_collector: ?*imatrix_mod.ImatrixCollector = null,
+
     pub const SERIAL_PREFIX_MAX_SNAPSHOTS: usize = 2;
 
     /// Zero-alloc telemetry counters for `M9.23` (`R11`, ADR-0033) serial multi-turn
@@ -2115,6 +2120,9 @@ pub const GraphModel = struct {
     pub const encodeResidualThenRmsNorm = exec_core_mod.encodeResidualThenRmsNorm;
     pub const prefillToken = exec_core_mod.prefillToken;
     pub const stepDecode = exec_core_mod.stepDecode;
+    pub const initImatrixCollector = exec_core_mod.initImatrixCollector;
+    pub const initImatrixCollectorWithOptions = exec_core_mod.initImatrixCollectorWithOptions;
+    pub const collectImatrixPrompt = exec_core_mod.collectImatrixPrompt;
     pub const verifySingleAndCommit = exec_core_mod.verifySingleAndCommit;
     pub const verifyTree = exec_core_mod.verifyTree;
     pub const verifyTreeWithLoops = exec_core_mod.verifyTreeWithLoops;

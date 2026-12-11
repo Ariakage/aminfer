@@ -7,6 +7,7 @@ const page = @import("../../mem/page.zig");
 const budget_mod = @import("../../mem/budget.zig");
 const arena_mod = @import("../../mem/arena.zig");
 const quant = @import("../../quant/spec.zig");
+const imatrix_mod = @import("../../quant/imatrix.zig");
 const amf = @import("../../format/amf.zig");
 const dequant = @import("../../gpu/dequant.zig");
 const quant_formats = @import("../../gpu/quant_formats.zig");
@@ -1222,6 +1223,10 @@ pub const Qwen3Model = struct {
     amf_header_crc32: u32 = 0,
     amf_dir_crc32: u32 = 0,
 
+    // M9.26 (`W35`, ADR-0035 Stage 3A-0): Optional offline imatrix activation-norm collector
+    // (`null` on all serving/decode hot paths -> zero allocation, single pointer check).
+    imatrix_collector: ?*imatrix_mod.ImatrixCollector = null,
+
     pub fn loadFromBytes(
         allocator: std.mem.Allocator,
         amf_bytes: []const u8,
@@ -1623,6 +1628,9 @@ pub const Qwen3Model = struct {
     // Metal 4 GPU, cold-expert NVMe, and hybrid ANE/GPU execution methods.
     pub const prefillToken = gpu_ane_exec.prefillToken;
     pub const stepDecode = gpu_ane_exec.stepDecode;
+    pub const initImatrixCollector = gpu_ane_exec.initImatrixCollector;
+    pub const initImatrixCollectorWithOptions = gpu_ane_exec.initImatrixCollectorWithOptions;
+    pub const collectImatrixPrompt = gpu_ane_exec.collectImatrixPrompt;
     pub const stepDecodeVision = gpu_ane_exec.stepDecodeVision;
     pub const encodeLinearGemv = gpu_ane_exec.encodeLinearGemv;
     pub const encodeLinearGemvResidual = gpu_ane_exec.encodeLinearGemvResidual;
