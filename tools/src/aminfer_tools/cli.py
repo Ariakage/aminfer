@@ -129,6 +129,7 @@ from aminfer_tools.lora import (
     pack_lora_from_peft,
 )
 from aminfer_tools.gsq_rco import gsq_convert
+from aminfer_tools.spike_s11_rounding import ROUNDING_MODES
 from aminfer_tools.qwen4_exp import (
     generate_real_hf_qwen4_synth_bundle,
     pack_qwen4_checkpoint,
@@ -680,6 +681,29 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Optional GGUF/.dat imatrix file weighting --quant-profile gsq-rco sensitivity",
     )
     pack.add_argument(
+        "--dual-awq",
+        action="store_true",
+        help=(
+            "Enable clamped Dual-AWQ SwiGLU up->down pair scaling (ADR-0035, #34): "
+            "scales clamped to [0.125, 8.0], requires --imatrix and --quant-profile gsq-rco"
+        ),
+    )
+    pack.add_argument(
+        "--hessian",
+        type=pathlib.Path,
+        default=None,
+        help="Optional AMHES001 Hessian file (.ahes) for offline GPTQ/SignRound rounding (ADR-0035, #33/#39)",
+    )
+    pack.add_argument(
+        "--rounding-mode",
+        choices=ROUNDING_MODES,
+        default="rco",
+        help=(
+            "Offline rounding mode: rco (default), gptq, signround, or gptq+signround; "
+            "modes other than rco require --hessian and --quant-profile gsq-rco"
+        ),
+    )
+    pack.add_argument(
         "--no-strict-vocab",
         action="store_true",
         help="Skip cross-checking external tokenizer.json vocab against GGUF tokenizer.ggml.tokens",
@@ -762,6 +786,29 @@ def _build_parser() -> argparse.ArgumentParser:
     gsq.add_argument("--model-id", default=None, help="Override model identifier stored in header")
     gsq.add_argument("--group-size", type=int, choices=AFFINE_GROUP_SIZES, default=64, help="Quantization group size (default: 64)")
     gsq.add_argument("--imatrix", type=pathlib.Path, default=None, help="Optional GGUF/.dat imatrix file weighting sensitivity")
+    gsq.add_argument(
+        "--dual-awq",
+        action="store_true",
+        help=(
+            "Enable clamped Dual-AWQ SwiGLU up->down pair scaling (ADR-0035, #34): "
+            "scales clamped to [0.125, 8.0], requires --imatrix"
+        ),
+    )
+    gsq.add_argument(
+        "--hessian",
+        type=pathlib.Path,
+        default=None,
+        help="Optional AMHES001 Hessian file (.ahes) for offline GPTQ/SignRound rounding (ADR-0035, #33/#39)",
+    )
+    gsq.add_argument(
+        "--rounding-mode",
+        choices=ROUNDING_MODES,
+        default="rco",
+        help=(
+            "Offline rounding mode: rco (default), gptq, signround, or gptq+signround; "
+            "modes other than rco require --hessian"
+        ),
+    )
     gsq.add_argument(
         "--dtype",
         choices=DTYPE_MODES,
@@ -1982,6 +2029,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     exp_calib.add_argument("--mode", choices=("direct", "think"), default=None, help="Filter by prompt mode")
     exp_calib.add_argument("--limit", type=int, default=None, help="Optional maximum prompt count")
+    exp_calib.add_argument("--max-prompts", type=int, default=None, help="Optional maximum prompt count (alias of --limit)")
 
     coll_trace = sub.add_parser(
         "collect-router-trace",
@@ -2359,6 +2407,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 probe_cfg_obj = None
             if isinstance(probe_cfg_obj, dict) and is_glm5_dflash2_config(probe_cfg_obj):
                 is_standalone_dflash2 = True
+        if getattr(args, "dual_awq", False):
+            if args.imatrix is None:
+                parser.error("--dual-awq requires --imatrix")
+            if is_standalone_dmtp:
+                parser.error("--dual-awq is not supported for standalone DMTP checkpoints")
+            if is_standalone_dflash2:
+                parser.error("--dual-awq is not supported for standalone DFlash2 checkpoints")
+            if _is_gguf_input(in_p):
+                parser.error("--dual-awq is not supported for GGUF inputs")
+        if getattr(args, "rounding_mode", "rco") != "rco":
+            if getattr(args, "hessian", None) is None:
+                parser.error("--rounding-mode != 'rco' requires --hessian")
+            if is_standalone_dmtp:
+                parser.error("--rounding-mode is not supported for standalone DMTP checkpoints")
+            if is_standalone_dflash2:
+                parser.error("--rounding-mode is not supported for standalone DFlash2 checkpoints")
+            if _is_gguf_input(in_p):
+                parser.error("--rounding-mode is not supported for GGUF inputs")
+            if args.quant_profile != "gsq-rco" and not getattr(args, "coding_priority", False):
+                parser.error("--rounding-mode != 'rco' requires --quant-profile gsq-rco")
         if not is_standalone_dmtp:
             if args.quant_profile not in QUANT_PROFILES:
                 parser.error(f"--quant-profile {args.quant_profile!r} is only valid for DMTP checkpoints")
@@ -2517,6 +2585,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dflash2_output=args.dflash2_output,
                 dflash2_config_output=args.dflash2_config_output,
                 dflash_block_size=args.dflash_block_size,
+                dual_awq=bool(getattr(args, "dual_awq", False)),
+                hessian_path=args.hessian,
+                rounding_mode=args.rounding_mode,
             )
             metas = rep_q4.metas
             reported_output = rep_q4.amf_path
@@ -2597,6 +2668,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     fine_rungs=fine_rungs,
                     dense_kda_rco_q3=args.dense_kda_rco_q3,
                     coding_priority=True,
+                    dual_awq=bool(getattr(args, "dual_awq", False)),
+                    hessian_path=args.hessian,
+                    rounding_mode=args.rounding_mode,
                     stats_out=stats_map,
                     min_bits=_resolve_cli_m911_floor_flags(parser, args)[0],
                     uniform_moe_bits=_resolve_cli_m911_floor_flags(parser, args)[1],
@@ -2659,6 +2733,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     allow_lowbit_q2_retranscode=allow_lowbit,
                     fine_rungs=fine_rungs,
                     dense_kda_rco_q3=args.dense_kda_rco_q3,
+                    dual_awq=bool(getattr(args, "dual_awq", False)),
+                    hessian_path=args.hessian,
+                    rounding_mode=args.rounding_mode,
                     stats_out=stats_map,
                 )
             stripped_vision = stats_map.get("stripped_vision_tensors", 0)
@@ -2695,6 +2772,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "gsq-convert":
+        if getattr(args, "dual_awq", False) and args.imatrix is None:
+            parser.error("--dual-awq requires --imatrix")
+        if getattr(args, "rounding_mode", "rco") != "rco" and getattr(args, "hessian", None) is None:
+            parser.error("--rounding-mode != 'rco' requires --hessian")
         cold = _parse_cold_experts(args.cold_experts)
         excludes = _parse_csv(args.exclude_tensors)
         inc_vis, strip_vis = _resolve_cli_vision_flags(parser, args)
@@ -2745,6 +2826,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_lowbit_q2_retranscode=allow_lowbit,
                 fine_rungs=fine_rungs,
                 dense_kda_rco_q3=args.dense_kda_rco_q3,
+                dual_awq=bool(getattr(args, "dual_awq", False)),
+                hessian_path=args.hessian,
+                rounding_mode=args.rounding_mode,
                 stats_out=vis_stats,
             )
             elapsed = time.monotonic() - started
@@ -2820,6 +2904,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=args.dense_kda_rco_q3,
             coding_priority=bool(args.coding_priority),
+            dual_awq=bool(getattr(args, "dual_awq", False)),
+            hessian_path=args.hessian,
+            rounding_mode=args.rounding_mode,
             min_bits=_resolve_cli_m911_floor_flags(parser, args)[0],
             uniform_moe_bits=_resolve_cli_m911_floor_flags(parser, args)[1],
             promote_fusable_to_bf16=_resolve_cli_m911_floor_flags(parser, args)[2],
@@ -2934,14 +3021,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "export-calib-corpus":
-        out_p = export_calibration_corpus_jsonl(
+        eff_max_prompts = args.max_prompts if getattr(args, "max_prompts", None) is not None else args.limit
+        line_count = export_calibration_corpus_jsonl(
             args.output,
+            max_prompts=eff_max_prompts,
             languages=args.languages,
             mode=args.mode,
-            limit=args.limit,
         )
-        line_count = len([ln for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()])
-        print(f"exported {line_count} coding calibration prompts to {out_p}")
+        print(f"exported {line_count} coding calibration prompts to {args.output}")
         return 0
 
     if args.command == "collect-router-trace":

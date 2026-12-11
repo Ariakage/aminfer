@@ -36,6 +36,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from aminfer_tools import APPLE_PAGE_SIZE
+from aminfer_tools.spike_s11_rounding import ROUNDING_MODES
 from aminfer_tools.amf import (
     _SAFETENSORS_DTYPE_BYTES,
     DTYPE_MODES,
@@ -2107,6 +2108,10 @@ def pack_qwen4_checkpoint(
     dflash2_output: pathlib.Path | None = None,
     dflash2_config_output: pathlib.Path | None = None,
     dflash_block_size: int | None = None,
+    dual_awq: bool = False,
+    dual_awq_clamp: tuple[float, float] = (0.125, 8.0),
+    hessian_path: pathlib.Path | None = None,
+    rounding_mode: str = "rco",
 ) -> Qwen4PackReport:
     """Import a `qwen4_exp` / `Qwen3.8` / `Qwen3-VL` or native/adapter-extended `LoopLM` safetensors checkpoint.
 
@@ -2118,8 +2123,18 @@ def pack_qwen4_checkpoint(
     `sme2_panel64` (enforcing `alpha == 0.0` at `r = 0`), and emits canonical
     `operator_axes` + `loop_schedule` + `vision` metadata in `config.json`.
     """
+    if dual_awq and imatrix_path is None:
+        raise ValueError("dual_awq=True requires imatrix_path")
     if quant_profile not in QUANT_PROFILES:
         raise ValueError(f"quant_profile must be one of {QUANT_PROFILES}, got {quant_profile!r}")
+    if dual_awq and quant_profile != "gsq-rco":
+        raise ValueError("dual_awq=True requires quant_profile='gsq-rco'")
+    if rounding_mode not in ROUNDING_MODES:
+        raise ValueError(f"rounding_mode must be one of {ROUNDING_MODES}, got {rounding_mode!r}")
+    if rounding_mode != "rco" and hessian_path is None:
+        raise ValueError("rounding_mode != 'rco' requires hessian_path")
+    if rounding_mode != "rco" and quant_profile != "gsq-rco":
+        raise ValueError("rounding_mode != 'rco' requires quant_profile='gsq-rco'")
     if sme2_pack not in SME2_PACK_MODES:
         raise ValueError(f"sme2_pack must be one of {SME2_PACK_MODES}, got {sme2_pack!r}")
     if vision_block_dtype not in VISION_BLOCK_DTYPES:
@@ -2352,6 +2367,12 @@ def pack_qwen4_checkpoint(
                 uniform_moe_bits=uniform_moe_bits,
                 promote_fusable_to_bf16=promote_fusable_to_bf16,
                 quant_ceiling_bits=quant_ceiling_bits,
+                # MTP draft head is not backbone layer 0 and has no
+                # `imatrix_path`; Dual-AWQ must never be applied to it.
+                dual_awq=False,
+                dual_awq_clamp=dual_awq_clamp,
+                rounding_mode="rco",
+                hessian_path=None,
             )
             mtp_metas = rep_mtp.metas
         else:
@@ -2632,6 +2653,10 @@ def pack_qwen4_checkpoint(
                 uniform_moe_bits=uniform_moe_bits,
                 promote_fusable_to_bf16=promote_fusable_to_bf16,
                 quant_ceiling_bits=quant_ceiling_bits,
+                dual_awq=dual_awq,
+                dual_awq_clamp=dual_awq_clamp,
+                hessian_path=hessian_path,
+                rounding_mode=rounding_mode,
             )
             metas = rep_gsq.metas
             if vision_mode == "strip":

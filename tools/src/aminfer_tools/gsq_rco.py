@@ -35,7 +35,7 @@ import os
 import pathlib
 import re
 import struct
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -113,6 +113,28 @@ from aminfer_tools.amf import (
     resolve_checkpoint,
     sme2_panel64_data_bytes,
 )
+from aminfer_tools.dual_awq import (
+    DUAL_AWQ_CLAMP_MAX,
+    DUAL_AWQ_CLAMP_MIN,
+    adjust_down_imatrix_for_awq,
+    compute_dual_awq_scales,
+    discover_dual_awq_pairs,
+    is_dual_awq_excluded_tensor,
+    scale_down_rows_f32,
+    scale_up_rows_f32,
+)
+from aminfer_tools.spike_s11_rounding import (
+    ROUNDING_MODES,
+    HessianEntry,
+    compute_gptq_hinv_cholesky,
+    compute_mean_squared_error,
+    dequantize_qp_to_f32,
+    expand_upper_to_sym_f32,
+    parse_hessian_file,
+    quantize_matrix_gptq,
+    quantize_matrix_signround,
+    resolve_hessian_entry,
+)
 
 _F16_STRUCT = struct.Struct("<e")
 _F16_PAIR_STRUCT = struct.Struct("<2e")
@@ -128,6 +150,7 @@ _QUANT_DTYPES = (
     DType.Q8_AFFINE,
 )
 _SME2_QUANT_DTYPES = (DType.Q2_AFFINE, DType.Q3_AFFINE, DType.Q4_AFFINE)
+_HESSIAN_CACHE_MAX = 8  # bounded LRU cap (unscaled entries only) for the Hessian cache in gsq_convert
 _LOWBIT_AFFINE_DTYPES = (DType.Q2_AFFINE, DType.Q3_AFFINE, DType.Q4_AFFINE)
 _SUPPORTED_AFFINE_BITS = (2, 3, 4, 5, 6, 8)
 _DTYPE_BITS_RANK = {
@@ -910,6 +933,31 @@ def _load_accelerate_lib() -> ctypes.CDLL | None:
         accel.vImageConvert_Planar16FtoPlanarF.restype = ctypes.c_long
     except (OSError, AttributeError):
         accel = None
+    if accel is not None:
+        # Optional vDSP scalers used by the Dual-AWQ fast paths; absence must
+        # not disable the statistics helpers above, so register separately.
+        try:
+            accel.vDSP_vmul.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_long,
+                ctypes.c_void_p,
+                ctypes.c_long,
+                ctypes.c_ulong,
+            ]
+            accel.vDSP_vmul.restype = None
+            accel.vDSP_vsmul.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_long,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_void_p,
+                ctypes.c_long,
+                ctypes.c_ulong,
+            ]
+            accel.vDSP_vsmul.restype = None
+        except AttributeError:
+            pass
     _ACCELERATE_LIB_CACHE.append(accel)
     return accel
 
@@ -1004,6 +1052,116 @@ def _pack_col_weights_c_f32(
         ]
         arr = array.array("f", clamped)
     return (ctypes.c_float * k).from_buffer(arr)
+
+
+def _accel_has_vdsp_scalers(accel: ctypes.CDLL | None) -> bool:
+    return (
+        accel is not None
+        and getattr(accel, "vDSP_vmul", None) is not None
+        and getattr(accel, "vDSP_vsmul", None) is not None
+    )
+
+
+def _widen_raw_float_batch_to_f32(
+    raw_bytes: bytes | bytearray | memoryview,
+    src_dtype_code: int,
+    n_vals: int,
+    accel: ctypes.CDLL | None,
+) -> bytearray:
+    """Widen one raw F32/F16/BF16 batch to a contiguous mutable f32 bytearray.
+
+    BF16 widening is pure C slice interleave (`f32[2::4]=bf[0::2]`,
+    `f32[3::4]=bf[1::2]`, zeroed low bytes); F16 uses
+    `vImageConvert_Planar16FtoPlanarF` when Accelerate is available. No
+    per-element Python float objects are created.
+    """
+    if n_vals < 0:
+        raise ValueError(f"n_vals must be non-negative, got {n_vals}")
+    if src_dtype_code == _NATIVE_DTYPE_F32:
+        if len(raw_bytes) != n_vals * 4:
+            raise ValueError(f"raw F32 batch length {len(raw_bytes)} != {n_vals * 4}")
+        return bytearray(raw_bytes)
+    if src_dtype_code == _NATIVE_DTYPE_BF16:
+        if len(raw_bytes) != n_vals * 2:
+            raise ValueError(f"raw BF16 batch length {len(raw_bytes)} != {n_vals * 2}")
+        out = bytearray(n_vals * 4)
+        raw_mv = memoryview(raw_bytes)
+        out[2::4] = raw_mv[0::2]
+        out[3::4] = raw_mv[1::2]
+        return out
+    if src_dtype_code == _NATIVE_DTYPE_F16:
+        if len(raw_bytes) != n_vals * 2:
+            raise ValueError(f"raw F16 batch length {len(raw_bytes)} != {n_vals * 2}")
+        src_keepalive = raw_bytes if isinstance(raw_bytes, bytes) else bytes(raw_bytes)
+        if accel is None or getattr(accel, "vImageConvert_Planar16FtoPlanarF", None) is None:
+            return bytearray(array.array("f", struct.unpack(f"<{n_vals}e", src_keepalive)).tobytes())
+        out = bytearray(n_vals * 4)
+        src_c = ctypes.create_string_buffer(src_keepalive, len(src_keepalive)) if src_keepalive else None
+        dst_c = (ctypes.c_char * len(out)).from_buffer(out) if out else None
+        src_vb = _VImageBuffer(
+            ctypes.cast(src_c, ctypes.c_void_p) if src_c is not None else None,
+            1,
+            n_vals,
+            n_vals * 2,
+        )
+        dst_vb = _VImageBuffer(
+            ctypes.cast(dst_c, ctypes.c_void_p) if dst_c is not None else None,
+            1,
+            n_vals,
+            n_vals * 4,
+        )
+        if n_vals > 0 and accel.vImageConvert_Planar16FtoPlanarF(ctypes.byref(src_vb), ctypes.byref(dst_vb), 0) != 0:
+            raise RuntimeError("vImageConvert_Planar16FtoPlanarF failed while widening F16 batch")
+        _ = src_c  # keep source buffer alive across Accelerate call
+        return out
+    raise ValueError(f"unsupported src_dtype_code {src_dtype_code} (expected 0=F32, 1=F16, 2=BF16)")
+
+
+def _apply_col_scale_vdsp(
+    buf_base_addr: int,
+    cnt: int,
+    k: int,
+    seg_addr: int,
+    accel: ctypes.CDLL,
+) -> None:
+    """Scale every row of a flat f32 buffer by the same column vector (`vDSP_vmul`)."""
+    vmul = accel.vDSP_vmul
+    for r in range(cnt):
+        row_addr = buf_base_addr + r * k * 4
+        vmul(ctypes.c_void_p(row_addr), 1, ctypes.c_void_p(seg_addr), 1, ctypes.c_void_p(row_addr), 1, k)
+
+
+def _apply_row_scale_vdsp(
+    buf_base_addr: int,
+    cnt: int,
+    k: int,
+    row_off: int,
+    scales: Sequence[float],
+    *,
+    is_fused_gate_up: bool,
+    intermediate_size: int,
+    accel: ctypes.CDLL,
+) -> None:
+    """Scale row `r` by `1/s_j` in place (`vDSP_vsmul`); fused gate rows untouched."""
+    vsmul = accel.vDSP_vsmul
+    scalar = ctypes.c_float(1.0)
+    scalar_ref = ctypes.byref(scalar)
+    for r_idx in range(cnt):
+        r_global = row_off + r_idx
+        if is_fused_gate_up:
+            if r_global < intermediate_size:
+                continue
+            j = r_global - intermediate_size
+        else:
+            j = r_global
+        if j < 0 or j >= len(scales):
+            raise ValueError(f"up row {r_global} (channel {j}) outside scales length {len(scales)}")
+        s = float(scales[j])
+        if s == 1.0:
+            continue
+        scalar.value = 1.0 / s
+        row_addr = buf_base_addr + r_idx * k * 4
+        vsmul(ctypes.c_void_p(row_addr), 1, scalar_ref, ctypes.c_void_p(row_addr), 1, k)
 
 
 def quantize_raw_rows_affine_native(
@@ -2443,7 +2601,11 @@ def parse_gguf_imatrix(
         return _pool_folded_imatrix_vectors(accum)
 
     raw = p.read_bytes()
-    if raw[:1] in (b"{", b"["):
+    # Binary `.dat` headers start with int32 `n_entries` (<= 1_000_000 < 2^24),
+    # so byte 3 is always 0x00 and e.g. n_entries=91 (0x5B='[') / 123 (0x7B='{')
+    # collide with JSON openers on byte 0 alone; valid UTF-8 JSON never
+    # contains NUL bytes. Require a NUL-free 16-byte prefix for JSON.
+    if raw[:1] in (b"{", b"[") and b"\x00" not in raw[:16]:
         loaded = json.loads(raw.decode("utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError(f"JSON imatrix in {p} must be an object mapping tensor names")
@@ -2503,6 +2665,60 @@ def parse_gguf_imatrix(
             if p_cnts is not None:
                 p_cnts[0] += denom
     return _pool_folded_imatrix_vectors(accum_dat)
+
+
+_DAT_EXPERT_DOWN_RE = re.compile(
+    r"(?:layers\.(\d+)\.mlp\.experts\.(\d+)\.down_proj(?:\.weight)?"
+    r"|blk\.(\d+)\.ffn_down_exps\.(\d+)(?:\.weight)?)$"
+)
+
+
+def _dat_imatrix_expert_ncall_counts(path: pathlib.Path) -> dict[tuple[int, int], float]:
+    """Extract per-expert `ncall` counts from a legacy binary `.dat` imatrix.
+
+    Matches per-expert `down_proj` entries
+    (`layers.<L>.mlp.experts.<E>.down_proj.weight`, plus the stacked-GGUF
+    spelling `blk.<L>.ffn_down_exps.<E>.weight`) and returns
+    `{(layer, expert): float(ncall)}` with duplicate entries summed. Returns
+    `{}` for GGUF/JSON inputs and for `.dat` files without per-expert entries.
+    Entry payloads are skipped with `seek`, so only headers are read.
+    """
+    p = pathlib.Path(path)
+    with p.open("rb") as probe_fh:
+        head = probe_fh.read(16)
+    if len(head) < 4 or head[:4] == b"GGUF":
+        return {}
+    if head[:1] in (b"{", b"[") and b"\x00" not in head[:16]:
+        return {}
+    counts: dict[tuple[int, int], float] = {}
+    with p.open("rb") as fh:
+        (n_entries,) = struct.unpack("<i", _exact_read(fh, 4, context=f"imatrix .dat {p} header"))
+        if n_entries < 0 or n_entries > 1_000_000:
+            raise ValueError(f"implausible imatrix entry count {n_entries} in {p}")
+        for _ in range(n_entries):
+            (name_len,) = struct.unpack(
+                "<i", _exact_read(fh, 4, context=f"imatrix .dat {p} entry header")
+            )
+            if name_len <= 0 or name_len > 16 * 1024 * 1024:
+                raise ValueError(f"corrupt imatrix entry name_len={name_len} in {p}")
+            raw_name = _exact_read(fh, name_len, context=f"imatrix .dat {p} entry name").decode(
+                "utf-8", errors="replace"
+            )
+            ncall, nval = struct.unpack(
+                "<2i", _exact_read(fh, 8, context=f"imatrix .dat {p} entry sizes")
+            )
+            if nval < 0:
+                raise ValueError(f"corrupt imatrix entry nval={nval} for {raw_name!r} in {p}")
+            if nval:
+                fh.seek(nval * 4, os.SEEK_CUR)
+            m = _DAT_EXPERT_DOWN_RE.search(raw_name)
+            if m is not None and ncall > 0:
+                if m.group(1) is not None:
+                    key = (int(m.group(1)), int(m.group(2)))
+                else:
+                    key = (int(m.group(3)), int(m.group(4)))
+                counts[key] = counts.get(key, 0.0) + float(ncall)
+    return counts
 
 
 def _imatrix_layer_and_role(key: str) -> tuple[int, str]:
@@ -4067,6 +4283,68 @@ def _stream_float_from_rows(
     w.zeros(blob_bytes - w.written)
 
 
+def _stream_scaled_float_rows(
+    src: _UnifiedSource,
+    t: _SourceTensor,
+    target_dtype: DType,
+    target_layout: TensorLayout,
+    blob_bytes: int,
+    w: _BlobWriter,
+    row_scale: tuple[Sequence[float], bool, int] | None,
+    col_scale: Sequence[float] | None,
+) -> None:
+    """Stream float-passthrough rows with Dual-AWQ row/col scaling applied (ADR-0035).
+
+    Used when an `up_proj` stays float (e.g. BF16 passthrough) while its paired
+    `down_proj` is quantized: the raw byte passthrough shortcut must NOT be taken
+    when a scale is present.
+    """
+    n_rows, k = t.shape
+    row_packer_f16 = struct.Struct(f"<{k}e")
+    row_packer_f32 = struct.Struct(f"<{k}f")
+
+    def _encode_row(vals: list[float]) -> bytes:
+        if target_dtype == DType.F16:
+            return row_packer_f16.pack(*(_clamp_f16(v) for v in vals))
+        if target_dtype == DType.BF16:
+            # Round-to-nearest-even (RNE) to BF16 instead of truncating the
+            # low 16 bits: add `0x7FFF + lsb(retained)` before shifting.
+            # Inf/NaN bit patterns are passed through unmodified (no carry).
+            f32_raw = row_packer_f32.pack(*vals)
+            bits = struct.unpack(f"<{len(vals)}I", f32_raw)
+            out = bytearray(len(vals) * 2)
+            for idx_i, u in enumerate(bits):
+                if ((u >> 23) & 0xFF) == 0xFF:
+                    bf = ((u >> 16) | 0x0040) & 0xFFFF if (u & 0x7FFFFFFF) > 0x7F800000 else (u >> 16) & 0xFFFF
+                else:
+                    bf = ((u + 0x7FFF + ((u >> 16) & 1)) >> 16) & 0xFFFF
+                out[idx_i * 2] = bf & 0xFF
+                out[idx_i * 2 + 1] = (bf >> 8) & 0xFF
+            return bytes(out)
+        if target_dtype == DType.F32:
+            return row_packer_f32.pack(*vals)
+        raise ValueError(f"unsupported scaled float target dtype {target_dtype.name}")
+
+    row_off = 0
+    for batch in src.iter_row_batches_f32(t, _ROW_BATCH_SIZE):
+        if row_scale is not None:
+            sc_v, fused_v, inter_v = row_scale
+            batch = scale_up_rows_f32(
+                batch, row_off, sc_v, is_fused_gate_up=fused_v, intermediate_size=inter_v
+            )
+        if col_scale is not None:
+            batch = scale_down_rows_f32(batch, col_scale)
+        row_off += len(batch)
+        encoded_rows = [_encode_row(r) for r in batch]
+        if target_layout == TensorLayout.SME2_PANEL64:
+            for p0 in range(0, len(encoded_rows), SME2_PANEL_COLS):
+                w.write(pack_sme2_panel64_f16_panel(encoded_rows[p0 : p0 + SME2_PANEL_COLS], k))
+        else:
+            for rb in encoded_rows:
+                w.write(rb)
+    w.zeros(blob_bytes - w.written)
+
+
 def _load_heat_routing_probs(heat_profile_path: pathlib.Path) -> dict[tuple[int, int], float]:
     """Extract normalized per-layer expert routing weights `mean == 1.0` from W8 `heat.json`."""
     raw = json.loads(pathlib.Path(heat_profile_path).read_text(encoding="utf-8"))
@@ -4285,8 +4563,15 @@ def _analyze_tensor_sample(
     use_rco: bool,
     rco_iters: int,
     col_weights: Sequence[float] | None = None,
+    dual_awq_capture: dict[str, object] | None = None,
 ) -> tuple[float, float, dict[tuple[DType, int], float]]:
-    """Stream-sample a 2D tensor to estimate `(var, outlier_factor, mse_by_spec)`."""
+    """Stream-sample a 2D tensor to estimate `(var, outlier_factor, mse_by_spec)`.
+
+    When `dual_awq_capture` is a dict (Dual-AWQ `down_proj` candidates only),
+    the first up-to-8 sampled rows are captured once as a flat f32
+    `array('f')` (`dual_awq_capture["f32_flat"]`) here, so the later Dual-AWQ
+    search reuses them instead of issuing redundant uncached shard reads.
+    """
     quant_specs = [spec for spec in cand_specs if spec[0] in _QUANT_DTYPES]
     if (
         col_weights is None
@@ -4325,6 +4610,19 @@ def _analyze_tensor_sample(
 
         raw_mv = memoryview(raw_rows)
         row_b = k * elem_b
+        if dual_awq_capture is not None and n_sampled_rows > 0:
+            cap_rows = min(8, n_sampled_rows)
+            cap_f32 = _widen_raw_float_batch_to_f32(
+                raw_mv[: cap_rows * row_b],
+                src_dtype_code,
+                cap_rows * k,
+                _load_accelerate_lib(),
+            )
+            cap_flat = array.array("f")
+            cap_flat.frombytes(bytes(cap_f32))
+            dual_awq_capture["f32_flat"] = cap_flat
+            dual_awq_capture["n_rows"] = cap_rows
+            dual_awq_capture["k"] = k
         max_groups = 64
         has_cw = col_weights is not None and len(col_weights) == k
         sampled_raw_by_gs: dict[int, tuple[bytes, ctypes.Array[ctypes.c_float] | None, int]] = {}
@@ -4383,6 +4681,12 @@ def _analyze_tensor_sample(
         return var, outlier_factor, mse_by_spec_fast
 
     rows = src.read_rows_f32(t, row_ids)
+    if dual_awq_capture is not None and rows:
+        cap_rows_py = rows[:8]
+        capture_flat = array.array("f", itertools.chain.from_iterable(cap_rows_py))
+        dual_awq_capture["f32_flat"] = capture_flat
+        dual_awq_capture["n_rows"] = len(cap_rows_py)
+        dual_awq_capture["k"] = k
 
     n_vals = 0
     sum_w = 0.0
@@ -4477,6 +4781,76 @@ def _output_name_for_tensor(src_name: str, target_dtype: DType, existing_names: 
     return src_name
 
 
+def _read_tensor_f32_scaled(
+    src: _UnifiedSource,
+    t: _SourceTensor,
+    *,
+    row_scale: tuple[Sequence[float], bool, int] | None = None,
+    col_scale: Sequence[float] | None = None,
+) -> array.array:
+    """Load a whole 2D tensor as flat f32, applying Dual-AWQ row/col scales.
+
+    Uses the raw-float streaming + vDSP scaling fast path when available
+    (zero per-element Python floats); falls back to decoded row batches.
+    """
+    _n_rows, k = t.shape
+    out = array.array("f")
+    accel = _load_accelerate_lib()
+    if src.can_stream_raw_float_rows(t):
+        f32_row_b = max(1, k * 4)
+        raw_cap = max(SME2_PANEL_COLS, min(_NATIVE_ROW_BATCH_MAX, _NATIVE_BATCH_MAX_BYTES // f32_row_b))
+        batch_rows = max(SME2_PANEL_COLS, (raw_cap // SME2_PANEL_COLS) * SME2_PANEL_COLS)
+        col_seg_c = _pack_col_weights_c_f32(list(col_scale), k) if col_scale is not None else None
+        col_seg_addr = ctypes.addressof(col_seg_c) if col_seg_c is not None else 0
+        row_off = 0
+        for raw_batch, src_dtype_code, cnt in src.iter_raw_float_row_batches(t, batch_rows):
+            f32_ba = _widen_raw_float_batch_to_f32(raw_batch, src_dtype_code, cnt * k, accel)
+            if cnt > 0 and (row_scale is not None or col_scale is not None):
+                if accel is not None and _accel_has_vdsp_scalers(accel):
+                    buf_c = (ctypes.c_char * (cnt * k * 4)).from_buffer(f32_ba)
+                    buf_addr = ctypes.addressof(buf_c)
+                    if col_seg_c is not None:
+                        _apply_col_scale_vdsp(buf_addr, cnt, k, col_seg_addr, accel)
+                    if row_scale is not None:
+                        _apply_row_scale_vdsp(
+                            buf_addr, cnt, k, row_off, list(row_scale[0]),
+                            is_fused_gate_up=bool(row_scale[1]),
+                            intermediate_size=int(row_scale[2]),
+                            accel=accel,
+                        )
+                else:
+                    flat = array.array("f")
+                    flat.frombytes(bytes(f32_ba))
+                    rows_py = [list(flat[i * k:(i + 1) * k]) for i in range(cnt)]
+                    if row_scale is not None:
+                        rows_py = scale_up_rows_f32(
+                            rows_py, row_off, list(row_scale[0]),
+                            is_fused_gate_up=bool(row_scale[1]),
+                            intermediate_size=int(row_scale[2]),
+                        )
+                    if col_scale is not None:
+                        rows_py = scale_down_rows_f32(rows_py, list(col_scale))
+                    f32_ba = bytearray(
+                        array.array("f", itertools.chain.from_iterable(rows_py)).tobytes()
+                    )
+            out.frombytes(bytes(f32_ba))
+            row_off += cnt
+        return out
+    row_off = 0
+    for batch in src.iter_row_batches_f32(t, _ROW_BATCH_SIZE):
+        if row_scale is not None:
+            batch = scale_up_rows_f32(
+                batch, row_off, list(row_scale[0]),
+                is_fused_gate_up=bool(row_scale[1]),
+                intermediate_size=int(row_scale[2]),
+            )
+        if col_scale is not None:
+            batch = scale_down_rows_f32(batch, list(col_scale))
+        row_off += len(batch)
+        out.frombytes(array.array("f", itertools.chain.from_iterable(batch)).tobytes())
+    return out
+
+
 def _stream_quantize_tensor(
     src: _UnifiedSource,
     t: _SourceTensor,
@@ -4493,13 +4867,90 @@ def _stream_quantize_tensor(
     w: _BlobWriter,
     pool: concurrent.futures.ProcessPoolExecutor | None,
     workers: int | None = None,
+    row_scale: tuple[Sequence[float], bool, int] | None = None,
+    col_scale: Sequence[float] | None = None,
+    rounding_mode: str = "rco",
+    hessian_ctx: tuple[HessianEntry, array.array, array.array | None] | None = None,
+    hessian_stats: dict[str, float] | None = None,
 ) -> float:
-    """Stream-quantize a 2D tensor into `row_major`, affine `sme2_panel64`, or `lut16_codebook` `sme2_panel64`."""
+    """Stream-quantize a 2D tensor into `row_major`, affine `sme2_panel64`, or `lut16_codebook` `sme2_panel64`.
+
+    When `row_scale`/`col_scale` are present (Dual-AWQ, ADR-0035), batches are
+    decoded to f32, scaled (`up` rows divided by `s_j`, `down` columns multiplied
+    by `s_j`), and fed directly into the native/Python affine quantizer.
+    """
     n_rows, k = t.shape
     bits = _DTYPE_BITS_RANK[target_dtype]
     groups = k // group_size
     row_data_bytes = (k * bits) // 8
     row_param_bytes = groups * 4
+
+    # Hessian-aware offline rounding (Spike S11 / #33, ADR-0035): only for
+    # row-major q3/q4 affine targets with a resolved canonical Hessian and
+    # never for HC projections.  Loads the (Dual-AWQ-scaled) float matrix,
+    # runs GPTQ / SignRound monotonically against the RCO baseline, and
+    # writes standard qweight -> 64B pad -> scale_bias -> 16KiB pad blobs.
+    if (
+        hessian_ctx is not None
+        and rounding_mode != "rco"
+        and target_layout == TensorLayout.ROW_MAJOR
+        and target_param_kind == QuantParamKind.AFFINE_SCALE_BIAS
+        and target_dtype in (DType.Q3_AFFINE, DType.Q4_AFFINE)
+        and not is_dual_awq_excluded_tensor(t.name)
+        and len(t.shape) == 2
+    ):
+        h_entry, h_sym, hinv_upper = hessian_ctx
+        if h_entry.dim != k:
+            raise ValueError(
+                f"Hessian dim {h_entry.dim} != tensor cols {k} for {t.name}; refusing Hessian rounding"
+            )
+        w_f32_h = _read_tensor_f32_scaled(src, t, row_scale=row_scale, col_scale=col_scale)
+        if rounding_mode == "gptq":
+            if hinv_upper is None:
+                raise ValueError("gptq rounding requires a cached Hinv Cholesky factor")
+            q_h, p_h, base_loss_h, final_loss_h = quantize_matrix_gptq(
+                w_f32_h, n_rows, k, bits, group_size, h_sym, hinv_upper,
+                use_rco=use_rco, rco_iters=rco_iters, col_weights=col_weights,
+            )
+        elif rounding_mode == "signround":
+            q_h, p_h, base_loss_h, final_loss_h = quantize_matrix_signround(
+                w_f32_h, n_rows, k, bits, group_size, h_sym,
+                use_rco=use_rco, rco_iters=rco_iters, col_weights=col_weights,
+            )
+        elif rounding_mode == "gptq+signround":
+            if hinv_upper is None:
+                raise ValueError("gptq+signround rounding requires a cached Hinv Cholesky factor")
+            q1_h, p1_h, base_loss_h, _gptq_loss_h = quantize_matrix_gptq(
+                w_f32_h, n_rows, k, bits, group_size, h_sym, hinv_upper,
+                use_rco=use_rco, rco_iters=rco_iters, col_weights=col_weights,
+            )
+            q_h, p_h, _sr_init_h, final_loss_h = quantize_matrix_signround(
+                w_f32_h, n_rows, k, bits, group_size, h_sym,
+                use_rco=use_rco, rco_iters=rco_iters, col_weights=col_weights,
+                init_q_bytes=q1_h, init_p_bytes=p1_h,
+            )
+        else:
+            raise ValueError(f"rounding_mode must be one of {ROUNDING_MODES}, got {rounding_mode!r}")
+        data_bytes_h, params_offset_h, params_bytes_h = _effective_payload_bytes(
+            target_dtype, (n_rows, k), group_size
+        )
+        w.write(q_h)
+        if w.written != data_bytes_h:
+            raise AssertionError(f"wrote {w.written} qweight bytes for {t.name}, expected {data_bytes_h}")
+        w.zeros(params_offset_h - data_bytes_h)
+        w.write(p_h)
+        if w.written != params_offset_h + params_bytes_h:
+            raise AssertionError(
+                f"wrote {w.written} payload bytes for {t.name}, expected {params_offset_h + params_bytes_h}"
+            )
+        w.zeros(blob_bytes - w.written)
+        if hessian_stats is not None:
+            hessian_stats["tensors_quantized"] = hessian_stats.get("tensors_quantized", 0.0) + 1.0
+            if base_loss_h > 0.0 and math.isfinite(base_loss_h) and math.isfinite(final_loss_h):
+                hessian_stats["loss_ratio_sum"] = hessian_stats.get("loss_ratio_sum", 0.0) + (final_loss_h / base_loss_h)
+                hessian_stats["loss_ratio_count"] = hessian_stats.get("loss_ratio_count", 0.0) + 1.0
+        what_h = dequantize_qp_to_f32(q_h, p_h, n_rows, k, bits, group_size)
+        return compute_mean_squared_error(w_f32_h, what_h)
 
     # LUT16 ZT0 codebook path (`QuantParamKind.LUT16_CODEBOOK`, `reserved0 == 0x0101`).
     if target_layout == TensorLayout.SME2_PANEL64 and target_param_kind == QuantParamKind.LUT16_CODEBOOK:
@@ -4510,8 +4961,22 @@ def _stream_quantize_tensor(
             )
         mse_acc = 0.0
         n_batches = 0
-        if pool is None or n_rows < _ROW_BATCH_SIZE * 2:
+
+        def _scale_batch(batch: list[list[float]], row_off: int) -> list[list[float]]:
+            if row_scale is not None:
+                sc_v, fused_v, inter_v = row_scale
+                batch = scale_up_rows_f32(
+                    batch, row_off, sc_v, is_fused_gate_up=fused_v, intermediate_size=inter_v
+                )
+            if col_scale is not None:
+                batch = scale_down_rows_f32(batch, col_scale)
+            return batch
+
+        if pool is None or n_rows < _ROW_BATCH_SIZE * 2 or row_scale is not None or col_scale is not None:
+            lut_row_off = 0
             for batch in src.iter_row_batches_f32(t, _ROW_BATCH_SIZE):
+                batch = _scale_batch(batch, lut_row_off)
+                lut_row_off += len(batch)
                 chunk, mse_b = _lut16_batch_worker_task((batch, bits, lloyd_iters, 2))
                 w.write(chunk)
                 mse_acc += mse_b
@@ -4540,6 +5005,8 @@ def _stream_quantize_tensor(
     # Fast exact SWAR 8-bin OLS RCO path for `q3_affine -> q2_affine` when unweighted & g=64.
     if (
         col_weights is None
+        and row_scale is None
+        and col_scale is None
         and t.dtype == DType.Q3_AFFINE
         and target_dtype == DType.Q2_AFFINE
         and use_rco
@@ -4575,6 +5042,118 @@ def _stream_quantize_tensor(
     native_lib = _load_native_rco_lib()
 
     def _iter_quantized_batches() -> Iterator[tuple[bytes, bytes, float]]:
+        if row_scale is not None or col_scale is not None:
+            # Fast C/Accelerate write path (Dual-AWQ): stream raw float batches
+            # with zero per-element Python floats, widen BF16/F16/F32 into a
+            # contiguous f32 bytearray, scale in place with vDSP (col: vmul per
+            # row; row: vsmul per row), and feed the buffer straight into the
+            # native quantizer. Falls back to the Python scaled loop below only
+            # when the native lib or Accelerate vDSP is unavailable.
+            accel_fast = _load_accelerate_lib()
+            if (
+                native_lib is not None
+                and _accel_has_vdsp_scalers(accel_fast)
+                and src.can_stream_raw_float_rows(t)
+            ):
+                assert accel_fast is not None
+                cw_c_fast = _pack_col_weights_c_f32(col_w_list, k)
+                native_threads_fast = max(1, workers or os.cpu_count() or 4)
+                f32_row_b = max(1, k * 4)
+                raw_cap_fast = max(
+                    SME2_PANEL_COLS,
+                    min(_NATIVE_ROW_BATCH_MAX, _NATIVE_BATCH_MAX_BYTES // f32_row_b),
+                )
+                native_batch_rows_fast = max(
+                    SME2_PANEL_COLS,
+                    (raw_cap_fast // SME2_PANEL_COLS) * SME2_PANEL_COLS,
+                )
+                col_seg_c = _pack_col_weights_c_f32(list(col_scale), k) if col_scale is not None else None
+                col_seg_addr = ctypes.addressof(col_seg_c) if col_seg_c is not None else 0
+                if row_scale is not None:
+                    row_scales_fast = [float(s) for s in row_scale[0]]
+                    row_fused_fast = bool(row_scale[1])
+                    row_inter_fast = int(row_scale[2])
+                else:
+                    row_scales_fast = []
+                    row_fused_fast = False
+                    row_inter_fast = 0
+                fast_row_off = 0
+                for raw_batch, src_dtype_code, cnt in src.iter_raw_float_row_batches(
+                    t, native_batch_rows_fast
+                ):
+                    f32_ba = _widen_raw_float_batch_to_f32(
+                        raw_batch, src_dtype_code, cnt * k, accel_fast
+                    )
+                    if cnt > 0:
+                        buf_c = (ctypes.c_char * (cnt * k * 4)).from_buffer(f32_ba)
+                        buf_addr = ctypes.addressof(buf_c)
+                        if col_seg_c is not None:
+                            _apply_col_scale_vdsp(buf_addr, cnt, k, col_seg_addr, accel_fast)
+                        if row_scale is not None:
+                            _apply_row_scale_vdsp(
+                                buf_addr,
+                                cnt,
+                                k,
+                                fast_row_off,
+                                row_scales_fast,
+                                is_fused_gate_up=row_fused_fast,
+                                intermediate_size=row_inter_fast,
+                                accel=accel_fast,
+                            )
+                    yield quantize_raw_rows_affine_native(
+                        f32_ba,
+                        _NATIVE_DTYPE_F32,
+                        cnt,
+                        k,
+                        bits,
+                        group_size,
+                        use_rco,
+                        rco_iters,
+                        cw_c_fast,
+                        native_threads_fast,
+                    )
+                    fast_row_off += cnt
+                return
+            # Dual-AWQ scaled path: decode f32 batches, apply row/col scales, then
+            # quantize directly (native when available, else Python RCO fallback).
+            scaled_row_off = 0
+            for batch in src.iter_row_batches_f32(t, _ROW_BATCH_SIZE):
+                if row_scale is not None:
+                    sc_v, fused_v, inter_v = row_scale
+                    batch = scale_up_rows_f32(
+                        batch, scaled_row_off, sc_v,
+                        is_fused_gate_up=fused_v, intermediate_size=inter_v,
+                    )
+                if col_scale is not None:
+                    batch = scale_down_rows_f32(batch, col_scale)
+                scaled_row_off += len(batch)
+                if native_lib is not None:
+                    f32_bytes = array.array("f", itertools.chain.from_iterable(batch)).tobytes()
+                    cw_c = _pack_col_weights_c_f32(col_w_list, k)
+                    yield quantize_raw_rows_affine_native(
+                        f32_bytes,
+                        _NATIVE_DTYPE_F32,
+                        len(batch),
+                        k,
+                        bits,
+                        group_size,
+                        use_rco,
+                        rco_iters,
+                        cw_c,
+                        max(1, workers or os.cpu_count() or 4),
+                    )
+                else:
+                    qb_s, pb_s, mse_s, _ = quantize_rows_affine(
+                        batch,
+                        bits,
+                        group_size=group_size,
+                        use_rco=use_rco,
+                        rco_iters=rco_iters,
+                        col_weights=col_w_list,
+                    )
+                    yield qb_s, pb_s, mse_s
+            return
+
         if native_lib is not None:
             native_threads = max(1, workers or os.cpu_count() or 4)
             cw_c = _pack_col_weights_c_f32(col_w_list, k)
@@ -4740,6 +5319,13 @@ class GsqConvertReport:
     mean_quant_mse: float
     lut16_sme2: bool = False
     lut16_tensor_count: int = 0
+    dual_awq: bool = False
+    dual_awq_pairs: int = 0
+    dual_awq_scaled_pairs: int = 0
+    dual_awq_clamp: tuple[float, float] = (DUAL_AWQ_CLAMP_MIN, DUAL_AWQ_CLAMP_MAX)
+    rounding_mode: str = "rco"
+    hessian_tensors_quantized: int = 0
+    mean_hessian_loss_ratio: float = 1.0
 
     def to_manifest_dict(self) -> dict[str, object]:
         return {
@@ -4750,6 +5336,13 @@ class GsqConvertReport:
             "quant_profile": "gsq-rco" if self.use_rco else "gsq-minmax",
             "lut16_sme2": self.lut16_sme2,
             "lut16_tensor_count": self.lut16_tensor_count,
+            "dual_awq": self.dual_awq,
+            "dual_awq_pairs": self.dual_awq_pairs,
+            "dual_awq_scaled_pairs": self.dual_awq_scaled_pairs,
+            "dual_awq_clamp": [float(self.dual_awq_clamp[0]), float(self.dual_awq_clamp[1])],
+            "rounding_mode": self.rounding_mode,
+            "hessian_tensors_quantized": int(self.hessian_tensors_quantized),
+            "mean_hessian_loss_ratio": float(self.mean_hessian_loss_ratio),
             "target_bits": self.target_bits,
             "effective_bits": round(self.effective_bits, 4),
             "total_weights": self.allocation.total_weights,
@@ -4878,6 +5471,10 @@ def gsq_convert(
     promote_fusable_to_bf16: bool = False,
     quant_ceiling_bits: int | None = None,
     glm5_dflash2_mode: bool = False,
+    dual_awq: bool = False,
+    dual_awq_clamp: tuple[float, float] = (DUAL_AWQ_CLAMP_MIN, DUAL_AWQ_CLAMP_MAX),
+    hessian_path: pathlib.Path | None = None,
+    rounding_mode: str = "rco",
 ) -> GsqConvertReport:
     """Convert a float/quantized safetensors checkpoint or `.amf` into a GSQ+RCO `.amf` v0.
 
@@ -4930,6 +5527,23 @@ def gsq_convert(
         raise ValueError(f"uniform_moe_bits={uniform_moe_bits} must be >= min_bits={min_bits}")
     if promote_fusable_to_bf16 and dtype_mode == "f16":
         raise ValueError("promote_fusable_to_bf16=True is incompatible with dtype_mode='f16'")
+    if dual_awq and imatrix_path is None:
+        raise ValueError("dual_awq=True requires imatrix_path")
+    try:
+        _dawq_cmin_raw, _dawq_cmax_raw = dual_awq_clamp
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"dual_awq_clamp must be a (min, max) pair, got {dual_awq_clamp!r}") from exc
+    _dawq_cmin = float(_dawq_cmin_raw)
+    _dawq_cmax = float(_dawq_cmax_raw)
+    if not (math.isfinite(_dawq_cmin) and math.isfinite(_dawq_cmax)) or not (0.0 < _dawq_cmin <= 1.0 <= _dawq_cmax):
+        raise ValueError(
+            f"dual_awq_clamp must satisfy 0 < min <= 1.0 <= max (finite), got ({_dawq_cmin}, {_dawq_cmax})"
+        )
+    dual_awq_clamp = (_dawq_cmin, _dawq_cmax)
+    if rounding_mode not in ROUNDING_MODES:
+        raise ValueError(f"rounding_mode must be one of {ROUNDING_MODES}, got {rounding_mode!r}")
+    if rounding_mode != "rco" and hessian_path is None:
+        raise ValueError("rounding_mode != 'rco' requires hessian_path")
     if quant_ceiling_bits is not None:
         if quant_ceiling_bits not in _SUPPORTED_AFFINE_BITS:
             raise ValueError(f"quant_ceiling_bits must be one of {_SUPPORTED_AFFINE_BITS}, got {quant_ceiling_bits!r}")
@@ -4942,6 +5556,10 @@ def gsq_convert(
                 "promote_fusable_to_bf16=True is incompatible with quant_ceiling_bits<=4 "
                 "(bf16 promotion violates a 4-bit ceiling by definition)"
             )
+
+    hessian_map: dict[str, HessianEntry] = {}
+    if hessian_path is not None:
+        hessian_map = parse_hessian_file(pathlib.Path(hessian_path))
 
     imatrix_raw: dict[str, list[float]] = {}
     imatrix_mults: dict[str, float] = {}
@@ -5001,6 +5619,45 @@ def gsq_convert(
                                     effective_cold.add((lid, eid))
                 elif cold_experts_per_layer is not None and cold_experts_per_layer > 0:
                     raise ValueError("cold_experts_per_layer requires heat_profile or per-expert GGUF imatrix counts in gsq_convert")
+            else:
+                # Advisory #1: legacy binary `.dat` imatrix (not GGUF) carries
+                # per-expert `ncall` counts on
+                # `layers.<L>.mlp.experts.<E>.down_proj.weight` entries; mirror
+                # the GGUF counts branch to derive `heat_probs`/`effective_cold`.
+                dat_counts = _dat_imatrix_expert_ncall_counts(im_file)
+                if dat_counts:
+                    by_layer_dat: dict[int, dict[int, float]] = {}
+                    for (lid_dat, eid_dat), v_dat in dat_counts.items():
+                        by_layer_dat.setdefault(lid_dat, {})[eid_dat] = max(0.0, float(v_dat))
+                    global_n_e_dat = max(
+                        (max(exp_map) + 1 for exp_map in by_layer_dat.values() if exp_map),
+                        default=0,
+                    )
+                    for lid_dat in sorted(by_layer_dat):
+                        exp_vals_dat = by_layer_dat[lid_dat]
+                        n_e_dat = global_n_e_dat
+                        if n_e_dat <= 0:
+                            continue
+                        vals_dat = [exp_vals_dat.get(eid_dat, 0.0) for eid_dat in range(n_e_dat)]
+                        mean_dat = (sum(vals_dat) / n_e_dat) if n_e_dat > 0 else 0.0
+                        denom_dat = mean_dat if mean_dat > 0.0 else 1.0
+                        for eid_dat, v_dat in enumerate(vals_dat):
+                            heat_probs[(lid_dat, eid_dat)] = v_dat / denom_dat
+                        if cold_experts_per_layer is not None and cold_experts_per_layer > 0:
+                            take_cold_dat = min(int(cold_experts_per_layer), n_e_dat)
+                            ranked_cold_first_dat = sorted(
+                                range(n_e_dat), key=lambda eid: (vals_dat[eid], -eid)
+                            )
+                            for eid_dat in ranked_cold_first_dat[:take_cold_dat]:
+                                effective_cold.add((lid_dat, eid_dat))
+                elif (
+                    cold_experts_per_layer is not None
+                    and cold_experts_per_layer > 0
+                    and im_file.suffix.lower() == ".dat"
+                ):
+                    raise ValueError(
+                        "cold_experts_per_layer requires heat_profile or per-expert .dat imatrix counts in gsq_convert"
+                    )
         elif cold_experts_per_layer is not None and cold_experts_per_layer > 0:
             raise ValueError("cold_experts_per_layer requires heat_profile in gsq_convert")
     elif cold_experts_per_layer is not None and cold_experts_per_layer > 0:
@@ -5180,6 +5837,25 @@ def gsq_convert(
             eff_max_q2_share = 0.0 if coding_priority else max_q2_share
 
         expert_im_mults = _compute_layer_expert_im_mults(imatrix_raw, expert_groups) if imatrix_raw else {}
+
+        # Dual-AWQ Pass-1 sample cache: eligible float `down_proj` tensors get
+        # up to 8 sampled f32 rows captured inside `_analyze_tensor_sample`
+        # below, eliminating redundant uncached shard reads in the later search.
+        dual_awq_down_names: set[str] = set()
+        dual_awq_sample_cache: dict[str, dict[str, object]] = {}
+        if dual_awq:
+            _src_by_name_pass1 = {t.name: t for t in src.tensors}
+            _shapes_pass1 = {t.name: tuple(t.shape) for t in src.tensors}
+            for _pair_pass1 in discover_dual_awq_pairs(_shapes_pass1):
+                _up_pass1 = _src_by_name_pass1.get(_pair_pass1.up_name)
+                _down_pass1 = _src_by_name_pass1.get(_pair_pass1.down_name)
+                if (
+                    _up_pass1 is not None
+                    and _down_pass1 is not None
+                    and _up_pass1.dtype in _NATIVE_FLOAT_DTYPES
+                    and _down_pass1.dtype in _NATIVE_FLOAT_DTYPES
+                ):
+                    dual_awq_down_names.add(_pair_pass1.down_name)
 
         # Build QuantUnitInput list with sensitivity & empirical distortion curves.
         unit_inputs: list[QuantUnitInput] = []
@@ -5471,6 +6147,9 @@ def gsq_convert(
                 total_numel += numel_m
                 cw = _imatrix_col_weights(imatrix_raw, m.name, m.shape[1], layer=m.layer, expert=m.expert)
                 col_weights_by_tensor[m.name] = cw
+                _capture_awq: dict[str, object] | None = (
+                    {} if (dual_awq and m.name in dual_awq_down_names) else None
+                )
                 var_m, out_m, mse_m = _analyze_tensor_sample(
                     src,
                     m,
@@ -5479,7 +6158,10 @@ def gsq_convert(
                     use_rco=use_rco,
                     rco_iters=rco_iters,
                     col_weights=cw,
+                    dual_awq_capture=_capture_awq,
                 )
+                if _capture_awq:
+                    dual_awq_sample_cache[m.name] = _capture_awq
                 var_weighted += var_m * numel_m
                 out_weighted += out_m * numel_m
                 for spec, qmse in mse_m.items():
@@ -5870,6 +6552,95 @@ def gsq_convert(
                     f"(planned {(cursor + prepacked_bytes_total + meta_blob_total) / (1024**3):.3f} GiB)"
                 )
 
+        # Dual-AWQ (ADR-0035, #34): compute clamped per-channel scales for eligible
+        # SwiGLU up->down pairs BEFORE writing blobs, reusing up to 8 sampled
+        # down_proj rows per pair captured during Pass-1 analysis (no extra
+        # shard I/O on the cache-hit path) with exact per-group native scoring.
+        dual_awq_pairs_count = 0
+        dual_awq_scaled_pairs = 0
+        row_scale_by_tensor: dict[str, tuple[tuple[float, ...], bool, int]] = {}
+        col_scale_by_tensor: dict[str, tuple[float, ...]] = {}
+        if dual_awq:
+            _src_by_name_awq = {t.name: t for t in src.tensors}
+            _out_by_name_awq = {spec[0].name: spec for spec in out_specs}
+            _shapes_awq = {t.name: tuple(t.shape) for t in src.tensors}
+            _awq_jobs: list[tuple[Any, list[float], int, int, array.array | None, list[list[float]] | None]] = []
+            for _pair in discover_dual_awq_pairs(_shapes_awq):
+                _up_t = _src_by_name_awq.get(_pair.up_name)
+                _down_t = _src_by_name_awq.get(_pair.down_name)
+                _down_spec = _out_by_name_awq.get(_pair.down_name)
+                if _up_t is None or _down_t is None or _down_spec is None:
+                    continue
+                _down_target = _down_spec[2]
+                if _down_target not in _QUANT_DTYPES:
+                    continue
+                # Never cascade onto already-quantized sources: both tensors must
+                # be float sources that we can scale cleanly in f32.
+                if _up_t.dtype not in _NATIVE_FLOAT_DTYPES or _down_t.dtype not in _NATIVE_FLOAT_DTYPES:
+                    continue
+                if len(_down_t.shape) != 2 or _down_t.shape[1] != _pair.intermediate_size:
+                    continue
+                dual_awq_pairs_count += 1
+                _imat_down = _imatrix_col_weights(
+                    imatrix_raw,
+                    _pair.down_name,
+                    _pair.intermediate_size,
+                    layer=_down_t.layer,
+                    expert=_down_t.expert,
+                )
+                if _imat_down is None:
+                    continue
+                _down_gs = int(_down_spec[4]) or group_size
+                _cached_awq = dual_awq_sample_cache.get(_pair.down_name)
+                if _cached_awq is not None and "f32_flat" in _cached_awq:
+                    _awq_jobs.append(
+                        (_pair, _imat_down, _down_gs, _DTYPE_BITS_RANK[_down_target], _cached_awq["f32_flat"], None)  # type: ignore[arg-type]
+                    )
+                else:
+                    _sample_ids = _sample_row_indices(_down_t.shape[0], 8)
+                    _sample_rows = src.read_rows_f32(_down_t, _sample_ids)
+                    _awq_jobs.append((_pair, _imat_down, _down_gs, _DTYPE_BITS_RANK[_down_target], None, _sample_rows))
+
+            def _eval_awq_job(
+                job: tuple[Any, list[float], int, int, array.array | None, list[list[float]] | None],
+            ) -> tuple[Any, list[float], Any]:
+                _p, _im_d, _gs_d, _bits_d, _flat_d, _rows_d = job
+                _plan = compute_dual_awq_scales(
+                    _im_d,
+                    _rows_d if _rows_d is not None else [],
+                    group_size=_gs_d,
+                    down_bits=_bits_d,
+                    clamp_min=dual_awq_clamp[0],
+                    clamp_max=dual_awq_clamp[1],
+                    use_rco=use_rco,
+                    rco_iters=1,
+                    sample_rows_f32_flat=_flat_d,
+                    workers=1,
+                )
+                return _p, _im_d, _plan
+
+            _awq_threads = min(max(1, workers or os.cpu_count() or 1), 4, max(1, len(_awq_jobs)))
+            if _awq_threads > 1 and len(_awq_jobs) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=_awq_threads) as _awq_pool:
+                    _awq_results = list(_awq_pool.map(_eval_awq_job, _awq_jobs))
+            else:
+                _awq_results = [_eval_awq_job(j) for j in _awq_jobs]
+
+            for _pair, _imat_down, _plan in _awq_results:
+                if not _plan.applied:
+                    continue
+                dual_awq_scaled_pairs += 1
+                col_scale_by_tensor[_pair.down_name] = _plan.scales
+                col_weights_by_tensor[_pair.down_name] = adjust_down_imatrix_for_awq(
+                    _imat_down, _plan.scales
+                )
+                row_scale_by_tensor[_pair.up_name] = (
+                    _plan.scales,
+                    _pair.is_fused_gate_up,
+                    _pair.intermediate_size,
+                )
+            dual_awq_sample_cache.clear()
+
         prepacked_layouts: list[tuple[tuple, int, int, int, int, int]] = []
         for rec in prepacked_list:
             data = rec[8]
@@ -5898,6 +6669,23 @@ def gsq_convert(
         quant_mse_sum = 0.0
         quant_tensor_count = 0
         lut16_tensor_count = 0
+        # Bounded LRU Hessian cache keyed by (canonical entry name, Dual-AWQ
+        # col_scale), capped at _HESSIAN_CACHE_MAX *unscaled* entries: every
+        # routed expert in a layer shares ONE packed gate_up/down Hessian
+        # (and its Hinv Cholesky) instead of one per expert tensor.  Scaled
+        # (per-tensor col_scale) entries are NEVER cached: they are built
+        # transiently for that tensor alone and freed right after it is
+        # quantized, so a Dual-AWQ run cannot leak one dense Hessian per
+        # expert (tens of GiB on large MoE checkpoints).
+        hessian_cache: OrderedDict[
+            tuple[str, tuple[float, ...] | None],
+            tuple[HessianEntry, array.array, array.array | None],
+        ] = OrderedDict()
+        hessian_stats: dict[str, float] = {
+            "tensors_quantized": 0.0,
+            "loss_ratio_sum": 0.0,
+            "loss_ratio_count": 0.0,
+        }
 
         native_rco_avail = _load_native_rco_lib() is not None
         needs_py_pool = False
@@ -5926,6 +6714,8 @@ def gsq_convert(
                     return (
                         pool is not None
                         and col_weights_by_tensor.get(t_s.name) is None
+                        and t_s.name not in row_scale_by_tensor
+                        and t_s.name not in col_scale_by_tensor
                         and t_s.dtype == DType.Q3_AFFINE
                         and t_dt == DType.Q2_AFFINE
                         and lay_s == TensorLayout.ROW_MAJOR
@@ -5971,6 +6761,67 @@ def gsq_convert(
                     if out_fh.tell() != blob_offset:
                         raise AssertionError(f"planned offset {blob_offset} != pos {out_fh.tell()} for {out_name}")
                     w = _BlobWriter(out_fh)
+                    hessian_ctx: tuple[HessianEntry, array.array, array.array | None] | None = None
+                    if (
+                        rounding_mode != "rco"
+                        and hessian_map
+                        and target_dtype in (DType.Q3_AFFINE, DType.Q4_AFFINE)
+                        and layout == TensorLayout.ROW_MAJOR
+                        and param_kind == QuantParamKind.AFFINE_SCALE_BIAS
+                        and len(t.shape) == 2
+                        and not is_dual_awq_excluded_tensor(t.name)
+                        # Already quantized at the target dtype/group (affine,
+                        # row-major, no Dual-AWQ scale): pass the codes through
+                        # untouched instead of triggering Hessian re-quantization.
+                        and not (
+                            target_dtype == t.dtype
+                            and g_size == t.group_size
+                            and t.dtype in _QUANT_DTYPES
+                            and t.layout == TensorLayout.ROW_MAJOR
+                            and t.quant_param_kind == QuantParamKind.AFFINE_SCALE_BIAS
+                            and t.name not in row_scale_by_tensor
+                            and t.name not in col_scale_by_tensor
+                        )
+                    ):
+                        _h_entry = resolve_hessian_entry(
+                            hessian_map,
+                            t.name,
+                            t.shape[1],
+                            layer=t.layer if t.layer != NO_LAYER else None,
+                            expert=t.expert if t.expert != NO_EXPERT else None,
+                        )
+                        if _h_entry is not None:
+                            _cs_h = col_scale_by_tensor.get(t.name)
+                            _cs_key_h = tuple(float(_v) for _v in _cs_h) if _cs_h is not None else None
+                            if _cs_key_h is not None:
+                                # Per-tensor scaled Hessian: compute transiently
+                                # and never cache.  hessian_ctx is dropped (set
+                                # to None) right after this tensor is quantized
+                                # below, freeing H_sym/Hinv immediately.
+                                _hsym_h = expand_upper_to_sym_f32(_h_entry, _cs_key_h)
+                                _hinv_h = (
+                                    compute_gptq_hinv_cholesky(_hsym_h, _h_entry.dim)
+                                    if rounding_mode in ("gptq", "gptq+signround")
+                                    else None
+                                )
+                                hessian_ctx = (_h_entry, _hsym_h, _hinv_h)
+                            else:
+                                _ckey_h = (_h_entry.name, None)
+                                _cached_h = hessian_cache.get(_ckey_h)
+                                if _cached_h is not None:
+                                    hessian_cache.move_to_end(_ckey_h)
+                                else:
+                                    _hsym_h = expand_upper_to_sym_f32(_h_entry, None)
+                                    _hinv_h = (
+                                        compute_gptq_hinv_cholesky(_hsym_h, _h_entry.dim)
+                                        if rounding_mode in ("gptq", "gptq+signround")
+                                        else None
+                                    )
+                                    _cached_h = (_h_entry, _hsym_h, _hinv_h)
+                                    hessian_cache[_ckey_h] = _cached_h
+                                    while len(hessian_cache) > _HESSIAN_CACHE_MAX:
+                                        hessian_cache.popitem(last=False)
+                                hessian_ctx = _cached_h
                     if spec_idx in q3_futures:
                         qb, pb, mse_t = q3_futures.pop(spec_idx).result()
                         w.write(qb)
@@ -5989,6 +6840,9 @@ def gsq_convert(
                         target_dtype != t.dtype
                         or g_size != t.group_size
                         or param_kind == QuantParamKind.LUT16_CODEBOOK
+                        or t.name in row_scale_by_tensor
+                        or t.name in col_scale_by_tensor
+                        or hessian_ctx is not None
                     ):
                         mse_t = _stream_quantize_tensor(
                             src,
@@ -6005,11 +6859,27 @@ def gsq_convert(
                             w=w,
                             pool=pool,
                             workers=workers if workers > 1 else None,
+                            row_scale=row_scale_by_tensor.get(t.name),
+                            col_scale=col_scale_by_tensor.get(t.name),
+                            rounding_mode=rounding_mode,
+                            hessian_ctx=hessian_ctx,
+                            hessian_stats=hessian_stats,
                         )
                         quant_mse_sum += mse_t
                         quant_tensor_count += 1
+                        # Free any transient (uncached, Dual-AWQ-scaled) Hessian
+                        # immediately; cached unscaled entries stay in the LRU.
+                        hessian_ctx = None
                         if param_kind == QuantParamKind.LUT16_CODEBOOK:
                             lut16_tensor_count += 1
+                    elif t.name in row_scale_by_tensor or t.name in col_scale_by_tensor:
+                        # Scaled float passthrough (e.g. BF16 up_proj): never take the
+                        # raw byte passthrough shortcut when a Dual-AWQ scale applies.
+                        _stream_scaled_float_rows(
+                            src, t, target_dtype, layout, blob_bytes, w,
+                            row_scale_by_tensor.get(t.name),
+                            col_scale_by_tensor.get(t.name),
+                        )
                     else:
                         src.stream_raw_passthrough(t, w, target_dtype, layout, blob_bytes)
 
@@ -6117,6 +6987,11 @@ def gsq_convert(
                 pool.shutdown(wait=True)
 
         mean_quant_mse = quant_mse_sum / max(1, quant_tensor_count)
+        hessian_tensors_quantized = int(hessian_stats.get("tensors_quantized", 0.0))
+        _h_ratio_count = hessian_stats.get("loss_ratio_count", 0.0)
+        mean_hessian_loss_ratio = (
+            hessian_stats.get("loss_ratio_sum", 0.0) / _h_ratio_count if _h_ratio_count > 0 else 1.0
+        )
         report = GsqConvertReport(
             input_path=pathlib.Path(input_path),
             output_path=out_path,
@@ -6129,6 +7004,13 @@ def gsq_convert(
             mean_quant_mse=mean_quant_mse,
             lut16_sme2=lut16_sme2,
             lut16_tensor_count=lut16_tensor_count,
+            dual_awq=bool(dual_awq),
+            dual_awq_pairs=dual_awq_pairs_count,
+            dual_awq_scaled_pairs=dual_awq_scaled_pairs,
+            dual_awq_clamp=(float(dual_awq_clamp[0]), float(dual_awq_clamp[1])),
+            rounding_mode=rounding_mode,
+            hessian_tensors_quantized=hessian_tensors_quantized,
+            mean_hessian_loss_ratio=float(mean_hessian_loss_ratio),
         )
         if stats_out is not None:
             stats_out["max_moe_scheme_buckets"] = alloc.max_moe_scheme_buckets

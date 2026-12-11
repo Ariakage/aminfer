@@ -4262,6 +4262,10 @@ def pack_amf_from_safetensors(
     ling3_mtp_standalone: bool = False,
     ling3_mtp_source_layer: int | None = None,
     dense_kda_rco_q3: bool | None = None,
+    dual_awq: bool = False,
+    dual_awq_clamp: tuple[float, float] = (0.125, 8.0),
+    hessian_path: pathlib.Path | None = None,
+    rounding_mode: str = "rco",
 ) -> list[PackedTensorMeta]:
     """Convert a safetensors checkpoint into a 16 KiB-aligned `.amf` v0 file.
 
@@ -4287,6 +4291,16 @@ def pack_amf_from_safetensors(
         raise ValueError(
             f"vision_block_dtype must be one of {VISION_BLOCK_DTYPES}, got {vision_block_dtype!r}"
         )
+    if dual_awq and quant_profile != "gsq-rco":
+        raise ValueError("dual_awq=True requires quant_profile='gsq-rco'")
+    from aminfer_tools.spike_s11_rounding import ROUNDING_MODES as _ROUNDING_MODES
+
+    if rounding_mode not in _ROUNDING_MODES:
+        raise ValueError(f"rounding_mode must be one of {_ROUNDING_MODES}, got {rounding_mode!r}")
+    if rounding_mode != "rco" and hessian_path is None:
+        raise ValueError("rounding_mode != 'rco' requires hessian_path")
+    if rounding_mode != "rco" and quant_profile != "gsq-rco":
+        raise ValueError("rounding_mode != 'rco' requires quant_profile='gsq-rco'")
 
     in_path = pathlib.Path(input_path)
     resolved_probe = resolve_checkpoint(in_path)
@@ -4374,6 +4388,10 @@ def pack_amf_from_safetensors(
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=dense_kda_rco_q3,
             glm5_dflash2_mode=eff_dflash2_mode,
+            dual_awq=dual_awq,
+            dual_awq_clamp=dual_awq_clamp,
+            hessian_path=hessian_path,
+            rounding_mode=rounding_mode,
             stats_out=stats_out,
         )
         ct_bytes = _maybe_compile_chat_template_bytes(
@@ -7615,6 +7633,10 @@ def gsq_convert_with_vision(
     ling3_mtp_standalone: bool = False,
     ling3_mtp_source_layer: int | None = None,
     dense_kda_rco_q3: bool | None = None,
+    dual_awq: bool = False,
+    dual_awq_clamp: tuple[float, float] = (0.125, 8.0),
+    hessian_path: pathlib.Path | None = None,
+    rounding_mode: str = "rco",
 ) -> list[PackedTensorMeta]:
     """Run W14 GSQ+RCO with W20 vision-tower precision policy.
 
@@ -7623,6 +7645,12 @@ def gsq_convert_with_vision(
     `q4_affine` (unless `vision_block_dtype` pins them to `f16`/`bf16`).
     """
     from aminfer_tools.gsq_rco import gsq_convert
+    from aminfer_tools.spike_s11_rounding import ROUNDING_MODES as _ROUNDING_MODES
+
+    if rounding_mode not in _ROUNDING_MODES:
+        raise ValueError(f"rounding_mode must be one of {_ROUNDING_MODES}, got {rounding_mode!r}")
+    if rounding_mode != "rco" and hessian_path is None:
+        raise ValueError("rounding_mode != 'rco' requires hessian_path")
 
     in_path = pathlib.Path(input_path)
     out_path = pathlib.Path(output_path)
@@ -7699,6 +7727,10 @@ def gsq_convert_with_vision(
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=dense_kda_rco_q3,
             glm5_dflash2_mode=glm5_dflash2_mode,
+            dual_awq=dual_awq,
+            dual_awq_clamp=dual_awq_clamp,
+            hessian_path=hessian_path,
+            rounding_mode=rounding_mode,
             stats_out=stats_out,
         )
         return rep.metas
@@ -7749,6 +7781,10 @@ def gsq_convert_with_vision(
             fine_rungs=fine_rungs,
             dense_kda_rco_q3=dense_kda_rco_q3,
             glm5_dflash2_mode=glm5_dflash2_mode,
+            dual_awq=dual_awq,
+            dual_awq_clamp=dual_awq_clamp,
+            hessian_path=hessian_path,
+            rounding_mode=rounding_mode,
         )
         if is_amf_in:
             with AmfReader(in_path, verify_header_crc=True, verify_dir_crc=True) as rdr:

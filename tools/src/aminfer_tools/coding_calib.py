@@ -784,12 +784,33 @@ def get_calibration_corpus(
 def export_calibration_corpus_jsonl(
     output_path: pathlib.Path,
     *,
+    corpus: Sequence[CalibrationPrompt] = CALIBRATION_CORPUS,
+    max_prompts: int | None = None,
     languages: Sequence[str] | None = None,
     mode: str | None = None,
     limit: int | None = None,
-) -> pathlib.Path:
-    """Write the versioned multi-language coding calibration corpus as JSONL atomically."""
-    prompts = get_calibration_corpus(languages=languages, mode=mode, limit=limit)
+) -> int:
+    """Write the versioned multi-language coding calibration corpus as JSONL atomically.
+
+    Writes one JSON object per line (`prompt_id`, `language`, `mode`, `title`,
+    `prompt`, `corpus_version`) so `aminfer collect-imatrix --corpus-jsonl
+    <path.jsonl>` can consume the `w31-multilang-v1` corpus directly. Returns
+    the number of prompts written.
+    """
+    prompts: tuple[CalibrationPrompt, ...] = tuple(corpus)
+    if languages is not None:
+        allowed = _normalize_language_filter(languages)
+        assert allowed is not None
+        prompts = tuple(p for p in prompts if p.language in allowed)
+    if mode is not None:
+        if mode not in ("direct", "think"):
+            raise ValueError(f"mode must be 'direct' or 'think', got {mode!r}")
+        prompts = tuple(p for p in prompts if p.mode == mode)
+    cap = max_prompts if max_prompts is not None else limit
+    if cap is not None:
+        if cap < 0:
+            raise ValueError(f"max_prompts must be non-negative, got {cap}")
+        prompts = prompts[:cap]
     out = pathlib.Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     partial = out.with_name(out.name + ".partial")
@@ -801,7 +822,7 @@ def export_calibration_corpus_jsonl(
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
-    return out
+    return len(prompts)
 
 
 def collect_router_traces(
